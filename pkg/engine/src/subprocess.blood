@@ -1,0 +1,207 @@
+namespace engine
+
+/// Full-duplex UCI subprocess transport backed by Blood's `std.sys.spawn_io` (`IoChild`).
+/// Structurally linear via `child`: callers must consume via `shutdown` (or `abort`),
+/// guaranteeing zero leaked file descriptors or zombie child processes.
+pub struct SubprocessTransport {
+    priv child: std.sys.IoChild
+    priv read_buf: std.bytes.Bytes
+    priv partial: str
+    priv queue: Vec<str>
+    priv queue_head: u64
+}
+
+pub fn SubprocessTransport.spawn(
+    program: str,
+    args: [str],
+    cwd: str,
+) -> SubprocessTransport needs { std.sys.Process } fails { TransportError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.cwd = cwd.clone()
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail TransportError { msg: "spawn_io failed for $program" }
+    }
+
+    SubprocessTransport {
+        child: move child,
+        read_buf: std.bytes.Bytes.new(),
+        partial: "",
+        queue: Vec.new<str>(),
+        queue_head: 0u64,
+    }
+}
+
+/// Writes one UCI command line (appending `\n`) to the engine's stdin pipe.
+pub fn SubprocessTransport.send_line(mut t: SubprocessTransport, line: str) fails { TransportError } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(line)
+    payload.push_str("\n")
+    t.child.write_all(payload.view_of()) catch {
+        std.sys.IoError { .. } => fail TransportError { msg: "write_all failed" }
+    }
+}
+
+priv fn push_chunk_lines(mut t: SubprocessTransport, chunk: str) {
+    let combined = "${t.partial}$chunk"
+    t.partial = ""
+    let parts = std.text.split(combined, "\n")
+    let n = parts.len()
+    if n == 0u64 {
+        return
+    }
+    let i = 0u64
+    while i + 1u64 < n {
+        let line = std.text.trim_end(parts[i])
+        t.queue.push(line)
+        i = i + 1u64
+    }
+    // Last element after the final '\n' is either "" or an incomplete tail
+    let tail = parts[n - 1u64]
+    if !tail.is_empty() {
+        t.partial = tail.clone()
+    }
+}
+
+priv fn pop_queued_line(mut t: SubprocessTransport) -> Option<str> {
+    if t.queue_head < t.queue.len() {
+        let line = t.queue[t.queue_head].clone()
+        t.queue_head = t.queue_head + 1u64
+        if t.queue_head >= t.queue.len() {
+            t.queue.clear()
+            t.queue_head = 0u64
+        }
+        return .Some(line)
+    }
+    .None
+}
+
+/// Reads the next complete line from the engine's stdout pipe, waiting at most `timeout_ns`.
+/// Returns `.None` on timeout or clean EOF when no complete line is ready.
+pub fn SubprocessTransport.recv_line_within(
+    mut t: SubprocessTransport,
+    timeout_ns: u64,
+) -> Option<str> fails { TransportError } {
+    if pop_queued_line(mut t) is .Some(line) {
+        return .Some(line)
+    }
+
+    t.read_buf.clear()
+    let n = try {
+        t.child.read_stdout_within(mut t.read_buf, timeout_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.TimedOut {
+                return .None
+            }
+            fail TransportError { msg: "read_stdout_within failed" }
+        }
+    }
+    if n == 0u64 {
+        return .None
+    }
+    let chunk = std.text.from_utf8_lossy(t.read_buf.view_of())
+    push_chunk_lines(mut t, chunk)
+    pop_queued_line(mut t)
+}
+
+/// Gracefully requests `quit`, closes stdin, and aborts/reaps the child process so
+/// zero descriptors or zombie processes remain.
+pub fn SubprocessTransport.shutdown(move t: SubprocessTransport) needs { std.sys.Process } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("quit\n")
+    let _ = try {
+        t.child.write_all(payload.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    t.child.close_stdin()
+    t.child.abort()
+}
+
+/// Pairs a live `SubprocessTransport` with the pure `EngineSession` state machine,
+/// executing every emitted UCI command and pumping stdout lines with generation safety.
+pub struct SubprocessEngine {
+    pub session: EngineSession
+    priv transport: SubprocessTransport
+}
+
+pub fn SubprocessEngine.spawn(
+    program: str,
+    args: [str],
+    cwd: str,
+    move config: EngineConfig,
+) -> SubprocessEngine needs { std.sys.Process } fails { TransportError } {
+    let transport = SubprocessTransport.spawn(program, args, cwd)?
+    let session = EngineSession.new(move config)
+    SubprocessEngine {
+        session: move session,
+        transport: move transport,
+    }
+}
+
+priv fn flush_commands(mut eng: SubprocessEngine, cmds: [str]) fails { TransportError } {
+    for c in cmds {
+        eng.transport.send_line(c)?
+    }
+}
+
+/// Starts the UCI handshake (`uci`).
+pub fn SubprocessEngine.start(mut eng: SubprocessEngine) fails { TransportError } {
+    let cmds = eng.session.start()
+    flush_commands(mut eng, cmds.view_of())?
+}
+
+/// Requests a new generational search (`stop` -> drain `bestmove` -> `position`/`go`).
+pub fn SubprocessEngine.request_search(mut eng: SubprocessEngine, move req: SearchRequest) fails { TransportError } {
+    let cmds = eng.session.request_search(move req)
+    flush_commands(mut eng, cmds.view_of())?
+}
+
+/// Stops any active search without queuing a replacement.
+pub fn SubprocessEngine.request_stop(mut eng: SubprocessEngine) fails { TransportError } {
+    let cmds = eng.session.request_stop()
+    flush_commands(mut eng, cmds.view_of())?
+}
+
+/// Pumps up to `max_lines` available stdout lines within `timeout_ns` (first read waits up to
+/// `timeout_ns`; subsequent lines in the same burst drain with `0ns` timeout so UI frames stay
+/// non-blocking). Returns the number of lines processed.
+pub fn SubprocessEngine.pump(
+    mut eng: SubprocessEngine,
+    timeout_ns: u64,
+    max_lines: u64,
+) -> u64 fails { TransportError } {
+    let count = 0u64
+    let wait_ns = timeout_ns
+    while count < max_lines {
+        match eng.transport.recv_line_within(wait_ns)? {
+            .Some(line) => {
+                let cmds = eng.session.on_line(line)
+                flush_commands(mut eng, cmds.view_of())?
+                count = count + 1u64
+                wait_ns = 0u64
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+/// Terminates the subprocess cleanly and consumes the linear `SubprocessEngine`.
+pub fn SubprocessEngine.shutdown(move eng: SubprocessEngine) needs { std.sys.Process } {
+    eng.transport.shutdown()
+}

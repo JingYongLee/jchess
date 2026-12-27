@@ -1,0 +1,92 @@
+namespace engine
+
+/// Real OS subprocess integration test using `std.sys.spawn_io` (`SystemProcess`).
+/// Spawns a tiny POSIX `/bin/sh` UCI mock engine and verifies:
+/// 1. Full UCI handshake (`uci` -> `uciok` -> `setoption` -> `isready` -> `readyok`)
+/// 2. MultiPV streaming normalized to White's POV
+/// 3. Focus-generation switch (`gen 1` -> `gen 2`) emitting `stop`, draining stale
+///    `bestmove`, and publishing only `gen 2` PVs
+/// 4. Clean `shutdown()` with zero leaked descriptors or zombies
+test "subprocess_engine_uci_handshake_multipv_and_generation_drain" {
+    let script = "while IFS= read -r line; do case \"$$line\" in uci) echo 'id name Stockfish 19'; echo 'option name Threads type spin default 1 min 1 max 64'; echo 'option name Hash type spin default 16 min 1 max 2048'; echo 'option name MultiPV type spin default 1 min 1 max 16'; echo 'option name UCI_ShowWDL type check default false'; echo 'uciok' ;; isready) echo 'readyok' ;; position\\ fen\\ rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR*) pos=2 ;; position*) pos=1 ;; go*) if [ \"$$pos\" = \"2\" ]; then echo 'info depth 16 multipv 1 score cp 30 wdl 400 450 150 pv c7c5 g1f3'; else echo 'info depth 14 multipv 1 score cp 45 wdl 550 380 70 pv e2e4 e7e5'; echo 'info depth 14 multipv 2 score cp 15 pv d2d4 d7d5'; fi ;; stop) echo 'bestmove e2e4' ;; quit) exit 0 ;; esac; done"
+
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(script)
+
+    let cfg = EngineConfig {
+        hash_mb: 32u32,
+        threads: 2u32,
+        multipv: 2u32,
+        mobile_profile: true,
+    }
+
+    let ok = provide { std.sys.SystemProcess } {
+        try {
+            let eng = SubprocessEngine.spawn("/bin/sh", args.view_of(), "", move cfg)?
+            let run_ok = try {
+                eng.start()?
+
+                // Pump until Ready
+                let spins = 0u64
+                while eng.session.state != EngineState.Ready && spins < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 32u64)?
+                    spins = spins + 1u64
+                }
+                assert eng.session.state == EngineState.Ready
+                assert eng.session.engine_kind == EngineKind.Stockfish
+                assert eng.session.caps.wdl
+
+                // Generation 1 search (White to move, startpos)
+                let req1 = SearchRequest {
+                    gen: 1u64,
+                    root_fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.White,
+                }
+                eng.request_search(move req1)?
+
+                let spins1 = 0u64
+                while eng.session.snapshot.pvs.len() < 2u64 && spins1 < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 32u64)?
+                    spins1 = spins1 + 1u64
+                }
+                assert eng.session.snapshot.gen == 1u64
+                assert eng.session.snapshot.pvs.len() == 2u64
+                assert eng.session.snapshot.pvs[0u64].score == Score.Cp { white_cp: 45i32 }
+                assert eng.session.snapshot.pvs[0u64].pv_uci[0u64] == "e2e4"
+
+                // Switch focus to Generation 2 (Black to move after 1.e4):
+                // must emit `stop`, drain stale `bestmove`, and publish Black-normalized -30 cp
+                let req2 = SearchRequest {
+                    gen: 2u64,
+                    root_fen: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.Black,
+                }
+                eng.request_search(move req2)?
+                assert eng.session.snapshot.pvs.is_empty()
+
+                let spins2 = 0u64
+                while eng.session.snapshot.pvs.is_empty() && spins2 < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 32u64)?
+                    spins2 = spins2 + 1u64
+                }
+                assert eng.session.snapshot.gen == 2u64
+                assert eng.session.snapshot.pvs.len() == 1u64
+                // Engine reported +30 cp for Black -> normalized to -30 cp White POV
+                assert eng.session.snapshot.pvs[0u64].score == Score.Cp { white_cp: -30i32 }
+                assert eng.session.snapshot.pvs[0u64].wdl == .Some(Wdl { win: 150u16, draw: 450u16, loss: 400u16 })
+                assert eng.session.snapshot.pvs[0u64].pv_uci[0u64] == "c7c5"
+                true
+            } catch {
+                TransportError { msg: _ } => false
+            }
+            eng.shutdown()
+            run_ok
+        } catch {
+            TransportError { msg: _ } => false
+        }
+    }
+    assert ok
+}

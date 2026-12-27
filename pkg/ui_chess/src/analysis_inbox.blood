@@ -1,0 +1,280 @@
+namespace ui_chess
+
+/// Formats a White-POV engine score for the tabular `IBM Plex Mono` eval pill
+/// (e.g., `+0.5`, `-1.2`, `0.0`, `M3`, `-M2`).
+pub fn format_eval_label(score: engine.Score) -> str {
+    match score {
+        engine.Score.Mate { white_mate } => {
+            if white_mate >= 0i32 {
+                "M$white_mate"
+            } else {
+                let abs_m = -white_mate
+                "-M$abs_m"
+            }
+        },
+        engine.Score.Cp { white_cp } => {
+            if white_cp == 0i32 {
+                return "0.0"
+            }
+            let neg = white_cp < 0i32
+            let abs_cp = if neg { -white_cp } else { white_cp }
+            // Round to nearest tenth of a pawn (0.1 = 10 cp)
+            let tenths = (abs_cp + 5i32) / 10i32
+            if tenths == 0i32 {
+                return "0.0"
+            }
+            let whole = tenths / 10i32
+            let frac = tenths % 10i32
+            if neg {
+                "-$whole.$frac"
+            } else {
+                "+$whole.$frac"
+            }
+        },
+    }
+}
+
+/// Converts up to `max_plies` UCI moves from a PV line into readable SAN notation,
+/// falling back to raw UCI if any move cannot be applied to `pos`.
+pub fn format_pv_preview(pos: chess.Position, uci_moves: [str], max_plies: u64) -> str {
+    let cur = pos.duplicate()
+    let out = Vec.new<str>()
+    let limit = if uci_moves.len() < max_plies { uci_moves.len() } else { max_plies }
+    let i = 0u64
+    while i < limit {
+        let u = uci_moves[i]
+        let applied = try {
+            let mv = chess.parse_uci_move(cur, u)?
+            let san = chess.move_to_san(cur, mv)
+            let next = chess.make_move_unchecked(cur, mv)
+            cur = next
+            out.push(san)
+            true
+        } catch {
+            chess.NotationError { .. } => false
+        }
+        if !applied {
+            out.push(u.clone())
+            break
+        }
+        i = i + 1u64
+    }
+    std.text.join(out, " ")
+}
+
+/// Parses a 4+ character UCI move string (e.g. `e2e4`) into its destination square
+/// for lightweight board overlays (best-move / threat / Lc0 top-visit indicators).
+pub fn parse_uci_squares(uci: str) -> Option<(chess.Square, chess.Square)> {
+    if uci.len() < 4u64 {
+        return .None
+    }
+    let f1 = std.text.byte(uci, 0u64)
+    let r1 = std.text.byte(uci, 1u64)
+    let f2 = std.text.byte(uci, 2u64)
+    let r2 = std.text.byte(uci, 3u64)
+    if f1 < 97u8 || f1 > 104u8 || r1 < 49u8 || r1 > 56u8 {
+        return .None
+    }
+    if f2 < 97u8 || f2 > 104u8 || r2 < 49u8 || r2 > 56u8 {
+        return .None
+    }
+    let from = chess.Square { file: f1 - 97u8, rank: r1 - 49u8 }
+    let to = chess.Square { file: f2 - 97u8, rank: r2 - 49u8 }
+    .Some((from, to))
+}
+
+/// Published, UI-thread-owned analysis state rendered by `BoardApp.draw`.
+/// Fixed-height layout slots ensure CLS = 0 when snapshots arrive or clear on focus change.
+pub struct LiveAnalysisState {
+    pub gen: u64 = 0u64
+    pub has_eval: bool = false
+    pub engine_name: str = ""
+    pub eval_label: str = "0.0"
+    pub white_win_pct: f64 = 50.0
+    pub depth: u32 = 0u32
+    pub top_pv_san: str = ""
+    pub best_uci: Option<str> = .None
+    pub pvs: Vec<engine.PvLine> = Vec.new<engine.PvLine>()
+    pub lc0_stats: Vec<engine.Lc0MoveStat> = Vec.new<engine.Lc0MoveStat>()
+    pub only_move_uci: Option<str> = .None
+    pub threat_uci: Option<str> = .None
+    pub last_move_quality: Option<analysis.MoveQuality> = .None
+    pub practicality: Vec<analysis.PracticalityBadge> = Vec.new<analysis.PracticalityBadge>()
+}
+
+pub fn LiveAnalysisState.empty() -> LiveAnalysisState {
+    LiveAnalysisState {}
+}
+
+pub fn LiveAnalysisState.clear_for_gen(mut st: LiveAnalysisState, gen: u64) {
+    st.gen = gen
+    st.has_eval = false
+    st.eval_label = "0.0"
+    st.white_win_pct = 50.0
+    st.depth = 0u32
+    st.top_pv_san = ""
+    st.best_uci = .None
+    st.pvs.clear()
+    st.lc0_stats.clear()
+    st.only_move_uci = .None
+    st.threat_uci = .None
+    st.last_move_quality = .None
+    st.practicality.clear()
+}
+
+/// Generational coalescing mailbox between background engine / Maia-2 workers and `BoardApp`.
+/// - Drops stale results whose generation != `focus_gen` before they can touch UI state.
+/// - Coalesces arbitrary bursts of engine `info` snapshots down to 1 UI update per frame.
+pub struct AnalysisInbox {
+    pub focus_gen: u64 = 0u64
+    pub coalesced_drops: u64 = 0u64
+    pub stale_drops: u64 = 0u64
+    priv pending_snapshot: Option<engine.AnalysisSnapshot> = .None
+    priv pending_maia: Option<analysis.Maia2Prediction> = .None
+    priv pending_threat_uci: Option<str> = .None
+    priv pending_quality: Option<analysis.MoveQuality> = .None
+    priv dirty: bool = false
+}
+
+pub fn AnalysisInbox.new() -> AnalysisInbox {
+    AnalysisInbox {}
+}
+
+/// Advances the focus generation on any board/cursor change and discards any queued
+/// updates belonging to the previous position.
+pub fn AnalysisInbox.advance_focus(mut box: AnalysisInbox) -> u64 {
+    box.focus_gen = box.focus_gen + 1u64
+    box.pending_snapshot = .None
+    box.pending_maia = .None
+    box.pending_threat_uci = .None
+    box.pending_quality = .None
+    box.dirty = false
+    box.focus_gen
+}
+
+/// Posts an engine `AnalysisSnapshot`. Returns `true` if accepted for the active focus
+/// generation, or `false` if discarded as stale. Overwrites any unconsumed snapshot for
+/// the same generation (1 update/frame coalescing).
+pub fn AnalysisInbox.post_snapshot(mut box: AnalysisInbox, move snap: engine.AnalysisSnapshot) -> bool {
+    if snap.gen != box.focus_gen {
+        box.stale_drops = box.stale_drops + 1u64
+        return false
+    }
+    if box.pending_snapshot.is_some() {
+        box.coalesced_drops = box.coalesced_drops + 1u64
+    }
+    box.pending_snapshot = .Some(move snap)
+    box.dirty = true
+    true
+}
+
+/// Posts a Maia-2 human-prior prediction for `gen` (strictly separated from objective eval).
+pub fn AnalysisInbox.post_maia(
+    mut box: AnalysisInbox,
+    gen: u64,
+    move pred: analysis.Maia2Prediction,
+) -> bool {
+    if gen != box.focus_gen {
+        box.stale_drops = box.stale_drops + 1u64
+        return false
+    }
+    box.pending_maia = .Some(move pred)
+    box.dirty = true
+    true
+}
+
+/// Posts an optional threat arrow UCI move (from null-move threat search) for `gen`.
+pub fn AnalysisInbox.post_threat(mut box: AnalysisInbox, gen: u64, uci: str) -> bool {
+    if gen != box.focus_gen {
+        box.stale_drops = box.stale_drops + 1u64
+        return false
+    }
+    box.pending_threat_uci = .Some(uci.clone())
+    box.dirty = true
+    true
+}
+
+/// Posts the classified move quality for the last-played move at `gen`.
+pub fn AnalysisInbox.post_move_quality(
+    mut box: AnalysisInbox,
+    gen: u64,
+    quality: analysis.MoveQuality,
+) -> bool {
+    if gen != box.focus_gen {
+        box.stale_drops = box.stale_drops + 1u64
+        return false
+    }
+    box.pending_quality = .Some(quality)
+    box.dirty = true
+    true
+}
+
+/// Drains coalesced updates for the current frame into `live` and recomputes deterministic
+/// analysis aids (`detect_only_move` + System 1+2 `analyze_practicality`).
+/// Returns `true` iff UI state changed and a repaint should occur.
+pub fn AnalysisInbox.drain_frame(
+    mut box: AnalysisInbox,
+    pos: chess.Position,
+    mut live: LiveAnalysisState,
+) -> bool {
+    if !box.dirty {
+        return false
+    }
+    box.dirty = false
+    live.gen = box.focus_gen
+
+    if std.mem.take(mut box.pending_snapshot) is .Some(snap) {
+        live.engine_name = snap.engine_name
+        live.pvs = move snap.pvs
+        live.lc0_stats = move snap.lc0_stats
+
+        // Find rank-1 PV (or first available PV)
+        let top_idx: Option<u64> = .None
+        let i = 0u64
+        while i < live.pvs.len() {
+            if live.pvs[i].rank == 1u32 {
+                top_idx = .Some(i)
+                break
+            }
+            if top_idx.is_none() {
+                top_idx = .Some(i)
+            }
+            i = i + 1u64
+        }
+        if top_idx is .Some(ti) {
+            let top = live.pvs[ti]
+            live.has_eval = true
+            live.eval_label = format_eval_label(top.score)
+            live.white_win_pct = analysis.winning_chance(top.score, chess.Side.White)
+            live.depth = top.depth
+            live.top_pv_san = format_pv_preview(pos, top.pv_uci.view_of(), 6u64)
+            live.best_uci = if !top.pv_uci.is_empty() {
+                .Some(top.pv_uci[0u64].clone())
+            } else {
+                snap.bestmove
+            }
+        } else {
+            live.has_eval = false
+            live.eval_label = "0.0"
+            live.white_win_pct = 50.0
+            live.depth = 0u32
+            live.top_pv_san = ""
+            live.best_uci = snap.bestmove
+        }
+        live.only_move_uci = analysis.detect_only_move(pos, live.pvs.view_of())
+    }
+
+    if std.mem.take(mut box.pending_threat_uci) is .Some(tuci) {
+        live.threat_uci = .Some(tuci)
+    }
+
+    if std.mem.take(mut box.pending_quality) is .Some(q) {
+        live.last_move_quality = .Some(q)
+    }
+
+    if std.mem.take(mut box.pending_maia) is .Some(maia) {
+        live.practicality = analysis.analyze_practicality(pos, live.pvs.view_of(), maia)
+    }
+
+    true
+}

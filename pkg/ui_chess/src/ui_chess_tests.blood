@@ -249,3 +249,70 @@ test "vrt_tier2_headless_window_framebuffer" {
     let _ = scene.step_outline(app, mut win, ui.OutlineText {})
     assert scene.a11y_count() > 0u64
 }
+
+test "analysis_inbox_coalescing_stale_drop_and_system12_overlays" {
+    let app = BoardApp.new()
+    let gen0 = app.analysis_inbox.focus_gen
+    assert gen0 == 0u64
+
+    // Post 20 rapid snapshots for gen0 -> must coalesce to the latest 1
+    let i = 0u64
+    while i < 20u64 {
+        let pv1 = engine.PvLine {
+            rank: 1u32,
+            depth: (12u64 + i).to_u32(),
+            score: engine.Score.Cp { white_cp: (20i32 + (i.to_i32() * 10i32)) },
+            bound: engine.ScoreBound.Exact,
+            pv_uci: ["e2e4", "e7e5", "g1f3"],
+        }
+        let pv2 = engine.PvLine {
+            rank: 2u32,
+            depth: (12u64 + i).to_u32(),
+            score: engine.Score.Cp { white_cp: -180i32 },
+            bound: engine.ScoreBound.Exact,
+            pv_uci: ["d2d4", "d7d5"],
+        }
+        let snap = engine.AnalysisSnapshot {
+            gen: gen0,
+            engine_name: "Stockfish 19",
+            pvs: [pv1, pv2],
+        }
+        assert app.analysis_inbox.post_snapshot(move snap)
+        i = i + 1u64
+    }
+    assert app.analysis_inbox.coalesced_drops == 19u64
+
+    // Post Maia-2 prediction showing humans prefer d2d4 (40%) while e2e4 is only-move (<2%)
+    let maia = analysis.Maia2Prediction {
+        elo_self: 1500u32,
+        elo_oppo: 1500u32,
+        win_prob: 0.52,
+        top_moves: [
+            analysis.HumanMoveProb { uci_move: "d2d4", prob: 0.40 },
+            analysis.HumanMoveProb { uci_move: "e2e4", prob: 0.02 },
+        ],
+    }
+    assert app.analysis_inbox.post_maia(gen0, move maia)
+    assert app.analysis_inbox.post_move_quality(gen0, analysis.MoveQuality.Best)
+
+    // Pump frame via Msg.PollAnalysis
+    app.update(Msg.PollAnalysis)
+    assert app.live_analysis.has_eval
+    assert app.live_analysis.eval_label == "+2.1"
+    assert app.live_analysis.top_pv_san == "e4 e5 Nf3"
+    assert app.live_analysis.only_move_uci == .Some("e2e4")
+    assert app.live_analysis.last_move_quality == .Some(analysis.MoveQuality.Best)
+    assert app.live_analysis.practicality.len() == 2u64
+
+    // Playing a move advances focus_gen and clears live_analysis immediately
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    assert app.analysis_inbox.focus_gen == 1u64
+    assert !app.live_analysis.has_eval
+    assert app.live_analysis.pvs.is_empty()
+
+    // Late snapshot from stale gen0 is rejected
+    let stale = engine.AnalysisSnapshot { gen: gen0, engine_name: "Stockfish 19" }
+    assert !app.analysis_inbox.post_snapshot(move stale)
+    assert app.analysis_inbox.stale_drops == 1u64
+}
