@@ -3,17 +3,24 @@ package io.github.jingyonglee.jchess
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.system.Os
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import org.bloodlang.ui.BloodView
+import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     private var engineHost: EngineProcessHost? = null
+    private var activePkce: LichessOAuthHelper.PkceSession? = null
+    @Volatile private var lichessToken: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,6 +79,72 @@ class MainActivity : ComponentActivity() {
             val fen = req.removePrefix("COPY:")
             cm.setPrimaryClip(ClipData.newPlainText("jchess FEN", fen))
             Toast.makeText(this, "FEN copied", Toast.LENGTH_SHORT).show()
+        } else if (req == "OAUTH") {
+            val pkce = LichessOAuthHelper.createPkceSession()
+            activePkce = pkce
+            LichessOAuthHelper.launchBrowserAuth(this, pkce)
+        } else if (req.startsWith("MASTERS:")) {
+            val fen = req.removePrefix("MASTERS:")
+            fetchMastersAsync(fen)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val pkce = activePkce ?: return
+        val code = LichessOAuthHelper.parseCallbackCode(intent.data, pkce.state) ?: return
+        Toast.makeText(this, "Lichess authorization received", Toast.LENGTH_SHORT).show()
+        activePkce = null
+        lichessToken = code
+    }
+
+    private fun fetchMastersAsync(fen: String) {
+        Thread({
+            try {
+                val encoded = URLEncoder.encode(fen, "UTF-8")
+                val conn = (URL("https://explorer.lichess.ovh/masters?fen=$encoded&moves=5").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", "jchess-android/0.1.0")
+                    lichessToken?.let { setRequestProperty("Authorization", "Bearer $it") }
+                }
+                val code = conn.responseCode
+                if (code == 429) {
+                    EngineProcessHost.nativeFeedClipText("MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                } else if (code == 401 || code == 403) {
+                    EngineProcessHost.nativeFeedClipText("MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                } else if (code in 200..299) {
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                    val json = JSONObject(body)
+                    val moves = json.optJSONArray("moves")
+                    val sb = StringBuilder("MASTERS_OK\n")
+                    if (moves != null) {
+                        for (i in 0 until minOf(moves.length(), 5)) {
+                            val m = moves.getJSONObject(i)
+                            val w = m.optLong("white", 0L)
+                            val d = m.optLong("draws", 0L)
+                            val b = m.optLong("black", 0L)
+                            val tot = maxOf(1L, w + d + b)
+                            val wp = (w * 100L) / tot
+                            val dp = (d * 100L) / tot
+                            val bp = maxOf(0L, 100L - wp - dp)
+                            sb.append(m.optString("san")).append('|')
+                                .append(m.optString("uci")).append('|')
+                                .append("${tot} games").append('|')
+                                .append("$wp/$dp/$bp%\n")
+                        }
+                    }
+                    EngineProcessHost.nativeFeedClipText(sb.toString().toByteArray(StandardCharsets.UTF_8))
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+                EngineProcessHost.nativeFeedClipText("MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+            }
+        }, "jchess-masters-http").apply {
+            isDaemon = true
+            start()
         }
     }
 
