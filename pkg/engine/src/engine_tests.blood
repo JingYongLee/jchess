@@ -1,0 +1,286 @@
+namespace engine
+
+test "uci_parser_normalizes_scores_and_wdl_to_white_pov" {
+    // White to move: +42 cp, WDL 600 350 50 stays +42 cp, WDL 600/350/50
+    let w_ev = parse_uci_line(
+        "info depth 18 seldepth 24 multipv 1 score cp 42 wdl 600 350 50 nodes 123456 nps 900000 time 137 pv e2e4 e7e5",
+        chess.Side.White,
+    )
+    assert w_ev is UciEvent.InfoPv { .. }
+    if w_ev is UciEvent.InfoPv { pv } {
+        assert pv.rank == 1u32
+        assert pv.depth == 18u32
+        assert pv.score == Score.Cp { white_cp: 42i32 }
+        assert pv.wdl == .Some(Wdl { win: 600u16, draw: 350u16, loss: 50u16 })
+        assert pv.pv_uci.len() == 2u64
+        assert pv.pv_uci[0u64] == "e2e4"
+    }
+
+    // Black to move: engine reports +150 cp (good for Black) & WDL 700/200/100
+    // Normalized to White's POV -> -150 cp & WDL 100/200/700, lowerbound -> upperbound
+    let b_ev = parse_uci_line(
+        "info depth 20 multipv 2 score cp 150 lowerbound wdl 700 200 100 pv d7d5",
+        chess.Side.Black,
+    )
+    assert b_ev is UciEvent.InfoPv { .. }
+    if b_ev is UciEvent.InfoPv { pv } {
+        assert pv.rank == 2u32
+        assert pv.score == Score.Cp { white_cp: -150i32 }
+        assert pv.bound == ScoreBound.Upper
+        assert pv.wdl == .Some(Wdl { win: 100u16, draw: 200u16, loss: 700u16 })
+    }
+}
+
+test "lc0_verbose_move_stats_and_capabilities" {
+    let line = "info string e2e4  (293 ) N:    1234 (+ 5) (P: 18.42%) (WL:  0.08512) (D:  0.512) (M: 64.3) (Q:  0.08512) (U: 0.01234) (S:  0.09746) (V:  0.0910)"
+    let ev = parse_uci_line(line, chess.Side.White)
+    assert ev is UciEvent.InfoLc0Verbose { .. }
+    if ev is UciEvent.InfoLc0Verbose { stat } {
+        assert stat.uci_move == "e2e4"
+        assert stat.visits == 1234u64
+        assert stat.policy_pct > 18.4 && stat.policy_pct < 18.5
+        assert stat.moves_left > 64.2 && stat.moves_left < 64.4
+        assert stat.q_val > 0.08 && stat.q_val < 0.09
+    }
+}
+
+test "stockfish_and_lc0_handshake_and_mobile_caps" {
+    let cfg = EngineConfig {
+        hash_mb: 256u32,
+        threads: 8u32,
+        multipv: 3u32,
+        mobile_profile: true,
+        lc0_verbose_move_stats: true,
+    }
+    let s = EngineSession.new(move cfg)
+    let start_cmds = s.start()
+    assert start_cmds.len() == 1u64
+    assert start_cmds[0u64] == "uci"
+
+    let _ = s.on_line("id name Stockfish 19")
+    let _ = s.on_line("option name Threads type spin default 1 min 1 max 1024")
+    let _ = s.on_line("option name Hash type spin default 16 min 1 max 33554432")
+    let _ = s.on_line("option name MultiPV type spin default 1 min 1 max 256")
+    let _ = s.on_line("option name UCI_ShowWDL type check default false")
+    let _ = s.on_line("option name Skill Level type spin default 20 min 0 max 20")
+    let _ = s.on_line("option name EvalFile type string default nn-1a298aa575a0.nnue")
+    let setup_cmds = s.on_line("uciok")
+
+    assert s.engine_kind == EngineKind.Stockfish
+    assert s.caps.wdl
+    assert s.caps.static_eval
+    assert s.caps.skill_level
+    assert s.caps.eval_file
+    assert !s.caps.verbose_move_stats
+
+    // Mobile profile clamps threads to 2 and hash to 32 MiB
+    assert setup_cmds.contains("setoption name Threads value 2")
+    assert setup_cmds.contains("setoption name Hash value 32")
+    assert setup_cmds.contains("setoption name UCI_ShowWDL value true")
+    assert setup_cmds.contains("isready")
+}
+
+test "adversarial_uci_stale_info_and_draining_protocol" {
+    let s = EngineSession.new(EngineConfig {})
+    let _ = s.start()
+    let _ = s.on_line("id name Stockfish 19")
+    let _ = s.on_line("uciok")
+    let _ = s.on_line("readyok")
+    assert s.state == EngineState.Ready
+
+    // Start gen 1
+    let c1 = s.request_search(SearchRequest {
+        gen: 1u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert c1.len() == 2u64
+    assert s.in_flight_go == 1u64
+
+    // Gen 1 emits info -> published
+    let _ = s.on_line("info depth 10 multipv 1 score cp 25 pv e2e4")
+    assert s.snapshot.gen == 1u64
+    assert s.snapshot.pvs.len() == 1u64
+
+    // User immediately navigates to gen 2 BEFORE bestmove(gen 1) arrives
+    let c2 = s.request_search(SearchRequest {
+        gen: 2u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: ["e2e4"],
+        side_to_move: chess.Side.Black,
+    })
+    assert c2.len() == 1u64
+    assert c2[0u64] == "stop"
+    assert s.in_flight_go == 1u64
+    assert s.snapshot.gen == 2u64
+    assert s.snapshot.pvs.is_empty()
+
+    // Adversarial late info from gen 1 arrives during Stopping -> MUST be dropped!
+    let _ = s.on_line("info depth 12 multipv 1 score cp 999 pv d2d4")
+    assert s.snapshot.pvs.is_empty()
+
+    // User jumps again to gen 3 while still draining gen 1 -> coalesces without duplicate stop
+    let c3 = s.request_search(SearchRequest {
+        gen: 3u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: ["e2e4", "c5"],
+        side_to_move: chess.Side.White,
+    })
+    assert c3.is_empty()
+    assert s.in_flight_go == 1u64
+
+    // bestmove(gen 1) finally arrives -> drains gen 1 and immediately dispatches gen 3!
+    let c4 = s.on_line("bestmove e2e4")
+    assert c4.len() == 2u64
+    assert c4[0u64].contains("moves e2e4 c5")
+    assert c4[1u64] == "go infinite"
+    assert s.state == EngineState.Searching { gen: 3u64 }
+    assert s.in_flight_go == 1u64
+}
+
+// --- Formal pkg/verify BFS State-Space Model Check for UCI Lifecycle & Generation Freshness ---
+
+@derive(Copy, Eq, Hash, Show)
+struct ProtoState {
+    phase: u8          // 0=Ready, 1=Searching, 2=Stopping, 3=Faulted
+    focus_gen: u8      // 0..3
+    active_gen: u8     // gen currently running in engine (valid when phase==1 or 2)
+    pending_gen: u8    // 0=none, else queued gen when phase==2
+    in_flight_go: u8   // count of outstanding `go` commands without `bestmove`
+    published_gen: u8  // 0=empty, else gen of published PVs
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum ProtoAction {
+    RequestNextGen
+    RecvInfo
+    RecvBestMove
+    RequestStop
+    Crash
+    Restart
+}
+
+struct ProtoModel {}
+
+impl verify.Model<ProtoState, ProtoAction> for ProtoModel {
+    fn init(_m: ProtoModel, mut out: Vec<ProtoState>) {
+        out.push(ProtoState {
+            phase: 0u8,
+            focus_gen: 0u8,
+            active_gen: 0u8,
+            pending_gen: 0u8,
+            in_flight_go: 0u8,
+            published_gen: 0u8,
+        })
+    }
+
+    fn actions(_m: ProtoModel, s: ProtoState, mut out: Vec<ProtoAction>) {
+        if s.focus_gen < 3u8 && s.phase != 3u8 {
+            out.push(ProtoAction.RequestNextGen)
+        }
+        if s.phase == 1u8 || s.phase == 2u8 {
+            out.push(ProtoAction.RecvInfo)
+            out.push(ProtoAction.RecvBestMove)
+            out.push(ProtoAction.RequestStop)
+            out.push(ProtoAction.Crash)
+        }
+        if s.phase == 3u8 {
+            out.push(ProtoAction.Restart)
+        }
+    }
+
+    fn step(_m: ProtoModel, s: ProtoState, a: ProtoAction) -> Option<ProtoState> {
+        let next = s
+        match a {
+            ProtoAction.RequestNextGen => {
+                let ng = s.focus_gen + 1u8
+                next.focus_gen = ng
+                next.published_gen = 0u8
+                if s.phase == 0u8 {
+                    next.phase = 1u8
+                    next.active_gen = ng
+                    next.pending_gen = 0u8
+                    next.in_flight_go = s.in_flight_go + 1u8
+                } else if s.phase == 1u8 || s.phase == 2u8 {
+                    next.phase = 2u8
+                    next.pending_gen = ng
+                }
+                .Some(next)
+            },
+            ProtoAction.RecvInfo => {
+                // Only publish when Searching AND active_gen == focus_gen
+                if s.phase == 1u8 && s.active_gen == s.focus_gen {
+                    next.published_gen = s.active_gen
+                }
+                .Some(next)
+            },
+            ProtoAction.RecvBestMove => {
+                if s.in_flight_go == 0u8 {
+                    return .None
+                }
+                next.in_flight_go = s.in_flight_go - 1u8
+                if s.phase == 1u8 {
+                    next.phase = 0u8
+                    next.active_gen = 0u8
+                } else if s.phase == 2u8 {
+                    if s.pending_gen > 0u8 {
+                        next.phase = 1u8
+                        next.active_gen = s.pending_gen
+                        next.pending_gen = 0u8
+                        next.in_flight_go = next.in_flight_go + 1u8
+                    } else {
+                        next.phase = 0u8
+                        next.active_gen = 0u8
+                    }
+                }
+                .Some(next)
+            },
+            ProtoAction.RequestStop => {
+                next.pending_gen = 0u8
+                if s.phase == 1u8 {
+                    next.phase = 2u8
+                }
+                .Some(next)
+            },
+            ProtoAction.Crash => {
+                next.phase = 3u8
+                next.active_gen = 0u8
+                next.pending_gen = 0u8
+                next.in_flight_go = 0u8
+                next.published_gen = 0u8
+                .Some(next)
+            },
+            ProtoAction.Restart => {
+                next.phase = 0u8
+                next.active_gen = 0u8
+                next.pending_gen = 0u8
+                next.in_flight_go = 0u8
+                next.published_gen = 0u8
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: ProtoModel, s: ProtoState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Freshness safety — published PVs NEVER contradict focus_gen
+        if s.published_gen != 0u8 && s.published_gen != s.focus_gen {
+            broken.push(verify.FailureId.invariant("uci_proto", verify.FailureKind.Custom("stale_publish")))
+        }
+        // Invariant 2: At most 1 in-flight `go` command at any time
+        if s.in_flight_go > 1u8 {
+            broken.push(verify.FailureId.invariant("uci_proto", verify.FailureKind.Custom("multiple_in_flight_go")))
+        }
+        // Invariant 3: Ready/Faulted states never have in-flight `go`
+        if (s.phase == 0u8 || s.phase == 3u8) && s.in_flight_go != 0u8 {
+            broken.push(verify.FailureId.invariant("uci_proto", verify.FailureKind.Custom("in_flight_go_when_idle")))
+        }
+    }
+}
+
+test "verify_uci_protocol_bfs_exhaustive_safety" {
+    let sp = verify.spec<ProtoModel, ProtoState, ProtoAction>(ProtoModel {})
+    let explored = sp.explore(verify.ExploreOptions {})
+    assert explored.is_exhausted()
+    assert explored.states_len() > 10u64
+}

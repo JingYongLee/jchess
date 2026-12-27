@@ -1,0 +1,312 @@
+namespace engine
+
+pub enum UciEvent {
+    IdName { name: str }
+    IdAuthor { author: str }
+    UciOk
+    ReadyOk
+    OptionDef { opt: UciOption }
+    InfoPv { pv: PvLine }
+    InfoLc0Verbose { stat: Lc0MoveStat }
+    BestMove { mv: str, ponder: Option<str> }
+    StaticEvalLine { line: str }
+    Ignored
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let raw = s.trim().split(" ")
+    let out = Vec.with_capacity<str>(raw.len())
+    for tok in raw {
+        let t = tok.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn parse_i64_or(s: str, fb: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow => fb }
+}
+
+priv fn parse_u64_or(s: str, fb: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow => fb }
+}
+
+priv fn parse_f64_or(s: str, fb: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fb }
+}
+
+/// Parses a `option name ... type ...` UCI declaration line.
+priv fn parse_option_line(tokens: [str]) -> UciEvent {
+    // option name <name...> type <check|spin|combo|button|string> [default ...] [min ...] [max ...] [var ...]
+    let n = tokens.len()
+    let i = 1u64
+    if i >= n || tokens[i] != "name" {
+        return UciEvent.Ignored
+    }
+    i = i + 1u64
+    let name_parts = Vec.new<str>()
+    while i < n && tokens[i] != "type" {
+        name_parts.push(tokens[i].clone())
+        i = i + 1u64
+    }
+    let name = std.text.join(name_parts, " ")
+    if name.is_empty() || i + 1u64 >= n {
+        return UciEvent.Ignored
+    }
+    i = i + 1u64
+    let kind_str = tokens[i]
+    i = i + 1u64
+
+    let default_parts = Vec.new<str>()
+    let min_val = 0i64
+    let max_val = 0i64
+    let vars = Vec.new<str>()
+
+    while i < n {
+        let kw = tokens[i]
+        if kw == "default" {
+            i = i + 1u64
+            while i < n && tokens[i] != "min" && tokens[i] != "max" && tokens[i] != "var" {
+                default_parts.push(tokens[i].clone())
+                i = i + 1u64
+            }
+        } else if kw == "min" && i + 1u64 < n {
+            min_val = parse_i64_or(tokens[i + 1u64], 0i64)
+            i = i + 2u64
+        } else if kw == "max" && i + 1u64 < n {
+            max_val = parse_i64_or(tokens[i + 1u64], 0i64)
+            i = i + 2u64
+        } else if kw == "var" {
+            i = i + 1u64
+            let vp = Vec.new<str>()
+            while i < n && tokens[i] != "var" && tokens[i] != "default" && tokens[i] != "min" && tokens[i] != "max" {
+                vp.push(tokens[i].clone())
+                i = i + 1u64
+            }
+            if !vp.is_empty() {
+                vars.push(std.text.join(vp, " "))
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let def_str = std.text.join(default_parts, " ")
+    let kind = if kind_str == "check" {
+        UciOptionKind.Check { default_val: def_str == "true" }
+    } else if kind_str == "spin" {
+        UciOptionKind.Spin {
+            default_val: parse_i64_or(def_str, 0i64),
+            min_val,
+            max_val,
+        }
+    } else if kind_str == "combo" {
+        UciOptionKind.Combo { default_val: def_str, vars }
+    } else if kind_str == "button" {
+        UciOptionKind.Button
+    } else {
+        UciOptionKind.Text { default_val: def_str }
+    }
+
+    UciEvent.OptionDef { opt: UciOption { name, kind } }
+}
+
+/// Extracts value after a tag like `P:` or `Q:` inside an Lc0 `VerboseMoveStats` `info string` line.
+priv fn extract_lc0_field(line: str, prefix: str) -> Option<f64> {
+    let idx = try { line.find(prefix)? } catch { std.NotFound => return .None }
+    let start = idx + prefix.len()
+    let n = line.len()
+    while start < n && line.byte(start) == 32u8 {
+        start = start + 1u64
+    }
+    let end = start
+    while end < n {
+        let b = line.byte(end)
+        let ok = (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 43u8
+        if !ok { break }
+        end = end + 1u64
+    }
+    if end <= start {
+        return .None
+    }
+    .Some(parse_f64_or(line[start..end].clone(), 0.0))
+}
+
+/// Parses an Lc0 `VerboseMoveStats` line:
+/// `info string e2e4  (293 ) N:    1234 (+ 5) (P: 18.42%) (WL:  0.08512) (D:  0.512) (M: 64.3) (Q:  0.08512) (U: 0.01234) (S:  0.09746) (V:  0.0910)`
+priv fn try_parse_lc0_verbose(line: str, tokens: [str]) -> Option<Lc0MoveStat> {
+    if tokens.len() < 5u64 || tokens[0u64] != "info" || tokens[1u64] != "string" {
+        return .None
+    }
+    if !line.contains("(P:") || !line.contains("N:") {
+        return .None
+    }
+    let mv = tokens[2u64].clone()
+    if mv.len() < 4u64 || mv.len() > 5u64 {
+        return .None
+    }
+    let visits = match extract_lc0_field(line, "N:") {
+        .Some(v) => std.num.max(v.to_i64(), 0i64).to_u64(),
+        .None => 0u64,
+    }
+    let policy_pct = extract_lc0_field(line, "(P:") ?? 0.0
+    let q_val = extract_lc0_field(line, "(Q:") ?? 0.0
+    let v_val = extract_lc0_field(line, "(V:") ?? 0.0
+    let d_val = extract_lc0_field(line, "(D:") ?? 0.0
+    let moves_left = extract_lc0_field(line, "(M:") ?? 0.0
+    let u_val = extract_lc0_field(line, "(U:") ?? 0.0
+    let s_val = extract_lc0_field(line, "(S:") ?? 0.0
+
+    .Some(Lc0MoveStat {
+        uci_move: mv,
+        visits,
+        policy_pct,
+        q_val,
+        v_val,
+        d_val,
+        moves_left,
+        u_val,
+        s_val,
+    })
+}
+
+/// Parses a single UCI stdout line, normalizing `score` and `wdl` to **White's POV**.
+pub fn parse_uci_line(line: str, side_to_move: chess.Side) -> UciEvent {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return UciEvent.Ignored
+    }
+    let tokens = split_ws(trimmed)
+    if tokens.is_empty() {
+        return UciEvent.Ignored
+    }
+    let head = tokens[0u64]
+
+    if head == "uciok" {
+        return UciEvent.UciOk
+    }
+    if head == "readyok" {
+        return UciEvent.ReadyOk
+    }
+    if head == "id" && tokens.len() >= 3u64 {
+        let rest = Vec.new<str>()
+        let i = 2u64
+        while i < tokens.len() {
+            rest.push(tokens[i].clone())
+            i = i + 1u64
+        }
+        let val = std.text.join(rest, " ")
+        if tokens[1u64] == "name" {
+            return UciEvent.IdName { name: val }
+        }
+        if tokens[1u64] == "author" {
+            return UciEvent.IdAuthor { author: val }
+        }
+        return UciEvent.Ignored
+    }
+    if head == "option" {
+        return parse_option_line(tokens.view_of())
+    }
+    if head == "bestmove" && tokens.len() >= 2u64 {
+        let mv = tokens[1u64].clone()
+        let ponder: Option<str> = if tokens.len() >= 4u64 && tokens[2u64] == "ponder" {
+            .Some(tokens[3u64].clone())
+        } else {
+            .None
+        }
+        return UciEvent.BestMove { mv, ponder }
+    }
+    if head == "info" {
+        if tokens.len() >= 2u64 && tokens[1u64] == "string" {
+            if try_parse_lc0_verbose(trimmed, tokens.view_of()) is .Some(stat) {
+                return UciEvent.InfoLc0Verbose { stat }
+            }
+            return UciEvent.Ignored
+        }
+
+        let pv = PvLine {}
+        let has_score_or_pv = false
+        let i = 1u64
+        let n = tokens.len()
+        let flip_sign = side_to_move == chess.Side.Black
+
+        while i < n {
+            let tok = tokens[i]
+            if tok == "depth" && i + 1u64 < n {
+                pv.depth = parse_u64_or(tokens[i + 1u64], 0u64).to_u32()
+                i = i + 2u64
+            } else if tok == "seldepth" && i + 1u64 < n {
+                pv.seldepth = parse_u64_or(tokens[i + 1u64], 0u64).to_u32()
+                i = i + 2u64
+            } else if tok == "multipv" && i + 1u64 < n {
+                let r = parse_u64_or(tokens[i + 1u64], 1u64).to_u32()
+                pv.rank = if r == 0u32 { 1u32 } else { r }
+                i = i + 2u64
+            } else if tok == "nodes" && i + 1u64 < n {
+                pv.nodes = parse_u64_or(tokens[i + 1u64], 0u64)
+                i = i + 2u64
+            } else if tok == "nps" && i + 1u64 < n {
+                pv.nps = parse_u64_or(tokens[i + 1u64], 0u64)
+                i = i + 2u64
+            } else if tok == "time" && i + 1u64 < n {
+                pv.time_ms = parse_u64_or(tokens[i + 1u64], 0u64)
+                i = i + 2u64
+            } else if tok == "score" && i + 2u64 < n {
+                let stype = tokens[i + 1u64]
+                let raw = parse_i64_or(tokens[i + 2u64], 0i64).to_i32()
+                let norm = if flip_sign { -raw } else { raw }
+                if stype == "cp" {
+                    pv.score = Score.Cp { white_cp: norm }
+                    has_score_or_pv = true
+                } else if stype == "mate" {
+                    pv.score = Score.Mate { white_mate: norm }
+                    has_score_or_pv = true
+                }
+                i = i + 3u64
+                if i < n {
+                    if tokens[i] == "lowerbound" {
+                        pv.bound = if flip_sign { ScoreBound.Upper } else { ScoreBound.Lower }
+                        i = i + 1u64
+                    } else if tokens[i] == "upperbound" {
+                        pv.bound = if flip_sign { ScoreBound.Lower } else { ScoreBound.Upper }
+                        i = i + 1u64
+                    }
+                }
+            } else if tok == "wdl" && i + 3u64 < n {
+                let w = std.num.clamp(parse_i64_or(tokens[i + 1u64], 0i64), 0i64, 1000i64).to_u16()
+                let d = std.num.clamp(parse_i64_or(tokens[i + 2u64], 0i64), 0i64, 1000i64).to_u16()
+                let l = std.num.clamp(parse_i64_or(tokens[i + 3u64], 0i64), 0i64, 1000i64).to_u16()
+                pv.wdl = if flip_sign {
+                    .Some(Wdl { win: l, draw: d, loss: w })
+                } else {
+                    .Some(Wdl { win: w, draw: d, loss: l })
+                }
+                i = i + 4u64
+            } else if tok == "pv" {
+                i = i + 1u64
+                while i < n {
+                    pv.pv_uci.push(tokens[i].clone())
+                    i = i + 1u64
+                }
+                if !pv.pv_uci.is_empty() {
+                    has_score_or_pv = true
+                }
+            } else {
+                i = i + 1u64
+            }
+        }
+
+        if has_score_or_pv {
+            return UciEvent.InfoPv { pv }
+        }
+        return UciEvent.Ignored
+    }
+
+    // Stockfish / Berserk / Obsidian `eval` command output lines
+    if trimmed.starts_with("Final evaluation") || trimmed.starts_with("NNUE evaluation") {
+        return UciEvent.StaticEvalLine { line: trimmed }
+    }
+    UciEvent.Ignored
+}

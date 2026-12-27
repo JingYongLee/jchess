@@ -1,0 +1,131 @@
+namespace engine
+
+/// Identifies known engine families from UCI `id name` for sparse typed adapter behavior.
+pub fn detect_engine_kind(id_name: str) -> EngineKind {
+    let lower = id_name
+    if lower.contains("Stockfish") || lower.contains("stockfish") {
+        return EngineKind.Stockfish
+    }
+    if lower.contains("Lc0") || lower.contains("lc0") || lower.contains("Leela") {
+        return EngineKind.Lc0
+    }
+    if lower.contains("Reckless") || lower.contains("reckless") {
+        return EngineKind.Reckless
+    }
+    if lower.contains("PlentyChess") || lower.contains("plentychess") {
+        return EngineKind.PlentyChess
+    }
+    if lower.contains("Obsidian") || lower.contains("obsidian") {
+        return EngineKind.Obsidian
+    }
+    if lower.contains("Berserk") || lower.contains("berserk") {
+        return EngineKind.Berserk
+    }
+    if lower.contains("Patricia") || lower.contains("patricia") {
+        return EngineKind.Patricia
+    }
+    if lower.contains("Toby") || lower.contains("toby") {
+        return EngineKind.Toby2
+    }
+    EngineKind.GenericUci
+}
+
+priv fn has_option(options: [UciOption], target: str) -> bool {
+    for o in options {
+        if o.name == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes typed `Capabilities` from the combination of engine family and dynamically
+/// discovered UCI options. UI renders strictly from these flags.
+pub fn capabilities_for(kind: EngineKind, options: [UciOption]) -> Capabilities {
+    let caps = Capabilities {
+        wdl: has_option(options, "UCI_ShowWDL"),
+        static_eval: match kind {
+            EngineKind.Stockfish | EngineKind.Berserk | EngineKind.Obsidian | EngineKind.PlentyChess | EngineKind.Reckless => true,
+            _ => false,
+        },
+        verbose_move_stats: has_option(options, "VerboseMoveStats"),
+        skill_level: has_option(options, "Skill Level") || has_option(options, "Skill_Level"),
+        uci_elo: has_option(options, "UCI_Elo"),
+        contempt: has_option(options, "Contempt"),
+        chess960: has_option(options, "UCI_Chess960"),
+        syzygy: has_option(options, "SyzygyPath"),
+        eval_file: has_option(options, "EvalFile"),
+        weights_file: has_option(options, "WeightsFile"),
+        rating_conditioned_wdl: has_option(options, "White Rating") && has_option(options, "Black Rating"),
+    }
+    caps
+}
+
+pub struct EngineConfig {
+    pub hash_mb: u32 = 32u32
+    pub threads: u32 = 1u32
+    pub multipv: u32 = 3u32
+    pub mobile_profile: bool = true
+    pub chess960: bool = false
+    pub lc0_verbose_move_stats: bool = false
+    pub weights_or_eval_path: str = ""
+    pub syzygy_path: str = ""
+}
+
+/// Generates normalized `setoption` commands for any UCI engine, applying mobile
+/// thermal/RAM safety caps and engine-specific option name normalization.
+pub fn build_startup_options(kind: EngineKind, cfg: EngineConfig, options: [UciOption]) -> Vec<str> {
+    let cmds = Vec.new<str>()
+    let threads = if cfg.mobile_profile {
+        std.num.clamp(cfg.threads.to_i64(), 1i64, 2i64).to_u32()
+    } else {
+        std.num.max(cfg.threads.to_i64(), 1i64).to_u32()
+    }
+    let hash_mb = if cfg.mobile_profile {
+        std.num.clamp(cfg.hash_mb.to_i64(), 8i64, 32i64).to_u32()
+    } else {
+        std.num.max(cfg.hash_mb.to_i64(), 8i64).to_u32()
+    }
+    let multipv = std.num.clamp(cfg.multipv.to_i64(), 1i64, 5i64).to_u32()
+
+    if has_option(options, "Threads") {
+        cmds.push("setoption name Threads value ${threads}")
+    }
+    if has_option(options, "Hash") {
+        cmds.push("setoption name Hash value ${hash_mb}")
+    }
+    if has_option(options, "MultiPV") {
+        cmds.push("setoption name MultiPV value ${multipv}")
+    }
+    if has_option(options, "UCI_ShowWDL") {
+        cmds.push("setoption name UCI_ShowWDL value true")
+    }
+    if has_option(options, "UCI_Chess960") {
+        let v = if cfg.chess960 { "true" } else { "false" }
+        cmds.push("setoption name UCI_Chess960 value $v")
+    }
+    if !cfg.syzygy_path.is_empty() && has_option(options, "SyzygyPath") {
+        cmds.push("setoption name SyzygyPath value ${cfg.syzygy_path}")
+    }
+
+    // Engine-specific options
+    match kind {
+        EngineKind.Lc0 => {
+            if !cfg.weights_or_eval_path.is_empty() && has_option(options, "WeightsFile") {
+                cmds.push("setoption name WeightsFile value ${cfg.weights_or_eval_path}")
+            }
+            if has_option(options, "VerboseMoveStats") {
+                let v = if cfg.lc0_verbose_move_stats { "true" } else { "false" }
+                cmds.push("setoption name VerboseMoveStats value $v")
+            }
+        },
+        EngineKind.Stockfish | EngineKind.Berserk | EngineKind.Obsidian => {
+            if !cfg.weights_or_eval_path.is_empty() && has_option(options, "EvalFile") {
+                cmds.push("setoption name EvalFile value ${cfg.weights_or_eval_path}")
+            }
+        },
+        _ => {},
+    }
+
+    cmds
+}

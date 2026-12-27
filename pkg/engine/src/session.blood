@@ -1,0 +1,283 @@
+namespace engine
+
+pub struct TransportError {
+    pub msg: str
+}
+
+/// Platform-polymorphic UCI transport wired via Blood's effect system (`provide { Layer }`):
+/// - Android / Desktop: `SubprocessLayer` (`std.sys.spawn_io`)
+/// - iOS: `InProcessCAbiLayer` (staticlib + ring-buffer pipe)
+/// - Remote / Toby 2: `RemoteUciLayer`
+/// - Verification: `AdversarialMockLayer`
+pub service EngineTransport {
+    fn send_line(line: str) fails { TransportError }
+    fn recv_line() -> Option<str> fails { TransportError }
+    fn kill()
+}
+
+pub struct SearchRequest {
+    pub gen: u64
+    pub root_fen: str
+    pub moves_uci: Vec<str>
+    pub side_to_move: chess.Side
+    pub movetime_ms: Option<u64> = .None
+}
+
+pub fn SearchRequest.clone_req(r: SearchRequest) -> SearchRequest {
+    let mv = Vec.with_capacity<str>(r.moves_uci.len())
+    for m in r.moves_uci {
+        mv.push(m.clone())
+    }
+    SearchRequest {
+        gen: r.gen,
+        root_fen: r.root_fen.clone(),
+        moves_uci: mv,
+        side_to_move: r.side_to_move,
+        movetime_ms: r.movetime_ms,
+    }
+}
+
+priv fn format_position_cmd(req: SearchRequest) -> str {
+    let base = "position fen ${req.root_fen}"
+    if req.moves_uci.is_empty() {
+        return base
+    }
+    let joined = std.text.join(req.moves_uci, " ")
+    "$base moves $joined"
+}
+
+priv fn format_go_cmd(req: SearchRequest) -> str {
+    match req.movetime_ms {
+        .Some(ms) => "go movetime $ms",
+        .None => "go infinite",
+    }
+}
+
+/// Pure, serialized UCI engine lifecycle & generation-routing state machine.
+/// Every transition returns the exact UCI commands to emit on `EngineTransport`.
+pub struct EngineSession {
+    pub state: EngineState = EngineState.Idle
+    pub config: EngineConfig = EngineConfig {}
+    pub engine_name: str = ""
+    pub engine_kind: EngineKind = EngineKind.GenericUci
+    pub options: Vec<UciOption> = Vec.new<UciOption>()
+    pub caps: Capabilities = Capabilities {}
+    pub focus_gen: u64 = 0u64
+    pub active_req: Option<SearchRequest> = .None
+    pub pending_req: Option<SearchRequest> = .None
+    pub snapshot: AnalysisSnapshot = AnalysisSnapshot {}
+    pub in_flight_go: u64 = 0u64
+}
+
+pub fn EngineSession.new(move cfg: EngineConfig) -> EngineSession {
+    EngineSession { config: cfg }
+}
+
+/// Initiates UCI handshake (`uci`).
+pub fn EngineSession.start(mut s: EngineSession) -> Vec<str> {
+    s.state = EngineState.Starting
+    s.options.clear()
+    s.in_flight_go = 0u64
+    s.active_req = .None
+    s.pending_req = .None
+    let out = Vec.new<str>()
+    out.push("uci")
+    out
+}
+
+priv fn dispatch_search(mut s: EngineSession, move req: SearchRequest) -> Vec<str> {
+    let gen = req.gen
+    let pos_cmd = format_position_cmd(req)
+    let go_cmd = format_go_cmd(req)
+    s.active_req = .Some(req)
+    s.pending_req = .None
+    s.state = EngineState.Searching { gen }
+    s.in_flight_go = s.in_flight_go + 1u64
+    s.snapshot = AnalysisSnapshot {
+        gen,
+        engine_name: s.engine_name.clone(),
+        engine_kind: s.engine_kind,
+        caps: s.caps,
+    }
+    let out = Vec.new<str>()
+    out.push(pos_cmd)
+    out.push(go_cmd)
+    out
+}
+
+/// Requests analysis for a new focus generation `req.gen`.
+/// Enforces single in-flight `go`: if currently searching, emits `stop` and drains
+/// `bestmove` before starting `req`. Rapid focus changes coalesce in `pending_req`.
+pub fn EngineSession.request_search(mut s: EngineSession, move req: SearchRequest) -> Vec<str> {
+    let next_gen = req.gen
+    s.focus_gen = next_gen
+    // Immediately clear stale published PVs on focus change
+    s.snapshot = AnalysisSnapshot {
+        gen: next_gen,
+        engine_name: s.engine_name.clone(),
+        engine_kind: s.engine_kind,
+        caps: s.caps,
+    }
+
+    match s.state {
+        EngineState.Ready => dispatch_search(mut s, move req),
+        EngineState.Searching { gen } => {
+            s.state = EngineState.Stopping { draining_gen: gen, pending_next_gen: .Some(next_gen) }
+            s.pending_req = .Some(req)
+            let out = Vec.new<str>()
+            out.push("stop")
+            out
+        },
+        EngineState.Stopping { draining_gen, pending_next_gen: _ } => {
+            // Already draining an older search: overwrite pending request without duplicate `stop`
+            s.state = EngineState.Stopping { draining_gen, pending_next_gen: .Some(next_gen) }
+            s.pending_req = .Some(req)
+            Vec.new<str>()
+        },
+        EngineState.Starting => {
+            s.pending_req = .Some(req)
+            Vec.new<str>()
+        },
+        EngineState.Idle | EngineState.Faulted => Vec.new<str>(),
+    }
+}
+
+pub fn EngineSession.request_stop(mut s: EngineSession) -> Vec<str> {
+    s.pending_req = .None
+    match s.state {
+        EngineState.Searching { gen } => {
+            s.state = EngineState.Stopping { draining_gen: gen, pending_next_gen: .None }
+            let out = Vec.new<str>()
+            out.push("stop")
+            out
+        },
+        EngineState.Stopping { draining_gen, pending_next_gen: _ } => {
+            s.state = EngineState.Stopping { draining_gen, pending_next_gen: .None }
+            Vec.new<str>()
+        },
+        _ => Vec.new<str>(),
+    }
+}
+
+pub fn EngineSession.on_crash(mut s: EngineSession) {
+    s.state = EngineState.Faulted
+    s.in_flight_go = 0u64
+    s.active_req = .None
+    s.pending_req = .None
+    s.snapshot.pvs.clear()
+    s.snapshot.lc0_stats.clear()
+}
+
+priv fn upsert_pv(mut pvs: Vec<PvLine>, move line: PvLine) {
+    let i = 0u64
+    while i < pvs.len() {
+        if pvs[i].rank == line.rank {
+            let _ = try { std.Vec.replace(mut pvs, i, move line)?; true } catch { std.NotFound => false }
+            return
+        }
+        i = i + 1u64
+    }
+    pvs.push(move line)
+}
+
+priv fn upsert_lc0_stat(mut stats: Vec<Lc0MoveStat>, move st: Lc0MoveStat) {
+    let i = 0u64
+    while i < stats.len() {
+        if stats[i].uci_move == st.uci_move {
+            let _ = try { std.Vec.replace(mut stats, i, move st)?; true } catch { std.NotFound => false }
+            return
+        }
+        i = i + 1u64
+    }
+    stats.push(move st)
+}
+
+/// Feeds one raw UCI stdout line into the session state machine.
+/// Returns any follow-up UCI commands to send (e.g. startup options after `uciok`,
+/// or queued `position`/`go` once `bestmove` drains a `Stopping` search).
+pub fn EngineSession.on_line(mut s: EngineSession, line: str) -> Vec<str> {
+    let side = match s.active_req {
+        .Some(r) => r.side_to_move,
+        .None => chess.Side.White,
+    }
+    let ev = parse_uci_line(line, side)
+    match move ev {
+        UciEvent.IdName { name } => {
+            s.engine_name = name
+            s.engine_kind = detect_engine_kind(s.engine_name)
+            Vec.new<str>()
+        },
+        UciEvent.IdAuthor { author: _ } => Vec.new<str>(),
+        UciEvent.OptionDef { opt } => {
+            s.options.push(move opt)
+            Vec.new<str>()
+        },
+        UciEvent.UciOk => {
+            s.caps = capabilities_for(s.engine_kind, s.options.view_of())
+            let cmds = build_startup_options(s.engine_kind, s.config, s.options.view_of())
+            cmds.push("isready")
+            cmds
+        },
+        UciEvent.ReadyOk => {
+            if s.state == EngineState.Starting {
+                s.state = EngineState.Ready
+                if std.mem.take(mut s.pending_req) is .Some(req) {
+                    return dispatch_search(mut s, move req)
+                }
+            }
+            Vec.new<str>()
+        },
+        UciEvent.InfoPv { pv } => {
+            // Hard freshness gate: only publish during active Searching matching focus_gen
+            if s.state is EngineState.Searching { gen } {
+                if gen == s.focus_gen {
+                    upsert_pv(mut s.snapshot.pvs, move pv)
+                }
+            }
+            Vec.new<str>()
+        },
+        UciEvent.InfoLc0Verbose { stat } => {
+            if s.state is EngineState.Searching { gen } {
+                if gen == s.focus_gen {
+                    upsert_lc0_stat(mut s.snapshot.lc0_stats, move stat)
+                }
+            }
+            Vec.new<str>()
+        },
+        UciEvent.BestMove { mv, ponder: _ } => {
+            if s.in_flight_go > 0u64 {
+                s.in_flight_go = s.in_flight_go - 1u64
+            }
+            match s.state {
+                EngineState.Searching { gen } => {
+                    if gen == s.focus_gen {
+                        s.snapshot.bestmove = .Some(mv)
+                    }
+                    s.state = EngineState.Ready
+                    s.active_req = .None
+                    Vec.new<str>()
+                },
+                EngineState.Stopping { draining_gen: _, pending_next_gen: _ } => {
+                    // Stale bestmove drained: drop it and start pending search if any
+                    s.state = EngineState.Ready
+                    s.active_req = .None
+                    if std.mem.take(mut s.pending_req) is .Some(next_req) {
+                        return dispatch_search(mut s, move next_req)
+                    }
+                    Vec.new<str>()
+                },
+                _ => Vec.new<str>(),
+            }
+        },
+        UciEvent.StaticEvalLine { line: eline } => {
+            let rep = match std.mem.take(mut s.snapshot.static_eval) {
+                .Some(r) => r,
+                .None => StaticEvalReport {},
+            }
+            rep.raw_lines.push(eline)
+            s.snapshot.static_eval = .Some(rep)
+            Vec.new<str>()
+        },
+        UciEvent.Ignored => Vec.new<str>(),
+    }
+}

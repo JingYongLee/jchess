@@ -1,0 +1,120 @@
+namespace engine
+
+/// Score normalized to White's POV at the engine boundary.
+@derive(Copy, Eq, Hash, Show)
+pub enum Score {
+    Cp { white_cp: i32 }
+    Mate { white_mate: i32 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ScoreBound {
+    Exact
+    Lower
+    Upper
+}
+
+/// Win / Draw / Loss per-mille (0..1000), normalized to White's POV.
+@derive(Copy, Eq, Hash, Show)
+pub struct Wdl {
+    pub win: u16
+    pub draw: u16
+    pub loss: u16
+}
+
+pub struct PvLine {
+    pub rank: u32 = 1u32
+    pub depth: u32 = 0u32
+    pub seldepth: u32 = 0u32
+    pub nodes: u64 = 0u64
+    pub nps: u64 = 0u64
+    pub time_ms: u64 = 0u64
+    pub score: Score = Score.Cp { white_cp: 0i32 }
+    pub bound: ScoreBound = ScoreBound.Exact
+    pub wdl: Option<Wdl> = .None
+    pub pv_uci: Vec<str> = Vec.new<str>()
+}
+
+/// Per-candidate MCTS telemetry emitted by Lc0 when `VerboseMoveStats` is enabled.
+/// Distinct from `PvLine` and never conflated with human probabilities.
+pub struct Lc0MoveStat {
+    pub uci_move: str
+    pub visits: u64 = 0u64
+    pub policy_pct: f64 = 0.0
+    pub q_val: f64 = 0.0
+    pub v_val: f64 = 0.0
+    pub d_val: f64 = 0.0
+    pub moves_left: f64 = 0.0
+    pub u_val: f64 = 0.0
+    pub s_val: f64 = 0.0
+}
+
+pub struct StaticEvalReport {
+    pub final_cp: Option<i32> = .None
+    pub raw_lines: Vec<str> = Vec.new<str>()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EngineKind {
+    Stockfish
+    Lc0
+    Reckless
+    PlentyChess
+    Obsidian
+    Berserk
+    Patricia
+    Toby2
+    GenericUci
+}
+
+/// Typed capability flags discovered/declared per engine.
+/// UI renders strictly from these flags — never `if engine == "Lc0"`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Capabilities {
+    pub wdl: bool = false
+    pub static_eval: bool = false
+    pub verbose_move_stats: bool = false
+    pub skill_level: bool = false
+    pub uci_elo: bool = false
+    pub contempt: bool = false
+    pub chess960: bool = false
+    pub syzygy: bool = false
+    pub eval_file: bool = false
+    pub weights_file: bool = false
+    pub rating_conditioned_wdl: bool = false
+}
+
+pub enum UciOptionKind {
+    Check { default_val: bool }
+    Spin { default_val: i64, min_val: i64, max_val: i64 }
+    Combo { default_val: str, vars: Vec<str> }
+    Button
+    Text { default_val: str }
+}
+
+pub struct UciOption {
+    pub name: str
+    pub kind: UciOptionKind
+}
+
+/// Explicit engine lifecycle state machine.
+@derive(Copy, Eq, Hash, Show)
+pub enum EngineState {
+    Idle
+    Starting
+    Ready
+    Searching { gen: u64 }
+    Stopping { draining_gen: u64, pending_next_gen: Option<u64> }
+    Faulted
+}
+
+pub struct AnalysisSnapshot {
+    pub gen: u64 = 0u64
+    pub engine_name: str = ""
+    pub engine_kind: EngineKind = EngineKind.GenericUci
+    pub caps: Capabilities = Capabilities {}
+    pub pvs: Vec<PvLine> = Vec.new<PvLine>()
+    pub lc0_stats: Vec<Lc0MoveStat> = Vec.new<Lc0MoveStat>()
+    pub bestmove: Option<str> = .None
+    pub static_eval: Option<StaticEvalReport> = .None
+}
