@@ -60,6 +60,9 @@ pub struct KeyMoment {
 @derive(Copy, Eq)
 pub struct SideReviewStats {
     pub move_count: u32
+    pub opening_moves: u32 = 0u32
+    pub middlegame_moves: u32 = 0u32
+    pub endgame_moves: u32 = 0u32
     pub overall_accuracy_pct: u32
     pub opening_accuracy_pct: u32
     pub middlegame_accuracy_pct: u32
@@ -72,11 +75,12 @@ pub struct SideReviewStats {
     pub blunder_count: u32
 }
 
-/// Coherent White vs. Black offline Game Report summary + turning-point list for the scrubber.
+/// Coherent White vs. Black offline Game Report summary + turning-point list + per-ply sparkline evals.
 pub struct GameReviewSummary {
     pub white: SideReviewStats
     pub black: SideReviewStats
     pub key_moments: Vec<KeyMoment>
+    pub ply_white_cp: Vec<i32> = Vec.new<i32>()
 }
 
 /// Lichess per-move accuracy formula from winning-chance loss (`0.0..100.0`).
@@ -110,6 +114,9 @@ priv fn finalize_side(a: SideAccum) -> SideReviewStats {
     let end = if a.end_cnt > 0u32 { a.end_sum / a.end_cnt.to_f64() } else { overall }
     SideReviewStats {
         move_count: a.total_cnt,
+        opening_moves: a.open_cnt,
+        middlegame_moves: a.mid_cnt,
+        endgame_moves: a.end_cnt,
         overall_accuracy_pct: (overall + 0.5).to_u32(),
         opening_accuracy_pct: (open + 0.5).to_u32(),
         middlegame_accuracy_pct: (mid + 0.5).to_u32(),
@@ -152,8 +159,14 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
     let w_acc = SideAccum {}
     let b_acc = SideAccum {}
     let key_moments = Vec.new<KeyMoment>()
+    let ply_white_cp = Vec.new<i32>()
 
     for m in moves {
+        let clamped_cp: i32 = match m.played_score {
+            engine.Score.Cp { white_cp } => std.num.clamp(white_cp.to_i64(), -800i64, 800i64).to_i32(),
+            engine.Score.Mate { white_mate } => if white_mate > 0i32 { 800i32 } else { -800i32 },
+        }
+        ply_white_cp.push(clamped_cp)
         let wc_best = winning_chance(m.best_score, m.mover)
         let wc_played = winning_chance(m.played_score, m.mover)
         let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
@@ -209,5 +222,6 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         white: finalize_side(w_acc),
         black: finalize_side(b_acc),
         key_moments,
+        ply_white_cp,
     }
 }

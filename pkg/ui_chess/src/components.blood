@@ -1,10 +1,12 @@
 namespace ui_chess
 
 /// Shared `ui.StyleId` token bundle built once per frame from `theme.blood`'s `Palette`.
-/// Eliminates duplicated inline styles across Portrait, Landscape, and modal sheets.
+/// Implements strict L0 -> L1 -> L2 -> L3 tonal elevation and WCAG AA contrast in Dark & Light modes.
 pub struct UiKit {
     pub bg: ui.StyleId
     pub card: ui.StyleId
+    pub group_card: ui.StyleId
+    pub hairline_sep: ui.StyleId
     pub btn_default: ui.StyleId
     pub btn_active: ui.StyleId
     pub tab_idle: ui.StyleId
@@ -12,7 +14,10 @@ pub struct UiKit {
     pub tape_chip: ui.StyleId
     pub tape_active: ui.StyleId
     pub engine_chip: ui.StyleId
-    pub icon_btn: ui.StyleId
+    pub dock_capsule: ui.StyleId
+    pub dock_icon_hit: ui.StyleId
+    pub menu_circle: ui.StyleId
+    pub gear_hit: ui.StyleId
     pub eval_white_box: ui.StyleId
     pub eval_white_text: ui.StyleId
     pub eval_black_box: ui.StyleId
@@ -25,8 +30,12 @@ pub struct UiKit {
     pub text_kpi_big: ui.StyleId
     pub turn_dot_active: ui.StyleId
     pub turn_dot_idle: ui.StyleId
+    pub eng_dot_live: ui.StyleId
+    pub eng_dot_paused: ui.StyleId
     pub metric_tile: ui.StyleId
-    pub list_row: ui.StyleId
+    pub switch_on: ui.StyleId
+    pub switch_off: ui.StyleId
+    pub switch_thumb: ui.StyleId
     pub bar_track: ui.StyleId
     pub bar_fill_white: ui.StyleId
     pub bar_fill_black: ui.StyleId
@@ -34,6 +43,16 @@ pub struct UiKit {
 }
 
 pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
+    let tab_active_bg = if pal.is_light {
+        ui.Color.from_rgb(pal.accent, 0.14)
+    } else {
+        ui.Color.from_rgb(pal.accent, 0.22)
+    }
+    let tab_active_ink = if pal.is_light {
+        ui.Color.from_rgb(pal.accent_hover, 1.0)
+    } else {
+        ui.Color.from_rgb(pal.ink_primary, 1.0)
+    }
     UiKit {
         bg: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(pal.bg, 1.0)),
@@ -43,13 +62,24 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
             corners: ui.CornerShape.Squircle,
-            radius: 10.0,
-            pad: ui.Insets.xy(12.0, 8.0),
+            radius: 14.0,
+            pad: ui.Insets.xy(12.0, 10.0),
+        }),
+        group_card: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+            corners: ui.CornerShape.Squircle,
+            radius: 14.0,
+            pad: ui.Insets.xy(12.0, 2.0),
+        }),
+        hairline_sep: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
         }),
         btn_default: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-            hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
-            pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
+            pressed_bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
             color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
@@ -72,26 +102,20 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             radius: 10.0,
             pad: ui.Insets.xy(12.0, 9.0),
         }),
+        // Borderless segmented tabs: inactive = clean text, active = soft accent-tinted pill
         tab_idle: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
-            border_w: 1.0,
-            border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
             color: .Some(ui.Color.from_rgb(pal.ink_muted, 1.0)),
             font: font_san(),
             text_trim: ui.TextTrim.Cap,
-            corners: ui.CornerShape.Squircle,
-            radius: 8.0,
+            corners: ui.CornerShape.Capsule,
             pad: ui.Insets.xy(8.0, 5.0),
         }),
         tab_active: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-            border_w: 1.0,
-            border: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-            color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-            font: font_san(),
+            bg: .Some(tab_active_bg),
+            color: .Some(tab_active_ink),
+            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
-            corners: ui.CornerShape.Squircle,
-            radius: 8.0,
+            corners: ui.CornerShape.Capsule,
             pad: ui.Insets.xy(8.0, 5.0),
         }),
         tape_chip: v.style(ui.Style {
@@ -117,41 +141,66 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             pad: ui.Insets.xy(10.0, 5.0),
         }),
         engine_chip: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+            bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 0.92)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
             color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-            font: font_body(),
+            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 12.5, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Capsule,
-            pad: ui.Insets.xy(10.0, 5.0),
+            pad: ui.Insets.xy(10.0, 6.0),
         }),
-        icon_btn: v.style(ui.Style {
+        // Sculpted floating capsule dock (Linear / Oura) + detached circular Menu button
+        dock_capsule: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-            hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
-            pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-            corners: ui.CornerShape.Squircle,
-            radius: 10.0,
+            corners: ui.CornerShape.Capsule,
+            shadow_blur: 14.0,
+            shadow_dy: 4.0,
+            shadow_alpha: if pal.is_light { 0.12 } else { 0.30 },
+            pad: ui.Insets.xy(6.0, 2.0),
+        }),
+        dock_icon_hit: v.style(ui.Style {
+            hover_bg: .Some(ui.Color.from_rgb(pal.surface_l3, 0.85)),
+            pressed_bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
+            corners: ui.CornerShape.Capsule,
+        }),
+        menu_circle: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
+            pressed_bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+            corners: ui.CornerShape.Circle,
+            shadow_blur: 14.0,
+            shadow_dy: 4.0,
+            shadow_alpha: if pal.is_light { 0.12 } else { 0.30 },
+        }),
+        gear_hit: v.style(ui.Style {
+            hover_bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 0.85)),
+            pressed_bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+            corners: ui.CornerShape.Circle,
         }),
         eval_white_box: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
+            bg: .Some(ui.Color.from_rgb(0xF1F5F9u32, 1.0)),
+            border_w: if pal.is_light { 1.0 } else { 0.0 },
+            border: if pal.is_light { .Some(ui.Color.from_rgb(pal.border_rgb, 0.18)) } else { .None },
             corners: ui.CornerShape.Capsule,
         }),
         eval_white_text: v.style(ui.Style {
-            color: .Some(ui.Color.from_rgb(0x140B0Du32, 1.0)),
+            color: .Some(ui.Color.from_rgb(0x0F172Au32, 1.0)),
             font: font_eval_mono(),
             text_trim: ui.TextTrim.Cap,
         }),
         eval_black_box: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0x1C1114u32, 1.0)),
+            bg: .Some(ui.Color.from_rgb(0x1E2229u32, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
             corners: ui.CornerShape.Capsule,
         }),
         eval_black_text: v.style(ui.Style {
-            color: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
+            color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 1.0)),
             font: font_eval_mono(),
             text_trim: ui.TextTrim.Cap,
         }),
@@ -176,7 +225,7 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             text_trim: ui.TextTrim.Cap,
         }),
         text_side_muted: v.style(ui.Style {
-            color: .Some(ui.Color.from_rgb(pal.ink_muted, 0.85)),
+            color: .Some(ui.Color.from_rgb(pal.ink_secondary, 1.0)),
             font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
@@ -190,7 +239,15 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             corners: ui.CornerShape.Circle,
         }),
         turn_dot_idle: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.35)),
+            bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.45)),
+            corners: ui.CornerShape.Circle,
+        }),
+        eng_dot_live: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+            corners: ui.CornerShape.Circle,
+        }),
+        eng_dot_paused: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.55)),
             corners: ui.CornerShape.Circle,
         }),
         metric_tile: v.style(ui.Style {
@@ -201,30 +258,95 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             radius: 10.0,
             pad: ui.Insets.xy(10.0, 8.0),
         }),
-        list_row: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+        switch_on: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+            corners: ui.CornerShape.Capsule,
+            pad: ui.Insets.all(3.0),
+        }),
+        switch_off: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-            corners: ui.CornerShape.Squircle,
-            radius: 10.0,
-            pad: ui.Insets.xy(12.0, 6.0),
+            corners: ui.CornerShape.Capsule,
+            pad: ui.Insets.all(3.0),
+        }),
+        switch_thumb: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+            corners: ui.CornerShape.Circle,
+            shadow_blur: 4.0,
+            shadow_dy: 1.0,
+            shadow_alpha: 0.25,
         }),
         bar_track: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.bg, 1.0)),
+            bg: .Some(ui.Color.from_rgb(pal.chart_track_rgb, 1.0)),
             corners: ui.CornerShape.Capsule,
         }),
         bar_fill_white: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
+            bg: .Some(ui.Color.from_rgb(pal.chart_white_rgb, 1.0)),
             corners: ui.CornerShape.Capsule,
         }),
         bar_fill_black: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+            bg: .Some(ui.Color.from_rgb(pal.chart_black_rgb, 1.0)),
             corners: ui.CornerShape.Capsule,
         }),
         grab_handle: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.45)),
             corners: ui.CornerShape.Capsule,
         }),
+    }
+}
+
+/// Borderless floating header directly on L0 canvas: Opening title + Engine status capsule + 44dp Gear target.
+pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.Position) {
+    v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
+        let label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
+        v.row("opening_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("opening_label", label, kit.text_heading)
+        }
+        let eng_lbl = engine_display_name(s.active_engine_id)
+        v.row("btn_eng_pill", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style: kit.engine_chip }) { mut v =>
+            v.on_click(Msg.OpenSheet { kind: SheetKind.Engines })
+            v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if s.engine_paused { kit.eng_dot_paused } else { kit.eng_dot_live } })
+            v.text("eng_t", eng_lbl, kit.text_primary)
+        }
+        v.row("btn_gear", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: kit.gear_hit }) { mut v =>
+            v.on_click(Msg.OpenSheet { kind: SheetKind.Settings })
+            if s.icon_atlas.get(6u64) is .Some(gid) {
+                v.image("ic_gear", ui.Size { w: 18.0, h: 18.0 }, gid)
+            } else {
+                v.text("ic_gear_t", "S", kit.text_muted)
+            }
+        }
+    }
+}
+
+/// Sculpted Linear/Oura floating capsule dock (5 equal nav/flip controls) + detached circular Menu button.
+pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 10.0, align: .Center }) { mut v =>
+        v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 2.0, align: .Center, style: kit.dock_capsule }) { mut v =>
+            let msgs: [Msg; 5] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard]
+            let lbls: [str; 5] = ["|<", "<", ">", ">|", "Flip"]
+            let bi = 0u64
+            while bi < 5u64 {
+                v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                    v.on_click(msgs[bi])
+                    if s.icon_atlas.get(bi) is .Some(iid) {
+                        v.image("ic", ui.Size { w: 19.0, h: 19.0 }, iid)
+                    } else {
+                        v.text("lbl", lbls[bi], kit.text_primary)
+                    }
+                }
+                bi = bi + 1u64
+            }
+        }
+        v.row("dock_menu", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: kit.menu_circle }) { mut v =>
+            v.on_click(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+            if s.icon_atlas.get(5u64) is .Some(mid) {
+                v.image("ic_m", ui.Size { w: 19.0, h: 19.0 }, mid)
+            } else {
+                v.text("lbl_m", "Menu", kit.text_primary)
+            }
+        }
     }
 }
 
@@ -241,18 +363,27 @@ pub fn draw_sheet_header(mut v: ui.View<Msg>, kit: UiKit, title: str) {
     }
 }
 
-/// Lichess/Bloodcast-style full-width vertical toggle row (zero horizontal cramping).
+/// 1dp hairline divider inside a grouped inset section.
+pub fn draw_hairline(mut v: ui.View<Msg>, kit: UiKit, id: str) {
+    v.rect(id, ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.hairline_sep })
+}
+
+/// Full-width 48dp grouped toggle row with true iOS/Lichess rounded pill switch + `describe_switch`.
 pub fn draw_toggle_row(mut v: ui.View<Msg>, kit: UiKit, id: str, label: str, active: bool, msg: Msg) {
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, style: kit.list_row }) { mut v =>
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(48.0), gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe_switch(active)
         v.row("lbl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.text("lbl", label, kit.text_primary)
         }
-        let st = if active { kit.tape_active } else { kit.tape_chip }
-        v.button_styled("tog", if active { "On" } else { "Off" }, st, msg)
+        let sw_just = if active { ui.Justify.End } else { ui.Justify.Start }
+        v.row("sw_trk", ui.Box { w: .Fixed(40.0), h: .Fixed(22.0), align: .Center, justify: sw_just, style: if active { kit.switch_on } else { kit.switch_off } }) { mut v =>
+            v.rect("sw_th", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: kit.switch_thumb })
+        }
     }
 }
 
-/// Full-width vertical stepper row: left label + right `- value +` controls.
+/// Full-width 48dp grouped stepper row: left label + right `- value +` segmented controls.
 pub fn draw_stepper_row(
     mut v: ui.View<Msg>,
     kit: UiKit,
@@ -262,7 +393,7 @@ pub fn draw_stepper_row(
     dec_msg: Msg,
     inc_msg: Msg,
 ) {
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, style: kit.list_row }) { mut v =>
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0, align: .Center }) { mut v =>
         v.row("lbl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.text("lbl", label, kit.text_primary)
         }
@@ -276,7 +407,7 @@ pub fn draw_stepper_row(
 
 /// WHOOP-style 2-column Bento KPI tile (`White` / `100%`).
 pub fn draw_metric_tile(mut v: ui.View<Msg>, kit: UiKit, id: str, label: str, big_value: str) {
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
         v.row("m_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.text("m_lbl", label, kit.text_side_muted)
         }
@@ -284,30 +415,84 @@ pub fn draw_metric_tile(mut v: ui.View<Msg>, kit: UiKit, id: str, label: str, bi
     }
 }
 
-/// Take Take Take-style phase accuracy row: left phase label, slim dual progress bar, right `W / B`.
+/// Native `View.canvas_static` Advantage-Flow Sparkline (White-perspective -800..+800 cp, <= 120 strokes).
+pub fn draw_advantage_sparkline(mut v: ui.View<Msg>, pal: Palette, cps: [i32], cursor_ply: u64, spark_w: f32) {
+    let h: f32 = 24.0
+    let w: f32 = if spark_w > 120.0 { spark_w } else { 220.0 }
+    let base_col = ui.Color.from_rgb(pal.ink_muted, 0.30)
+    let line_col = ui.Color.from_rgb(pal.accent, 1.0)
+    let cur_col = ui.Color.from_rgb(pal.ink_primary, 0.70)
+    let n = cps.len()
+    v.canvas_static("adv_spark", ui.Size { w, h }) { mut c =>
+        let mid_y = h * 0.5
+        c.line(
+            ui.canvas.Pt { x: 0.0, y: mid_y },
+            ui.canvas.Pt { x: w, y: mid_y },
+            ui.canvas.StrokeStyle { width: 1.0, ink: base_col },
+        )
+        if n >= 2u64 {
+            let step: u64 = if n > 100u64 { n / 100u64 } else { 1u64 }
+            let prev_x: f32 = 0.0
+            let prev_y: f32 = mid_y - (cps[0u64].to_f32() / 800.0) * (h * 0.42)
+            let i = step
+            while i < n {
+                let fx = (i.to_f32() / (n - 1u64).to_f32()) * w
+                let fy = mid_y - (cps[i].to_f32() / 800.0) * (h * 0.42)
+                c.line(
+                    ui.canvas.Pt { x: prev_x, y: prev_y },
+                    ui.canvas.Pt { x: fx, y: fy },
+                    ui.canvas.StrokeStyle { width: 2.0, ink: line_col },
+                )
+                prev_x = fx
+                prev_y = fy
+                i = i + step
+            }
+            if cursor_ply > 0u64 && cursor_ply <= n {
+                let cx = ((cursor_ply - 1u64).to_f32() / (n - 1u64).to_f32()) * w
+                c.line(
+                    ui.canvas.Pt { x: cx, y: 2.0 },
+                    ui.canvas.Pt { x: cx, y: h - 2.0 },
+                    ui.canvas.StrokeStyle { width: 1.5, ink: cur_col },
+                )
+            }
+        }
+    }
+}
+
+/// Truthful phase accuracy row: renders `—` when a phase has 0 moves (no fake 100% or artificial 4% bar).
 pub fn draw_phase_bar_row(
     mut v: ui.View<Msg>,
     kit: UiKit,
     id: str,
     phase_label: str,
+    white_moves: u32,
+    black_moves: u32,
     white_pct: u32,
     black_pct: u32,
+    bar_w: f32,
 ) {
-    let w_px: f32 = (std.num.clamp(white_pct.to_i64(), 4i64, 100i64).to_f32() / 100.0) * 84.0
-    let b_px: f32 = (std.num.clamp(black_pct.to_i64(), 4i64, 100i64).to_f32() / 100.0) * 84.0
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
-        v.row("p_lbl_b", ui.Box { w: .Fixed(86.0), h: .Hug, align: .Center }) { mut v =>
+    let track_w: f32 = if bar_w > 48.0 { bar_w } else { 84.0 }
+    let w_px: f32 = if white_moves > 0u32 { (std.num.clamp(white_pct.to_i64(), 0i64, 100i64).to_f32() / 100.0) * track_w } else { 0.0 }
+    let b_px: f32 = if black_moves > 0u32 { (std.num.clamp(black_pct.to_i64(), 0i64, 100i64).to_f32() / 100.0) * track_w } else { 0.0 }
+    let w_txt = if white_moves > 0u32 { "${white_pct}" } else { "-" }
+    let b_txt = if black_moves > 0u32 { "${black_pct}" } else { "-" }
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("p_lbl_b", ui.Box { w: .Fixed(82.0), h: .Hug, align: .Center }) { mut v =>
             v.text("p_lbl", phase_label, kit.text_side_muted)
         }
         v.col("p_bars", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-            v.row("w_trk", ui.Box { w: .Fixed(84.0), h: .Fixed(4.0), style: kit.bar_track }) { mut v =>
-                v.rect("w_fl", ui.Box { w: .Fixed(w_px), h: .Fixed(4.0), style: kit.bar_fill_white })
+            v.row("w_trk", ui.Box { w: .Fixed(track_w), h: .Fixed(4.0), style: kit.bar_track }) { mut v =>
+                if w_px > 0.5 {
+                    v.rect("w_fl", ui.Box { w: .Fixed(w_px), h: .Fixed(4.0), style: kit.bar_fill_white })
+                }
             }
-            v.row("b_trk", ui.Box { w: .Fixed(84.0), h: .Fixed(4.0), style: kit.bar_track }) { mut v =>
-                v.rect("b_fl", ui.Box { w: .Fixed(b_px), h: .Fixed(4.0), style: kit.bar_fill_black })
+            v.row("b_trk", ui.Box { w: .Fixed(track_w), h: .Fixed(4.0), style: kit.bar_track }) { mut v =>
+                if b_px > 0.5 {
+                    v.rect("b_fl", ui.Box { w: .Fixed(b_px), h: .Fixed(4.0), style: kit.bar_fill_black })
+                }
             }
         }
-        v.text("p_nums", "${white_pct} / ${black_pct}", kit.text_primary)
+        v.text("p_nums", "${w_txt} / ${b_txt}", kit.text_primary)
     }
 }
 
@@ -322,39 +507,47 @@ pub fn draw_eval_pill(mut v: ui.View<Msg>, kit: UiKit, id: str, score: engine.Sc
     }
 }
 
-/// Shared zero-truncation Game Report content (Bento accuracy tiles + 3 phase bars + 2-column quality grid).
-pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
-    if s.review is .Some(rev) {
-        v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-            draw_metric_tile(mut v, kit, "kpi_w", "White", "${rev.white.overall_accuracy_pct}%")
-            draw_metric_tile(mut v, kit, "kpi_b", "Black", "${rev.black.overall_accuracy_pct}%")
-        }
-        draw_phase_bar_row(mut v, kit, "ph_open", "Opening", rev.white.opening_accuracy_pct, rev.black.opening_accuracy_pct)
-        draw_phase_bar_row(mut v, kit, "ph_mid", "Middlegame", rev.white.middlegame_accuracy_pct, rev.black.middlegame_accuracy_pct)
-        draw_phase_bar_row(mut v, kit, "ph_end", "Endgame", rev.white.endgame_accuracy_pct, rev.black.endgame_accuracy_pct)
-        v.row("rp_qual", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
-            v.row("rq_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                v.text("rq_wt", "W: !! ${rev.white.brilliant_count}  ? ${rev.white.mistake_count}  ?? ${rev.white.blunder_count}", kit.text_side_muted)
-            }
-            v.row("rq_b", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                v.text("rq_bt", "B: !! ${rev.black.brilliant_count}  ? ${rev.black.mistake_count}  ?? ${rev.black.blunder_count}", kit.text_side_muted)
-            }
-        }
-    } else {
-        v.text("rp_empty", "Analyze your game for White vs. Black accuracy.", kit.text_muted)
-    }
-    v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-    v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
-        let run_lbl = if s.review_in_progress {
-            "Reviewing ${s.review_idx}/${s.review_queue.len()}..."
-        } else {
-            "Analyze Game"
-        }
-        v.button_styled("rp_run", run_lbl, kit.btn_active, Msg.RunGameReview)
+/// Shared zero-truncation Game Report content (KPI tiles + Advantage Sparkline + truthful phase bars + quality grid).
+pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp, avail_w: f32) {
+    let inner_w = if avail_w > 180.0 { avail_w - 48.0 } else { 260.0 }
+    let bar_w = std.num.clamp((inner_w - 156.0).to_i64(), 56i64, 140i64).to_f32()
+    v.col("rp_body", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         if s.review is .Some(rev) {
-            if !rev.key_moments.is_empty() {
-                v.button_styled("km_p", "< Key", kit.tape_chip, Msg.PrevKeyMoment)
-                v.button_styled("km_n", "Key >", kit.tape_chip, Msg.NextKeyMoment)
+            v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+                draw_metric_tile(mut v, kit, "kpi_w", "White", "${rev.white.overall_accuracy_pct}%")
+                draw_metric_tile(mut v, kit, "kpi_b", "Black", "${rev.black.overall_accuracy_pct}%")
+            }
+            if rev.ply_white_cp.len() >= 2u64 {
+                let cur_ply = s.tree.branch_path().len() - 1u64
+                draw_advantage_sparkline(mut v, pal, rev.ply_white_cp.view_of(), cur_ply, inner_w)
+            }
+            draw_phase_bar_row(mut v, kit, "ph_open", "Opening", rev.white.opening_moves, rev.black.opening_moves, rev.white.opening_accuracy_pct, rev.black.opening_accuracy_pct, bar_w)
+            draw_phase_bar_row(mut v, kit, "ph_mid", "Middlegame", rev.white.middlegame_moves, rev.black.middlegame_moves, rev.white.middlegame_accuracy_pct, rev.black.middlegame_accuracy_pct, bar_w)
+            draw_phase_bar_row(mut v, kit, "ph_end", "Endgame", rev.white.endgame_moves, rev.black.endgame_moves, rev.white.endgame_accuracy_pct, rev.black.endgame_accuracy_pct, bar_w)
+            v.row("rp_qual", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("rq_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("rq_wt", "W: !! ${rev.white.brilliant_count}  ? ${rev.white.mistake_count}  ?? ${rev.white.blunder_count}", kit.text_side_muted)
+                }
+                v.row("rq_b", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("rq_bt", "B: !! ${rev.black.brilliant_count}  ? ${rev.black.mistake_count}  ?? ${rev.black.blunder_count}", kit.text_side_muted)
+                }
+            }
+        } else {
+            v.text("rp_empty", "Analyze your game for White vs. Black accuracy.", kit.text_muted)
+        }
+        v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+            let run_lbl = if s.review_in_progress {
+                "Reviewing ${s.review_idx}/${s.review_queue.len()}..."
+            } else {
+                "Analyze Game"
+            }
+            v.button_styled("rp_run", run_lbl, kit.btn_active, Msg.RunGameReview)
+            if s.review is .Some(rev) {
+                if !rev.key_moments.is_empty() {
+                    v.button_styled("km_p", "< Key", kit.tape_chip, Msg.PrevKeyMoment)
+                    v.button_styled("km_n", "Key >", kit.tape_chip, Msg.NextKeyMoment)
+                }
             }
         }
     }

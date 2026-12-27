@@ -77,6 +77,7 @@ pub enum Msg {
     SetPieceTheme { theme: assets_svg.PieceTheme }
     CyclePieceTheme
     ToggleReducedMotion
+    ToggleSurfaceMode
     OpenSheet { kind: SheetKind }
     CloseSheet
     ResetBoard
@@ -119,7 +120,7 @@ pub struct BoardApp {
     pub layout_mode: LayoutMode = LayoutMode.Portrait
     pub active_tab: PanelTab = PanelTab.Lines
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
-    pub board_theme: BoardTheme = BoardTheme.BloodDark
+    pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
     pub viewport_w: f32 = 412.0
     pub viewport_h: f32 = 915.0
@@ -128,6 +129,8 @@ pub struct BoardApp {
     pub inset_bottom: f32 = 20.0
     pub inset_left: f32 = 0.0
     pub reduced_motion: bool = false
+    pub user_reduced_motion: bool = false
+    pub system_reduced_motion: bool = false
     pub selected: Option<chess.Square> = .None
     pub pending_promo: Option<PendingPromotion> = .None
     pub drag: DragState = DragState.Idle
@@ -495,7 +498,16 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.storage_dirty = true
         },
         Msg.ToggleReducedMotion => {
-            s.reduced_motion = !s.reduced_motion
+            s.user_reduced_motion = !s.user_reduced_motion
+            s.reduced_motion = s.user_reduced_motion || s.system_reduced_motion
+            s.storage_dirty = true
+        },
+        Msg.ToggleSurfaceMode => {
+            s.surface_mode = match s.surface_mode {
+                SurfaceMode.Dark => SurfaceMode.Light,
+                SurfaceMode.Light => SurfaceMode.Dark,
+            }
+            s.storage_dirty = true
         },
         Msg.OpenSheet { kind } => {
             s.sheet = SheetState.Open { kind }
@@ -1057,79 +1069,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         .None => Vec.new<chess.Square>(),
     }
 
-    let bg_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.bg, 1.0)),
-    })
+    let bg_style = kit.bg
     let bar_style = kit.card
     let btn_active_style = kit.btn_active
-    let text_heading = kit.text_heading
     let text_san = kit.text_muted
-    let eval_pill_white_box = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
-        corners: ui.CornerShape.Capsule,
-    })
-    let eval_pill_black_box = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x1C1114u32, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        corners: ui.CornerShape.Capsule,
-    })
-    let eval_pill_white_text = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0x140B0Du32, 1.0)),
-        font: font_eval_mono(),
-        text_trim: ui.TextTrim.Cap,
-    })
-    let eval_pill_black_text = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
-        font: font_eval_mono(),
-        text_trim: ui.TextTrim.Cap,
-    })
-    let text_pv_primary = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-        font: font_san(),
-        text_trim: ui.TextTrim.Cap,
-    })
-    let engine_chip_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-        font: font_body(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Capsule,
-        pad: ui.Insets.xy(10.0, 5.0),
-    })
-    let icon_btn_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-        hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
-        pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        corners: ui.CornerShape.Squircle,
-        radius: 10.0,
-    })
-    let tape_chip_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-        font: font_san(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Squircle,
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 5.0),
-    })
-    let tape_active_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-        font: font_san(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Squircle,
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 5.0),
-    })
+    let eval_pill_white_box = kit.eval_white_box
+    let eval_pill_black_box = kit.eval_black_box
+    let eval_pill_white_text = kit.eval_white_text
+    let eval_pill_black_text = kit.eval_black_text
+    let text_pv_primary = kit.text_primary
+    let tape_chip_style = kit.tape_chip
+    let tape_active_style = kit.tape_active
     let dot_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x2A1F1Du32, 0.48)),
         corners: ui.CornerShape.Circle,
@@ -1156,9 +1106,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let rank_chars: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
 
     let is_landscape = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
-    let pad_l: f32 = s.inset_left + 12.0
-    let pad_r: f32 = s.inset_right + 12.0
-    let pad_t: f32 = s.inset_top + 8.0
+    let is_compact = s.viewport_w < 340.0
+    let pad_l: f32 = s.inset_left + if is_compact { 8.0 } else { 12.0 }
+    let pad_r: f32 = s.inset_right + if is_compact { 8.0 } else { 12.0 }
+    let pad_t: f32 = s.inset_top + 6.0
     let pad_b: f32 = s.inset_bottom + 10.0
     let root_pad = ui.Insets { top: pad_t, right: pad_r, bottom: pad_b, left: pad_l }
 
@@ -1176,51 +1127,22 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), 32i64, 80i64).to_f32()
     let board_px: f32 = sq_px * 8.0
     let piece_px: f32 = (sq_px * 0.86).to_i64().to_f32()
+    let ws_avail_w: f32 = if is_landscape {
+        s.viewport_w - pad_l - pad_r - board_px - eval_w - eval_gap - 12.0
+    } else {
+        s.viewport_w - pad_l - pad_r
+    }
     let top_side = if s.flipped { chess.Side.White } else { chess.Side.Black }
     let bot_side = if s.flipped { chess.Side.Black } else { chess.Side.White }
     let (top_left_lbl, top_cast_lbl) = side_row_labels(pos, top_side)
     let (bot_left_lbl, bot_cast_lbl) = side_row_labels(pos, bot_side)
     let total_pieces = count_total_pieces(pos)
-    let turn_dot_active = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        corners: ui.CornerShape.Circle,
-    })
-    let turn_dot_idle = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.35)),
-        corners: ui.CornerShape.Circle,
-    })
-    let tab_idle_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        color: .Some(ui.Color.from_rgb(pal.ink_muted, 1.0)),
-        font: font_san(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Squircle,
-        radius: 8.0,
-        pad: ui.Insets.xy(8.0, 5.0),
-    })
-    let tab_active_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-        font: font_san(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Squircle,
-        radius: 8.0,
-        pad: ui.Insets.xy(8.0, 5.0),
-    })
-    let text_side_active = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.0, explicit_face: true },
-        text_trim: ui.TextTrim.Cap,
-    })
-    let text_side_muted = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(pal.ink_muted, 0.85)),
-        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
-        text_trim: ui.TextTrim.Cap,
-    })
+    let turn_dot_active = kit.turn_dot_active
+    let turn_dot_idle = kit.turn_dot_idle
+    let tab_idle_style = kit.tab_idle
+    let tab_active_style = kit.tab_active
+    let text_side_active = kit.text_side_active
+    let text_side_muted = kit.text_side_muted
 
     let white_frac: f32 = std.num.clamp(s.live_analysis.white_win_pct / 100.0, 0.04, 0.96).to_f32()
     let white_h: f32 = board_px * white_frac
@@ -1232,6 +1154,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let board_frame_style = v.style(ui.Style {
         border_w: 1.0,
         border: .Some(ui.Color.from_rgb(pal.board_frame_rgb, 0.90)),
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+        clip_children: true,
     })
     let best_dest: Option<chess.Square> = if s.show_arrows {
         match s.live_analysis.best_uci {
@@ -1355,24 +1280,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // Right column: Header + Inline Tabbed Workspace (h: .Fill, ZERO void) + Pinned 6-Icon Dock
+                // Right column: Borderless Floating Header + Inline Tabbed Workspace + Sculpted Floating Capsule Dock
                 v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                    v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
-                        let label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
-                        v.row("opening_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            v.text("opening_label", label, text_heading)
-                        }
-                        let eng_lbl = engine_display_name(s.active_engine_id)
-                        v.button_styled("btn_eng_pill", eng_lbl, engine_chip_style, Msg.OpenSheet { kind: SheetKind.Engines })
-                        v.row("btn_gear", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
-                            v.on_click(Msg.OpenSheet { kind: SheetKind.Settings })
-                            if s.icon_atlas.get(6u64) is .Some(gid) {
-                                v.image("ic_gear", ui.Size { w: 16.0, h: 16.0 }, gid)
-                            } else {
-                                v.text("ic_gear_t", "S", text_san)
-                            }
-                        }
-                    }
+                    draw_header_bar(mut v, kit, s, pos)
 
                     // Inline Tabbed Workspace (Lines | Moves | Masters | Report)
                     v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: bar_style }) { mut v =>
@@ -1382,9 +1292,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.button_styled("tab_masters", "Masters", if s.active_tab == PanelTab.Masters { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Masters })
                             v.button_styled("tab_report", "Report", if s.active_tab == PanelTab.Report { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Report })
                             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
-                            if s.active_tab == PanelTab.Lines {
-                                v.button_styled("btn_full_pv", "Full", tab_idle_style, Msg.OpenSheet { kind: SheetKind.FullVariations })
-                            }
                             v.button_styled("btn_pause", if s.engine_paused { "Paused" } else { "Pause" }, if s.engine_paused { tab_active_style } else { tab_idle_style }, Msg.ToggleEnginePause)
                         }
                         if s.active_tab == PanelTab.Lines {
@@ -1441,6 +1348,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         ti = ti + 1u64
                                     }
                                 }
+                                v.row("tape_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                                v.button_styled("btn_full_pv", "Full", tab_idle_style, Msg.OpenSheet { kind: SheetKind.FullVariations })
                             }
                         } else if s.active_tab == PanelTab.Moves {
                             let tree_rows = collect_tree_rows(s.tree)
@@ -1502,49 +1411,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("ms_auth", "Connect Lichess", tape_chip_style, Msg.RequestLichessAuth)
                             }
                         } else {
-                            draw_report_content(mut v, kit, s)
+                            draw_report_content(mut v, kit, pal, s, ws_avail_w)
                         }
                     }
 
-                    // Full-width 6-button SVG Icon Dock
-                    v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0, align: .Center }) { mut v =>
-                        let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.CommandMenu }]
-                        let lbls: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Menu"]
-                        let bi = 0u64
-                        while bi < 6u64 {
-                            v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
-                                v.on_click(msgs[bi])
-                                if s.icon_atlas.get(bi) is .Some(iid) {
-                                    v.image("ic", ui.Size { w: 20.0, h: 20.0 }, iid)
-                                } else {
-                                    v.text("lbl", lbls[bi], text_pv_primary)
-                                }
-                            }
-                            bi = bi + 1u64
-                        }
-                    }
+                    draw_floating_dock(mut v, kit, s)
                 }
             }
         } else {
-            // PORTRAIT: Header -> Top Side Row -> Full-Width Board + Eval Bar -> Bottom Side Row -> Inline Tabbed Workspace (ZERO void!) -> Pinned 6-Icon Dock
+            // PORTRAIT: Borderless Floating Header -> Side Row -> Rounded Board + Eval -> Side Row -> L1 Tabbed Workspace -> Sculpted Capsule Dock
             v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: root_pad }) { mut v =>
-                // 1. Top bar: Opening title + Engine pill + Gear SVG icon
-                v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
-                    let label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
-                    v.row("opening_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        v.text("opening_label", label, text_heading)
-                    }
-                    let eng_lbl = engine_display_name(s.active_engine_id)
-                    v.button_styled("btn_eng_pill", eng_lbl, engine_chip_style, Msg.OpenSheet { kind: SheetKind.Engines })
-                    v.row("btn_gear", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
-                        v.on_click(Msg.OpenSheet { kind: SheetKind.Settings })
-                        if s.icon_atlas.get(6u64) is .Some(gid) {
-                            v.image("ic_gear", ui.Size { w: 16.0, h: 16.0 }, gid)
-                        } else {
-                            v.text("ic_gear_t", "S", text_san)
-                        }
-                    }
-                }
+                draw_header_bar(mut v, kit, s, pos)
 
                 // 2. Slim Top Side Row (turn dot + Side + net material + inline castling rights)
                 v.row("top_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
@@ -1553,7 +1430,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     v.row("tl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.text("top_lbl", top_left_lbl, if top_turn { text_side_active } else { text_side_muted })
                     }
-                    if !top_cast_lbl.is_empty() {
+                    if !top_cast_lbl.is_empty() && !is_compact {
                         v.text("top_cast", top_cast_lbl, text_side_muted)
                     }
                 }
@@ -1642,7 +1519,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     v.row("bl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.text("bot_lbl", bot_left_lbl, if bot_turn { text_side_active } else { text_side_muted })
                     }
-                    if !bot_cast_lbl.is_empty() {
+                    if !bot_cast_lbl.is_empty() && !is_compact {
                         v.text("bot_cast", bot_cast_lbl, text_side_muted)
                     }
                 }
@@ -1655,9 +1532,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         v.button_styled("tab_masters", "Masters", if s.active_tab == PanelTab.Masters { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Masters })
                         v.button_styled("tab_report", "Report", if s.active_tab == PanelTab.Report { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Report })
                         v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
-                        if s.active_tab == PanelTab.Lines {
-                            v.button_styled("btn_full_pv", "Full", tab_idle_style, Msg.OpenSheet { kind: SheetKind.FullVariations })
-                        }
                         v.button_styled("btn_pause", if s.engine_paused { "Paused" } else { "Pause" }, if s.engine_paused { tab_active_style } else { tab_idle_style }, Msg.ToggleEnginePause)
                     }
 
@@ -1736,6 +1610,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     ti = ti + 1u64
                                 }
                             }
+                            v.row("tape_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                            v.button_styled("btn_full_pv", "Full", tab_idle_style, Msg.OpenSheet { kind: SheetKind.FullVariations })
                         }
                     } else if s.active_tab == PanelTab.Moves {
                         let tree_rows = collect_tree_rows(s.tree)
@@ -1797,27 +1673,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.button_styled("ms_auth", "Connect Lichess", tape_chip_style, Msg.RequestLichessAuth)
                         }
                     } else {
-                        draw_report_content(mut v, kit, s)
+                        draw_report_content(mut v, kit, pal, s, ws_avail_w)
                     }
                 }
 
-                // 6. Full-Width 6-Button Vector SVG Action Dock (pinned cleanly above gesture/nav bar)
-                v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
-                    let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.CommandMenu }]
-                    let lbls: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Menu"]
-                    let bi = 0u64
-                    while bi < 6u64 {
-                        v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(48.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
-                            v.on_click(msgs[bi])
-                            if s.icon_atlas.get(bi) is .Some(iid) {
-                                v.image("ic", ui.Size { w: 20.0, h: 20.0 }, iid)
-                            } else {
-                                v.text("lbl", lbls[bi], text_pv_primary)
-                            }
-                        }
-                        bi = bi + 1u64
-                    }
-                }
+                draw_floating_dock(mut v, kit, s)
             }
         }
 
@@ -1876,18 +1736,26 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.col("scrim_dismiss", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     v.on_click(Msg.CloseSheet)
                 }
-                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: sheet_style }) { mut v =>
+                let max_sheet_h: f32 = s.viewport_h * 0.78
+                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, max_h: max_sheet_h, gap: 10.0, style: sheet_style }) { mut v =>
+                    v.scroll("sheet_scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_sheet_h - 24.0, gap: 10.0 }) { mut v =>
                     match kind {
                         SheetKind.Appearance => {
                             draw_sheet_header(mut v, kit, "Appearance")
+                            v.col("app_mode_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_toggle_row(mut v, kit, "s_light", "Porcelain Light mode", s.surface_mode == SurfaceMode.Light, Msg.ToggleSurfaceMode)
+                            }
                             v.text("th_lbl", "Board theme", kit.text_side_muted)
                             v.row("board_themes_1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("th_bdark", "Blood Dark", if s.board_theme == BoardTheme.BloodDark { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
-                                v.button_styled("th_blight", "Blood Light", if s.board_theme == BoardTheme.BloodLight { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
+                                v.button_styled("th_green", "Tournament Green", if s.board_theme == BoardTheme.Green { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.Green })
+                                v.button_styled("th_ruby", "Obsidian Ruby", if s.board_theme == BoardTheme.BloodDark { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
                             }
                             v.row("board_themes_2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("th_indigo", "Indigo", if s.board_theme == BoardTheme.RadiantIndigo { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
-                                v.button_styled("th_walnut", "Walnut", if s.board_theme == BoardTheme.Walnut { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
+                                v.button_styled("th_slate", "Midnight Slate", if s.board_theme == BoardTheme.SlateBlue { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.SlateBlue })
+                                v.button_styled("th_walnut", "Warm Walnut", if s.board_theme == BoardTheme.Walnut { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
+                            }
+                            v.row("board_themes_3", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("th_indigo", "Radiant Indigo", if s.board_theme == BoardTheme.RadiantIndigo { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
                             }
                             v.text("pt_lbl", "Piece set", kit.text_side_muted)
                             v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
@@ -1909,10 +1777,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         },
                         SheetKind.GameReview => {
                             draw_sheet_header(mut v, kit, "Game Report")
-                            draw_report_content(mut v, kit, s)
+                            draw_report_content(mut v, kit, pal, s, s.viewport_w - 32.0)
                         },
                         SheetKind.Engines => {
                             draw_sheet_header(mut v, kit, "Engines")
+                            v.text("eng_sel_lbl", "Active engine", kit.text_side_muted)
                             v.row("eng_pick_1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("e_sf", "Stockfish 19", if s.active_engine_id == "stockfish" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 0u64 })
                                 v.button_styled("e_pat", "Patricia 5.1", if s.active_engine_id == "patricia" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 2u64 })
@@ -1922,9 +1791,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("e_maia", "Maia-2", if s.active_engine_id == "maia2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 3u64 })
                                 v.button_styled("e_toby", "Toby 2", if s.active_engine_id == "toby2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 4u64 })
                             }
-                            draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
-                            draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
-                            draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                            v.text("eng_cfg_lbl", "Search settings", kit.text_side_muted)
+                            v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
+                                draw_hairline(mut v, kit, "hl_e1")
+                                draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
+                                draw_hairline(mut v, kit, "hl_e2")
+                                draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                            }
                         },
                         SheetKind.ImportExport => {
                             draw_sheet_header(mut v, kit, "Import & Export")
@@ -1932,7 +1806,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("ie_paste", "Paste PGN / FEN", kit.btn_active, Msg.RequestClipboardImport)
                                 v.button_styled("ie_copy", "Copy FEN", kit.btn_default, Msg.RequestClipboardCopyFen)
                             }
-                            draw_toggle_row(mut v, kit, "ie_960", "Chess960 (Fischer Random)", s.chess960, Msg.ToggleChess960)
+                            v.col("ie_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_toggle_row(mut v, kit, "ie_960", "Chess960 (Fischer Random)", s.chess960, Msg.ToggleChess960)
+                            }
                             v.row("ie_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("ie_reset", "Reset board", kit.btn_default, Msg.ResetBoard)
                             }
@@ -1941,14 +1817,22 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             draw_sheet_header(mut v, kit, "Masters Explorer")
                             let m_status = if s.masters_opt_in { "Opt-in enabled (Lichess OAuth)" } else { "Offline by default" }
                             v.text("masters_state", m_status, kit.text_muted)
-                            draw_toggle_row(mut v, kit, "m_opt", "Lichess Masters opt-in", s.masters_opt_in, Msg.ToggleMastersOptIn)
+                            v.col("ms_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_toggle_row(mut v, kit, "m_opt", "Lichess Masters opt-in", s.masters_opt_in, Msg.ToggleMastersOptIn)
+                            }
                         },
                         SheetKind.Settings => {
                             draw_sheet_header(mut v, kit, "Settings")
-                            draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
-                            draw_toggle_row(mut v, kit, "s_thr", "Threat arrow", s.show_threat, Msg.ToggleThreat)
-                            draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
-                            draw_stepper_row(mut v, kit, "s_elo", "Maia-2 rating", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                            v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
+                                draw_hairline(mut v, kit, "hl_s1")
+                                draw_toggle_row(mut v, kit, "s_thr", "Threat arrow", s.show_threat, Msg.ToggleThreat)
+                                draw_hairline(mut v, kit, "hl_s2")
+                                draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
+                            }
+                            v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_stepper_row(mut v, kit, "s_elo", "Maia-2 rating", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                            }
                             v.row("set_links", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("s_imp", "Import & Export", kit.btn_default, Msg.OpenSheet { kind: SheetKind.ImportExport })
                                 v.button_styled("s_mst", "Masters", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Masters })
@@ -1996,6 +1880,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                             v.text("fpv_note", "Scores from White's perspective - tap any line to play", kit.text_side_muted)
                         },
+                    }
                     }
                 }
             }

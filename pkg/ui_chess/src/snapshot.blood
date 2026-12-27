@@ -107,6 +107,7 @@ pub fn BoardApp.upload_piece_atlas_from_dir(
 /// 0=First, 1=Prev, 2=Next, 3=Last, 4=Flip, 5=Menu/Sheets, 6=Settings Gear.
 pub struct IconAtlas {
     pub ids: Vec<Option<ui.ImageId>> = Vec.filled<Option<ui.ImageId>>(7u64, .None)
+    pub is_light: bool = false
 }
 
 pub fn IconAtlas.empty() -> IconAtlas {
@@ -142,25 +143,33 @@ priv fn toolbar_icon_svg(idx: u64) -> str {
     "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"3.2\" fill=\"none\" stroke=\"#F7EFEF\" stroke-width=\"2.1\"/><path d=\"M12 2.8 L13.4 5.2 L16.1 4.4 L16.2 7.2 L18.9 7.8 L17.6 10.3 L19.8 12 L17.6 13.7 L18.9 16.2 L16.2 16.8 L16.1 19.6 L13.4 18.8 L12 21.2 L10.6 18.8 L7.9 19.6 L7.8 16.8 L5.1 16.2 L6.4 13.7 L4.2 12 L6.4 10.3 L5.1 7.8 L7.8 7.2 L7.9 4.4 L10.6 5.2 Z\" fill=\"none\" stroke=\"#F7EFEF\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/></svg>"
 }
 
-/// Uploads crisp 48px vector toolbar icons to an Android/iOS `ui.WindowHost` handle.
+/// Uploads crisp 48px vector toolbar icons to an Android/iOS `ui.WindowHost` handle
+/// (adapting stroke/fill color automatically for Dark vs. Porcelain Light mode).
 pub fn BoardApp.upload_icon_atlas_to_host(
     mut s: BoardApp,
     host_handle: u64,
     size_px: u64,
 ) needs { ui.WindowHost } fails { svg.Error } {
-    if host_handle == 0u64 || s.icon_atlas.ids[0u64].is_some() {
+    let want_light = s.surface_mode == SurfaceMode.Light || s.board_theme == BoardTheme.BloodLight
+    if host_handle == 0u64 || (s.icon_atlas.ids[0u64].is_some() && s.icon_atlas.is_light == want_light) {
         return
     }
+    let ink = if want_light { "#1C1B1A" } else { "#F3F4F6" }
     let i = 0u64
     while i < 7u64 {
-        let markup = toolbar_icon_svg(i)
+        let markup = toolbar_icon_svg(i).replace("#F7EFEF", ink)
         let surf = svg.render(std.bytes.of_str(markup).view_of(), size_px, size_px)?
-        let raw_id = ui.WindowHost.image(host_handle, 0u64, surf.pixels.view_of(), surf.width, surf.height).to_u32()
+        let prev_raw: u64 = match s.icon_atlas.ids[i] {
+            .Some(id) => id.raw.to_u64(),
+            .None => 0u64,
+        }
+        let raw_id = ui.WindowHost.image(host_handle, prev_raw, surf.pixels.view_of(), surf.width, surf.height).to_u32()
         if raw_id != 0u32 {
             s.icon_atlas.ids[i] = .Some(ui.ImageId { raw: raw_id })
         }
         i = i + 1u64
     }
+    s.icon_atlas.is_light = want_light
 }
 
 /// Uploads all 12 traced SVG pieces directly to an Android/iOS `ui.WindowHost` handle
