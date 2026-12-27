@@ -817,6 +817,13 @@ priv fn status_text(s: BoardApp, pos: chess.Position) -> str {
     }
 }
 
+priv fn score_favors_white(sc: engine.Score) -> bool {
+    match sc {
+        engine.Score.Cp { white_cp } => white_cp >= 0i32,
+        engine.Score.Mate { white_mate } => white_mate > 0i32,
+    }
+}
+
 priv fn engine_display_name(id: str) -> str {
     if id == "patricia" { return "Patricia 5.1" }
     if id == "lc0" { return "Leela (Lc0)" }
@@ -939,21 +946,23 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         font: font_san(),
         text_trim: ui.TextTrim.Cap,
     })
-    let eval_pill_box = v.style(ui.Style {
+    let eval_pill_white_box = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
         corners: ui.CornerShape.Capsule,
     })
-    let eval_pill_muted_box = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+    let eval_pill_black_box = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1C1114u32, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
         corners: ui.CornerShape.Capsule,
     })
-    let eval_pill_text = v.style(ui.Style {
+    let eval_pill_white_text = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0x140B0Du32, 1.0)),
         font: font_eval_mono(),
         text_trim: ui.TextTrim.Cap,
     })
-    let eval_pill_muted_text = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+    let eval_pill_black_text = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
         font: font_eval_mono(),
         text_trim: ui.TextTrim.Cap,
     })
@@ -1260,8 +1269,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if s.active_tab == PanelTab.Lines {
                             if pv_count == 0u64 {
                                 v.row("pv_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
-                                    v.row("ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
-                                        v.text("ev0_t", "0.0", eval_pill_text)
+                                    v.row("ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_white_box }) { mut v =>
+                                        v.text("ev0_t", "0.0", eval_pill_white_text)
                                     }
                                     v.text("pv0_t", if s.engine_paused { "Engine paused" } else { status_text(s, pos) }, text_san)
                                 }
@@ -1270,21 +1279,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 while pi < pv_count {
                                     let pv = s.live_analysis.pvs[pi]
                                     let sc = format_eval_label(pv.score)
+                                    let white_adv = score_favors_white(pv.score)
+                                    let pill_bg = if white_adv { eval_pill_white_box } else { eval_pill_black_box }
+                                    let pill_tx = if white_adv { eval_pill_white_text } else { eval_pill_black_text }
                                     let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 5u64)
                                     v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
                                         v.on_click(Msg.PlayPvLine { index: pi })
+                                        v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
+                                            v.text("ev_t", sc, pill_tx)
+                                        }
                                         if pi == 0u64 {
-                                            v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
-                                                v.text("ev_t", sc, eval_pill_text)
-                                            }
                                             v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                                 v.text("ln_t", line_san, text_pv_primary)
                                             }
                                             v.text("d_t", "d${pv.depth}", text_san)
                                         } else {
-                                            v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_muted_box }) { mut v =>
-                                                v.text("ev_t", sc, eval_pill_muted_text)
-                                            }
                                             v.text("ln_t", line_san, text_san)
                                         }
                                     }
@@ -1545,8 +1554,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     if s.active_tab == PanelTab.Lines {
                         if pv_count == 0u64 {
                             v.row("pv_empty", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.row("ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
-                                    v.text("eval_badge", "0.0", eval_pill_text)
+                                v.row("ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_white_box }) { mut v =>
+                                    v.text("eval_badge", "0.0", eval_pill_white_text)
                                 }
                                 v.text("pv_line", if s.engine_paused { "Engine paused" } else { status_text(s, pos) }, text_san)
                             }
@@ -1555,21 +1564,25 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             while pi < pv_count {
                                 let pv = s.live_analysis.pvs[pi]
                                 let sc = format_eval_label(pv.score)
+                                let white_adv = score_favors_white(pv.score)
+                                let pill_bg = if white_adv { eval_pill_white_box } else { eval_pill_black_box }
+                                let pill_tx = if white_adv { eval_pill_white_text } else { eval_pill_black_text }
                                 let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 5u64)
                                 v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
                                     v.on_click(Msg.PlayPvLine { index: pi })
-                                    if pi == 0u64 {
-                                        v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
-                                            v.text("eval_badge", sc, eval_pill_text)
+                                    v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
+                                        if pi == 0u64 {
+                                            v.text("eval_badge", sc, pill_tx)
+                                        } else {
+                                            v.text("ev_t", sc, pill_tx)
                                         }
+                                    }
+                                    if pi == 0u64 {
                                         v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                             v.text("pv_line", line_san, text_pv_primary)
                                         }
                                         v.text("depth_pill", "d${pv.depth}", text_san)
                                     } else {
-                                        v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_muted_box }) { mut v =>
-                                            v.text("ev_t", sc, eval_pill_muted_text)
-                                        }
                                         v.text("ln_t", line_san, text_san)
                                     }
                                 }
