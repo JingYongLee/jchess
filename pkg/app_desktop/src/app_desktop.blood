@@ -55,7 +55,7 @@ priv fn run_desktop_with_engine(
     while !r.should_exit() {
         clean = false
         r.sh.clear()
-        r.sh.window(ui.app.MAIN, "jchess", 420.0, 590.0)
+        r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) {
@@ -128,16 +128,31 @@ pub fn main() -> u8 {
     let app = provide { std.sys.SystemFs } {
         ui_chess.BoardApp.bootstrap(db_path, openings_path)
     }
+    app.viewport_w = 1120.0
+    app.viewport_h = 720.0
+    app.inset_top = 8.0
+    app.inset_bottom = 8.0
+    app.layout_mode = ui_chess.LayoutMode.Landscape
     let cfg = engine.Config {
         hash_mb: 128u32,
         threads: 4u32,
         multipv: app.multipv,
         mobile_profile: false,
     }
-    let no_args = Vec.new<str>()
+    let engine_args = Vec.new<str>()
+    let raw_args = provide { std.sys.SystemEnv } {
+        env_or_default("JCHESS_ENGINE_ARGS", "")
+    }
+    if !raw_args.is_empty() {
+        for tok in raw_args.split(" ") {
+            if !tok.is_empty() {
+                engine_args.push(tok.clone())
+            }
+        }
+    }
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess } {
         let spawned: Option<engine.SubprocessEngine> = try {
-            let eng = engine.SubprocessEngine.spawn(engine_bin, no_args.view_of(), "", move cfg)?
+            let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
             let started = try {
                 eng.start()?
                 true
@@ -155,7 +170,7 @@ pub fn main() -> u8 {
         }
         match move spawned {
             .Some(eng) => run_desktop_with_engine(move app, move eng),
-            .None => ui.app.run("jchess", 420.0, 590.0, move app, ui_chess.draw, ui_chess.on),
+            .None => ui.app.run("jchess", 1120.0, 720.0, move app, ui_chess.draw, ui_chess.on),
         }
     }
 }

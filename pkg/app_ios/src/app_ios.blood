@@ -26,6 +26,8 @@ pub fn local_engines_for_flavor(flavor: BuildFlavor) -> Vec<engine.Profile> {
 pub struct IosSession {
     pub surface: ui.ios.Surface<ui_chess.Msg>
     pub app: ui_chess.BoardApp
+    pub assets_dir: str = "assets"
+    pub dirty: bool = false
 }
 
 @export("jchess_ios_abi_version")
@@ -48,6 +50,26 @@ pub fn jchess_ios_open(snapshot: [u8]) -> u64 {
     let app = ui_chess.BoardApp.restore_snapshot(snapshot)
     let surface = ui.ios.Surface.new<ui_chess.Msg>(1024u64, .Dark)
     std.hot.box_new<IosSession>(IosSession { surface, app })
+}
+
+@export("jchess_ios_snapshot")
+pub fn jchess_ios_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box<IosSession, u64>(handle) { s =>
+        let bytes = s.app.encode_snapshot()
+        let needed = bytes.len()
+        if out.len() >= needed {
+            let i = 0u64
+            while i < needed {
+                out[i] = bytes[i]
+                i = i + 1u64
+            }
+        }
+        needed
+    }
+    res ?? 0u64
 }
 
 @export("jchess_ios_configure_paths")
@@ -97,8 +119,43 @@ pub fn jchess_ios_event(
             b,
             t_ns,
         }
-        if kind == 1u32 {
-            provide { ui.WindowHost } {
+        if kind == 2u32 {
+            ui.ios.route(mut s.surface.window, mut s.app, ev)
+            if a > 0i32 && b > 0i32 {
+                s.app.viewport_w = a.to_f32() / 16.0
+                s.app.viewport_h = b.to_f32() / 16.0
+                s.app.layout_mode = if a > b {
+                    ui_chess.LayoutMode.Landscape
+                } else {
+                    ui_chess.LayoutMode.Portrait
+                }
+                s.dirty = true
+            }
+        } else if kind == 1u32 {
+            provide { std.sys.SystemFs, ui.WindowHost } {
+                let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
+                    && s.app.piece_atlas.theme == s.app.piece_theme
+                if !had_atlas {
+                    let _ = try {
+                        s.app.upload_piece_atlas_to_host(handle, s.assets_dir, 128u64)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+                    }
+                }
+                if s.app.icon_atlas.ids[0u64].is_none() {
+                    let _ = try {
+                        s.app.upload_icon_atlas_to_host(handle, 48u64)?
+                        true
+                    } catch {
+                        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+                    }
+                }
+                let _ = try {
+                    s.app.sync_arrow_overlay_to_host(handle, 512u64)?
+                } catch {
+                    svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+                }
                 s.surface.frame(s.app, handle)
             }
         } else {
@@ -109,7 +166,9 @@ pub fn jchess_ios_event(
                 }
             }
         }
-        s.surface.requests(0u32, false)
+        let req = s.surface.requests(0u32, s.dirty)
+        s.dirty = false
+        req
     }
     reply ?? 0u32
 }
