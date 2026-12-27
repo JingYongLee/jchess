@@ -22,6 +22,8 @@ pub enum SheetKind {
     ImportExport
     Masters
     Settings
+    CommandMenu
+    FullVariations
 }
 
 @derive(Copy, Eq, Show)
@@ -824,6 +826,78 @@ priv fn score_favors_white(sc: engine.Score) -> bool {
     }
 }
 
+priv struct TreeRow {
+    pub is_sideline: bool
+    pub node_ids: Vec<u64>
+    pub labels: Vec<str>
+}
+
+priv fn format_ply_san(ply: u64, san: str, force_num: bool) -> str {
+    let move_num = (ply + 1u64) / 2u64
+    if ply % 2u64 == 1u64 {
+        "${move_num}.${san}"
+    } else if force_num {
+        "${move_num}...${san}"
+    } else {
+        san.clone()
+    }
+}
+
+/// Collects mainline rows interleaved with indented sibling variation rows
+/// so the Moves tab renders the full branching MoveTree (tap any node to jump).
+priv fn collect_tree_rows(tree: chess.MoveTree) -> Vec<TreeRow> {
+    let rows = Vec.new<TreeRow>()
+    let cur = 0u64
+    let ply = 0u64
+    let main_ids = Vec.new<u64>()
+    let main_lbls = Vec.new<str>()
+
+    while !tree.nodes[cur].children.is_empty() && rows.len() < 8u64 {
+        let children = tree.nodes[cur].children
+        let main_next = children[0u64]
+        let next_ply = ply + 1u64
+        let lbl = format_ply_san(next_ply, tree.nodes[main_next].san.clone(), main_ids.is_empty())
+        main_ids.push(main_next)
+        main_lbls.push(lbl)
+
+        let has_sidelines = children.len() > 1u64
+        if main_ids.len() >= 5u64 || has_sidelines {
+            rows.push(TreeRow { is_sideline: false, node_ids: main_ids, labels: main_lbls })
+            main_ids = Vec.new<u64>()
+            main_lbls = Vec.new<str>()
+        }
+
+        if has_sidelines {
+            let si = 1u64
+            while si < children.len() && rows.len() < 8u64 {
+                let s_ids = Vec.new<u64>()
+                let s_lbls = Vec.new<str>()
+                let sc = children[si]
+                let sp = next_ply
+                let k = 0u64
+                while k < 4u64 {
+                    s_ids.push(sc)
+                    s_lbls.push(format_ply_san(sp, tree.nodes[sc].san.clone(), k == 0u64))
+                    if tree.nodes[sc].children.is_empty() {
+                        break
+                    }
+                    sc = tree.nodes[sc].children[0u64]
+                    sp = sp + 1u64
+                    k = k + 1u64
+                }
+                rows.push(TreeRow { is_sideline: true, node_ids: s_ids, labels: s_lbls })
+                si = si + 1u64
+            }
+        }
+        cur = main_next
+        ply = next_ply
+    }
+    if !main_ids.is_empty() && rows.len() < 8u64 {
+        rows.push(TreeRow { is_sideline: false, node_ids: main_ids, labels: main_lbls })
+    }
+    rows
+}
+
 priv fn engine_display_name(id: str) -> str {
     if id == "patricia" { return "Patricia 5.1" }
     if id == "lc0" { return "Leela (Lc0)" }
@@ -1264,6 +1338,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.button_styled("tab_masters", "Masters", if s.active_tab == PanelTab.Masters { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Masters })
                             v.button_styled("tab_report", "Report", if s.active_tab == PanelTab.Report { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Report })
                             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                            if s.active_tab == PanelTab.Lines {
+                                v.button_styled("btn_full_pv", "Full", tab_idle_style, Msg.OpenSheet { kind: SheetKind.FullVariations })
+                            }
                             v.button_styled("btn_pause", if s.engine_paused { "Paused" } else { "Pause" }, if s.engine_paused { tab_active_style } else { tab_idle_style }, Msg.ToggleEnginePause)
                         }
                         if s.active_tab == PanelTab.Lines {
@@ -1322,34 +1399,37 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                         } else if s.active_tab == PanelTab.Moves {
-                            let path = s.tree.branch_path()
-                            if path.len() <= 1u64 {
+                            let tree_rows = collect_tree_rows(s.tree)
+                            if tree_rows.is_empty() {
                                 v.text("mv_empty", "No moves yet. Tap pieces or import PGN.", text_san)
                             } else {
-                                let row_start = 1u64
                                 let r_idx = 0u64
-                                while row_start < path.len() && r_idx < 4u64 {
-                                    v.row_at("mv_row", r_idx, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                                while r_idx < tree_rows.len() && r_idx < 5u64 {
+                                    let tr = tree_rows[r_idx]
+                                    let row_pad = if tr.is_sideline { ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 16.0 } } else { ui.Insets.all(0.0) }
+                                    v.row_at("mv_row", r_idx, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: row_pad }) { mut v =>
+                                        if tr.is_sideline {
+                                            v.text("sl_bar", "|", text_side_muted)
+                                        }
                                         let c = 0u64
-                                        while c < 5u64 && (row_start + c) < path.len() {
-                                            let ti = row_start + c
-                                            let nid = path[ti]
-                                            let san = s.tree.nodes[nid].san
-                                            let lbl = if ti % 2u64 == 1u64 { "${(ti + 1u64) / 2u64}.${san}" } else { san }
+                                        while c < tr.node_ids.len() {
+                                            let nid = tr.node_ids[c]
+                                            let lbl = tr.labels[c]
                                             let st = if nid == s.tree.cursor { tape_active_style } else { tape_chip_style }
                                             v.button_styled("mv", lbl, st, Msg.SelectNode { node_id: nid })
                                             c = c + 1u64
                                         }
                                     }
-                                    row_start = row_start + 5u64
                                     r_idx = r_idx + 1u64
                                 }
                             }
                             v.col("mv_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
                             if s.tree.cursor != 0u64 {
                                 v.row("mv_act", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
-                                    v.button_styled("btn_prom", "Make main line", tape_chip_style, Msg.PromoteVariation { node_id: s.tree.cursor })
-                                    v.button_styled("btn_del", "Delete line", tape_chip_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_prom", "Promote", tape_chip_style, Msg.PromoteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_del", "Delete", tape_chip_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_br", "Branch", tape_chip_style, Msg.StepBack)
+                                    v.button_styled("btn_cp", "Copy FEN", tape_chip_style, Msg.RequestClipboardCopyFen)
                                 }
                             }
                         } else if s.active_tab == PanelTab.Masters {
@@ -1384,7 +1464,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
 
                     // Full-width 6-button SVG Icon Dock
                     v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0, align: .Center }) { mut v =>
-                        let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.Appearance }]
+                        let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.CommandMenu }]
                         let lbls: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Menu"]
                         let bi = 0u64
                         while bi < 6u64 {
@@ -1531,6 +1611,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         v.button_styled("tab_masters", "Masters", if s.active_tab == PanelTab.Masters { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Masters })
                         v.button_styled("tab_report", "Report", if s.active_tab == PanelTab.Report { tab_active_style } else { tab_idle_style }, Msg.SelectPanelTab { tab: PanelTab.Report })
                         v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                        if s.active_tab == PanelTab.Lines {
+                            v.button_styled("btn_full_pv", "Full", tab_idle_style, Msg.OpenSheet { kind: SheetKind.FullVariations })
+                        }
                         v.button_styled("btn_pause", if s.engine_paused { "Paused" } else { "Pause" }, if s.engine_paused { tab_active_style } else { tab_idle_style }, Msg.ToggleEnginePause)
                     }
 
@@ -1611,34 +1694,37 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                     } else if s.active_tab == PanelTab.Moves {
-                        let path = s.tree.branch_path()
-                        if path.len() <= 1u64 {
+                        let tree_rows = collect_tree_rows(s.tree)
+                        if tree_rows.is_empty() {
                             v.text("mv_empty", "No moves yet. Tap pieces or import PGN.", text_san)
                         } else {
-                            let row_start = 1u64
                             let r_idx = 0u64
-                            while row_start < path.len() && r_idx < 5u64 {
-                                v.row_at("mv_row", r_idx, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                            while r_idx < tree_rows.len() && r_idx < 6u64 {
+                                let tr = tree_rows[r_idx]
+                                let row_pad = if tr.is_sideline { ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 16.0 } } else { ui.Insets.all(0.0) }
+                                v.row_at("mv_row", r_idx, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: row_pad }) { mut v =>
+                                    if tr.is_sideline {
+                                        v.text("sl_bar", "|", text_side_muted)
+                                    }
                                     let c = 0u64
-                                    while c < 5u64 && (row_start + c) < path.len() {
-                                        let ti = row_start + c
-                                        let nid = path[ti]
-                                        let san = s.tree.nodes[nid].san
-                                        let lbl = if ti % 2u64 == 1u64 { "${(ti + 1u64) / 2u64}.${san}" } else { san }
+                                    while c < tr.node_ids.len() {
+                                        let nid = tr.node_ids[c]
+                                        let lbl = tr.labels[c]
                                         let st = if nid == s.tree.cursor { tape_active_style } else { tape_chip_style }
                                         v.button_styled("mv", lbl, st, Msg.SelectNode { node_id: nid })
                                         c = c + 1u64
                                     }
                                 }
-                                row_start = row_start + 5u64
                                 r_idx = r_idx + 1u64
                             }
                         }
                         v.col("mv_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
                         if s.tree.cursor != 0u64 {
                             v.row("mv_act", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("btn_prom", "Make main line", tape_chip_style, Msg.PromoteVariation { node_id: s.tree.cursor })
-                                v.button_styled("btn_del", "Delete line", tape_chip_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                v.button_styled("btn_prom", "Promote", tape_chip_style, Msg.PromoteVariation { node_id: s.tree.cursor })
+                                v.button_styled("btn_del", "Delete", tape_chip_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                v.button_styled("btn_br", "Branch", tape_chip_style, Msg.StepBack)
+                                v.button_styled("btn_cp", "Copy FEN", tape_chip_style, Msg.RequestClipboardCopyFen)
                             }
                         }
                     } else if s.active_tab == PanelTab.Masters {
@@ -1673,7 +1759,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
 
                 // 6. Full-Width 6-Button Vector SVG Action Dock (pinned cleanly above gesture/nav bar)
                 v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
-                    let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.Appearance }]
+                    let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.CommandMenu }]
                     let lbls: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Menu"]
                     let bi = 0u64
                     while bi < 6u64 {
@@ -1867,6 +1953,58 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("s_imp", "Import", btn_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
                                 v.button_styled("s_mst", "Masters", btn_style, Msg.OpenSheet { kind: SheetKind.Masters })
                             }
+                        },
+                        SheetKind.CommandMenu => {
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Menu", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
+                            v.row("cmd_row1", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("cm_new", "New line", btn_active_style, Msg.ResetBoard)
+                                v.button_styled("cm_paste", "Paste PGN/FEN", btn_style, Msg.RequestClipboardImport)
+                                v.button_styled("cm_copy", "Copy FEN", btn_style, Msg.RequestClipboardCopyFen)
+                            }
+                            v.row("cmd_row2", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("cm_app", "Appearance", btn_style, Msg.OpenSheet { kind: SheetKind.Appearance })
+                                v.button_styled("cm_eng", "Engines", btn_style, Msg.OpenSheet { kind: SheetKind.Engines })
+                                v.button_styled("cm_set", "Settings", btn_style, Msg.OpenSheet { kind: SheetKind.Settings })
+                            }
+                        },
+                        SheetKind.FullVariations => {
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    let eng_t = engine_display_name(s.active_engine_id)
+                                    v.text("sheet_title", "${eng_t} - Full Lines", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
+                            if pv_count == 0u64 {
+                                v.text("fpv_empty", "Waiting for engine analysis...", text_san)
+                            } else {
+                                let pi = 0u64
+                                while pi < pv_count {
+                                    let pv = s.live_analysis.pvs[pi]
+                                    let sc = format_eval_label(pv.score)
+                                    let white_adv = score_favors_white(pv.score)
+                                    let pill_bg = if white_adv { eval_pill_white_box } else { eval_pill_black_box }
+                                    let pill_tx = if white_adv { eval_pill_white_text } else { eval_pill_black_text }
+                                    let full_san = format_pv_preview(pos, pv.pv_uci.view_of(), 12u64)
+                                    v.col_at("fpv_item", pi, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                        v.on_click(Msg.PlayPvLine { index: pi })
+                                        v.row("fpv_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                                            v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
+                                                v.text("ev_t", sc, pill_tx)
+                                            }
+                                            v.text("fpv_d", "Line ${pi + 1u64} - Depth ${pv.depth}", text_side_muted)
+                                        }
+                                        v.text("fpv_ln", full_san, if pi == 0u64 { text_pv_primary } else { text_san })
+                                    }
+                                    pi = pi + 1u64
+                                }
+                            }
+                            v.text("fpv_note", "Scores from White's perspective - tap any line to play", text_side_muted)
                         },
                     }
                 }
