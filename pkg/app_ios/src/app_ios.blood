@@ -111,7 +111,8 @@ pub fn jchess_ios_event(
         return 0u32
     }
     let reply = std.hot.try_with_box_mut<IosSession, u32>(handle) { mut s =>
-        s.app.reduced_motion = reduce_motion
+        s.app.system_reduced_motion = reduce_motion
+        s.app.reduced_motion = s.app.system_reduced_motion || s.app.user_reduced_motion
         let ev = ui.engine.HostEvent {
             kind,
             mods,
@@ -160,7 +161,7 @@ pub fn jchess_ios_event(
             }
         } else {
             ui.ios.route(mut s.surface.window, mut s.app, ev)
-            if s.app.storage_dirty {
+            if s.app.storage_dirty || s.app.pending_save_game || s.app.pending_delete_game_id.is_some() {
                 provide { std.sys.SystemFs } {
                     let _ = s.app.flush_auto_save()
                 }
@@ -171,4 +172,19 @@ pub fn jchess_ios_event(
         req
     }
     reply ?? 0u32
+}
+
+/// Applies CoreML Maia-2 inference or weight status payload from Swift host (`MAIA2_OK|...`).
+@export("jchess_ios_apply_maia2_payload")
+pub fn jchess_ios_apply_maia2_payload(handle: u64, payload_bytes: [u8]) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let text = try { std.text.from_utf8_slice(payload_bytes)? } catch { std.Malformed { .. } => return false }
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        s.app.apply_maia2_payload(text)
+        s.dirty = true
+        true
+    }
+    ok ?? false
 }

@@ -24,6 +24,7 @@ pub enum SheetKind {
     Settings
     CommandMenu
     FullVariations
+    BoardEditor
 }
 
 @derive(Copy, Eq, Show)
@@ -111,6 +112,15 @@ pub enum Msg {
     SaveCurrentGame
     LoadSavedGame { index: u64 }
     DeleteSavedGame { id: i64 }
+    StepSkillLevel { delta: i32 }
+    StepContempt { delta: i32 }
+    ToggleLc0Verbose
+    EditorSelectBrush { piece: Option<chess.Piece> }
+    EditorTapSquare { sq: chess.Square }
+    EditorToggleSide
+    EditorClearBoard
+    EditorStartPos
+    EditorApply
 }
 
 pub struct MastersMoveRow {
@@ -186,6 +196,13 @@ pub struct BoardApp {
     pub pending_save_game: bool = false
     pub pending_delete_game_id: Option<i64> = .None
     pub drag_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub engine_skill_level: u32 = 20u32
+    pub engine_contempt: i32 = 0i32
+    pub lc0_verbose_move_stats: bool = true
+    pub syzygy_path: str = ""
+    pub syzygy_tables_count: u32 = 0u32
+    pub editor_pos: chess.Position = chess.Position.startpos()
+    pub editor_brush: Option<chess.Piece> = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen })
 }
 
 pub const DRAG_SLOP_PX: f32 = 5.0
@@ -619,6 +636,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.storage_dirty = true
         },
         Msg.OpenSheet { kind } => {
+            if kind == SheetKind.BoardEditor {
+                s.editor_pos = s.current_position().duplicate()
+            }
             s.sheet = SheetState.Open { kind }
             s.drag = DragState.Idle
         },
@@ -836,6 +856,56 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
             s.saved_games = kept
             s.pending_delete_game_id = .Some(id)
+        },
+        Msg.StepSkillLevel { delta } => {
+            let next = s.engine_skill_level.to_i64() + delta.to_i64()
+            s.engine_skill_level = std.num.clamp(next, 0i64, 21i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.StepContempt { delta } => {
+            let next = s.engine_contempt.to_i64() + delta.to_i64()
+            s.engine_contempt = std.num.clamp(next, -100i64, 100i64).to_i32()
+            s.storage_dirty = true
+        },
+        Msg.ToggleLc0Verbose => {
+            s.lc0_verbose_move_stats = !s.lc0_verbose_move_stats
+            s.storage_dirty = true
+        },
+        Msg.EditorSelectBrush { piece } => {
+            s.editor_brush = piece
+        },
+        Msg.EditorTapSquare { sq } => {
+            let cur = s.editor_pos.piece_at(sq)
+            if cur == s.editor_brush {
+                s.editor_pos.board[sq.index()] = .None
+            } else {
+                s.editor_pos.board[sq.index()] = s.editor_brush
+            }
+        },
+        Msg.EditorToggleSide => {
+            s.editor_pos.side = s.editor_pos.side.other()
+        },
+        Msg.EditorClearBoard => {
+            let empty = chess.Position.startpos()
+            let i = 0u64
+            while i < 64u64 {
+                empty.board[i] = .None
+                i = i + 1u64
+            }
+            empty.board[4u64] = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.King })
+            empty.board[60u64] = .Some(chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.King })
+            empty.castling = chess.CastlingRights.none()
+            empty.ep_square = .None
+            s.editor_pos = empty
+        },
+        Msg.EditorStartPos => {
+            s.editor_pos = chess.Position.startpos()
+        },
+        Msg.EditorApply => {
+            let fen = s.editor_pos.to_fen()
+            if s.import_fen(fen) {
+                s.sheet = SheetState.Closed
+            }
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
@@ -2064,19 +2134,35 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             } else if s.maia2_downloading {
                                 "Downloading Maia-2 ONNX..."
                             } else {
-                                "Download Maia-2 ONNX (42 MB)"
+                                "Download Maia-2 ONNX (89 MB)"
                             }
                             v.row("maia_dl_row", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
                                 v.button_styled("btn_maia_dl", maia_btn_lbl, if s.maia2_installed { kit.btn_default } else { kit.btn_active }, Msg.RequestMaia2Download)
                             }
-                            v.text("eng_cfg_lbl", "Search settings", kit.text_side_muted)
+                            v.text("eng_cfg_lbl", "Search & engine options", kit.text_side_muted)
                             v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
                                 draw_hairline(mut v, kit, "hl_e1")
                                 draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
                                 draw_hairline(mut v, kit, "hl_e2")
                                 draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                                if s.active_engine_id == "stockfish" || s.active_engine_id == "patricia" {
+                                    draw_hairline(mut v, kit, "hl_e3")
+                                    draw_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
+                                } else if s.active_engine_id == "berserk" {
+                                    draw_hairline(mut v, kit, "hl_e3")
+                                    draw_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
+                                } else if s.active_engine_id == "lc0" {
+                                    draw_hairline(mut v, kit, "hl_e3")
+                                    draw_toggle_row(mut v, kit, "st_vms", "Lc0 policy/visit arrows", s.lc0_verbose_move_stats, Msg.ToggleLc0Verbose)
+                                }
                             }
+                            let tb_status = if s.syzygy_tables_count > 0u32 {
+                                "Syzygy tablebases: ${s.syzygy_tables_count} files ready"
+                            } else {
+                                "Syzygy tablebases: drop .rtbw/.rtbz into files/syzygy/"
+                            }
+                            v.text("syzygy_lbl", tb_status, kit.text_side_muted)
                         },
                         SheetKind.ImportExport => {
                             draw_sheet_header(mut v, kit, "Import, Export & Games")
@@ -2086,7 +2172,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                             v.row("ie_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("ie_save", "Save game", kit.btn_default, Msg.SaveCurrentGame)
-                                v.button_styled("ie_reset", "Reset board", kit.btn_default, Msg.ResetBoard)
+                                v.button_styled("ie_edit", "Board editor", kit.btn_default, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                                v.button_styled("ie_reset", "Reset", kit.btn_default, Msg.ResetBoard)
                             }
                             v.col("ie_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_toggle_row(mut v, kit, "ie_960", "Chess960 (Fischer Random)", s.chess960, Msg.ToggleChess960)
@@ -2181,6 +2268,68 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                             v.text("fpv_note", "Scores from White's perspective - tap any line to play", kit.text_side_muted)
+                        },
+                        SheetKind.BoardEditor => {
+                            draw_sheet_header(mut v, kit, "Board Editor")
+                            let ed_sq: f32 = 34.0
+                            let ed_px: f32 = ed_sq * 8.0
+                            let ed_pc_px: f32 = 28.0
+                            v.row("ed_wrap", ui.Box { w: .Fill, h: .Fixed(ed_px), justify: .Center }) { mut v =>
+                                v.col("ed_grid", ui.Box { w: .Fixed(ed_px), h: .Fixed(ed_px), gap: 0.0, style: board_frame_style }) { mut v =>
+                                    let er = 0u64
+                                    while er < 8u64 {
+                                        v.row_at("er", er, ui.Box { w: .Fixed(ed_px), h: .Fixed(ed_sq), gap: 0.0 }) { mut v =>
+                                            let ec = 0u64
+                                            while ec < 8u64 {
+                                                let sq = chess.Square { file: ec.to_u8(), rank: (7u64 - er).to_u8() }
+                                                let rgb = if square_is_light(sq) { s.board_theme.light_rgb() } else { s.board_theme.dark_rgb() }
+                                                let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+                                                v.col_at("es", sq.index(), ui.Box { w: .Fixed(ed_sq), h: .Fixed(ed_sq), align: .Center, justify: .Center, style: st }) { mut v =>
+                                                    v.on_click(Msg.EditorTapSquare { sq })
+                                                    if s.editor_pos.piece_at(sq) is .Some(ep) {
+                                                        if s.piece_atlas.get(ep) is .Some(img_id) {
+                                                            v.image("ep_i", ui.Size { w: ed_pc_px, h: ed_pc_px }, img_id)
+                                                        } else {
+                                                            v.text("ep_t", piece_glyph(ep), kit.text_primary)
+                                                        }
+                                                    }
+                                                }
+                                                ec = ec + 1u64
+                                            }
+                                        }
+                                        er = er + 1u64
+                                    }
+                                }
+                            }
+                            let w_kinds: [chess.PieceKind; 6] = [chess.PieceKind.King, chess.PieceKind.Queen, chess.PieceKind.Rook, chess.PieceKind.Bishop, chess.PieceKind.Knight, chess.PieceKind.Pawn]
+                            let w_lbls: [str; 6] = ["K", "Q", "R", "B", "N", "P"]
+                            v.row("ed_w", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                                let wi = 0u64
+                                while wi < 6u64 {
+                                    let pc = chess.Piece { side: chess.Side.White, kind: w_kinds[wi] }
+                                    v.button_styled("ew_${wi}", w_lbls[wi], if s.editor_brush == .Some(pc) { kit.btn_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .Some(pc) })
+                                    wi = wi + 1u64
+                                }
+                            }
+                            let b_lbls: [str; 6] = ["k", "q", "r", "b", "n", "p"]
+                            v.row("ed_b", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                                let bi = 0u64
+                                while bi < 6u64 {
+                                    let pc = chess.Piece { side: chess.Side.Black, kind: w_kinds[bi] }
+                                    v.button_styled("eb_${bi}", b_lbls[bi], if s.editor_brush == .Some(pc) { kit.btn_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .Some(pc) })
+                                    bi = bi + 1u64
+                                }
+                                v.button_styled("eb_clr", "Erase", if s.editor_brush.is_none() { kit.btn_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .None })
+                            }
+                            v.row("ed_act", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
+                                let side_lbl = match s.editor_pos.side {
+                                    chess.Side.White => "White to move",
+                                    chess.Side.Black => "Black to move",
+                                }
+                                v.button_styled("ed_side", side_lbl, kit.btn_default, Msg.EditorToggleSide)
+                                v.button_styled("ed_clear", "Clear", kit.btn_default, Msg.EditorClearBoard)
+                                v.button_styled("ed_apply", "Apply", kit.btn_active, Msg.EditorApply)
+                            }
                         },
                     }
                     }

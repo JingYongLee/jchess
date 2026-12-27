@@ -51,16 +51,29 @@ class MainActivity : ComponentActivity() {
         val stockfishPath = File(applicationInfo.nativeLibraryDir, "libstockfish.so").absolutePath
         val patriciaPath = File(applicationInfo.nativeLibraryDir, "libpatricia.so").absolutePath
         val berserkPath = File(applicationInfo.nativeLibraryDir, "libberserk.so").absolutePath
+        val obsidianPath = File(applicationInfo.nativeLibraryDir, "libobsidian.so").absolutePath
+        val plentyPath = File(applicationInfo.nativeLibraryDir, "libplentychess.so").absolutePath
+        val recklessPath = File(applicationInfo.nativeLibraryDir, "libreckless.so").absolutePath
         val lc0Path = File(applicationInfo.nativeLibraryDir, "liblc0.so").absolutePath
         val engineMap = buildMap {
             if (File(stockfishPath).exists()) put("stockfish", stockfishPath)
             if (File(patriciaPath).exists()) put("patricia", patriciaPath)
             if (File(berserkPath).exists()) put("berserk", berserkPath)
+            if (File(obsidianPath).exists()) put("obsidian", obsidianPath)
+            if (File(plentyPath).exists()) put("plentychess", plentyPath)
+            if (File(recklessPath).exists()) put("reckless", recklessPath)
             if (File(lc0Path).exists()) put("lc0", lc0Path)
         }
 
+        val syzygyDir = File(filesDir, "syzygy").apply { mkdirs() }
+        val syzygyCount = syzygyDir.listFiles { f ->
+            f.isFile && (f.name.endsWith(".rtbw") || f.name.endsWith(".rtbz"))
+        }?.size ?: 0
+
         Os.setenv("JCHESS_DB_PATH", dbPath, true)
         Os.setenv("JCHESS_ASSETS_DIR", filesDir.absolutePath, true)
+        Os.setenv("JCHESS_SYZYGY_PATH", syzygyDir.absolutePath, true)
+        Os.setenv("JCHESS_SYZYGY_COUNT", syzygyCount.toString(), true)
         if (openingsFile != null) {
             Os.setenv("JCHESS_OPENINGS_PATH", openingsFile.absolutePath, true)
         }

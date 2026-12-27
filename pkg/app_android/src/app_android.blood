@@ -31,6 +31,9 @@ pub struct Session {
     pub synced_threads: u32 = 2u32
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
+    pub synced_skill_level: u32 = 20u32
+    pub synced_contempt: i32 = 0i32
+    pub synced_lc0_vms: bool = true
     pub synced_icon_key: str = ""
     pub last_maia2_key: str = ""
     pub dirty: bool = false
@@ -88,18 +91,39 @@ priv fn sync_android_engine_focus(mut s: Session) {
         return
     }
 
-    // 1. Live engine option sync (Threads / Hash / MultiPV)
+    // 1. Live engine option sync (Threads / Hash / MultiPV / Skill Level / Contempt / Lc0 VerboseMoveStats)
     let opts_changed = s.app.engine_threads != s.synced_threads
         || s.app.engine_hash_mb != s.synced_hash_mb
         || s.app.multipv != s.synced_multipv
+        || s.app.engine_skill_level != s.synced_skill_level
+        || s.app.engine_contempt != s.synced_contempt
+        || s.app.lc0_verbose_move_stats != s.synced_lc0_vms
     if opts_changed {
         s.synced_threads = s.app.engine_threads
         s.synced_hash_mb = s.app.engine_hash_mb
         s.synced_multipv = s.app.multipv
+        s.synced_skill_level = s.app.engine_skill_level
+        s.synced_contempt = s.app.engine_contempt
+        s.synced_lc0_vms = s.app.lc0_verbose_move_stats
         s.pending_uci_cmds.push("stop")
         s.pending_uci_cmds.push("setoption name Threads value ${s.synced_threads}")
         s.pending_uci_cmds.push("setoption name Hash value ${s.synced_hash_mb}")
         s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+        if s.synced_engine_id == "stockfish" {
+            let sf_skill = std.num.min(s.synced_skill_level, 20u32)
+            s.pending_uci_cmds.push("setoption name Skill Level value ${sf_skill}")
+        } else if s.synced_engine_id == "patricia" {
+            let pat_skill = std.num.clamp(s.synced_skill_level.to_i64(), 1i64, 21i64).to_u32()
+            s.pending_uci_cmds.push("setoption name Skill_Level value ${pat_skill}")
+        } else if s.synced_engine_id == "berserk" {
+            s.pending_uci_cmds.push("setoption name Contempt value ${s.synced_contempt}")
+        } else if s.synced_engine_id == "lc0" {
+            let vms = if s.synced_lc0_vms { "true" } else { "false" }
+            s.pending_uci_cmds.push("setoption name VerboseMoveStats value ${vms}")
+        }
+        if !s.app.syzygy_path.is_empty() {
+            s.pending_uci_cmds.push("setoption name SyzygyPath value ${s.app.syzygy_path}")
+        }
         s.last_engine_gen = 999_999_999u64
     }
 
@@ -281,11 +305,13 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
 
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let (db_path, openings_path, assets_dir) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str) = provide { std.sys.SystemEnv } {
         (
             std.sys.Env.var("JCHESS_DB_PATH") ?? "",
             std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
             std.sys.Env.var("JCHESS_ASSETS_DIR") ?? "assets",
+            std.sys.Env.var("JCHESS_SYZYGY_PATH") ?? "",
+            std.sys.Env.var("JCHESS_SYZYGY_COUNT") ?? "0",
         )
     }
     let app = if !snapshot.is_empty() {
@@ -302,11 +328,14 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
             ui_chess.BoardApp.bootstrap(db_path, openings_path)
         }
     }
+    app.syzygy_path = syzygy_path.clone()
+    app.syzygy_tables_count = std.num.parse_u32(syzygy_cnt_str) ?? 0u32
     let cfg = engine.Config {
         hash_mb: 32u32,
         threads: 2u32,
         multipv: app.multipv,
         mobile_profile: true,
+        syzygy_path,
     }
     let engine_session = engine.Session.new(move cfg)
     let start_cmds = engine_session.start()
