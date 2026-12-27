@@ -1,0 +1,106 @@
+namespace ui_chess
+
+/// Typed FIFO side-effect queue emitted by `BoardApp` and drained by Android/iOS/Desktop hosts.
+/// Replaces single-slot `pending_*` flags so multiple effects in one frame never overwrite each other.
+pub enum HostEffect {
+    ClipboardPaste
+    ClipboardCopyFen { fen: str }
+    MastersQuery { fen: str }
+    LichessAuth
+    LichessDisconnect
+    Maia2Download
+    PlaySfx { name: str }
+    SaveCurrentGame
+    DeleteSavedGame { id: i64 }
+    SafImportPgn
+    SafExportPgn { pgn: str }
+    SharePgn { pgn: str }
+    BleCommand { cmd: str }
+    BleSendMove { uci: str }
+}
+
+/// Explicit Maia-2 on-device ONNX companion lifecycle state machine.
+pub enum Maia2State {
+    NotInstalled
+    Downloading
+    Ready { pred: Option<analysis.Maia2Prediction> }
+    Failed { reason: str }
+}
+
+pub fn Maia2State.is_ready(st: Maia2State) -> bool {
+    match st {
+        Maia2State.Ready { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn Maia2State.is_downloading(st: Maia2State) -> bool {
+    match st {
+        Maia2State.Downloading => true,
+        _ => false,
+    }
+}
+
+/// Explicit full-game review worker state machine (zero magic sentinels).
+pub enum ReviewState {
+    Idle
+    Running { queue: Vec<u64>, idx: u64, sent_idx: Option<u64> }
+    Complete { summary: analysis.GameReviewSummary, active_key_moment: u64 }
+}
+
+/// Explicit offline BLE GATT 2-player session state machine with monotonic move sequence numbers.
+@derive(Copy, Eq, Hash, Show)
+pub enum BleRole {
+    Host
+    Guest
+}
+
+pub enum BleSessionState {
+    Idle
+    Hosting { tc_label: str }
+    Scanning { peers: Vec<str> }
+    Connecting
+    Playing { role: BleRole, peer_name: str, seq: u32, pending_offer: bool }
+    Reconnecting { peer_name: str }
+    Error { msg: str }
+}
+
+pub fn BleSessionState.status_label(st: BleSessionState) -> str {
+    match st {
+        BleSessionState.Idle => "Idle",
+        BleSessionState.Hosting { tc_label } => "Hosting (${tc_label}) · Waiting for peer",
+        BleSessionState.Scanning { .. } => "Scanning nearby...",
+        BleSessionState.Connecting => "Connecting...",
+        BleSessionState.Playing { peer_name, .. } => "Connected · ${peer_name}",
+        BleSessionState.Reconnecting { peer_name } => "Reconnecting · ${peer_name}",
+        BleSessionState.Error { msg } => msg.clone(),
+    }
+}
+
+/// Mutually exclusive board pointer/selection/promotion interaction state machine.
+/// Automatically reset to `Idle` whenever a modal sheet opens.
+@derive(Copy, Eq, Show)
+pub enum BoardInteraction {
+    Idle
+    Selected { sq: chess.Square }
+    PendingDrag { from: chess.Square, start_x: f32, start_y: f32 }
+    Dragging { from: chess.Square, x: f32, y: f32 }
+    Promoting { promo: PendingPromotion }
+}
+
+pub fn BoardInteraction.selected_square(bi: BoardInteraction) -> Option<chess.Square> {
+    match bi {
+        BoardInteraction.Selected { sq } => .Some(sq),
+        BoardInteraction.PendingDrag { from, .. } => .Some(from),
+        BoardInteraction.Dragging { from, .. } => .Some(from),
+        BoardInteraction.Promoting { promo } => .Some(promo.from),
+        BoardInteraction.Idle => .None,
+    }
+}
+
+pub fn BoardInteraction.pending_promotion(bi: BoardInteraction) -> Option<PendingPromotion> {
+    match bi {
+        BoardInteraction.Promoting { promo } => .Some(promo),
+        _ => .None,
+    }
+}

@@ -1,13 +1,6 @@
 namespace ui_chess
 
 @derive(Copy, Eq, Show)
-pub enum DragState {
-    Idle
-    Pending { from: chess.Square, start_x: f32, start_y: f32 }
-    Dragging { from: chess.Square, x: f32, y: f32 }
-}
-
-@derive(Copy, Eq, Show)
 pub struct PendingPromotion {
     pub from: chess.Square
     pub to: chess.Square
@@ -192,9 +185,7 @@ pub struct BoardApp {
     pub reduced_motion: bool = false
     pub user_reduced_motion: bool = false
     pub system_reduced_motion: bool = false
-    pub selected: Option<chess.Square> = .None
-    pub pending_promo: Option<PendingPromotion> = .None
-    pub drag: DragState = DragState.Idle
+    pub interaction: BoardInteraction = BoardInteraction.Idle
     pub sheet: SheetState = SheetState.Closed
     pub banner: StatusBanner = StatusBanner.None
     pub opening_eco: str = ""
@@ -204,7 +195,6 @@ pub struct BoardApp {
     pub icon_atlas: IconAtlas = IconAtlas.empty()
     pub arrow_overlay_id: Option<ui.ImageId> = .None
     pub arrow_overlay_key: str = ""
-    pub pending_clipboard_action: u8 = 0u8
     pub analysis_inbox: AnalysisInbox = AnalysisInbox.new()
     pub live_analysis: LiveAnalysisState = LiveAnalysisState.empty()
     pub show_arrows: bool = true
@@ -220,28 +210,17 @@ pub struct BoardApp {
     pub lichess_auth: LichessAuthState = LichessAuthState.SignedOut
     pub masters_fetch: MastersFetchState = MastersFetchState.Idle
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
-    pub pending_masters_action: u8 = 0u8
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
-    pub review: Option<analysis.GameReviewSummary> = .None
-    pub active_key_moment: u64 = 0u64
-    pub review_queue: Vec<u64> = Vec.new<u64>()
-    pub review_idx: u64 = 0u64
-    pub review_in_progress: bool = false
+    pub review_state: ReviewState = ReviewState.Idle
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
     pub node_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
     pub node_eval_best: Vec<str> = Vec.new<str>()
-    pub maia2_installed: bool = false
-    pub maia2_downloading: bool = false
-    pub pending_maia2_download: bool = false
-    pub maia2_pred: Option<analysis.Maia2Prediction> = .None
+    pub maia2: Maia2State = Maia2State.NotInstalled
     pub practicality_badges: Vec<analysis.PracticalityBadge> = Vec.new<analysis.PracticalityBadge>()
     pub human_trap_uci: Option<str> = .None
     pub sound_enabled: bool = true
-    pub pending_sfx: str = ""
     pub saved_games: Vec<storage.SavedGameRow> = Vec.new<storage.SavedGameRow>()
-    pub pending_save_game: bool = false
-    pub pending_delete_game_id: Option<i64> = .None
     pub drag_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     pub engine_skill_level: u32 = 20u32
     pub engine_contempt: i32 = 0i32
@@ -251,12 +230,37 @@ pub struct BoardApp {
     pub editor_pos: chess.Position = chess.Position.startpos()
     pub editor_brush: Option<chess.Piece> = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen })
     pub play: PlaySession = PlaySession.idle()
-    pub pending_saf_action: u8 = 0u8
-    pub ble_status: str = "Idle"
-    pub ble_role: str = ""
-    pub ble_peers: Vec<str> = Vec.new<str>()
-    pub pending_ble_cmd: str = ""
-    pub pending_ble_move_uci: str = ""
+    pub ble: BleSessionState = BleSessionState.Idle
+    pub host_effects: Vec<HostEffect> = Vec.new<HostEffect>()
+}
+
+pub fn BoardApp.push_effect(mut s: BoardApp, move eff: HostEffect) {
+    s.host_effects.push(move eff)
+}
+
+pub fn BoardApp.drain_host_effects(mut s: BoardApp) -> Vec<HostEffect> {
+    std.mem.replace(mut s.host_effects, Vec.new<HostEffect>())
+}
+
+pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
+    let base = engine.capabilities_for_id(s.active_engine_id)
+    let live = s.live_analysis.caps
+    engine.Capabilities {
+        wdl: base.wdl || live.wdl,
+        static_eval: base.static_eval || live.static_eval,
+        verbose_move_stats: base.verbose_move_stats || live.verbose_move_stats,
+        skill_level: base.skill_level || live.skill_level,
+        uci_elo: base.uci_elo || live.uci_elo,
+        contempt: base.contempt || live.contempt,
+        chess960: base.chess960 || live.chess960,
+        syzygy: base.syzygy || live.syzygy,
+        eval_file: base.eval_file || live.eval_file,
+        weights_file: base.weights_file || live.weights_file,
+        rating_conditioned_wdl: base.rating_conditioned_wdl || live.rating_conditioned_wdl,
+        normalize: base.normalize || live.normalize,
+        minimal: base.minimal || live.minimal,
+        aggressive_style: base.aggressive_style || live.aggressive_style,
+    }
 }
 
 pub const DRAG_SLOP_PX: f32 = 5.0
@@ -362,7 +366,9 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     let next_gen = s.analysis_inbox.advance_focus()
     s.live_analysis.clear_for_gen(next_gen)
-    s.maia2_pred = .None
+    if s.maia2.is_ready() {
+        s.maia2 = Maia2State.Ready { pred: .None }
+    }
     s.practicality_badges.clear()
     s.human_trap_uci = .None
     s.storage_dirty = true
@@ -423,7 +429,7 @@ priv fn BoardApp.lookup_node_eval(s: BoardApp, node_id: u64) -> Option<(engine.S
 pub fn BoardApp.recompute_practicality(mut s: BoardApp) {
     s.practicality_badges.clear()
     s.human_trap_uci = .None
-    if s.maia2_pred is .Some(pred) {
+    if s.maia2 is Maia2State.Ready { pred: .Some(pred) } {
         let pos = s.current_position()
         let badges = analysis.analyze_practicality(pos, s.live_analysis.pvs.view_of(), pred)
         for b in badges {
@@ -444,15 +450,16 @@ pub fn BoardApp.recompute_practicality(mut s: BoardApp) {
 /// - `MAIA2_OK|<elo>|<win_pct_int>|<uci1>:<pct1>,<uci2>:<pct2>,...`
 pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
     if payload == "MAIA2_READY" {
-        s.maia2_installed = true
-        s.maia2_downloading = false
+        if !s.maia2.is_ready() {
+            s.maia2 = Maia2State.Ready { pred: .None }
+        }
         if s.banner == StatusBanner.WeightMissing {
             s.banner = StatusBanner.None
         }
         return
     }
     if payload == "MAIA2_ERR" {
-        s.maia2_downloading = false
+        s.maia2 = Maia2State.Failed { reason: "Weight download failed" }
         s.banner = StatusBanner.WeightMissing
         return
     }
@@ -479,46 +486,77 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
             })
         }
     }
-    s.maia2_installed = true
-    s.maia2_pred = .Some(analysis.Maia2Prediction {
-        elo_self: elo,
-        elo_oppo: elo,
-        win_prob: win_pct.to_f64() / 100.0,
-        top_moves: move moves,
-    })
+    s.maia2 = Maia2State.Ready {
+        pred: .Some(analysis.Maia2Prediction {
+            elo_self: elo,
+            elo_oppo: elo,
+            win_prob: win_pct.to_f64() / 100.0,
+            top_moves: move moves,
+        }),
+    }
     s.recompute_practicality()
 }
 
 /// Applies peer-to-peer BLE GATT events pushed from Android's `BleChessTransport`.
 pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
     if payload.starts_with("BLE_STATUS|") {
-        s.ble_status = payload.replace("BLE_STATUS|", "")
+        let msg = payload.replace("BLE_STATUS|", "")
+        if msg == "Peer disconnected" || msg == "Disconnected" {
+            if s.ble is BleSessionState.Playing { peer_name, .. } {
+                s.ble = BleSessionState.Reconnecting { peer_name: peer_name.clone() }
+            } else {
+                s.ble = BleSessionState.Idle
+            }
+        } else if msg.contains("failed") || msg.contains("Turn on") || msg.contains("unsupported") || msg.contains("unavailable") || msg.contains("not found") {
+            s.ble = BleSessionState.Error { msg }
+        }
     } else if payload.starts_with("BLE_PEER|") {
         let name = payload.replace("BLE_PEER|", "")
-        if !name.is_empty() && !s.ble_peers.contains(name) {
-            s.ble_peers.push(name)
+        if !name.is_empty() {
+            let next_peers = Vec.new<str>()
+            if s.ble is BleSessionState.Scanning { peers } {
+                for p in peers {
+                    next_peers.push(p.clone())
+                }
+            }
+            if !next_peers.contains(name) {
+                next_peers.push(name)
+            }
+            s.ble = BleSessionState.Scanning { peers: next_peers }
         }
     } else if payload.starts_with("BLE_START|") {
         let side_s = payload.replace("BLE_START|", "")
+        let role = if side_s == "black" { BleRole.Guest } else { BleRole.Host }
         s.play.opponent = PlayOpponent.BluetoothPeer
         s.play.human_side = if side_s == "black" { chess.Side.Black } else { chess.Side.White }
-        s.play.active = true
+        s.play.mode = AppMode.Playing
         s.play.result = GameResult.Ongoing
         s.play.draw_offered_by_peer = false
         s.play.clock = ClockState.for_tc(s.play.tc)
         s.flipped = s.play.human_side == chess.Side.Black
         s.tree = chess.MoveTree.startpos()
-        s.ble_status = "Connected · Playing"
+        s.interaction = BoardInteraction.Idle
+        s.ble = BleSessionState.Playing { role, peer_name: "Nearby Peer", seq: 0u32, pending_offer: false }
         s.sheet = SheetState.Closed
         s.on_position_changed()
     } else if payload.starts_with("BLE_MOVE|") {
         let uci = payload.replace("BLE_MOVE|", "")
-        let _ = s.apply_external_uci_move(uci)
+        if s.apply_external_uci_move(uci) {
+            if s.ble is BleSessionState.Playing { role, peer_name, seq, pending_offer } {
+                s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq: seq + 1u32, pending_offer }
+            }
+        }
     } else if payload == "BLE_DRAW_OFFER" {
         s.play.draw_offered_by_peer = true
+        if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+            s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: true }
+        }
     } else if payload == "BLE_DRAW_ACCEPT" {
         s.play.draw_offered_by_peer = false
         s.play.result = GameResult.Draw { reason: 5u8 }
+        if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+            s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+        }
     } else if payload == "BLE_RESIGN" {
         s.play.result = match s.play.human_side {
             chess.Side.White => GameResult.WhiteWins { reason: 3u8 },
@@ -529,6 +567,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.play.draw_offered_by_peer = false
         s.play.clock = ClockState.for_tc(s.play.tc)
         s.tree = chess.MoveTree.startpos()
+        s.interaction = BoardInteraction.Idle
         s.on_position_changed()
     }
 }
@@ -545,7 +584,7 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
         if top.pv_uci.len() >= 2u64 {
             s.live_analysis.threat_uci = .Some(top.pv_uci[1u64].clone())
         }
-        if s.maia2_pred.is_some() {
+        if s.maia2 is Maia2State.Ready { pred: .Some(_) } {
             s.recompute_practicality()
         }
     }
@@ -589,8 +628,10 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
         })
         i = i + 1u64
     }
-    s.review = .Some(analysis.compute_game_review(inputs.view_of()))
-    s.active_key_moment = 0u64
+    s.review_state = ReviewState.Complete {
+        summary: analysis.compute_game_review(inputs.view_of()),
+        active_key_moment: 0u64,
+    }
 }
 
 /// Builds a `SearchRequest` for the current board position tagged with the active focus generation.
@@ -609,9 +650,8 @@ pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
     let ok = try {
         let pos = chess.Position.from_fen(fen)?
         s.tree = chess.MoveTree.new(pos)
-        s.selected = .None
-        s.pending_promo = .None
-        s.drag = DragState.Idle
+        s.interaction = BoardInteraction.Idle
+        s.review_state = ReviewState.Idle
         s.banner = StatusBanner.None
         s.on_position_changed()
         true
@@ -629,9 +669,8 @@ pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
     let ok = try {
         let game = chess.parse_pgn(pgn)?
         s.tree = game.tree
-        s.selected = .None
-        s.pending_promo = .None
-        s.drag = DragState.Idle
+        s.interaction = BoardInteraction.Idle
+        s.review_state = ReviewState.Idle
         s.banner = StatusBanner.None
         s.on_position_changed()
         true
@@ -696,7 +735,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
         return false
     }
     if matches.len() > 1u64 {
-        if s.play.active && s.play.auto_queen {
+        if s.play.is_active() && s.play.auto_queen {
             for lm in matches {
                 if lm.promo == .Some(chess.PieceKind.Queen) {
                     let played_q = try {
@@ -706,8 +745,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
                         chess.NotationError { .. } => false
                     }
                     if played_q {
-                        s.selected = .None
-                        s.pending_promo = .None
+                        s.interaction = BoardInteraction.Idle
                         s.after_move_played(pos.side, lm.to_uci(pos.chess960), true, false)
                         return true
                     }
@@ -715,8 +753,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
             }
         }
         // Pawn promotion (Q/R/B/N) — surface edge-aware promotion picker
-        s.pending_promo = .Some(PendingPromotion { from, to: matches[0u64].to })
-        s.selected = .Some(from)
+        s.interaction = BoardInteraction.Promoting { promo: PendingPromotion { from, to: matches[0u64].to } }
         return true
     }
     let mv = matches[0u64]
@@ -729,8 +766,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
         chess.NotationError { .. } => false
     }
     if played {
-        s.selected = .None
-        s.pending_promo = .None
+        s.interaction = BoardInteraction.Idle
         s.after_move_played(pos.side, mv.to_uci(pos.chess960), was_capture, was_castle)
     }
     played
@@ -745,19 +781,21 @@ priv fn BoardApp.after_move_played(
 ) {
     let next_pos = s.current_position()
     if s.sound_enabled {
-        if chess.is_in_check(next_pos, next_pos.side) {
-            s.pending_sfx = "check"
+        let sfx = if chess.is_in_check(next_pos, next_pos.side) {
+            "check"
         } else if was_castle {
-            s.pending_sfx = "castle"
+            "castle"
         } else if was_capture {
-            s.pending_sfx = "capture"
+            "capture"
         } else {
-            s.pending_sfx = "move"
+            "move"
         }
+        s.push_effect(HostEffect.PlaySfx { name: sfx })
     }
-    if s.play.active && s.play.result == GameResult.Ongoing {
+    if s.play.is_active() && s.play.result == GameResult.Ongoing {
         s.play.clock.on_move_completed(s.play.tc, mover)
         s.play.resign_armed = false
+        s.play.resign_arm_elapsed_ms = 0i64
         match chess.outcome(next_pos) {
             chess.GameOutcome.Checkmate { winner } => {
                 s.play.result = match winner {
@@ -772,7 +810,10 @@ priv fn BoardApp.after_move_played(
             chess.GameOutcome.Ongoing => {},
         }
         if s.play.opponent == PlayOpponent.BluetoothPeer && mover == s.play.human_side {
-            s.pending_ble_move_uci = uci.clone()
+            if s.ble is BleSessionState.Playing { role, peer_name, seq, pending_offer } {
+                s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq: seq + 1u32, pending_offer }
+            }
+            s.push_effect(HostEffect.BleSendMove { uci: uci.clone() })
         }
     }
     s.on_position_changed()
@@ -793,8 +834,7 @@ pub fn BoardApp.apply_external_uci_move(mut s: BoardApp, uci: str) -> bool {
                 chess.NotationError { .. } => false
             }
             if ok {
-                s.selected = .None
-                s.pending_promo = .None
+                s.interaction = BoardInteraction.Idle
                 s.after_move_played(pos.side, uci, was_cap, was_castle)
                 return true
             }
@@ -807,7 +847,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
     match move msg {
         Msg.FlipBoard => {
             s.flipped = !s.flipped
-            s.drag = DragState.Idle
+            s.interaction = BoardInteraction.Idle
             s.storage_dirty = true
         },
         Msg.SetBoardTheme { theme } => {
@@ -843,16 +883,15 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 s.editor_pos = s.current_position().duplicate()
             }
             s.sheet = SheetState.Open { kind }
-            s.drag = DragState.Idle
+            s.interaction = BoardInteraction.Idle
         },
         Msg.CloseSheet => {
             s.sheet = SheetState.Closed
         },
         Msg.ResetBoard => {
             s.tree = chess.MoveTree.startpos()
-            s.selected = .None
-            s.pending_promo = .None
-            s.drag = DragState.Idle
+            s.interaction = BoardInteraction.Idle
+            s.review_state = ReviewState.Idle
             s.on_position_changed()
         },
         Msg.PollAnalysis => {
@@ -870,23 +909,45 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.live_analysis.clear_for_gen(next_gen)
         },
         Msg.PrevKeyMoment => {
-            if s.review is .Some(rev) {
-                if !rev.key_moments.is_empty() && s.active_key_moment > 0u64 {
-                    s.active_key_moment = s.active_key_moment - 1u64
-                    let ply = rev.key_moments[s.active_key_moment].ply.to_u64()
-                    let _ = s.tree.go_to(ply)
-                    s.on_position_changed()
-                }
+            let target_ply: Option<u64> = .None
+            match std.mem.replace(mut s.review_state, ReviewState.Idle) {
+                ReviewState.Complete { summary: rev, active_key_moment } => {
+                    if !rev.key_moments.is_empty() && active_key_moment > 0u64 {
+                        let next_km = active_key_moment - 1u64
+                        target_ply = .Some(rev.key_moments[next_km].ply.to_u64())
+                        s.review_state = ReviewState.Complete { summary: move rev, active_key_moment: next_km }
+                    } else {
+                        s.review_state = ReviewState.Complete { summary: move rev, active_key_moment }
+                    }
+                },
+                other => {
+                    s.review_state = move other
+                },
+            }
+            if target_ply is .Some(ply) {
+                let _ = s.tree.go_to(ply)
+                s.on_position_changed()
             }
         },
         Msg.NextKeyMoment => {
-            if s.review is .Some(rev) {
-                if s.active_key_moment + 1u64 < rev.key_moments.len() {
-                    s.active_key_moment = s.active_key_moment + 1u64
-                    let ply = rev.key_moments[s.active_key_moment].ply.to_u64()
-                    let _ = s.tree.go_to(ply)
-                    s.on_position_changed()
-                }
+            let target_ply: Option<u64> = .None
+            match std.mem.replace(mut s.review_state, ReviewState.Idle) {
+                ReviewState.Complete { summary: rev, active_key_moment } => {
+                    if active_key_moment + 1u64 < rev.key_moments.len() {
+                        let next_km = active_key_moment + 1u64
+                        target_ply = .Some(rev.key_moments[next_km].ply.to_u64())
+                        s.review_state = ReviewState.Complete { summary: move rev, active_key_moment: next_km }
+                    } else {
+                        s.review_state = ReviewState.Complete { summary: move rev, active_key_moment }
+                    }
+                },
+                other => {
+                    s.review_state = move other
+                },
+            }
+            if target_ply is .Some(ply) {
+                let _ = s.tree.go_to(ply)
+                s.on_position_changed()
             }
         },
         Msg.SetLayoutMode { mode } => {
@@ -899,6 +960,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             let ids: [str; 6] = ["stockfish", "lc0", "patricia", "maia2", "berserk", "plentychess"]
             if idx < 6u64 {
                 s.active_engine_id = ids[idx].clone()
+                if s.review_state is ReviewState.Running { .. } {
+                    s.review_state = ReviewState.Idle
+                }
                 s.storage_dirty = true
             }
         },
@@ -939,16 +1003,18 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.banner = StatusBanner.None
         },
         Msg.RequestClipboardImport => {
-            s.pending_clipboard_action = 1u8
+            s.push_effect(HostEffect.ClipboardPaste)
         },
         Msg.RequestClipboardCopyFen => {
-            s.pending_clipboard_action = 2u8
+            s.push_effect(HostEffect.ClipboardCopyFen { fen: s.current_position().to_fen() })
         },
         Msg.RunGameReview => {
-            s.review_queue = s.tree.branch_path()
-            s.review_idx = 0u64
-            s.review_in_progress = s.review_queue.len() > 1u64
-            s.run_game_review()
+            let q = s.tree.branch_path()
+            if q.len() > 1u64 {
+                s.review_state = ReviewState.Running { queue: q, idx: 0u64, sent_idx: .None }
+            } else {
+                s.run_game_review()
+            }
             s.active_tab = PanelTab.Report
         },
         Msg.ToggleEnginePause => {
@@ -965,21 +1031,22 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.RequestMastersQuery => {
+            let fen = s.current_position().to_fen()
             s.masters_opt_in = true
-            s.masters_fetch = MastersFetchState.Loading { fen: s.current_position().to_fen() }
-            s.pending_masters_action = 1u8
+            s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
+            s.push_effect(HostEffect.MastersQuery { fen })
         },
         Msg.RequestLichessAuth => {
             s.masters_opt_in = true
             s.lichess_auth = LichessAuthState.Authorizing
-            s.pending_masters_action = 2u8
+            s.push_effect(HostEffect.LichessAuth)
         },
         Msg.RequestLichessDisconnect => {
             s.lichess_auth = LichessAuthState.SignedOut
             s.masters_opt_in = false
             s.masters_fetch = MastersFetchState.Idle
             s.masters_moves.clear()
-            s.pending_masters_action = 3u8
+            s.push_effect(HostEffect.LichessDisconnect)
         },
         Msg.PlayMastersMove { index } => {
             if index < s.masters_moves.len() {
@@ -989,9 +1056,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.RequestMaia2Download => {
-            if !s.maia2_installed && !s.maia2_downloading {
-                s.maia2_downloading = true
-                s.pending_maia2_download = true
+            if !s.maia2.is_ready() && !s.maia2.is_downloading() {
+                s.maia2 = Maia2State.Downloading
+                s.push_effect(HostEffect.Maia2Download)
             }
         },
         Msg.ScrubSparkline { bucket, total_buckets } => {
@@ -1007,9 +1074,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                     let nid = path[target_idx]
                     if nid != s.tree.cursor {
                         s.tree.cursor = nid
-                        s.selected = .None
-                        s.pending_promo = .None
-                        s.drag = DragState.Idle
+                        s.interaction = BoardInteraction.Idle
                         s.on_position_changed()
                     }
                 }
@@ -1044,7 +1109,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 })
             }
             s.saved_games = next_list
-            s.pending_save_game = true
+            s.push_effect(HostEffect.SaveCurrentGame)
         },
         Msg.LoadSavedGame { index } => {
             if index < s.saved_games.len() {
@@ -1067,7 +1132,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 }
             }
             s.saved_games = kept
-            s.pending_delete_game_id = .Some(id)
+            s.push_effect(HostEffect.DeleteSavedGame { id })
         },
         Msg.StepSkillLevel { delta } => {
             let next = s.engine_skill_level.to_i64() + delta.to_i64()
@@ -1157,11 +1222,12 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 PlaySideChoice.Random => if (s.tree.nodes.len() % 2u64) == 0u64 { chess.Side.White } else { chess.Side.Black },
             }
             s.play.human_side = human
-            s.play.active = true
+            s.play.mode = AppMode.Playing
             s.play.result = GameResult.Ongoing
             s.play.resign_armed = false
+            s.play.resign_arm_elapsed_ms = 0i64
             s.play.draw_offered_by_peer = false
-            s.play.ai_requested_cursor = 999_999_999u64
+            s.play.ai_requested_cursor = .None
             s.play.clock = ClockState.for_tc(s.play.tc)
             s.flipped = human == chess.Side.Black && s.play.opponent != PlayOpponent.PassAndPlay
             match s.play.opponent {
@@ -1171,26 +1237,27 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 _ => {},
             }
             s.tree = chess.MoveTree.startpos()
-            s.selected = .None
-            s.pending_promo = .None
+            s.interaction = BoardInteraction.Idle
+            s.review_state = ReviewState.Idle
             s.sheet = SheetState.Closed
             s.on_position_changed()
         },
         Msg.PlayTakeback => {
-            if s.play.active && s.play.result == GameResult.Ongoing {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 let _ = s.tree.step_back()
                 if s.play.opponent != PlayOpponent.PassAndPlay && s.play.opponent != PlayOpponent.BluetoothPeer {
                     let _ = s.tree.step_back()
                 }
-                s.play.ai_requested_cursor = 999_999_999u64
+                s.play.ai_requested_cursor = .None
                 s.play.resign_armed = false
+                s.play.resign_arm_elapsed_ms = 0i64
                 s.on_position_changed()
             }
         },
         Msg.PlayOfferDraw => {
-            if s.play.active && s.play.result == GameResult.Ongoing {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 if s.play.opponent == PlayOpponent.BluetoothPeer {
-                    s.pending_ble_cmd = "DRAW_OFFER"
+                    s.push_effect(HostEffect.BleCommand { cmd: "DRAW_OFFER" })
                 } else if s.play.opponent == PlayOpponent.PassAndPlay {
                     s.play.result = GameResult.Draw { reason: 5u8 }
                 } else {
@@ -1204,11 +1271,13 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.PlayResignTap => {
-            if s.play.active && s.play.result == GameResult.Ongoing {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 if !s.play.resign_armed {
                     s.play.resign_armed = true
+                    s.play.resign_arm_elapsed_ms = 0i64
                 } else {
                     s.play.resign_armed = false
+                    s.play.resign_arm_elapsed_ms = 0i64
                     let loser = if s.play.opponent == PlayOpponent.PassAndPlay {
                         s.current_position().side
                     } else {
@@ -1219,109 +1288,106 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                         chess.Side.Black => GameResult.WhiteWins { reason: 3u8 },
                     }
                     if s.play.opponent == PlayOpponent.BluetoothPeer {
-                        s.pending_ble_cmd = "RESIGN"
+                        s.push_effect(HostEffect.BleCommand { cmd: "RESIGN" })
                     }
                 }
             }
         },
         Msg.PlayRematch => {
-            s.play.active = true
+            s.play.mode = AppMode.Playing
             s.play.result = GameResult.Ongoing
             s.play.resign_armed = false
+            s.play.resign_arm_elapsed_ms = 0i64
             s.play.draw_offered_by_peer = false
-            s.play.ai_requested_cursor = 999_999_999u64
+            s.play.ai_requested_cursor = .None
             s.play.clock = ClockState.for_tc(s.play.tc)
             s.tree = chess.MoveTree.startpos()
-            s.selected = .None
-            s.pending_promo = .None
+            s.interaction = BoardInteraction.Idle
             s.on_position_changed()
             if s.play.opponent == PlayOpponent.BluetoothPeer {
-                s.pending_ble_cmd = "REMATCH"
+                s.push_effect(HostEffect.BleCommand { cmd: "REMATCH" })
             }
         },
         Msg.PlayAnalyzeAfterGame => {
-            s.play.active = false
-            s.review_queue = s.tree.branch_path()
-            s.review_idx = 0u64
-            s.review_in_progress = s.review_queue.len() > 1u64
-            s.run_game_review()
+            s.play.mode = AppMode.Analysis
+            let q = s.tree.branch_path()
+            if q.len() > 1u64 {
+                s.review_state = ReviewState.Running { queue: q, idx: 0u64, sent_idx: .None }
+            } else {
+                s.run_game_review()
+            }
             s.active_tab = PanelTab.Report
         },
         Msg.RequestSafImportPgn => {
-            s.pending_saf_action = 1u8
+            s.push_effect(HostEffect.SafImportPgn)
         },
         Msg.RequestSafExportPgn => {
-            s.pending_saf_action = 2u8
+            s.push_effect(HostEffect.SafExportPgn { pgn: chess.export_pgn(s.tree, "*") })
         },
         Msg.RequestSharePgn => {
-            s.pending_saf_action = 3u8
+            s.push_effect(HostEffect.SharePgn { pgn: chess.export_pgn(s.tree, "*") })
         },
         Msg.BleHostGame => {
-            s.ble_role = "Host"
-            s.ble_status = "Advertising nearby..."
-            s.pending_ble_cmd = "HOST:${s.play.tc.label()}"
+            let tc_lbl = s.play.tc.label()
+            s.ble = BleSessionState.Hosting { tc_label: tc_lbl.clone() }
+            s.push_effect(HostEffect.BleCommand { cmd: "HOST:${tc_lbl}" })
         },
         Msg.BleJoinScan => {
-            s.ble_role = "Guest"
-            s.ble_status = "Scanning nearby..."
-            s.ble_peers.clear()
-            s.pending_ble_cmd = "SCAN"
+            s.ble = BleSessionState.Scanning { peers: Vec.new<str>() }
+            s.push_effect(HostEffect.BleCommand { cmd: "SCAN" })
         },
         Msg.BleConnectPeer { index } => {
-            if index < s.ble_peers.len() {
-                s.ble_status = "Connecting..."
-                s.pending_ble_cmd = "CONNECT:${index}"
+            if s.ble is BleSessionState.Scanning { peers } {
+                if index < peers.len() {
+                    s.ble = BleSessionState.Connecting
+                    s.push_effect(HostEffect.BleCommand { cmd: "CONNECT:${index}" })
+                }
             }
         },
         Msg.BleDisconnect => {
-            s.ble_status = "Disconnected"
-            s.ble_role = ""
-            s.pending_ble_cmd = "DISCONNECT"
+            s.ble = BleSessionState.Idle
+            s.push_effect(HostEffect.BleCommand { cmd: "DISCONNECT" })
         },
         Msg.BleAcceptDraw => {
             s.play.draw_offered_by_peer = false
             s.play.result = GameResult.Draw { reason: 5u8 }
-            s.pending_ble_cmd = "DRAW_ACCEPT"
+            if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+                s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+            }
+            s.push_effect(HostEffect.BleCommand { cmd: "DRAW_ACCEPT" })
         },
         Msg.BleDeclineDraw => {
             s.play.draw_offered_by_peer = false
-            s.pending_ble_cmd = "DRAW_DECLINE"
+            if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+                s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+            }
+            s.push_effect(HostEffect.BleCommand { cmd: "DRAW_DECLINE" })
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
-            s.selected = .None
-            s.pending_promo = .None
-            s.drag = DragState.Idle
+            s.interaction = BoardInteraction.Idle
             s.on_position_changed()
         },
         Msg.StepBack => {
             if s.tree.step_back() {
-                s.selected = .None
-                s.pending_promo = .None
-                s.drag = DragState.Idle
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.StepForward => {
             if s.tree.step_forward() {
-                s.selected = .None
-                s.pending_promo = .None
-                s.drag = DragState.Idle
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.StepEnd => {
             while s.tree.step_forward() {}
-            s.selected = .None
-            s.pending_promo = .None
-            s.drag = DragState.Idle
+            s.interaction = BoardInteraction.Idle
             s.on_position_changed()
         },
         Msg.SelectNode { node_id } => {
             if s.tree.go_to(node_id) {
-                s.selected = .None
-                s.pending_promo = .None
-                s.drag = DragState.Idle
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
@@ -1330,17 +1396,15 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.DeleteVariation { node_id } => {
             if s.tree.delete_variation(node_id) {
-                s.selected = .None
-                s.pending_promo = .None
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.CancelPromotion => {
-            s.pending_promo = .None
-            s.selected = .None
+            s.interaction = BoardInteraction.Idle
         },
         Msg.ChoosePromotion { kind } => {
-            if s.pending_promo is .Some(pp) {
+            if s.interaction is BoardInteraction.Promoting { promo: pp } {
                 let pos = s.current_position()
                 let legals = chess.legal_moves(pos)
                 for lm in legals {
@@ -1354,57 +1418,52 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                         break
                     }
                 }
-                s.pending_promo = .None
-                s.selected = .None
-                s.drag = DragState.Idle
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.TapSquare { sq } => {
-            s.drag = DragState.Idle
-            if s.pending_promo.is_some() {
-                s.pending_promo = .None
-                s.selected = .None
+            if s.interaction is BoardInteraction.Promoting { .. } {
+                s.interaction = BoardInteraction.Idle
                 return
             }
             let pos = s.current_position()
             if !s.play.is_human_turn(pos.side) {
-                s.selected = .None
+                s.interaction = BoardInteraction.Idle
                 return
             }
-            match s.selected {
+            match s.interaction.selected_square() {
                 .Some(from) => {
                     if from == sq {
-                        s.selected = .None
+                        s.interaction = BoardInteraction.Idle
                     } else if try_move_squares(mut s, from, sq) {
                         // Played or opened promotion picker
                     } else if pos.piece_at(sq) is .Some(pc) {
                         if pc.side == pos.side {
-                            s.selected = .Some(sq)
+                            s.interaction = BoardInteraction.Selected { sq }
                         } else {
-                            s.selected = .None
+                            s.interaction = BoardInteraction.Idle
                         }
                     } else {
-                        s.selected = .None
+                        s.interaction = BoardInteraction.Idle
                     }
                 },
                 .None => {
                     if pos.piece_at(sq) is .Some(pc) {
                         if pc.side == pos.side {
-                            s.selected = .Some(sq)
+                            s.interaction = BoardInteraction.Selected { sq }
                         }
                     }
                 },
             }
         },
         Msg.BoardDrag { ev } => {
-            if s.pending_promo.is_some() {
+            if s.interaction is BoardInteraction.Promoting { .. } {
                 return
             }
             let pos = s.current_position()
             if !s.play.is_human_turn(pos.side) {
-                s.drag = DragState.Idle
-                s.selected = .None
+                s.interaction = BoardInteraction.Idle
                 return
             }
             match ev.kind {
@@ -1413,49 +1472,51 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                     if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(sq) {
                         if pos.piece_at(sq) is .Some(pc) {
                             if pc.side == pos.side {
-                                s.drag = DragState.Pending { from: sq, start_x: ev.x, start_y: ev.y }
-                                s.selected = .Some(sq)
+                                s.interaction = BoardInteraction.PendingDrag { from: sq, start_x: ev.x, start_y: ev.y }
                             } else {
-                                s.drag = DragState.Idle
+                                s.interaction = BoardInteraction.Idle
                             }
                         } else {
-                            s.drag = DragState.Idle
+                            s.interaction = BoardInteraction.Idle
                         }
                     } else {
-                        s.drag = DragState.Idle
+                        s.interaction = BoardInteraction.Idle
                     }
                 },
                 ui.DragKind.Move => {
-                    match s.drag {
-                        DragState.Pending { from, start_x, start_y } => {
+                    match s.interaction {
+                        BoardInteraction.PendingDrag { from, start_x, start_y } => {
                             let dx = ev.x - start_x
                             let dy = ev.y - start_y
                             if dx * dx + dy * dy >= DRAG_SLOP_PX * DRAG_SLOP_PX {
-                                s.drag = DragState.Dragging { from, x: ev.x, y: ev.y }
+                                s.interaction = BoardInteraction.Dragging { from, x: ev.x, y: ev.y }
                             }
                         },
-                        DragState.Dragging { from, x: _, y: _ } => {
-                            s.drag = DragState.Dragging { from, x: ev.x, y: ev.y }
+                        BoardInteraction.Dragging { from, x: _, y: _ } => {
+                            s.interaction = BoardInteraction.Dragging { from, x: ev.x, y: ev.y }
                         },
-                        DragState.Idle => {},
+                        _ => {},
                     }
                 },
                 ui.DragKind.End => {
-                    match s.drag {
-                        DragState.Dragging { from, x: _, y: _ } => {
+                    match s.interaction {
+                        BoardInteraction.Dragging { from, x: _, y: _ } => {
                             if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(to) {
-                                let _ = try_move_squares(mut s, from, to)
+                                if !try_move_squares(mut s, from, to) {
+                                    s.interaction = BoardInteraction.Idle
+                                }
+                            } else {
+                                s.interaction = BoardInteraction.Idle
                             }
-                            s.drag = DragState.Idle
                         },
-                        DragState.Pending { from: _, start_x: _, start_y: _ } => {
-                            s.drag = DragState.Idle
+                        BoardInteraction.PendingDrag { from, .. } => {
+                            s.interaction = BoardInteraction.Selected { sq: from }
                         },
-                        DragState.Idle => {},
+                        _ => {},
                     }
                 },
                 ui.DragKind.Cancel => {
-                    s.drag = DragState.Idle
+                    s.interaction = BoardInteraction.Idle
                 },
             }
         },
@@ -1493,7 +1554,7 @@ priv fn square_color(s: BoardApp, pos: chess.Position, sq: chess.Square, in_chec
             return ui.Color.from_rgb(0xC94A4Au32, 1.0)
         }
     }
-    if s.selected is .Some(sel) {
+    if s.interaction.selected_square() is .Some(sel) {
         if sel == sq {
             return ui.Color.from_rgb(0xB9ADA0u32, 1.0)
         }
@@ -1669,12 +1730,7 @@ priv fn format_maia2_summary(
 }
 
 priv fn engine_display_name(id: str) -> str {
-    if id == "patricia" { return "Patricia 5.1" }
-    if id == "berserk" { return "Berserk 14" }
-    if id == "plentychess" { return "PlentyChess 8" }
-    if id == "lc0" { return "Leela (Lc0)" }
-    if id == "maia2" { return "Maia-2" }
-    "Stockfish 19"
+    engine.short_name_for_id(id)
 }
 
 priv fn count_total_pieces(pos: chess.Position) -> u32 {
@@ -1758,7 +1814,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     } else {
         .None
     }
-    let legal_targets: Vec<chess.Square> = match s.selected {
+    let legal_targets: Vec<chess.Square> = match s.interaction.selected_square() {
         .Some(sel) => s.legal_targets_for(sel),
         .None => Vec.new<chess.Square>(),
     }
@@ -1851,7 +1907,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         radius: 8.0,
         clip_children: true,
     })
-    let best_dest: Option<chess.Square> = if s.show_arrows {
+    let hide_eval_now = s.play.is_active() && s.play.hide_eval_during_play
+    let best_dest: Option<chess.Square> = if s.show_arrows && !hide_eval_now {
         match s.live_analysis.best_uci {
             .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
             .None => .None,
@@ -1859,7 +1916,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     } else {
         .None
     }
-    let threat_dest: Option<chess.Square> = if s.show_threat {
+    let threat_dest: Option<chess.Square> = if s.show_threat && !hide_eval_now {
         match s.live_analysis.threat_uci {
             .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
             .None => .None,
@@ -1868,8 +1925,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         .None
     }
 
-    // Prepare up to 3 MultiPV lines for the eval card
-    let pv_count = std.num.min(s.live_analysis.pvs.len(), 3u64)
+    // Prepare up to 3 MultiPV lines for the eval card (hidden during Play mode if hide_eval_during_play)
+    let pv_count = if hide_eval_now { 0u64 } else { std.num.min(s.live_analysis.pvs.len(), 3u64) }
 
     v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: bg_style }) { mut v =>
         if is_landscape {
@@ -1883,7 +1940,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         v.row("tl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                             v.text("top_lbl", top_left_lbl, if top_turn { text_side_active } else { text_side_muted })
                         }
-                        if s.play.active && s.play.tc.base_ms > 0i64 {
+                        if s.play.is_active() && s.play.tc.base_ms > 0i64 {
                             let top_ms = match top_side {
                                 chess.Side.White => s.play.clock.white_ms,
                                 chess.Side.Black => s.play.clock.black_ms,
@@ -1952,10 +2009,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 row_i = row_i + 1u64
                             }
                         }
-                        if s.arrow_overlay_id is .Some(aid) {
-                            v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                        if !hide_eval_now {
+                            if s.arrow_overlay_id is .Some(aid) {
+                                v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                            }
                         }
-                        if s.drag is DragState.Dragging { from, x, y } {
+                        if s.interaction is BoardInteraction.Dragging { from, x, y } {
                             if pos.piece_at(from) is .Some(drag_pc) {
                                 let lift_px = piece_px * 1.12
                                 let rx = if s.drag_rect.w > 0.0 { x - s.drag_rect.x } else { board_px * 0.5 }
@@ -1970,6 +2029,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                     }
+                    if !hide_eval_now {
                     v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
                         if s.flipped {
                             v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fixed(white_h), style: eval_white_style })
@@ -1980,6 +2040,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.rect("eval_seam", ui.Box { w: .Fixed(eval_w), h: .Fixed(seam_h), style: eval_seam_style })
                             v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fill, style: eval_white_style })
                         }
+                    }
                     }
                     }
                     v.row("bot_side", ui.Box { w: .Fixed(board_px), h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
@@ -2122,7 +2183,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     v.row("tl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.text("top_lbl", top_left_lbl, if top_turn { text_side_active } else { text_side_muted })
                     }
-                    if s.play.active && s.play.tc.base_ms > 0i64 {
+                    if s.play.is_active() && s.play.tc.base_ms > 0i64 {
                         let top_ms = match top_side {
                             chess.Side.White => s.play.clock.white_ms,
                             chess.Side.Black => s.play.clock.black_ms,
@@ -2193,10 +2254,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 row_i = row_i + 1u64
                             }
                         }
-                        if s.arrow_overlay_id is .Some(aid) {
-                            v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                        if !hide_eval_now {
+                            if s.arrow_overlay_id is .Some(aid) {
+                                v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                            }
                         }
-                        if s.drag is DragState.Dragging { from, x, y } {
+                        if s.interaction is BoardInteraction.Dragging { from, x, y } {
                             if pos.piece_at(from) is .Some(drag_pc) {
                                 let lift_px = piece_px * 1.12
                                 let rx = if s.drag_rect.w > 0.0 { x - s.drag_rect.x } else { board_px * 0.5 }
@@ -2212,6 +2275,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                     }
 
+                    if !hide_eval_now {
                     v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
                         if s.flipped {
                             v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fixed(white_h), style: eval_white_style })
@@ -2223,6 +2287,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fill, style: eval_white_style })
                         }
                     }
+                    }
                 }
 
                 // 4. Slim Bottom Side Row (turn dot + Side + net material + inline castling rights)
@@ -2232,7 +2297,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     v.row("bl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.text("bot_lbl", bot_left_lbl, if bot_turn { text_side_active } else { text_side_muted })
                     }
-                    if s.play.active && s.play.tc.base_ms > 0i64 {
+                    if s.play.is_active() && s.play.tc.base_ms > 0i64 {
                         let bot_ms = match bot_side {
                             chess.Side.White => s.play.clock.white_ms,
                             chess.Side.Black => s.play.clock.black_ms,
@@ -2313,7 +2378,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if total_pieces <= 7u32 {
                             v.text("tb_hint", "Endgame (${total_pieces} pieces) - Syzygy eligible", text_side_muted)
                         }
-                        if s.play.active && s.play.result != GameResult.Ongoing {
+                        if s.play.is_active() && s.play.result != GameResult.Ongoing {
                             v.row("pg_banner", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
                                 v.row("pg_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                     v.text("pg_t", s.play.result.label(), kit.text_primary)
@@ -2330,15 +2395,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("dr_no", "Decline", kit.tape_chip, Msg.BleDeclineDraw)
                             }
                         }
-                        if s.maia2_pred is .Some(mpred) {
-                            let maia_lbl = format_maia2_summary(pos, mpred, s.practicality_badges.view_of())
-                            if !maia_lbl.is_empty() {
-                                v.row("maia_tap_row", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
-                                    v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
-                                    v.row("mh_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                        v.text("maia_hint", maia_lbl, text_side_active)
+                        if !hide_eval_now {
+                            if s.maia2 is Maia2State.Ready { pred: .Some(mpred) } {
+                                let maia_lbl = format_maia2_summary(pos, mpred, s.practicality_badges.view_of())
+                                if !maia_lbl.is_empty() {
+                                    v.row("maia_tap_row", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                                        v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
+                                        v.row("mh_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                            v.text("maia_hint", maia_lbl, text_side_active)
+                                        }
+                                        v.text("mh_arr", "Info >", text_side_muted)
                                     }
-                                    v.text("mh_arr", "Info >", text_side_muted)
                                 }
                             }
                         }
@@ -2409,7 +2476,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         }
 
         // Edge-aware Promotion Picker overlay (>=48x48px targets, Squircle + ambient shadow)
-        if s.pending_promo.is_some() {
+        if s.interaction.pending_promotion().is_some() {
             let scrim_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55)),
                 overlay: true,
@@ -2508,26 +2575,38 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         },
                         SheetKind.Engines => {
                             draw_sheet_header(mut v, kit, "Engines")
+                            let caps = s.active_engine_caps()
                             v.text("eng_sel_lbl", "Active engine", kit.text_side_muted)
+                            let row1_ids: [str; 3] = ["stockfish", "patricia", "berserk"]
+                            let row1_idxs: [u64; 3] = [0u64, 2u64, 4u64]
                             v.row("eng_pick_1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("e_sf", "Stockfish 19", if s.active_engine_id == "stockfish" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 0u64 })
-                                v.button_styled("e_pat", "Patricia 5.1", if s.active_engine_id == "patricia" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 2u64 })
-                                v.button_styled("e_ber", "Berserk 14", if s.active_engine_id == "berserk" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 4u64 })
+                                let i1 = 0u64
+                                while i1 < 3u64 {
+                                    let eid = row1_ids[i1]
+                                    let active_e = s.active_engine_id == eid
+                                    v.button_styled("e1_${i1}", engine.short_name_for_id(eid), if active_e { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: row1_idxs[i1] })
+                                    i1 = i1 + 1u64
+                                }
                             }
+                            let row2_ids: [str; 3] = ["plentychess", "lc0", "maia2"]
+                            let row2_idxs: [u64; 3] = [5u64, 1u64, 3u64]
                             v.row("eng_pick_2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("e_pl", "PlentyChess 8", if s.active_engine_id == "plentychess" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 5u64 })
-                                v.button_styled("e_lc0", "Leela (Lc0)", if s.active_engine_id == "lc0" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 1u64 })
-                                v.button_styled("e_maia", "Maia-2", if s.active_engine_id == "maia2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 3u64 })
+                                let i2 = 0u64
+                                while i2 < 3u64 {
+                                    let eid = row2_ids[i2]
+                                    let active_e = s.active_engine_id == eid
+                                    v.button_styled("e2_${i2}", engine.short_name_for_id(eid), if active_e { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: row2_idxs[i2] })
+                                    i2 = i2 + 1u64
+                                }
                             }
-                            let maia_btn_lbl = if s.maia2_installed {
-                                "Maia-2 ONNX Ready (${s.maia_elo} Elo)"
-                            } else if s.maia2_downloading {
-                                "Downloading Maia-2 ONNX..."
-                            } else {
-                                "Download Maia-2 ONNX (89 MB)"
+                            let maia_btn_lbl = match s.maia2 {
+                                Maia2State.Ready { .. } => "Maia-2 ONNX Ready (${s.maia_elo} Elo)",
+                                Maia2State.Downloading => "Downloading Maia-2 ONNX...",
+                                Maia2State.Failed { .. } => "Retry Maia-2 ONNX (89 MB)",
+                                Maia2State.NotInstalled => "Download Maia-2 ONNX (89 MB)",
                             }
                             v.row("maia_dl_row", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
-                                v.button_styled("btn_maia_dl", maia_btn_lbl, if s.maia2_installed { kit.btn_default } else { kit.btn_active }, Msg.RequestMaia2Download)
+                                v.button_styled("btn_maia_dl", maia_btn_lbl, if s.maia2.is_ready() { kit.btn_default } else { kit.btn_active }, Msg.RequestMaia2Download)
                             }
                             v.text("eng_cfg_lbl", "Search & engine options", kit.text_side_muted)
                             v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
@@ -2536,14 +2615,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
                                 draw_hairline(mut v, kit, "hl_e2")
                                 draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
-                                if s.active_engine_id == "stockfish" || s.active_engine_id == "patricia" {
-                                    draw_hairline(mut v, kit, "hl_e3")
+                                if caps.skill_level {
+                                    draw_hairline(mut v, kit, "hl_e_skl")
                                     draw_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
-                                } else if s.active_engine_id == "berserk" {
-                                    draw_hairline(mut v, kit, "hl_e3")
+                                }
+                                if caps.contempt {
+                                    draw_hairline(mut v, kit, "hl_e_cnt")
                                     draw_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
-                                } else if s.active_engine_id == "lc0" {
-                                    draw_hairline(mut v, kit, "hl_e3")
+                                }
+                                if caps.verbose_move_stats {
+                                    draw_hairline(mut v, kit, "hl_e_vms")
                                     draw_toggle_row(mut v, kit, "st_vms", "Lc0 policy/visit arrows", s.lc0_verbose_move_stats, Msg.ToggleLc0Verbose)
                                 }
                             }
@@ -2791,7 +2872,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         },
                         SheetKind.MaiaBreakdown => {
                             draw_sheet_header(mut v, kit, "Maia-2 Human Prior (${s.maia_elo} Elo)")
-                            if s.maia2_pred is .Some(pred) {
+                            if s.maia2 is Maia2State.Ready { pred: .Some(pred) } {
                                 let wp = (pred.win_prob * 100.0).to_i64()
                                 v.text("mb_wp", "Estimated human win probability: ${wp}%", kit.text_muted)
                                 for b in s.practicality_badges {
@@ -2866,31 +2947,33 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             draw_sheet_header(mut v, kit, "Bluetooth 2-Player (Offline)")
                             v.text("ble_sub", "Zero Wi-Fi needed · Direct BLE GATT peer-to-peer", kit.text_side_muted)
                             v.row("ble_st_box", ui.Box { w: .Fill, h: .Fixed(36.0), style: kit.metric_tile, align: .Center }) { mut v =>
-                                v.text("ble_st_t", "Status: ${s.ble_status}  (${s.play.tc.label()})", kit.text_primary)
+                                v.text("ble_st_t", "Status: ${s.ble.status_label()}  (${s.play.tc.label()})", kit.text_primary)
                             }
                             v.row("ble_act", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("ble_host", "Host Game", kit.btn_active, Msg.BleHostGame)
                                 v.button_styled("ble_join", "Join Nearby", kit.btn_default, Msg.BleJoinScan)
-                                if !s.ble_role.is_empty() {
+                                if !(s.ble is BleSessionState.Idle) {
                                     v.button_styled("ble_disc", "Stop", kit.tape_chip, Msg.BleDisconnect)
                                 }
                             }
-                            if !s.ble_peers.is_empty() {
-                                v.text("ble_pl", "Nearby tables", kit.text_side_muted)
-                                v.col("ble_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                    let pi = 0u64
-                                    while pi < s.ble_peers.len() {
-                                        if pi > 0u64 {
-                                            draw_hairline(mut v, kit, "ble_hl_${pi}")
-                                        }
-                                        v.row_at("ble_p", pi, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
-                                            v.on_click(Msg.BleConnectPeer { index: pi })
-                                            v.row("bp_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                                v.text("bp_t", s.ble_peers[pi], kit.text_primary)
+                            if s.ble is BleSessionState.Scanning { peers } {
+                                if !peers.is_empty() {
+                                    v.text("ble_pl", "Nearby tables", kit.text_side_muted)
+                                    v.col("ble_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        let pi = 0u64
+                                        while pi < peers.len() {
+                                            if pi > 0u64 {
+                                                draw_hairline(mut v, kit, "ble_hl_${pi}")
                                             }
-                                            v.text("bp_c", "Join >", kit.text_side_active)
+                                            v.row_at("ble_p", pi, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                                v.on_click(Msg.BleConnectPeer { index: pi })
+                                                v.row("bp_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                                    v.text("bp_t", peers[pi], kit.text_primary)
+                                                }
+                                                v.text("bp_c", "Join >", kit.text_side_active)
+                                            }
+                                            pi = pi + 1u64
                                         }
-                                        pi = pi + 1u64
                                     }
                                 }
                             }

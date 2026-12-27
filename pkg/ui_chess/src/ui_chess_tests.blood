@@ -8,11 +8,11 @@ test "legal_tap_to_move_rejects_illegal_and_navigates_tree" {
 
     // Tapping opponent piece does not select
     app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 6u8 } })
-    assert app.selected == .None
+    assert app.interaction.selected_square() == .None
 
     // Select e2 pawn -> legal targets are e3 and e4
     app.update(Msg.TapSquare { sq: e2 })
-    assert app.selected == .Some(e2)
+    assert app.interaction.selected_square() == .Some(e2)
     assert app.legal_targets_for(e2).len() == 2u64
 
     // Illegal target e5 does not advance MoveTree
@@ -46,7 +46,7 @@ test "drag_slop_1to1_drop_and_cancel_enforces_legality" {
         rect,
     }
     app.update(Msg.BoardDrag { ev: start_ev })
-    assert app.drag is DragState.Pending { .. }
+    assert app.interaction is BoardInteraction.PendingDrag { .. }
 
     // Within 5px slop stays Pending
     app.update(Msg.BoardDrag {
@@ -61,7 +61,7 @@ test "drag_slop_1to1_drop_and_cancel_enforces_legality" {
             rect,
         },
     })
-    assert app.drag is DragState.Pending { .. }
+    assert app.interaction is BoardInteraction.PendingDrag { .. }
 
     // Past 5px slop enters Dragging; Cancel returns cleanly without mutating tree
     let big_move = ui.DragEvent {
@@ -75,7 +75,7 @@ test "drag_slop_1to1_drop_and_cancel_enforces_legality" {
         rect,
     }
     app.update(Msg.BoardDrag { ev: big_move })
-    assert app.drag is DragState.Dragging { .. }
+    assert app.interaction is BoardInteraction.Dragging { .. }
     app.update(Msg.BoardDrag {
         ev: ui.DragEvent {
             kind: ui.DragKind.Cancel,
@@ -88,7 +88,7 @@ test "drag_slop_1to1_drop_and_cancel_enforces_legality" {
             rect,
         },
     })
-    assert app.drag is DragState.Idle
+    assert app.interaction is BoardInteraction.Idle
     assert app.tree.cursor == 0u64
 
     // Complete legal drag e2 -> e4
@@ -106,7 +106,7 @@ test "drag_slop_1to1_drop_and_cancel_enforces_legality" {
             rect,
         },
     })
-    assert app.drag is DragState.Idle
+    assert app.interaction is BoardInteraction.Idle
     assert app.tree.cursor == 1u64
     assert app.tree.nodes[app.tree.cursor].san == "e4"
 }
@@ -119,12 +119,12 @@ test "promotion_picker_opens_and_resolves_choice" {
 
     app.update(Msg.TapSquare { sq: a7 })
     app.update(Msg.TapSquare { sq: a8 })
-    assert app.pending_promo == .Some(PendingPromotion { from: a7, to: a8 })
+    assert app.interaction.pending_promotion() == .Some(PendingPromotion { from: a7, to: a8 })
     assert app.tree.cursor == 0u64
 
     // Choose Knight underpromotion
     app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
-    assert app.pending_promo == .None
+    assert app.interaction.pending_promotion() == .None
     assert app.tree.cursor == 1u64
     assert app.tree.nodes[app.tree.cursor].san == "a8=N"
     assert app.current_position().piece_at(a8) == .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight })
@@ -176,13 +176,13 @@ test "verify_board_app_ui_state_invariants_property" {
                     let m = legals[t.pick(legals.len())]
                     app.update(Msg.TapSquare { sq: m.from })
                     app.update(Msg.TapSquare { sq: m.to })
-                    if app.pending_promo.is_some() {
+                    if app.interaction.pending_promotion().is_some() {
                         app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Queen })
                     }
                 }
             }
             if app.tree.cursor >= app.tree.nodes.len() { return false }
-            if app.selected is .Some(sel) {
+            if app.interaction.selected_square() is .Some(sel) {
                 if sel.file >= 8u8 || sel.rank >= 8u8 { return false }
             }
             i = i + 1u64
@@ -396,8 +396,11 @@ test "board_app_parity_sheets_import_fen_pgn_and_engine_knobs" {
 test "report_review_and_sheet_dismiss_state" {
     let app = BoardApp.new()
     assert app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 *")
+    app.update(Msg.StepEnd)
     app.update(Msg.RunGameReview)
-    assert app.review.is_some()
+    assert app.review_state is ReviewState.Running { .. }
+    app.run_game_review()
+    assert app.review_state is ReviewState.Complete { .. }
     assert app.active_tab == PanelTab.Report
 
     app.update(Msg.OpenSheet { kind: SheetKind.Settings })

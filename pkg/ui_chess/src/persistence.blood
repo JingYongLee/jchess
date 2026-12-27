@@ -32,9 +32,7 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     }
     s.multipv = std.num.clamp(snap.multipv, 1u32, 5u32)
     s.show_arrows = snap.aids_enabled
-    s.selected = .None
-    s.pending_promo = .None
-    s.drag = DragState.Idle
+    s.interaction = BoardInteraction.Idle
     s.on_position_changed()
     s.storage_dirty = false
 }
@@ -88,34 +86,39 @@ pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
 /// Flushes pending state mutations (`MoveTree`, appearance, engine prefs) to SQLite.
 /// Safe to call every event turn: no-ops when `storage_dirty` is `false`.
 pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
-    let saved_any = false
-    if s.storage_db_path is .Some(path) {
-        if s.pending_save_game {
-            s.pending_save_game = false
-            if !s.saved_games.is_empty() {
-                let g = s.saved_games[0u64]
-                if storage.try_save_game(path, g.title, g.pgn, g.ply_count) {
-                    s.saved_games = storage.try_list_saved_games(path)
-                    saved_any = true
-                }
-            }
-        }
-        if s.pending_delete_game_id is .Some(del_id) {
-            s.pending_delete_game_id = .None
-            if storage.try_delete_saved_game(path, del_id) {
-                s.saved_games = storage.try_list_saved_games(path)
-                saved_any = true
-            }
-        }
-    }
     if !s.storage_dirty {
-        return saved_any
+        return false
     }
     if s.save_to_db() {
         s.storage_dirty = false
         return true
     }
-    saved_any
+    false
+}
+
+/// Persists the newest saved game row to SQLite (triggered by `HostEffect.SaveCurrentGame`).
+pub fn BoardApp.persist_latest_saved_game(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if !s.saved_games.is_empty() {
+            let g = s.saved_games[0u64]
+            if storage.try_save_game(path, g.title, g.pgn, g.ply_count) {
+                s.saved_games = storage.try_list_saved_games(path)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Deletes a saved game row from SQLite (triggered by `HostEffect.DeleteSavedGame`).
+pub fn BoardApp.persist_delete_saved_game(mut s: BoardApp, del_id: i64) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_delete_saved_game(path, del_id) {
+            s.saved_games = storage.try_list_saved_games(path)
+            return true
+        }
+    }
+    false
 }
 
 /// Cold-launch bootstrap helper: creates `BoardApp`, restores persisted SQLite state

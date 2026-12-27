@@ -1,0 +1,297 @@
+namespace ui_chess
+
+// --- SM-5 Formal State-Machine Proofs via pkg/verify ---
+
+@derive(Copy, Eq, Hash, Show)
+struct PlaySmState {
+    mode: u8         // 0=Analysis, 1=Playing
+    result: u8       // 0=Ongoing, 1=Ended
+    turn_white: bool
+    human_white: bool
+    resign_armed: bool
+    resign_ms: u16
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum PlaySmAction {
+    StartWhite
+    HumanMove
+    AiMove
+    ArmResign
+    Tick3s
+    ConfirmResign
+    AnalyzeAfter
+}
+
+@derive(Copy)
+struct PlaySmModel {}
+
+impl verify.Model<PlaySmState, PlaySmAction> for PlaySmModel {
+    fn init(_m: PlaySmModel, mut out: Vec<PlaySmState>) {
+        out.push(PlaySmState {
+            mode: 0u8,
+            result: 0u8,
+            turn_white: true,
+            human_white: true,
+            resign_armed: false,
+            resign_ms: 0u16,
+        })
+    }
+
+    fn actions(_m: PlaySmModel, s: PlaySmState, mut out: Vec<PlaySmAction>) {
+        if s.mode == 0u8 {
+            out.push(PlaySmAction.StartWhite)
+        } else if s.result == 0u8 {
+            if s.turn_white == s.human_white {
+                out.push(PlaySmAction.HumanMove)
+            } else {
+                out.push(PlaySmAction.AiMove)
+            }
+            if !s.resign_armed {
+                out.push(PlaySmAction.ArmResign)
+            } else {
+                out.push(PlaySmAction.Tick3s)
+                out.push(PlaySmAction.ConfirmResign)
+            }
+        } else {
+            out.push(PlaySmAction.AnalyzeAfter)
+        }
+    }
+
+    fn step(_m: PlaySmModel, s: PlaySmState, a: PlaySmAction) -> Option<PlaySmState> {
+        let next = s
+        match a {
+            PlaySmAction.StartWhite => {
+                next.mode = 1u8
+                next.result = 0u8
+                next.turn_white = true
+                next.human_white = true
+                next.resign_armed = false
+                next.resign_ms = 0u16
+            },
+            PlaySmAction.HumanMove => {
+                if s.turn_white != s.human_white || s.result != 0u8 { return .None }
+                next.turn_white = !s.turn_white
+                next.resign_armed = false
+                next.resign_ms = 0u16
+            },
+            PlaySmAction.AiMove => {
+                if s.turn_white == s.human_white || s.result != 0u8 { return .None }
+                next.turn_white = !s.turn_white
+            },
+            PlaySmAction.ArmResign => {
+                next.resign_armed = true
+                next.resign_ms = 0u16
+            },
+            PlaySmAction.Tick3s => {
+                next.resign_armed = false
+                next.resign_ms = 0u16
+            },
+            PlaySmAction.ConfirmResign => {
+                if !s.resign_armed { return .None }
+                next.resign_armed = false
+                next.result = 1u8
+            },
+            PlaySmAction.AnalyzeAfter => {
+                next.mode = 0u8
+                next.result = 0u8
+                next.resign_armed = false
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: PlaySmModel, s: PlaySmState, mut broken: Vec<verify.FailureId>) {
+        // Resign can never stay armed when game is not actively ongoing
+        if (s.mode == 0u8 || s.result != 0u8) && s.resign_armed {
+            broken.push(verify.FailureId.invariant("play_sm", verify.FailureKind.Custom("resign_armed_when_inactive")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct AuxSmState {
+    // ReviewState: 0=Idle, 1=Running, 2=Complete
+    review_phase: u8
+    review_idx: u8
+    review_len: u8
+    // Maia2State: 0=NotInstalled, 1=Downloading, 2=Ready, 3=Failed
+    maia_phase: u8
+    // LichessAuthState: 0=SignedOut, 1=Authorizing, 2=Connected
+    auth_phase: u8
+    // MastersFetchState: 0=Idle, 1=Loading, 2=Loaded
+    masters_phase: u8
+    // BleSessionState: 0=Idle, 1=Hosting, 2=Scanning, 3=Playing
+    ble_phase: u8
+    ble_seq: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum AuxSmAction {
+    StartReview
+    StepReview
+    ResetReview
+    DownloadMaia
+    MaiaReady
+    MaiaFail
+    StartAuth
+    CompleteAuth
+    DisconnectAuth
+    FetchMasters
+    MastersLoaded
+    BleHost
+    BlePlay
+    BleMove
+    BleStop
+}
+
+@derive(Copy)
+struct AuxSmModel {}
+
+impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
+    fn init(_m: AuxSmModel, mut out: Vec<AuxSmState>) {
+        out.push(AuxSmState {
+            review_phase: 0u8,
+            review_idx: 0u8,
+            review_len: 0u8,
+            maia_phase: 0u8,
+            auth_phase: 0u8,
+            masters_phase: 0u8,
+            ble_phase: 0u8,
+            ble_seq: 0u8,
+        })
+    }
+
+    fn actions(_m: AuxSmModel, s: AuxSmState, mut out: Vec<AuxSmAction>) {
+        if s.review_phase == 0u8 { out.push(AuxSmAction.StartReview) }
+        if s.review_phase == 1u8 {
+            out.push(AuxSmAction.StepReview)
+            out.push(AuxSmAction.ResetReview)
+        }
+        if s.maia_phase == 0u8 || s.maia_phase == 3u8 { out.push(AuxSmAction.DownloadMaia) }
+        if s.maia_phase == 1u8 {
+            out.push(AuxSmAction.MaiaReady)
+            out.push(AuxSmAction.MaiaFail)
+        }
+        if s.auth_phase == 0u8 { out.push(AuxSmAction.StartAuth) }
+        if s.auth_phase == 1u8 { out.push(AuxSmAction.CompleteAuth) }
+        if s.auth_phase == 2u8 {
+            out.push(AuxSmAction.DisconnectAuth)
+            if s.masters_phase == 0u8 { out.push(AuxSmAction.FetchMasters) }
+            if s.masters_phase == 1u8 { out.push(AuxSmAction.MastersLoaded) }
+        }
+        if s.ble_phase == 0u8 { out.push(AuxSmAction.BleHost) }
+        if s.ble_phase == 1u8 { out.push(AuxSmAction.BlePlay) }
+        if s.ble_phase == 3u8 && s.ble_seq < 2u8 { out.push(AuxSmAction.BleMove) }
+        if s.ble_phase != 0u8 { out.push(AuxSmAction.BleStop) }
+    }
+
+    fn step(_m: AuxSmModel, s: AuxSmState, a: AuxSmAction) -> Option<AuxSmState> {
+        let next = s
+        match a {
+            AuxSmAction.StartReview => {
+                next.review_phase = 1u8
+                next.review_idx = 0u8
+                next.review_len = 2u8
+            },
+            AuxSmAction.StepReview => {
+                if s.review_idx + 1u8 >= s.review_len {
+                    next.review_phase = 2u8
+                    next.review_idx = s.review_len
+                } else {
+                    next.review_idx = s.review_idx + 1u8
+                }
+            },
+            AuxSmAction.ResetReview => {
+                next.review_phase = 0u8
+                next.review_idx = 0u8
+                next.review_len = 0u8
+            },
+            AuxSmAction.DownloadMaia => { next.maia_phase = 1u8 },
+            AuxSmAction.MaiaReady => { next.maia_phase = 2u8 },
+            AuxSmAction.MaiaFail => { next.maia_phase = 3u8 },
+            AuxSmAction.StartAuth => { next.auth_phase = 1u8 },
+            AuxSmAction.CompleteAuth => { next.auth_phase = 2u8 },
+            AuxSmAction.DisconnectAuth => {
+                next.auth_phase = 0u8
+                next.masters_phase = 0u8
+            },
+            AuxSmAction.FetchMasters => {
+                if s.auth_phase != 2u8 { return .None }
+                next.masters_phase = 1u8
+            },
+            AuxSmAction.MastersLoaded => { next.masters_phase = 2u8 },
+            AuxSmAction.BleHost => { next.ble_phase = 1u8; next.ble_seq = 0u8 },
+            AuxSmAction.BlePlay => { next.ble_phase = 3u8; next.ble_seq = 0u8 },
+            AuxSmAction.BleMove => { next.ble_seq = s.ble_seq + 1u8 },
+            AuxSmAction.BleStop => { next.ble_phase = 0u8; next.ble_seq = 0u8 },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: AuxSmModel, s: AuxSmState, mut broken: Vec<verify.FailureId>) {
+        if s.review_idx > s.review_len {
+            broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("review_idx_oob")))
+        }
+        if s.auth_phase == 0u8 && s.masters_phase != 0u8 {
+            broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("masters_fetch_while_signed_out")))
+        }
+        if s.ble_phase == 0u8 && s.ble_seq != 0u8 {
+            broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("ble_seq_nonzero_when_idle")))
+        }
+    }
+}
+
+test "verify_play_and_aux_state_machine_models" {
+    let play_sp = verify.spec<PlaySmModel, PlaySmState, PlaySmAction>(PlaySmModel {})
+    let play_res = play_sp.explore(verify.ExploreOptions {})
+    assert play_res.is_exhausted()
+    assert play_res.states_len() >= 8u64
+
+    let aux_sp = verify.spec<AuxSmModel, AuxSmState, AuxSmAction>(AuxSmModel {})
+    let aux_res = aux_sp.explore(verify.ExploreOptions {})
+    assert aux_res.is_exhausted()
+    assert aux_res.states_len() >= 50u64
+}
+
+test "play_turn_gating_resign_timeout_and_fifo_effects" {
+    let app = BoardApp.new()
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+    app.update(Msg.PlaySelectSide { side: PlaySideChoice.White })
+    app.update(Msg.PlayStartGame)
+    assert app.play.is_active()
+    assert app.play.is_human_turn(chess.Side.White)
+    assert !app.play.is_human_turn(chess.Side.Black)
+
+    // Play 1. e4 as White; now it is Black (AI)'s turn, so human tap on e7 must be ignored
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    assert app.tree.cursor == 1u64
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 6u8 } })
+    assert app.interaction is BoardInteraction.Idle
+
+    // 2-tap Resign auto-disarms after 3 seconds
+    app.update(Msg.PlayResignTap)
+    assert app.play.resign_armed
+    assert !app.play.tick_resign_timeout(1500i64)
+    assert app.play.resign_armed
+    assert app.play.tick_resign_timeout(1600i64)
+    assert !app.play.resign_armed
+
+    // Opening a modal sheet resets BoardInteraction to Idle
+    app.update(Msg.PlayAnalyzeAfterGame)
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 6u8 } })
+    assert app.interaction.selected_square().is_some()
+    app.update(Msg.OpenSheet { kind: SheetKind.Settings })
+    assert app.interaction is BoardInteraction.Idle
+
+    // FIFO HostEffects preserve multiple queued effects without overwriting
+    let _ = app.drain_host_effects()
+    app.update(Msg.RequestClipboardCopyFen)
+    app.update(Msg.RequestLichessAuth)
+    let effs = app.drain_host_effects()
+    assert effs.len() == 2u64
+    assert effs[0u64] is HostEffect.ClipboardCopyFen { .. }
+    assert effs[1u64] is HostEffect.LichessAuth
+    assert app.drain_host_effects().is_empty()
+}

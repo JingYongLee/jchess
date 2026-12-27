@@ -24,8 +24,7 @@ pub struct Session {
     pub assets_dir: str = "assets"
     pub pending_uci_cmds: Vec<str> = Vec.new<str>()
     pub pending_uci_head: u64 = 0u64
-    pub last_engine_gen: u64 = 999_999_999u64
-    pub review_sent_idx: u64 = 999_999_999u64
+    pub last_engine_gen: Option<u64> = .None
     pub synced_engine_id: str = "stockfish"
     pub synced_paused: bool = false
     pub synced_threads: u32 = 2u32
@@ -36,6 +35,7 @@ pub struct Session {
     pub synced_lc0_vms: bool = true
     pub synced_icon_key: str = ""
     pub synced_keep_screen: bool = false
+    pub last_tick_ns: u64 = 0u64
     pub last_maia2_key: str = ""
     pub last_masters_fen: str = ""
     pub dirty: bool = false
@@ -74,13 +74,13 @@ priv fn sync_android_engine_focus(mut s: Session) {
             s.app.banner = ui_chess.StatusBanner.None
             let start_cmds = s.engine_session.start()
             enqueue_uci_cmds(mut s, move start_cmds)
-        } else if s.synced_engine_id == "maia2" && s.app.maia2_installed {
+        } else if s.synced_engine_id == "maia2" && s.app.maia2.is_ready() {
             s.app.banner = ui_chess.StatusBanner.None
         } else {
             s.app.banner = ui_chess.StatusBanner.WeightMissing
         }
         s.app.on_position_changed()
-        s.last_engine_gen = 999_999_999u64
+        s.last_engine_gen = .None
         s.dirty = true
     }
 
@@ -90,7 +90,7 @@ priv fn sync_android_engine_focus(mut s: Session) {
         if s.synced_paused {
             s.pending_uci_cmds.push("stop")
         } else {
-            s.last_engine_gen = 999_999_999u64
+            s.last_engine_gen = .None
         }
         s.dirty = true
     }
@@ -131,40 +131,44 @@ priv fn sync_android_engine_focus(mut s: Session) {
         if !s.app.syzygy_path.is_empty() {
             s.pending_uci_cmds.push("setoption name SyzygyPath value ${s.app.syzygy_path}")
         }
-        s.last_engine_gen = 999_999_999u64
+        s.last_engine_gen = .None
     }
 
     // 1b. Live 150ms/ply Game Review pass when Analyze Game is active
-    if s.app.review_in_progress {
-        if s.app.review_idx >= s.app.review_queue.len() {
-            s.app.review_in_progress = false
-            s.review_sent_idx = 999_999_999u64
-            s.last_engine_gen = 999_999_999u64
-            s.dirty = true
-        } else if s.review_sent_idx != s.app.review_idx {
-            let nid = s.app.review_queue[s.app.review_idx]
-            if nid < s.app.tree.nodes.len() {
-                let fen = s.app.tree.nodes[nid].pos.to_fen()
-                s.pending_uci_cmds.push("stop")
-                s.pending_uci_cmds.push("position fen ${fen}")
-                s.pending_uci_cmds.push("go movetime 150")
-                s.review_sent_idx = s.app.review_idx
+    match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
+        ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
+            if idx >= queue.len() {
+                s.app.run_game_review()
+                s.last_engine_gen = .None
                 s.dirty = true
+            } else if sent_idx != .Some(idx) {
+                let nid = queue[idx]
+                if nid < s.app.tree.nodes.len() {
+                    let fen = s.app.tree.nodes[nid].pos.to_fen()
+                    s.pending_uci_cmds.push("stop")
+                    s.pending_uci_cmds.push("position fen ${fen}")
+                    s.pending_uci_cmds.push("go movetime 150")
+                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx: .Some(idx) }
+                    s.dirty = true
+                } else {
+                    s.app.run_game_review()
+                }
+                return
             } else {
-                s.app.review_in_progress = false
-                s.review_sent_idx = 999_999_999u64
+                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx }
+                return
             }
-            return
-        } else {
-            return
-        }
+        },
+        other => {
+            s.app.review_state = move other
+        },
     }
 
     // 1c. Play mode: AI move generation (Maia-2 or Stockfish/Patricia/Berserk)
     let pos_now = s.app.current_position()
     if s.app.play.is_ai_turn(pos_now.side) {
         if s.app.play.opponent == ui_chess.PlayOpponent.Maia2 {
-            if s.app.maia2_pred is .Some(mp) {
+            if s.app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(mp) } {
                 if !mp.top_moves.is_empty() {
                     let mv_uci = mp.top_moves[0u64].uci_move.clone()
                     let _ = s.app.apply_external_uci_move(mv_uci)
@@ -173,27 +177,27 @@ priv fn sync_android_engine_focus(mut s: Session) {
             }
             return
         }
-        if s.app.play.ai_requested_cursor != s.app.tree.cursor {
+        if s.app.play.ai_requested_cursor != .Some(s.app.tree.cursor) {
             let fen = pos_now.to_fen()
             s.pending_uci_cmds.push("stop")
             s.pending_uci_cmds.push("position fen ${fen}")
             s.pending_uci_cmds.push("go movetime 350")
-            s.app.play.ai_requested_cursor = s.app.tree.cursor
+            s.app.play.ai_requested_cursor = .Some(s.app.tree.cursor)
         }
         return
     }
 
     // 2. Active board focus generation -> position + go infinite
     let want_gen = s.app.analysis_inbox.focus_gen
-    if want_gen != s.last_engine_gen {
+    if s.last_engine_gen != .Some(want_gen) {
         let req = s.app.current_search_request()
         let cmds = s.engine_session.request_search(move req)
         enqueue_uci_cmds(mut s, move cmds)
-        s.last_engine_gen = want_gen
+        s.last_engine_gen = .Some(want_gen)
     }
 }
 
-priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
+priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
     // 1. Drain up to 24 stdout lines from Stockfish ring buffer -> engine.Session -> AnalysisInbox
     let scratch = Vec.filled<u8>(2048u64, 0u8)
     let count = 0u64
@@ -206,23 +210,32 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
         if !line.is_empty() {
             let follow_up = s.engine_session.on_line(line)
             enqueue_uci_cmds(mut s, move follow_up)
-            if s.app.review_in_progress && line.starts_with("bestmove ") {
-                if s.app.review_idx < s.app.review_queue.len() {
-                    let nid = s.app.review_queue[s.app.review_idx]
-                    let parts = line.split(" ")
-                    let bm = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
-                    if !s.engine_session.snapshot.pvs.is_empty() {
-                        let sc = s.engine_session.snapshot.pvs[0u64].score
-                        s.app.record_node_eval(nid, sc, bm)
-                    }
-                    s.app.review_idx = s.app.review_idx + 1u64
-                    if s.app.review_idx >= s.app.review_queue.len() {
-                        s.app.review_in_progress = false
-                        s.review_sent_idx = 999_999_999u64
-                        s.last_engine_gen = 999_999_999u64
-                    }
-                    s.app.run_game_review()
-                    s.dirty = true
+            if s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
+                match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
+                    ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
+                        if idx < queue.len() {
+                            let nid = queue[idx]
+                            let parts = line.split(" ")
+                            let bm = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+                            if !s.engine_session.snapshot.pvs.is_empty() {
+                                let sc = s.engine_session.snapshot.pvs[0u64].score
+                                s.app.record_node_eval(nid, sc, bm)
+                            }
+                            let next_idx = idx + 1u64
+                            if next_idx >= queue.len() {
+                                s.app.run_game_review()
+                                s.last_engine_gen = .None
+                            } else {
+                                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: next_idx, sent_idx }
+                            }
+                            s.dirty = true
+                        } else {
+                            s.app.run_game_review()
+                        }
+                    },
+                    other => {
+                        s.app.review_state = move other
+                    },
                 }
             } else if s.app.play.is_ai_turn(s.app.current_position().side) && line.starts_with("bestmove ") {
                 let parts = line.split(" ")
@@ -232,7 +245,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
                         s.dirty = true
                     }
                 }
-            } else if !s.app.review_in_progress && !s.engine_session.snapshot.pvs.is_empty() {
+            } else if !(s.app.review_state is ui_chess.ReviewState.Running { .. }) && !s.engine_session.snapshot.pvs.is_empty() {
                 let snap = s.engine_session.snapshot.duplicate()
                 let _ = s.app.analysis_inbox.post_snapshot(move snap)
                 if s.app.pump_analysis() {
@@ -254,7 +267,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
     s.pending_uci_cmds.clear()
     s.pending_uci_head = 0u64
 
-    // 3. Clipboard, Masters/OAuth & Theme-Adaptive Launcher Icon bridge
+    // 3. Theme-Adaptive Launcher Icon & Keep-Screen-On sync + Typed FIFO HostEffect drain
     let icon_key = if s.app.surface_mode == ui_chess.SurfaceMode.Light
         || s.app.board_theme == ui_chess.BoardTheme.BloodLight
     {
@@ -273,27 +286,60 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
         s.synced_icon_key = icon_key
         let _ = Bridge.clip_push_req(std.bytes.of_str(theme_req).view_of())
     }
-    if s.app.pending_clipboard_action == 1u8 {
-        s.app.pending_clipboard_action = 0u8
-        let _ = Bridge.clip_push_req(std.bytes.of_str("PASTE").view_of())
-    } else if s.app.pending_clipboard_action == 2u8 {
-        s.app.pending_clipboard_action = 0u8
-        let fen_req = "COPY:${s.app.current_position().to_fen()}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(fen_req).view_of())
+    let want_keep = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
+    if want_keep != s.synced_keep_screen {
+        s.synced_keep_screen = want_keep
+        let ks = if want_keep { "KEEP_SCREEN:1" } else { "KEEP_SCREEN:0" }
+        let _ = Bridge.clip_push_req(std.bytes.of_str(ks).view_of())
     }
-    if s.app.pending_masters_action == 1u8 {
-        s.app.pending_masters_action = 0u8
-        let fen = s.app.current_position().to_fen()
-        s.last_masters_fen = fen.clone()
-        let m_req = "MASTERS:${fen}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(m_req).view_of())
-    } else if s.app.pending_masters_action == 2u8 {
-        s.app.pending_masters_action = 0u8
-        let _ = Bridge.clip_push_req(std.bytes.of_str("OAUTH").view_of())
-    } else if s.app.pending_masters_action == 3u8 {
-        s.app.pending_masters_action = 0u8
-        s.last_masters_fen = ""
-        let _ = Bridge.clip_push_req(std.bytes.of_str("LICHESS_DISCONNECT").view_of())
+    let effects = s.app.drain_host_effects()
+    for eff in move effects {
+        match move eff {
+            ui_chess.HostEffect.ClipboardPaste => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("PASTE").view_of())
+            },
+            ui_chess.HostEffect.ClipboardCopyFen { fen } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("COPY:${fen}").view_of())
+            },
+            ui_chess.HostEffect.MastersQuery { fen } => {
+                s.last_masters_fen = fen.clone()
+                let _ = Bridge.clip_push_req(std.bytes.of_str("MASTERS:${fen}").view_of())
+            },
+            ui_chess.HostEffect.LichessAuth => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("OAUTH").view_of())
+            },
+            ui_chess.HostEffect.LichessDisconnect => {
+                s.last_masters_fen = ""
+                let _ = Bridge.clip_push_req(std.bytes.of_str("LICHESS_DISCONNECT").view_of())
+            },
+            ui_chess.HostEffect.Maia2Download => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("MAIA2_DL").view_of())
+            },
+            ui_chess.HostEffect.PlaySfx { name } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("SFX:${name}").view_of())
+            },
+            ui_chess.HostEffect.SaveCurrentGame => {
+                let _ = s.app.persist_latest_saved_game()
+            },
+            ui_chess.HostEffect.DeleteSavedGame { id } => {
+                let _ = s.app.persist_delete_saved_game(id)
+            },
+            ui_chess.HostEffect.SafImportPgn => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("SAF_IMPORT").view_of())
+            },
+            ui_chess.HostEffect.SafExportPgn { pgn } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("SAF_EXPORT:${pgn}").view_of())
+            },
+            ui_chess.HostEffect.SharePgn { pgn } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("SHARE_PGN:${pgn}").view_of())
+            },
+            ui_chess.HostEffect.BleCommand { cmd } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("BLE_CMD:${cmd}").view_of())
+            },
+            ui_chess.HostEffect.BleSendMove { uci } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("BLE_MOVE:${uci}").view_of())
+            },
+        }
     }
     // Auto-fetch Lichess Masters when connected and viewing the Masters tab
     if s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { .. } {
@@ -306,49 +352,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
             s.dirty = true
         }
     }
-    if !s.app.pending_sfx.is_empty() {
-        let sfx = s.app.pending_sfx.clone()
-        s.app.pending_sfx = ""
-        let sfx_req = "SFX:${sfx}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(sfx_req).view_of())
-    }
-    let want_keep = s.app.play.active && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-    if want_keep != s.synced_keep_screen {
-        s.synced_keep_screen = want_keep
-        let ks = if want_keep { "KEEP_SCREEN:1" } else { "KEEP_SCREEN:0" }
-        let _ = Bridge.clip_push_req(std.bytes.of_str(ks).view_of())
-    }
-    if s.app.pending_saf_action == 1u8 {
-        s.app.pending_saf_action = 0u8
-        let _ = Bridge.clip_push_req(std.bytes.of_str("SAF_IMPORT").view_of())
-    } else if s.app.pending_saf_action == 2u8 {
-        s.app.pending_saf_action = 0u8
-        let pgn = chess.export_pgn(s.app.tree, "*")
-        let req_s = "SAF_EXPORT:${pgn}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(req_s).view_of())
-    } else if s.app.pending_saf_action == 3u8 {
-        s.app.pending_saf_action = 0u8
-        let pgn = chess.export_pgn(s.app.tree, "*")
-        let req_s = "SHARE_PGN:${pgn}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(req_s).view_of())
-    }
-    if !s.app.pending_ble_cmd.is_empty() {
-        let bc = s.app.pending_ble_cmd.clone()
-        s.app.pending_ble_cmd = ""
-        let req_b = "BLE_CMD:${bc}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(req_b).view_of())
-    }
-    if !s.app.pending_ble_move_uci.is_empty() {
-        let bm = s.app.pending_ble_move_uci.clone()
-        s.app.pending_ble_move_uci = ""
-        let req_m = "BLE_MOVE:${bm}"
-        let _ = Bridge.clip_push_req(std.bytes.of_str(req_m).view_of())
-    }
-    if s.app.pending_maia2_download {
-        s.app.pending_maia2_download = false
-        let _ = Bridge.clip_push_req(std.bytes.of_str("MAIA2_DL").view_of())
-    }
-    if s.app.maia2_installed {
+    if s.app.maia2.is_ready() {
         let m_key = "${s.app.tree.cursor}|${s.app.maia_elo}"
         if m_key != s.last_maia2_key {
             s.last_maia2_key = m_key
@@ -573,7 +577,7 @@ pub fn blood_android_event(
                 s.dirty = true
             }
         } else if kind == ui.android.EV_BACK {
-            if s.app.pending_promo.is_some() {
+            if s.app.interaction.pending_promotion().is_some() {
                 s.app.update(ui_chess.Msg.CancelPromotion)
                 s.dirty = true
             } else if s.app.sheet is ui_chess.SheetState.Open { .. } {
@@ -595,8 +599,17 @@ pub fn blood_android_event(
                 s.dirty = true
             }
         } else if kind == 1u32 {
-            // EV_TICK: tick chess clock, upload SVG atlases, pump Stockfish, render frame
-            if s.app.play.active && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
+            // EV_TICK: tick chess clock + resign auto-disarm, upload SVG atlases, pump engine, render frame
+            let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
+                ((now_ns - s.last_tick_ns) / 1_000_000u64).to_i64()
+            } else {
+                0i64
+            }
+            s.last_tick_ns = now_ns
+            if s.app.play.tick_resign_timeout(dt_ms) {
+                s.dirty = true
+            }
+            if s.app.play.is_active() && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
                 if s.app.play.clock.tick(s.app.play.tc, s.app.current_position().side, now_ns) is .Some(flag_res) {
                     s.app.play.result = flag_res
                 }
@@ -658,7 +671,7 @@ pub fn blood_android_event(
                 t_ns: now_ns,
             }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
-            if s.app.storage_dirty || s.app.pending_save_game || s.app.pending_delete_game_id.is_some() {
+            if s.app.storage_dirty {
                 provide { std.sys.SystemFs } {
                     let _ = s.app.flush_auto_save()
                 }
@@ -670,21 +683,21 @@ pub fn blood_android_event(
 
         let req = s.surface.requests(0u32, s.dirty)
         s.dirty = false
-        // Keep requesting Choreographer EV_TICK frames while engine is active and not paused
+        // Keep requesting Choreographer EV_TICK frames while engine, clock, or resign-confirm is active
         let engine_active = !s.app.engine_paused
             && (s.engine_session.state == engine.State.Starting
                 || s.engine_session.state is engine.State.Searching { .. }
                 || s.engine_session.state is engine.State.Stopping { .. })
-        let clock_active = s.app.play.active && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-        if engine_active || clock_active {
+        let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
+        if engine_active || clock_active || s.app.play.resign_armed {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         // Request predictive Back when a modal sheet or promotion picker is open
-        if s.app.sheet is ui_chess.SheetState.Open { .. } || s.app.pending_promo.is_some() {
+        if s.app.sheet is ui_chess.SheetState.Open { .. } || s.app.interaction.pending_promotion().is_some() {
             req = req | ui.android.REQ_BACK
         }
         // Capture both touch axes during active chess piece drag
-        if s.app.drag is ui_chess.DragState.Dragging { .. } {
+        if s.app.interaction is ui_chess.BoardInteraction.Dragging { .. } {
             req = req | ui.android.REQ_CAPTURE
         }
         req

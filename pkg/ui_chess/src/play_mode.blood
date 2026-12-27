@@ -199,8 +199,16 @@ pub fn format_clock_ms(ms: i64) -> str {
     "${pad2(mins)}:${pad2(secs)}"
 }
 
+@derive(Copy, Eq, Show)
+pub enum AppMode {
+    Analysis
+    Playing
+}
+
+pub const RESIGN_ARM_TIMEOUT_MS: i64 = 3_000i64
+
 pub struct PlaySession {
-    pub active: bool = false
+    pub mode: AppMode = AppMode.Analysis
     pub opponent: PlayOpponent = PlayOpponent.Maia2
     pub side_choice: PlaySideChoice = PlaySideChoice.White
     pub human_side: chess.Side = chess.Side.White
@@ -210,9 +218,10 @@ pub struct PlaySession {
     pub hide_eval_during_play: bool = true
     pub auto_queen: bool = false
     pub resign_armed: bool = false
+    pub resign_arm_elapsed_ms: i64 = 0i64
     pub draw_offered_by_peer: bool = false
     pub takeback_requested_by_peer: bool = false
-    pub ai_requested_cursor: u64 = 999_999_999u64
+    pub ai_requested_cursor: Option<u64> = .None
     pub custom_minutes: u32 = 5u32
     pub custom_bonus_sec: u32 = 0u32
 }
@@ -221,8 +230,26 @@ pub fn PlaySession.idle() -> PlaySession {
     PlaySession {}
 }
 
+pub fn PlaySession.is_active(p: PlaySession) -> bool {
+    p.mode == AppMode.Playing
+}
+
+/// Advances resign-confirm auto-disarm timer (3s) alongside clock tick.
+pub fn PlaySession.tick_resign_timeout(mut p: PlaySession, dt_ms: i64) -> bool {
+    if !p.resign_armed || dt_ms <= 0i64 {
+        return false
+    }
+    p.resign_arm_elapsed_ms = p.resign_arm_elapsed_ms + dt_ms
+    if p.resign_arm_elapsed_ms >= RESIGN_ARM_TIMEOUT_MS {
+        p.resign_armed = false
+        p.resign_arm_elapsed_ms = 0i64
+        return true
+    }
+    false
+}
+
 pub fn PlaySession.is_ai_turn(p: PlaySession, side_to_move: chess.Side) -> bool {
-    if !p.active || p.result != GameResult.Ongoing {
+    if p.mode != AppMode.Playing || p.result != GameResult.Ongoing {
         return false
     }
     match p.opponent {
@@ -232,7 +259,7 @@ pub fn PlaySession.is_ai_turn(p: PlaySession, side_to_move: chess.Side) -> bool 
 }
 
 pub fn PlaySession.is_human_turn(p: PlaySession, side_to_move: chess.Side) -> bool {
-    if !p.active {
+    if p.mode != AppMode.Playing {
         return true
     }
     if p.result != GameResult.Ongoing {

@@ -97,6 +97,26 @@ def check_oauth_redirect_parity() -> None:
     print(f"OK: reverse-domain OAuth redirect URI parity ({expected_scheme}://oauth/lichess)")
 
 
+def check_state_machine_invariants() -> None:
+    # 1. Zero 999_999_999 magic sentinel literals across Blood sources
+    for p in (ROOT / "pkg").rglob("*.blood"):
+        if "999_999_999" in p.read_text():
+            fail(f"Magic sentinel 999_999_999 found in {p.relative_to(ROOT)} (use Option<T> instead)")
+
+    # 2. Zero pending_* single-slot side-effect fields on BoardApp
+    ui_src = (ROOT / "pkg/ui_chess/src/ui_chess.blood").read_text()
+    pending_fields = re.findall(r"\bpub\s+(pending_[a-z0-9_]+)\s*:", ui_src)
+    if pending_fields:
+        fail(f"Single-slot pending_* fields on BoardApp (use FIFO HostEffect queue): {', '.join(pending_fields)}")
+
+    # 3. Zero hardcoded active_engine_id == "..." UI switches in ui_chess
+    for p in [ROOT / "pkg/ui_chess/src/ui_chess.blood", ROOT / "pkg/ui_chess/src/components.blood"]:
+        hits = re.findall(r'active_engine_id\s*==\s*"[a-z0-9_]+"', p.read_text())
+        if hits:
+            fail(f"Hardcoded engine-name UI switch in {p.relative_to(ROOT)}: {', '.join(hits)}")
+    print("OK: state-machine invariants (zero magic sentinels, FIFO HostEffect, capability-driven UI)")
+
+
 def check_apk_16k_alignment() -> None:
     apks = sorted((ROOT / "android/app/build/outputs/apk").rglob("*.apk"))
     if not apks:
@@ -127,6 +147,7 @@ def main() -> None:
     check_icon_safe_zones()
     check_gear_icon_aspect_ratio()
     check_oauth_redirect_parity()
+    check_state_machine_invariants()
     check_apk_16k_alignment()
     if ERRORS:
         sys.exit(1)

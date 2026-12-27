@@ -382,7 +382,7 @@ pub fn draw_clock_pill(
 pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 10.0, align: .Center }) { mut v =>
         v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 4.0, align: .Center, style: kit.dock_capsule }) { mut v =>
-            if s.play.active && s.play.result == GameResult.Ongoing {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 v.row("pb_tb", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.PlayTakeback)
                     v.text("t_tb", "Undo", kit.text_primary)
@@ -608,7 +608,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
     let inner_w = if avail_w > 180.0 { avail_w - 48.0 } else { 260.0 }
     let bar_w = std.num.clamp((inner_w - 156.0).to_i64(), 56i64, 140i64).to_f32()
     v.col("rp_body", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-        if s.review is .Some(rev) {
+        if s.review_state is ReviewState.Complete { summary: rev, .. } {
             v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
                 draw_metric_tile(mut v, kit, "kpi_w", "White", "${rev.white.overall_accuracy_pct}%")
                 draw_metric_tile(mut v, kit, "kpi_b", "Black", "${rev.black.overall_accuracy_pct}%")
@@ -633,13 +633,12 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
         }
         v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
         v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
-            let run_lbl = if s.review_in_progress {
-                "Reviewing ${s.review_idx}/${s.review_queue.len()}..."
-            } else {
-                "Analyze Game"
+            let run_lbl = match s.review_state {
+                ReviewState.Running { queue, idx, .. } => "Reviewing ${idx}/${queue.len()}...",
+                _ => "Analyze Game",
             }
             v.button_styled("rp_run", run_lbl, kit.btn_active, Msg.RunGameReview)
-            if s.review is .Some(rev) {
+            if s.review_state is ReviewState.Complete { summary: rev, .. } {
                 if !rev.key_moments.is_empty() {
                     v.button_styled("km_p", "< Key", kit.tape_chip, Msg.PrevKeyMoment)
                     v.button_styled("km_n", "Key >", kit.tape_chip, Msg.NextKeyMoment)
