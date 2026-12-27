@@ -45,14 +45,14 @@ test "lc0_verbose_move_stats_and_capabilities" {
 }
 
 test "stockfish_and_lc0_handshake_and_mobile_caps" {
-    let cfg = EngineConfig {
+    let cfg = Config {
         hash_mb: 256u32,
         threads: 8u32,
         multipv: 3u32,
         mobile_profile: true,
         lc0_verbose_move_stats: true,
     }
-    let s = EngineSession.new(move cfg)
+    let s = Session.new(move cfg)
     let start_cmds = s.start()
     assert start_cmds.len() == 1u64
     assert start_cmds[0u64] == "uci"
@@ -66,7 +66,7 @@ test "stockfish_and_lc0_handshake_and_mobile_caps" {
     let _ = s.on_line("option name EvalFile type string default nn-1a298aa575a0.nnue")
     let setup_cmds = s.on_line("uciok")
 
-    assert s.engine_kind == EngineKind.Stockfish
+    assert s.engine_kind == Kind.Stockfish
     assert s.caps.wdl
     assert s.caps.static_eval
     assert s.caps.skill_level
@@ -81,12 +81,12 @@ test "stockfish_and_lc0_handshake_and_mobile_caps" {
 }
 
 test "adversarial_uci_stale_info_and_draining_protocol" {
-    let s = EngineSession.new(EngineConfig {})
+    let s = Session.new(Config {})
     let _ = s.start()
     let _ = s.on_line("id name Stockfish 19")
     let _ = s.on_line("uciok")
     let _ = s.on_line("readyok")
-    assert s.state == EngineState.Ready
+    assert s.state == State.Ready
 
     // Start gen 1
     let c1 = s.request_search(SearchRequest {
@@ -135,7 +135,7 @@ test "adversarial_uci_stale_info_and_draining_protocol" {
     assert c4.len() == 2u64
     assert c4[0u64].contains("moves e2e4 c5")
     assert c4[1u64] == "go infinite"
-    assert s.state == EngineState.Searching { gen: 3u64 }
+    assert s.state == State.Searching { gen: 3u64 }
     assert s.in_flight_go == 1u64
 }
 
@@ -161,6 +161,7 @@ enum ProtoAction {
     Restart
 }
 
+@derive(Copy)
 struct ProtoModel {}
 
 impl verify.Model<ProtoState, ProtoAction> for ProtoModel {
@@ -286,7 +287,7 @@ test "verify_uci_protocol_bfs_exhaustive_safety" {
 }
 
 test "toby2_desktop_remote_uci_adapter" {
-    let s = EngineSession.new(EngineConfig { mobile_profile: false })
+    let s = Session.new(Config { mobile_profile: false })
     let _ = s.start()
     let _ = s.on_line("id name Toby 2")
     let _ = s.on_line("option name White Rating type spin default 1500 min 600 max 2800")
@@ -296,7 +297,7 @@ test "toby2_desktop_remote_uci_adapter" {
     let _ = s.on_line("option name UCI_ShowWDL type check default true")
     let _ = s.on_line("uciok")
 
-    assert s.engine_kind == EngineKind.Toby2
+    assert s.engine_kind == Kind.Toby2
     assert s.caps.rating_conditioned_wdl
     assert s.caps.wdl
 
@@ -329,20 +330,20 @@ test "catalog_ios_app_store_mit_compliance_and_all_9_engines" {
 
 test "patricia_berserk_reckless_plentychess_obsidian_adapters" {
     // Patricia (MIT): Skill_Level 1..21 + Move_Overhead
-    let sp = EngineSession.new(EngineConfig {})
+    let sp = Session.new(Config {})
     let _ = sp.start()
     let _ = sp.on_line("id name Patricia 4.0")
     let _ = sp.on_line("option name Skill_Level type spin default 21 min 1 max 21")
     let _ = sp.on_line("option name Move_Overhead type spin default 10 min 0 max 5000")
     let _ = sp.on_line("uciok")
-    assert sp.engine_kind == EngineKind.Patricia
+    assert sp.engine_kind == Kind.Patricia
     assert sp.caps.skill_level
     let pcmds = build_patricia_options(PatriciaConfig { skill_level: 14u32 }, sp.options.view_of())
     assert pcmds.contains("setoption name Skill_Level value 14")
     assert build_move_overhead_option(25u32, sp.options.view_of()) == .Some("setoption name Move_Overhead value 25")
 
     // Berserk (GPLv3): Contempt, Normalize, SoftNodes, MoveOverhead
-    let sb = EngineSession.new(EngineConfig {})
+    let sb = Session.new(Config {})
     let _ = sb.start()
     let _ = sb.on_line("id name Berserk 13")
     let _ = sb.on_line("option name UCI_ShowWDL type check default true")
@@ -351,7 +352,7 @@ test "patricia_berserk_reckless_plentychess_obsidian_adapters" {
     let _ = sb.on_line("option name SoftNodes type check default false")
     let _ = sb.on_line("option name MoveOverhead type spin default 10 min 0 max 2000")
     let _ = sb.on_line("uciok")
-    assert sb.engine_kind == EngineKind.Berserk
+    assert sb.engine_kind == Kind.Berserk
     assert sb.caps.contempt
     assert sb.caps.wdl
     let bcmds = build_berserk_options(BerserkConfig { contempt: 35i32, normalize: true, soft_nodes: true }, sb.options.view_of())
@@ -359,13 +360,13 @@ test "patricia_berserk_reckless_plentychess_obsidian_adapters" {
     assert bcmds.contains("setoption name SoftNodes value true")
     assert build_move_overhead_option(15u32, sb.options.view_of()) == .Some("setoption name MoveOverhead value 15")
 
-    assert detect_engine_kind("Reckless 0.8") == EngineKind.Reckless
-    assert detect_engine_kind("PlentyChess 8.0") == EngineKind.PlentyChess
-    assert detect_engine_kind("Obsidian 15.0") == EngineKind.Obsidian
+    assert detect_engine_kind("Reckless 0.8") == Kind.Reckless
+    assert detect_engine_kind("PlentyChess 8.0") == Kind.PlentyChess
+    assert detect_engine_kind("Obsidian 15.0") == Kind.Obsidian
 }
 
-priv fn ready_session(name: str) -> EngineSession {
-    let s = EngineSession.new(EngineConfig {})
+priv fn ready_session(name: str) -> Session {
+    let s = Session.new(Config {})
     let _ = s.start()
     let _ = s.on_line("id name $name")
     let _ = s.on_line("uciok")

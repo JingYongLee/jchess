@@ -1,9 +1,39 @@
 namespace masters
 
 test "oauth_pkce_and_masters_urls" {
-    let auth = build_pkce_authorize_url("jchess-mobile", "jchess://oauth", "CHAL123", "ST456")
+    let auth = build_pkce_authorize_url(PkceAuthParams {
+        client_id: "jchess-mobile",
+        redirect_uri: "jchess://oauth",
+        code_challenge: "CHAL123",
+        state: "ST456",
+    })
     assert auth.contains("code_challenge_method=S256")
     assert auth.contains("client_id=jchess-mobile")
+
+    // Callback URL parsing & CSRF state check
+    let code = parse_pkce_callback_url("jchess://oauth?code=AUTH_XYZ&state=ST456", "ST456") catch {
+        NetError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert code == "AUTH_XYZ"
+    let bad_state = try {
+        let _ = parse_pkce_callback_url("jchess://oauth?code=AUTH_XYZ&state=WRONG", "ST456")?
+        false
+    } catch {
+        NetError { .. } => true
+    }
+    assert bad_state
+
+    // PGN import directly into chess.MoveTree
+    let tree = import_master_game_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 *") catch {
+        NetError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert tree.nodes.len() == 8u64
 
     let url = build_masters_query_url(
         "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
@@ -32,7 +62,7 @@ test "parse_masters_json_response" {
 }
 
 test "masters_client_serialized_429_backoff_and_bounded_cache" {
-    let c = MastersClient.new(2u64)
+    let c = Client.new(2u64)
     // Opt-in disabled by default
     assert c.request_position(1u64, "epd1", 1000u64) == DispatchDecision.Disabled
 
@@ -68,7 +98,7 @@ test "masters_client_serialized_429_backoff_and_bounded_cache" {
 
 test "verify_masters_client_rate_limit_and_cache_invariants" {
     verify.property(seed: 202606u64, trials: 80u64) { mut t =>
-        let c = MastersClient.new(4u64)
+        let c = Client.new(4u64)
         c.enabled = true
         c.has_oauth_token = true
         let now_ms = 1000u64

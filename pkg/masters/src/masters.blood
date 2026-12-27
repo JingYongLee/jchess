@@ -1,7 +1,7 @@
 namespace masters
 
 @derive(std.Json)
-pub struct MastersMove {
+pub struct Move {
     pub uci: str
     pub san: str
     pub white: u64
@@ -10,75 +10,77 @@ pub struct MastersMove {
     pub averageRating: u32 = 0u32
 }
 
-pub fn MastersMove.total_games(m: MastersMove) -> u64 {
+pub fn Move.total_games(m: Move) -> u64 {
     m.white + m.draws + m.black
 }
 
-pub fn MastersMove.white_pct(m: MastersMove) -> f64 {
+pub fn Move.white_pct(m: Move) -> f64 {
     let t = m.total_games()
     if t == 0u64 { return 0.0 }
     (m.white.to_f64() * 100.0) / t.to_f64()
 }
 
-pub fn MastersMove.draw_pct(m: MastersMove) -> f64 {
+pub fn Move.draw_pct(m: Move) -> f64 {
     let t = m.total_games()
     if t == 0u64 { return 0.0 }
     (m.draws.to_f64() * 100.0) / t.to_f64()
 }
 
-pub fn MastersMove.black_pct(m: MastersMove) -> f64 {
+pub fn Move.black_pct(m: Move) -> f64 {
     let t = m.total_games()
     if t == 0u64 { return 0.0 }
     (m.black.to_f64() * 100.0) / t.to_f64()
 }
 
 @derive(std.Json)
-pub struct MastersPlayer {
+pub struct Player {
     pub name: str
     pub rating: u32 = 0u32
 }
 
 @derive(std.Json)
-pub struct MastersGameRef {
+pub struct GameRef {
     pub id: str
-    pub white: MastersPlayer
-    pub black: MastersPlayer
+    pub white: Player
+    pub black: Player
     pub year: u32 = 0u32
     pub winner: Option<str> = .None
 }
 
 @derive(std.Json)
-pub struct MastersOpening {
+pub struct Opening {
     pub eco: str
     pub name: str
 }
 
 @derive(std.Json)
-pub struct MastersPosition {
+pub struct Position {
     pub white: u64 = 0u64
     pub draws: u64 = 0u64
     pub black: u64 = 0u64
-    pub moves: Vec<MastersMove> = Vec.new<MastersMove>()
-    pub topGames: Vec<MastersGameRef> = Vec.new<MastersGameRef>()
-    pub opening: Option<MastersOpening> = .None
+    pub moves: Vec<Move> = Vec.new<Move>()
+    pub topGames: Vec<GameRef> = Vec.new<GameRef>()
+    pub opening: Option<Opening> = .None
 }
 
-pub fn parse_masters_json(body: str) -> MastersPosition fails { std.json.Bad } {
-    std.json.decode<MastersPosition>(body)?
+pub fn parse_masters_json(body: str) -> Position fails { std.json.Bad } {
+    std.json.decode<Position>(body)?
 }
 
 priv fn url_encode_fen(fen: str) -> str {
     fen.replace(" ", "%20").replace("/", "%2F")
 }
 
+pub struct PkceAuthParams {
+    pub client_id: str
+    pub redirect_uri: str
+    pub code_challenge: str
+    pub state: str
+}
+
 /// Per-user OAuth 2.0 PKCE authorize URL for Lichess (no extra scopes required for Masters).
-pub fn build_pkce_authorize_url(
-    client_id: str,
-    redirect_uri: str,
-    code_challenge: str,
-    state: str,
-) -> str {
-    "https://lichess.org/oauth?response_type=code&client_id=$client_id&redirect_uri=$redirect_uri&code_challenge_method=S256&code_challenge=$code_challenge&state=$state"
+pub fn build_pkce_authorize_url(params: PkceAuthParams) -> str {
+    "https://lichess.org/oauth?response_type=code&client_id=${params.client_id}&redirect_uri=${params.redirect_uri}&code_challenge_method=S256&code_challenge=${params.code_challenge}&state=${params.state}"
 }
 
 pub fn build_masters_query_url(
@@ -119,7 +121,7 @@ pub enum DispatchDecision {
 /// - 60-second backoff after HTTP 429
 /// - Stale response discard (`resp_gen != focus_gen`)
 /// - Bounded operational cache (`max_cache_entries`)
-pub struct MastersClient {
+pub struct Client {
     pub enabled: bool = false
     pub has_oauth_token: bool = false
     pub focus_gen: u64 = 0u64
@@ -130,14 +132,14 @@ pub struct MastersClient {
     pub published_gen: Option<u64> = .None
 }
 
-pub fn MastersClient.new(max_cache_entries: u64) -> MastersClient {
-    MastersClient {
+pub fn Client.new(max_cache_entries: u64) -> Client {
+    Client {
         max_cache_entries: std.num.max(max_cache_entries.to_i64(), 1i64).to_u64(),
     }
 }
 
-pub fn MastersClient.request_position(
-    mut c: MastersClient,
+pub fn Client.request_position(
+    mut c: Client,
     gen: u64,
     epd_key: str,
     now_ms: u64,
@@ -161,7 +163,7 @@ pub fn MastersClient.request_position(
     DispatchDecision.Dispatch { gen }
 }
 
-pub fn MastersClient.on_http_200(mut c: MastersClient, resp_gen: u64, epd_key: str, total_games: u64) -> bool {
+pub fn Client.on_http_200(mut c: Client, resp_gen: u64, epd_key: str, total_games: u64) -> bool {
     if c.in_flight_gen == .Some(resp_gen) {
         c.in_flight_gen = .None
     }
@@ -185,14 +187,14 @@ pub fn MastersClient.on_http_200(mut c: MastersClient, resp_gen: u64, epd_key: s
     false
 }
 
-pub fn MastersClient.on_http_429(mut c: MastersClient, resp_gen: u64, now_ms: u64) {
+pub fn Client.on_http_429(mut c: Client, resp_gen: u64, now_ms: u64) {
     if c.in_flight_gen == .Some(resp_gen) {
         c.in_flight_gen = .None
     }
     c.backoff_until_ms = now_ms + RATE_LIMIT_BACKOFF_MS
 }
 
-pub fn MastersClient.on_error(mut c: MastersClient, resp_gen: u64) {
+pub fn Client.on_error(mut c: Client, resp_gen: u64) {
     if c.in_flight_gen == .Some(resp_gen) {
         c.in_flight_gen = .None
     }
