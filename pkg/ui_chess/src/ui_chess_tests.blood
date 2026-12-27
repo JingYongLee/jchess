@@ -1,0 +1,191 @@
+namespace ui_chess
+
+test "initial_board_has_32_pieces" {
+    let s = BoardState.new()
+    assert s.squares.len() == 64u64
+    let count = 0u64
+    let i = 0u64
+    while i < 64u64 {
+        if s.squares[i].is_some() {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    assert count == 32u64
+}
+
+test "tap_to_move_and_reset" {
+    let s = BoardState.new()
+    let e2 = Square { file: 4u8, rank: 1u8 }
+    let e4 = Square { file: 4u8, rank: 3u8 }
+
+    s.update(Msg.TapSquare { sq: e2 })
+    assert s.selected == .Some(e2)
+
+    s.update(Msg.TapSquare { sq: e4 })
+    assert s.selected == .None
+    assert s.piece_at(e2) == .None
+    assert s.piece_at(e4) == .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
+    assert s.move_count == 1u64
+
+    s.update(Msg.ResetBoard)
+    assert s.move_count == 0u64
+    assert s.piece_at(e2) == .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
+    assert s.piece_at(e4) == .None
+}
+
+test "drag_slop_and_1to1_drop_and_cancel" {
+    let s = BoardState.new()
+    let rect = ui.Rect { x: 0.0, y: 0.0, w: 320.0, h: 320.0 }
+    // e2 is file=4 (x=180), rank=1 (row=6, y=260)
+    let start_ev = ui.DragEvent {
+        kind: ui.DragKind.Start,
+        x: 180.0,
+        y: 260.0,
+        start_x: 180.0,
+        start_y: 260.0,
+        dx: 0.0,
+        dy: 0.0,
+        rect,
+    }
+    s.update(Msg.BoardDrag { ev: start_ev })
+    assert s.drag is DragState.Pending { .. }
+
+    // Move within 5px slop stays Pending
+    let small_move = ui.DragEvent {
+        kind: ui.DragKind.Move,
+        x: 182.0,
+        y: 258.0,
+        start_x: 180.0,
+        start_y: 260.0,
+        dx: 2.0,
+        dy: -2.0,
+        rect,
+    }
+    s.update(Msg.BoardDrag { ev: small_move })
+    assert s.drag is DragState.Pending { .. }
+
+    // Move past 5px slop transitions to Dragging
+    let big_move = ui.DragEvent {
+        kind: ui.DragKind.Move,
+        x: 180.0,
+        y: 180.0,
+        start_x: 180.0,
+        start_y: 260.0,
+        dx: 0.0,
+        dy: -80.0,
+        rect,
+    }
+    s.update(Msg.BoardDrag { ev: big_move })
+    assert s.drag is DragState.Dragging { .. }
+
+    // Cancel returns cleanly to Idle without moving the piece
+    let cancel_ev = ui.DragEvent {
+        kind: ui.DragKind.Cancel,
+        x: 180.0,
+        y: 180.0,
+        start_x: 180.0,
+        start_y: 260.0,
+        dx: 0.0,
+        dy: -80.0,
+        rect,
+    }
+    s.update(Msg.BoardDrag { ev: cancel_ev })
+    assert s.drag is DragState.Idle
+    assert s.move_count == 0u64
+
+    // Now complete a real drag from e2 -> e4 (row=4, y=180)
+    s.update(Msg.BoardDrag { ev: start_ev })
+    s.update(Msg.BoardDrag { ev: big_move })
+    let end_ev = ui.DragEvent {
+        kind: ui.DragKind.End,
+        x: 180.0,
+        y: 180.0,
+        start_x: 180.0,
+        start_y: 260.0,
+        dx: 0.0,
+        dy: -80.0,
+        rect,
+    }
+    s.update(Msg.BoardDrag { ev: end_ev })
+    assert s.drag is DragState.Idle
+    assert s.move_count == 1u64
+    assert s.piece_at(Square { file: 4u8, rank: 3u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
+}
+
+@tag("native_ui")
+test "svg_regent_piece_rasterization_in_ui" {
+    provide { std.sys.Host } {
+        let wk_bytes = std.sys.Fs.read("assets/pieces/regent/white_king.svg")?
+        let wk = rasterize_svg_piece(wk_bytes.view_of(), 64u64)?
+        assert wk.width == 64u64
+        assert wk.height == 64u64
+        assert wk.pixels.len() == 64u64 * 64u64 * 4u64
+        assert count_visible_pixels(wk) > 500u64
+
+        let bq_bytes = std.sys.Fs.read("assets/pieces/regent/black_queen.svg")?
+        let bq = rasterize_svg_piece(bq_bytes.view_of(), 64u64)?
+        assert bq.pixels.len() == 64u64 * 64u64 * 4u64
+        assert count_visible_pixels(bq) > 500u64
+    }
+}
+
+@tag("native_ui")
+test "vrt_tier1_fakeshell_state_catalog" {
+    let states_checked = 0u64
+    let themes: [BoardTheme; 5] = [
+        BoardTheme.Green,
+        BoardTheme.Walnut,
+        BoardTheme.SlateBlue,
+        BoardTheme.WarmGray,
+        BoardTheme.Plum,
+    ]
+    let ti = 0u64
+    while ti < 5u64 {
+        let s = BoardState.new()
+        s.theme = themes[ti]
+        if ti % 2u64 == 1u64 {
+            s.update(Msg.FlipBoard)
+        }
+        s.update(Msg.TapSquare { sq: Square { file: 4u8, rank: 1u8 } })
+
+        let scene = ui.Scene.open<Msg>(512u64, 390.0, 844.0)
+        let shell = ui.FakeShell {}
+        let _kind = scene.step_outline(s, mut shell, ui.OutlineText {})
+        assert shell.presented >= 1u64
+        assert shell.quads >= 64u64
+        assert shell.hits >= 64u64
+        states_checked = states_checked + 1u64
+        ti = ti + 1u64
+    }
+    assert states_checked == 5u64
+}
+
+test "verify_board_invariants_property" {
+    verify.property(seed: 2026u64, trials: 100u64) { mut t =>
+        let s = BoardState.new()
+        let steps = t.uint_span(1u64, 16u64)
+        let i = 0u64
+        while i < steps {
+            let op = t.pick(5u64)
+            if op == 0u64 {
+                s.update(Msg.FlipBoard)
+            } else if op == 1u64 {
+                s.update(Msg.CycleTheme)
+            } else if op == 2u64 {
+                s.update(Msg.ResetBoard)
+            } else {
+                let f = t.pick(8u64).to_u8()
+                let r = t.pick(8u64).to_u8()
+                s.update(Msg.TapSquare { sq: Square { file: f, rank: r } })
+            }
+            if s.selected is .Some(sel) {
+                if sel.file >= 8u8 || sel.rank >= 8u8 {
+                    return false
+                }
+            }
+            i = i + 1u64
+        }
+        s.squares.len() == 64u64
+    }
+}

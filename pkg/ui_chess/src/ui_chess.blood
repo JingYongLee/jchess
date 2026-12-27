@@ -1,0 +1,419 @@
+namespace ui_chess
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    White
+    Black
+}
+
+@derive(Copy, Eq, Show)
+pub enum PieceKind {
+    Pawn
+    Knight
+    Bishop
+    Rook
+    Queen
+    King
+}
+
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    pub side: Side
+    pub kind: PieceKind
+}
+
+@derive(Copy, Eq, Show)
+pub struct Square {
+    pub file: u8
+    pub rank: u8
+}
+
+pub fn Square.from_index(idx: u64) -> Option<Square> {
+    if idx >= 64u64 {
+        return .None
+    }
+    .Some(Square {
+        file: (idx % 8u64).to_u8(),
+        rank: (idx / 8u64).to_u8(),
+    })
+}
+
+pub fn Square.index(sq: Square) -> u64 {
+    sq.rank.to_u64() * 8u64 + sq.file.to_u64()
+}
+
+pub fn Square.is_light(sq: Square) -> bool {
+    ((sq.file.to_u64() + sq.rank.to_u64()) % 2u64) == 1u64
+}
+
+pub fn Piece.glyph(p: Piece) -> str {
+    match p.side {
+        Side.White => match p.kind {
+            PieceKind.King => "K",
+            PieceKind.Queen => "Q",
+            PieceKind.Rook => "R",
+            PieceKind.Bishop => "B",
+            PieceKind.Knight => "N",
+            PieceKind.Pawn => "P",
+        },
+        Side.Black => match p.kind {
+            PieceKind.King => "k",
+            PieceKind.Queen => "q",
+            PieceKind.Rook => "r",
+            PieceKind.Bishop => "b",
+            PieceKind.Knight => "n",
+            PieceKind.Pawn => "p",
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoardTheme {
+    Green
+    Walnut
+    SlateBlue
+    WarmGray
+    Plum
+}
+
+pub fn BoardTheme.light_rgb(t: BoardTheme) -> u32 {
+    match t {
+        BoardTheme.Green => 0xE9E5D4u32,
+        BoardTheme.Walnut => 0xF0DFC2u32,
+        BoardTheme.SlateBlue => 0xE1E8ECu32,
+        BoardTheme.WarmGray => 0xE8E3DBu32,
+        BoardTheme.Plum => 0xEDE3E8u32,
+    }
+}
+
+pub fn BoardTheme.dark_rgb(t: BoardTheme) -> u32 {
+    match t {
+        BoardTheme.Green => 0x6A994Fu32,
+        BoardTheme.Walnut => 0xAF8764u32,
+        BoardTheme.SlateBlue => 0x839CACu32,
+        BoardTheme.WarmGray => 0xA59C90u32,
+        BoardTheme.Plum => 0xAD8FA4u32,
+    }
+}
+
+pub fn BoardTheme.last_move_light_rgb(t: BoardTheme) -> u32 {
+    match t {
+        BoardTheme.Green => 0xD3C9BAu32,
+        BoardTheme.Walnut => 0xD5CB92u32,
+        BoardTheme.SlateBlue => 0xD5D5A5u32,
+        BoardTheme.WarmGray => 0xD6CF9Fu32,
+        BoardTheme.Plum => 0xD9D2A3u32,
+    }
+}
+
+pub fn BoardTheme.last_move_dark_rgb(t: BoardTheme) -> u32 {
+    match t {
+        BoardTheme.Green => 0x897565u32,
+        BoardTheme.Walnut => 0x9C995Bu32,
+        BoardTheme.SlateBlue => 0xA5AA70u32,
+        BoardTheme.WarmGray => 0xAAA16Du32,
+        BoardTheme.Plum => 0xAAA16Fu32,
+    }
+}
+
+pub fn BoardTheme.next(t: BoardTheme) -> BoardTheme {
+    match t {
+        BoardTheme.Green => BoardTheme.Walnut,
+        BoardTheme.Walnut => BoardTheme.SlateBlue,
+        BoardTheme.SlateBlue => BoardTheme.WarmGray,
+        BoardTheme.WarmGray => BoardTheme.Plum,
+        BoardTheme.Plum => BoardTheme.Green,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DragState {
+    Idle
+    Pending { from: Square, start_x: f32, start_y: f32 }
+    Dragging { from: Square, x: f32, y: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct MovePair {
+    pub from: Square
+    pub to: Square
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    TapSquare { sq: Square }
+    BoardDrag { ev: ui.DragEvent }
+    FlipBoard
+    CycleTheme
+    ResetBoard
+}
+
+pub struct BoardState {
+    pub squares: Vec<Option<Piece>>
+    pub flipped: bool = false
+    pub theme: BoardTheme = BoardTheme.Green
+    pub selected: Option<Square> = .None
+    pub last_move: Option<MovePair> = .None
+    pub drag: DragState = DragState.Idle
+    pub move_count: u64 = 0u64
+}
+
+pub const DRAG_SLOP_PX: f32 = 5.0
+
+pub fn initial_squares() -> Vec<Option<Piece>> {
+    let squares = Vec.filled<Option<Piece>>(64u64, .None)
+    let back_rank: [PieceKind; 8] = [
+        PieceKind.Rook,
+        PieceKind.Knight,
+        PieceKind.Bishop,
+        PieceKind.Queen,
+        PieceKind.King,
+        PieceKind.Bishop,
+        PieceKind.Knight,
+        PieceKind.Rook,
+    ]
+    let f = 0u64
+    while f < 8u64 {
+        squares[f] = .Some(Piece { side: Side.White, kind: back_rank[f] })
+        squares[8u64 + f] = .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
+        squares[48u64 + f] = .Some(Piece { side: Side.Black, kind: PieceKind.Pawn })
+        squares[56u64 + f] = .Some(Piece { side: Side.Black, kind: back_rank[f] })
+        f = f + 1u64
+    }
+    squares
+}
+
+pub fn BoardState.new() -> BoardState {
+    BoardState {
+        squares: initial_squares(),
+    }
+}
+
+pub fn BoardState.piece_at(s: BoardState, sq: Square) -> Option<Piece> {
+    let idx = sq.index()
+    if idx >= s.squares.len() {
+        return .None
+    }
+    s.squares[idx]
+}
+
+pub fn screen_to_square(x: f32, y: f32, rect: ui.Rect, flipped: bool) -> Option<Square> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return .None
+    }
+    let rel_x = x - rect.x
+    let rel_y = y - rect.y
+    if rel_x < 0.0 || rel_y < 0.0 || rel_x >= rect.w || rel_y >= rect.h {
+        return .None
+    }
+    let col = ((rel_x / rect.w) * 8.0).to_i64()
+    let row = ((rel_y / rect.h) * 8.0).to_i64()
+    let c = std.num.clamp(col, 0i64, 7i64).to_u8()
+    let r = std.num.clamp(row, 0i64, 7i64).to_u8()
+    let file = if flipped { 7u8 - c } else { c }
+    let rank = if flipped { r } else { 7u8 - r }
+    .Some(Square { file, rank })
+}
+
+priv fn apply_move(mut s: BoardState, from: Square, to: Square) {
+    if from == to {
+        return
+    }
+    let piece = s.piece_at(from)
+    if piece is .Some(p) {
+        s.squares[from.index()] = .None
+        s.squares[to.index()] = .Some(p)
+        s.last_move = .Some(MovePair { from, to })
+        s.selected = .None
+        s.move_count = s.move_count + 1u64
+    }
+}
+
+pub fn BoardState.update(mut s: BoardState, move msg: Msg) {
+    match move msg {
+        Msg.FlipBoard => {
+            s.flipped = !s.flipped
+            s.drag = DragState.Idle
+        },
+        Msg.CycleTheme => {
+            s.theme = s.theme.next()
+        },
+        Msg.ResetBoard => {
+            s.squares = initial_squares()
+            s.selected = .None
+            s.last_move = .None
+            s.drag = DragState.Idle
+            s.move_count = 0u64
+        },
+        Msg.TapSquare { sq } => {
+            s.drag = DragState.Idle
+            match s.selected {
+                .Some(from) => {
+                    if from == sq {
+                        s.selected = .None
+                    } else {
+                        apply_move(mut s, from, sq)
+                    }
+                },
+                .None => {
+                    if s.piece_at(sq).is_some() {
+                        s.selected = .Some(sq)
+                    }
+                },
+            }
+        },
+        Msg.BoardDrag { ev } => {
+            match ev.kind {
+                ui.DragKind.Start => {
+                    if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(sq) {
+                        if s.piece_at(sq).is_some() {
+                            s.drag = DragState.Pending { from: sq, start_x: ev.x, start_y: ev.y }
+                            s.selected = .Some(sq)
+                        } else {
+                            s.drag = DragState.Idle
+                        }
+                    } else {
+                        s.drag = DragState.Idle
+                    }
+                },
+                ui.DragKind.Move => {
+                    match s.drag {
+                        DragState.Pending { from, start_x, start_y } => {
+                            let dx = ev.x - start_x
+                            let dy = ev.y - start_y
+                            if dx * dx + dy * dy >= DRAG_SLOP_PX * DRAG_SLOP_PX {
+                                s.drag = DragState.Dragging { from, x: ev.x, y: ev.y }
+                            }
+                        },
+                        DragState.Dragging { from, x: _, y: _ } => {
+                            s.drag = DragState.Dragging { from, x: ev.x, y: ev.y }
+                        },
+                        DragState.Idle => {},
+                    }
+                },
+                ui.DragKind.End => {
+                    match s.drag {
+                        DragState.Dragging { from, x: _, y: _ } => {
+                            if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(to) {
+                                apply_move(mut s, from, to)
+                            }
+                            s.drag = DragState.Idle
+                        },
+                        DragState.Pending { from: _, start_x: _, start_y: _ } => {
+                            s.drag = DragState.Idle
+                        },
+                        DragState.Idle => {},
+                    }
+                },
+                ui.DragKind.Cancel => {
+                    s.drag = DragState.Idle
+                },
+            }
+        },
+    }
+}
+
+priv fn square_color(s: BoardState, sq: Square) -> ui.Color {
+    if s.selected is .Some(sel) {
+        if sel == sq {
+            return ui.Color.from_rgb(0xB9ADA0u32, 1.0)
+        }
+    }
+    if s.last_move is .Some(lm) {
+        if lm.from == sq || lm.to == sq {
+            let rgb = if sq.is_light() {
+                s.theme.last_move_light_rgb()
+            } else {
+                s.theme.last_move_dark_rgb()
+            }
+            return ui.Color.from_rgb(rgb, 1.0)
+        }
+    }
+    let rgb = if sq.is_light() {
+        s.theme.light_rgb()
+    } else {
+        s.theme.dark_rgb()
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+pub fn draw(s: BoardState, mut v: ui.View<Msg>) {
+    let bg_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x171819u32, 1.0)),
+    })
+    let btn_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x2A2B2Du32, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(0x353637u32, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(0x454648u32, 1.0)),
+        color: .Some(ui.Color.from_rgb(0xF1EFEBu32, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF1EFEBu32, 1.0)),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(12.0), style: bg_style }) { mut v =>
+        // Top control strip (>=44px touch targets)
+        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "jchess · Slice 0", title_style)
+            v.button_styled("btn_flip", "Flip", btn_style, Msg.FlipBoard)
+            v.button_styled("btn_theme", "Theme", btn_style, Msg.CycleTheme)
+            v.button_styled("btn_reset", "Reset", btn_style, Msg.ResetBoard)
+        }
+
+        // 8x8 Chessboard (supports both 1:1 drag and tap-to-move)
+        let sq_px: f32 = 44.0
+        let board_px: f32 = sq_px * 8.0
+        v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
+            v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+            let row_i = 0u64
+            while row_i < 8u64 {
+                v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
+                    let col_i = 0u64
+                    while col_i < 8u64 {
+                        let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
+                        let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
+                        let sq = Square { file, rank }
+                        let sq_style = v.style(ui.Style {
+                            bg: .Some(square_color(s, sq)),
+                        })
+                        v.stack_at("sq", sq.index(), ui.Box {
+                            w: .Fixed(sq_px),
+                            h: .Fixed(sq_px),
+                            align: .Center,
+                            justify: .Center,
+                            style: sq_style,
+                        }) { mut v =>
+                            v.on_click(Msg.TapSquare { sq })
+                            if s.piece_at(sq) is .Some(p) {
+                                let ink = match p.side {
+                                    Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+                                    Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                }
+                                let p_style = v.style(ui.Style { color: .Some(ink) })
+                                v.text("p", p.glyph(), p_style)
+                            }
+                        }
+                        col_i = col_i + 1u64
+                    }
+                }
+                row_i = row_i + 1u64
+            }
+        }
+    }
+}
+
+pub fn on(mut s: BoardState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    s.update(move msg)
+}
+
+impl ui.App<Msg> for BoardState {
+    fn draw(s: BoardState, mut v: ui.View<Msg>) {
+        ui_chess.draw(s, mut v)
+    }
+
+    fn on(mut s: BoardState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        ui_chess.on(mut s, move msg, mut cmds)
+    }
+}

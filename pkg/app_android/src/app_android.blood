@@ -1,0 +1,67 @@
+namespace app_android
+
+pub struct Session {
+    pub handle: u64
+    pub surface: ui.android.Surface<ui_chess.Msg>
+    pub board: ui_chess.BoardState
+}
+
+@export("blood_android_open")
+pub fn blood_android_open(snapshot: Option<std.ffi.Ptr<u8>>, snapshot_len: std.ffi.CSize) -> u64 {
+    let _ = snapshot
+    let _ = snapshot_len
+    1u64
+}
+
+@export("blood_android_close")
+pub fn blood_android_close(handle: u64) -> bool {
+    handle != 0u64
+}
+
+@export("blood_android_event")
+pub fn blood_android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: Option<std.ffi.Ptr<u8>>,
+    text_len: std.ffi.CSize,
+) -> u32 {
+    let _ = text
+    let _ = text_len
+    if handle == 0u64 {
+        return 0u32
+    }
+    let session = Session {
+        handle,
+        surface: ui.android.Surface.new<ui_chess.Msg>(512u64, .Dark),
+        board: ui_chess.BoardState.new(),
+    }
+    let _ = reduce_motion
+    let ev = ui.engine.HostEvent {
+        kind,
+        mods,
+        a,
+        b,
+        t_ns: now_ns,
+    }
+    if kind == 1u32 {
+        provide { ui.WindowHost } {
+            session.surface.frame(session.board, handle)
+        }
+    } else {
+        ui.android.route(mut session.surface.inner.window, mut session.board, ev)
+    }
+    session.surface.requests(0u32, false)
+}
+
+@export("blood_android_snapshot")
+pub fn blood_android_snapshot(handle: u64, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize) -> u64 {
+    let _ = handle
+    let _ = out
+    let _ = cap
+    0u64
+}
