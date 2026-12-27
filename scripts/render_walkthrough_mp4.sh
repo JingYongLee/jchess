@@ -20,9 +20,12 @@ FRAMES=(
     "vrt-out/09_lc0_verbose_policy_visit_arrows.png"
     "vrt-out/11_masters_explorer_sheet.png"
     "vrt-out/12_ios_app_store_mit_view.png"
-    "vrt-out/13_blood_dark_theme.png"
-    "vrt-out/14_blood_light_theme.png"
+    "vrt-out/13_blood_theme_dark.png"
+    "vrt-out/14_blood_theme_light.png"
     "vrt-out/15_appearance_sheet_blood_themes.png"
+    "vrt-out/16_radiant_indigo_brilliant_scrubber.png"
+    "vrt-out/17_blood_dark_fluid_checkmate_fx.png"
+    "vrt-out/18_game_review_medals_accuracy_sheet.png"
 )
 
 for f in "${FRAMES[@]}"; do

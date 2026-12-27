@@ -1,0 +1,259 @@
+namespace analysis
+
+/// Six-bucket Take Take Take move-classification spectrum.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReviewBucket {
+    Brilliant
+    Best
+    Good
+    Inaccuracy
+    Mistake
+    Blunder
+}
+
+pub fn ReviewBucket.symbol(b: ReviewBucket) -> str {
+    match b {
+        ReviewBucket.Brilliant => "!!",
+        ReviewBucket.Best => "★",
+        ReviewBucket.Good => "✓",
+        ReviewBucket.Inaccuracy => "?!",
+        ReviewBucket.Mistake => "?",
+        ReviewBucket.Blunder => "??",
+    }
+}
+
+pub fn ReviewBucket.color_rgb(b: ReviewBucket) -> u32 {
+    match b {
+        ReviewBucket.Brilliant => 0x22D3EEu32,
+        ReviewBucket.Best => 0x7C5CFFu32,
+        ReviewBucket.Good => 0x34D399u32,
+        ReviewBucket.Inaccuracy => 0xF59E0Bu32,
+        ReviewBucket.Mistake => 0xFB7185u32,
+        ReviewBucket.Blunder => 0xEF4444u32,
+    }
+}
+
+/// Deterministic post-game medals awarded offline from engine + Maia-2 review data.
+@derive(Copy, Eq, Hash, Show)
+pub enum MedalKind {
+    BrilliantMove
+    QueenSacrifice
+    SmotheredMate
+    OnlyMove
+    TrapDodger
+    EndgamePerfection
+}
+
+pub fn MedalKind.title(m: MedalKind) -> str {
+    match m {
+        MedalKind.BrilliantMove => "Brilliant Move",
+        MedalKind.QueenSacrifice => "Queen Sacrifice",
+        MedalKind.SmotheredMate => "Smothered Mate",
+        MedalKind.OnlyMove => "Only Move",
+        MedalKind.TrapDodger => "Trap Dodger",
+        MedalKind.EndgamePerfection => "Endgame Perfection",
+    }
+}
+
+pub fn MedalKind.accent_rgb(m: MedalKind) -> u32 {
+    match m {
+        MedalKind.BrilliantMove => 0x22D3EEu32,
+        MedalKind.QueenSacrifice => 0xFBBF24u32,
+        MedalKind.SmotheredMate => 0xFF4D2Eu32,
+        MedalKind.OnlyMove => 0x7C5CFFu32,
+        MedalKind.TrapDodger => 0xF472B6u32,
+        MedalKind.EndgamePerfection => 0x34D399u32,
+    }
+}
+
+pub struct ReviewMoveInput {
+    pub ply: u32
+    pub san: str
+    pub uci: str
+    pub mover: chess.Side
+    pub best_uci: str
+    pub best_score: engine.Score
+    pub played_score: engine.Score
+    pub is_sacrifice: bool = false
+    pub is_only_move: bool = false
+    pub is_checkmate: bool = false
+    pub is_smothered_mate: bool = false
+    pub dodged_human_trap: bool = false
+}
+
+pub struct KeyMoment {
+    pub ply: u32
+    pub san: str
+    pub bucket: ReviewBucket
+    pub callout: str
+    pub color_rgb: u32
+}
+
+pub struct GameReviewSummary {
+    pub overall_accuracy: f64
+    pub opening_accuracy: f64
+    pub middlegame_accuracy: f64
+    pub endgame_accuracy: f64
+    pub brilliant_count: u32
+    pub best_count: u32
+    pub good_count: u32
+    pub inaccuracy_count: u32
+    pub mistake_count: u32
+    pub blunder_count: u32
+    pub medals: Vec<MedalKind>
+    pub key_moments: Vec<KeyMoment>
+}
+
+/// Lichess per-move accuracy formula from winning-chance loss (`0.0..100.0`).
+pub fn move_accuracy_from_loss(loss_pp: f64) -> f64 {
+    let clamped_loss = if loss_pp < 0.0 { 0.0 } else { loss_pp }
+    let raw = 103.1668 * std.f64.exp(-0.04354 * clamped_loss) - 3.1669
+    std.num.clamp(raw, 0.0, 100.0)
+}
+
+priv fn push_unique_medal(mut medals: Vec<MedalKind>, m: MedalKind) {
+    if !medals.contains(m) {
+        medals.push(m)
+    }
+}
+
+/// Computes offline Game Review statistics: Opening / Middlegame / Endgame accuracy,
+/// 6-bucket move quality counts, deterministic Medals, and Key Moments for the dot scrubber.
+pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
+    let total_acc_sum = 0.0
+    let total_count = 0u32
+    let open_sum = 0.0
+    let open_cnt = 0u32
+    let mid_sum = 0.0
+    let mid_cnt = 0u32
+    let end_sum = 0.0
+    let end_cnt = 0u32
+
+    let brilliant_count = 0u32
+    let best_count = 0u32
+    let good_count = 0u32
+    let inaccuracy_count = 0u32
+    let mistake_count = 0u32
+    let blunder_count = 0u32
+
+    let medals = Vec.new<MedalKind>()
+    let key_moments = Vec.new<KeyMoment>()
+
+    for m in moves {
+        let wc_best = winning_chance(m.best_score, m.mover)
+        let wc_played = winning_chance(m.played_score, m.mover)
+        let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
+        let acc = move_accuracy_from_loss(loss)
+
+        total_acc_sum = total_acc_sum + acc
+        total_count = total_count + 1u32
+        if m.ply <= 20u32 {
+            open_sum = open_sum + acc
+            open_cnt = open_cnt + 1u32
+        } else if m.ply <= 60u32 {
+            mid_sum = mid_sum + acc
+            mid_cnt = mid_cnt + 1u32
+        } else {
+            end_sum = end_sum + acc
+            end_cnt = end_cnt + 1u32
+        }
+
+        let is_best = m.uci == m.best_uci || loss < 1.5
+        let bucket = if is_best && (m.is_sacrifice || (m.is_only_move && m.dodged_human_trap)) {
+            brilliant_count = brilliant_count + 1u32
+            push_unique_medal(mut medals, MedalKind.BrilliantMove)
+            if m.is_sacrifice {
+                push_unique_medal(mut medals, MedalKind.QueenSacrifice)
+            }
+            ReviewBucket.Brilliant
+        } else {
+            match classify_played_move(m.best_uci, m.uci, m.best_score, m.played_score, m.mover) {
+                MoveQuality.Best => {
+                    best_count = best_count + 1u32
+                    ReviewBucket.Best
+                },
+                MoveQuality.Good => {
+                    good_count = good_count + 1u32
+                    ReviewBucket.Good
+                },
+                MoveQuality.Inaccuracy => {
+                    inaccuracy_count = inaccuracy_count + 1u32
+                    ReviewBucket.Inaccuracy
+                },
+                MoveQuality.Mistake => {
+                    mistake_count = mistake_count + 1u32
+                    ReviewBucket.Mistake
+                },
+                MoveQuality.Blunder => {
+                    blunder_count = blunder_count + 1u32
+                    ReviewBucket.Blunder
+                },
+            }
+        }
+
+        if m.is_smothered_mate {
+            push_unique_medal(mut medals, MedalKind.SmotheredMate)
+        }
+        if m.is_only_move && is_best {
+            push_unique_medal(mut medals, MedalKind.OnlyMove)
+        }
+        if m.dodged_human_trap && is_best {
+            push_unique_medal(mut medals, MedalKind.TrapDodger)
+        }
+
+        // Record turning points on the key-moment dot scrubber
+        let is_turning_point = bucket == ReviewBucket.Brilliant
+            || bucket == ReviewBucket.Mistake
+            || bucket == ReviewBucket.Blunder
+            || m.is_checkmate
+            || (m.is_only_move && is_best)
+        if is_turning_point {
+            let callout = if m.is_smothered_mate {
+                "SMOTHERED MATE!"
+            } else if m.is_checkmate {
+                "CHECKMATE!"
+            } else if bucket == ReviewBucket.Brilliant && m.is_sacrifice {
+                "QUEEN SACRIFICE!"
+            } else if bucket == ReviewBucket.Brilliant {
+                "!! BRILLIANT"
+            } else if m.is_only_move && is_best {
+                "ONLY MOVE"
+            } else if bucket == ReviewBucket.Blunder {
+                "BLUNDER"
+            } else {
+                "MISTAKE"
+            }
+            key_moments.push(KeyMoment {
+                ply: m.ply,
+                san: m.san.clone(),
+                bucket,
+                callout,
+                color_rgb: bucket.color_rgb(),
+            })
+        }
+    }
+
+    let overall_accuracy = if total_count > 0u32 { total_acc_sum / total_count.to_f64() } else { 100.0 }
+    let opening_accuracy = if open_cnt > 0u32 { open_sum / open_cnt.to_f64() } else { overall_accuracy }
+    let middlegame_accuracy = if mid_cnt > 0u32 { mid_sum / mid_cnt.to_f64() } else { overall_accuracy }
+    let endgame_accuracy = if end_cnt > 0u32 { end_sum / end_cnt.to_f64() } else { overall_accuracy }
+
+    if end_cnt >= 2u32 && endgame_accuracy >= 95.0 {
+        push_unique_medal(mut medals, MedalKind.EndgamePerfection)
+    }
+
+    GameReviewSummary {
+        overall_accuracy,
+        opening_accuracy,
+        middlegame_accuracy,
+        endgame_accuracy,
+        brilliant_count,
+        best_count,
+        good_count,
+        inaccuracy_count,
+        mistake_count,
+        blunder_count,
+        medals,
+        key_moments,
+    }
+}

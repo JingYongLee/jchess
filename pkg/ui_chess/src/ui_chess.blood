@@ -17,6 +17,7 @@ pub struct PendingPromotion {
 pub enum SheetKind {
     Appearance
     Variations
+    GameReview
 }
 
 @derive(Copy, Eq, Show)
@@ -51,6 +52,8 @@ pub enum Msg {
     ToggleArrows
     ToggleThreat
     ClearAnalysis
+    PrevKeyMoment
+    NextKeyMoment
 }
 
 pub struct BoardApp {
@@ -76,6 +79,8 @@ pub struct BoardApp {
     pub multipv: u32 = 3u32
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
+    pub review: Option<analysis.GameReviewSummary> = .None
+    pub active_key_moment: u64 = 0u64
 }
 
 pub const DRAG_SLOP_PX: f32 = 5.0
@@ -262,6 +267,26 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         Msg.ClearAnalysis => {
             let next_gen = s.analysis_inbox.advance_focus()
             s.live_analysis.clear_for_gen(next_gen)
+        },
+        Msg.PrevKeyMoment => {
+            if s.review is .Some(rev) {
+                if !rev.key_moments.is_empty() && s.active_key_moment > 0u64 {
+                    s.active_key_moment = s.active_key_moment - 1u64
+                    let ply = rev.key_moments[s.active_key_moment].ply.to_u64()
+                    let _ = s.tree.go_to(ply)
+                    s.on_position_changed()
+                }
+            }
+        },
+        Msg.NextKeyMoment => {
+            if s.review is .Some(rev) {
+                if s.active_key_moment + 1u64 < rev.key_moments.len() {
+                    s.active_key_moment = s.active_key_moment + 1u64
+                    let ply = rev.key_moments[s.active_key_moment].ply.to_u64()
+                    let _ = s.tree.go_to(ply)
+                    s.on_position_changed()
+                }
+            }
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
@@ -633,7 +658,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             let black_h: f32 = board_px - white_h
             let eval_white_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_white_rgb, 1.0)) })
             let eval_black_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_black_rgb, 1.0)) })
-            let eval_seam_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)) })
+            let eval_seam_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_meniscus_rgb, 1.0)) })
+            let seam_h: f32 = if s.board_theme.is_radiant_variant() { 2.0 } else { 1.0 }
             let board_frame_style = v.style(ui.Style {
                 border_w: 1.0,
                 border: .Some(ui.Color.from_rgb(pal.board_frame_rgb, 0.85)),
@@ -674,11 +700,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.col("eval_bar", ui.Box { w: .Fixed(8.0), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
                     if s.flipped {
                         v.rect("eval_white", ui.Box { w: .Fixed(8.0), h: .Fixed(white_h), style: eval_white_style })
-                        v.rect("eval_seam", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0), style: eval_seam_style })
+                        v.rect("eval_seam", ui.Box { w: .Fixed(8.0), h: .Fixed(seam_h), style: eval_seam_style })
                         v.rect("eval_black", ui.Box { w: .Fixed(8.0), h: .Fill, style: eval_black_style })
                     } else {
                         v.rect("eval_black", ui.Box { w: .Fixed(8.0), h: .Fixed(black_h), style: eval_black_style })
-                        v.rect("eval_seam", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0), style: eval_seam_style })
+                        v.rect("eval_seam", ui.Box { w: .Fixed(8.0), h: .Fixed(seam_h), style: eval_seam_style })
                         v.rect("eval_white", ui.Box { w: .Fixed(8.0), h: .Fill, style: eval_white_style })
                     }
                 }
@@ -741,6 +767,28 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                         row_i = row_i + 1u64
+                    }
+                }
+            }
+
+            // Key-Moment color-coded dot scrubber (visible during Game Review)
+            if s.review is .Some(rev) {
+                if !rev.key_moments.is_empty() {
+                    v.row("review_scrubber", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                        v.button_styled("km_prev", "<", btn_style, Msg.PrevKeyMoment)
+                        let ki = 0u64
+                        while ki < rev.key_moments.len() {
+                            let km = rev.key_moments[ki]
+                            let dot_sz: f32 = if ki == s.active_key_moment { 10.0 } else { 7.0 }
+                            let km_dot = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(km.color_rgb, 1.0)),
+                                corners: ui.CornerShape.Circle,
+                            })
+                            v.rect("km_dot", ui.Box { w: .Fixed(dot_sz), h: .Fixed(dot_sz), style: km_dot })
+                            ki = ki + 1u64
+                        }
+                        v.button_styled("km_next", ">", btn_style, Msg.NextKeyMoment)
+                        v.button_styled("km_summary", "Review", btn_style, Msg.OpenSheet { kind: SheetKind.GameReview })
                     }
                 }
             }
@@ -818,6 +866,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("th_slate", "Slate", btn_style, Msg.SetBoardTheme { theme: BoardTheme.SlateBlue })
                                 v.button_styled("th_bdark", "Blood Dark", btn_style, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
                                 v.button_styled("th_blight", "Blood Light", btn_style, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
+                                v.button_styled("th_indigo", "Indigo", btn_style, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
                             }
                             v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
                                 v.button_styled("pt_regent", "Regent", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
@@ -839,6 +888,23 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     v.button_styled("btn_promote", "Make main line", btn_style, Msg.PromoteVariation { node_id: s.tree.cursor })
                                     v.button_styled("btn_delete", "Delete line", btn_style, Msg.DeleteVariation { node_id: s.tree.cursor })
                                 }
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
+                        SheetKind.GameReview => {
+                            v.text("sheet_title", "Game Review", text_heading)
+                            if s.review is .Some(rev) {
+                                let acc_i = rev.overall_accuracy.to_i64()
+                                let op_i = rev.opening_accuracy.to_i64()
+                                let mid_i = rev.middlegame_accuracy.to_i64()
+                                let end_i = rev.endgame_accuracy.to_i64()
+                                v.text("rev_acc", "Overall accuracy: $acc_i%", text_heading)
+                                v.text("rev_phases", "Opening $op_i% · Middlegame $mid_i% · Endgame $end_i%", text_san)
+                                v.text("rev_counts", "!! ${rev.brilliant_count}  ★ ${rev.best_count}  ✓ ${rev.good_count}  ?! ${rev.inaccuracy_count}  ? ${rev.mistake_count}  ?? ${rev.blunder_count}", text_san)
+                            } else {
+                                v.text("rev_empty", "Play or load a game to view review stats.", text_san)
+                            }
+                            v.row("rev_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
                                 v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
