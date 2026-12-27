@@ -1,0 +1,107 @@
+namespace masters
+
+test "oauth_pkce_and_masters_urls" {
+    let auth = build_pkce_authorize_url("jchess-mobile", "jchess://oauth", "CHAL123", "ST456")
+    assert auth.contains("code_challenge_method=S256")
+    assert auth.contains("client_id=jchess-mobile")
+
+    let url = build_masters_query_url(
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        .Some(1990u32),
+        .Some(2026u32),
+        4u32,
+    )
+    assert url.contains("https://explorer.lichess.ovh/masters?fen=")
+    assert url.contains("%2F")
+    assert url.contains("&since=1990")
+    assert url.contains("&until=2026")
+    assert build_master_game_pgn_url("abc12345") == "https://explorer.lichess.ovh/masters/pgn/abc12345"
+}
+
+test "parse_masters_json_response" {
+    let sample = "{\"white\":1200,\"draws\":1800,\"black\":1000,\"moves\":[{\"uci\":\"c7c5\",\"san\":\"c5\",\"white\":600,\"draws\":900,\"black\":500,\"averageRating\":2540}],\"topGames\":[{\"id\":\"gm001\",\"white\":{\"name\":\"Carlsen, M.\",\"rating\":2832},\"black\":{\"name\":\"Caruana, F.\",\"rating\":2805},\"year\":2024,\"winner\":\"white\"}],\"opening\":{\"eco\":\"B20\",\"name\":\"Sicilian Defense\"}}"
+    let pos = parse_masters_json(sample)?
+    assert pos.white == 1200u64
+    assert pos.moves.len() == 1u64
+    assert pos.moves[0u64].san == "c5"
+    assert pos.moves[0u64].total_games() == 2000u64
+    assert pos.moves[0u64].white_pct() > 29.9 && pos.moves[0u64].white_pct() < 30.1
+    assert pos.topGames.len() == 1u64
+    assert pos.topGames[0u64].id == "gm001"
+    assert pos.opening is .Some(_)
+}
+
+test "masters_client_serialized_429_backoff_and_bounded_cache" {
+    let c = MastersClient.new(2u64)
+    // Opt-in disabled by default
+    assert c.request_position(1u64, "epd1", 1000u64) == DispatchDecision.Disabled
+
+    c.enabled = true
+    c.has_oauth_token = true
+    assert c.request_position(1u64, "epd1", 1000u64) == DispatchDecision.Dispatch { gen: 1u64 }
+
+    // Second request while #1 is in flight -> InFlightBusy
+    assert c.request_position(2u64, "epd2", 1100u64) == DispatchDecision.InFlightBusy
+
+    // Response for #1 arrives after focus moved to #2 -> cached, but stale response NOT published!
+    let published = c.on_http_200(1u64, "epd1", 5000u64)
+    assert !published
+    assert c.published_gen == .None
+
+    // Request #2 now dispatches, hits HTTP 429 -> 60s backoff enforced
+    assert c.request_position(2u64, "epd2", 1200u64) == DispatchDecision.Dispatch { gen: 2u64 }
+    c.on_http_429(2u64, 1500u64)
+    assert c.request_position(3u64, "epd3", 10000u64) is DispatchDecision.RateLimited { .. }
+
+    // After 60s (at 61500ms), request #3 dispatches cleanly
+    assert c.request_position(3u64, "epd3", 61500u64) == DispatchDecision.Dispatch { gen: 3u64 }
+    assert c.on_http_200(3u64, "epd3", 120u64)
+    assert c.published_gen == .Some(3u64)
+
+    // Bounded cache: max_cache_entries = 2 -> adding epd4 evicts oldest (epd1)
+    assert c.request_position(4u64, "epd4", 62000u64) == DispatchDecision.Dispatch { gen: 4u64 }
+    assert c.on_http_200(4u64, "epd4", 80u64)
+    assert c.cache.len() == 2u64
+    assert !c.cache.contains("epd1")
+    assert c.cache.contains("epd4")
+}
+
+test "verify_masters_client_rate_limit_and_cache_invariants" {
+    verify.property(seed: 202606u64, trials: 80u64) { mut t =>
+        let c = MastersClient.new(4u64)
+        c.enabled = true
+        c.has_oauth_token = true
+        let now_ms = 1000u64
+        let gen = 0u64
+        let steps = t.uint_span(1u64, 18u64)
+        let i = 0u64
+        while i < steps {
+            now_ms = now_ms + t.uint_span(500u64, 25000u64)
+            let op = t.pick(4u64)
+            if op == 0u64 || op == 1u64 {
+                gen = gen + 1u64
+                let k = "epd_${t.pick(6u64)}"
+                let was_busy = c.in_flight_gen.is_some()
+                let was_limited = now_ms < c.backoff_until_ms
+                let dec = c.request_position(gen, k, now_ms)
+                if dec is DispatchDecision.Dispatch { .. } {
+                    if was_busy || was_limited { return false }
+                }
+            } else if op == 2u64 {
+                if c.in_flight_gen is .Some(ig) {
+                    let _ = c.on_http_200(ig, "epd_${ig % 6u64}", 100u64)
+                }
+            } else {
+                if c.in_flight_gen is .Some(ig) {
+                    c.on_http_429(ig, now_ms)
+                }
+            }
+            if c.cache.len() > c.max_cache_entries { return false }
+            if c.published_gen is .Some(pg) {
+                if pg != c.focus_gen { return false }
+            }
+            i = i + 1u64
+        }
+        true
+    }
+}

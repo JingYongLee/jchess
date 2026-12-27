@@ -1,0 +1,199 @@
+namespace masters
+
+@derive(std.Json)
+pub struct MastersMove {
+    pub uci: str
+    pub san: str
+    pub white: u64
+    pub draws: u64
+    pub black: u64
+    pub averageRating: u32 = 0u32
+}
+
+pub fn MastersMove.total_games(m: MastersMove) -> u64 {
+    m.white + m.draws + m.black
+}
+
+pub fn MastersMove.white_pct(m: MastersMove) -> f64 {
+    let t = m.total_games()
+    if t == 0u64 { return 0.0 }
+    (m.white.to_f64() * 100.0) / t.to_f64()
+}
+
+pub fn MastersMove.draw_pct(m: MastersMove) -> f64 {
+    let t = m.total_games()
+    if t == 0u64 { return 0.0 }
+    (m.draws.to_f64() * 100.0) / t.to_f64()
+}
+
+pub fn MastersMove.black_pct(m: MastersMove) -> f64 {
+    let t = m.total_games()
+    if t == 0u64 { return 0.0 }
+    (m.black.to_f64() * 100.0) / t.to_f64()
+}
+
+@derive(std.Json)
+pub struct MastersPlayer {
+    pub name: str
+    pub rating: u32 = 0u32
+}
+
+@derive(std.Json)
+pub struct MastersGameRef {
+    pub id: str
+    pub white: MastersPlayer
+    pub black: MastersPlayer
+    pub year: u32 = 0u32
+    pub winner: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct MastersOpening {
+    pub eco: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct MastersPosition {
+    pub white: u64 = 0u64
+    pub draws: u64 = 0u64
+    pub black: u64 = 0u64
+    pub moves: Vec<MastersMove> = Vec.new<MastersMove>()
+    pub topGames: Vec<MastersGameRef> = Vec.new<MastersGameRef>()
+    pub opening: Option<MastersOpening> = .None
+}
+
+pub fn parse_masters_json(body: str) -> MastersPosition fails { std.json.Bad } {
+    std.json.decode<MastersPosition>(body)?
+}
+
+priv fn url_encode_fen(fen: str) -> str {
+    fen.replace(" ", "%20").replace("/", "%2F")
+}
+
+/// Per-user OAuth 2.0 PKCE authorize URL for Lichess (no extra scopes required for Masters).
+pub fn build_pkce_authorize_url(
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    state: str,
+) -> str {
+    "https://lichess.org/oauth?response_type=code&client_id=$client_id&redirect_uri=$redirect_uri&code_challenge_method=S256&code_challenge=$code_challenge&state=$state"
+}
+
+pub fn build_masters_query_url(
+    fen: str,
+    since_year: Option<u32>,
+    until_year: Option<u32>,
+    top_games: u32,
+) -> str {
+    let enc_fen = url_encode_fen(fen)
+    let url = "https://explorer.lichess.ovh/masters?fen=$enc_fen&topGames=$top_games"
+    if since_year is .Some(sy) {
+        url = "$url&since=$sy"
+    }
+    if until_year is .Some(uy) {
+        url = "$url&until=$uy"
+    }
+    url
+}
+
+pub fn build_master_game_pgn_url(game_id: str) -> str {
+    "https://explorer.lichess.ovh/masters/pgn/$game_id"
+}
+
+pub const RATE_LIMIT_BACKOFF_MS: u64 = 60000u64
+
+@derive(Copy, Eq, Show)
+pub enum DispatchDecision {
+    Disabled
+    CacheHit
+    InFlightBusy
+    RateLimited { retry_after_ms: u64 }
+    Dispatch { gen: u64 }
+}
+
+/// Opt-in Lichess Masters client state machine enforcing:
+/// - Explicit user opt-in + OAuth token presence
+/// - 1-at-a-time serialized requests
+/// - 60-second backoff after HTTP 429
+/// - Stale response discard (`resp_gen != focus_gen`)
+/// - Bounded operational cache (`max_cache_entries`)
+pub struct MastersClient {
+    pub enabled: bool = false
+    pub has_oauth_token: bool = false
+    pub focus_gen: u64 = 0u64
+    pub in_flight_gen: Option<u64> = .None
+    pub backoff_until_ms: u64 = 0u64
+    pub max_cache_entries: u64 = 128u64
+    pub cache: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>()
+    pub published_gen: Option<u64> = .None
+}
+
+pub fn MastersClient.new(max_cache_entries: u64) -> MastersClient {
+    MastersClient {
+        max_cache_entries: std.num.max(max_cache_entries.to_i64(), 1i64).to_u64(),
+    }
+}
+
+pub fn MastersClient.request_position(
+    mut c: MastersClient,
+    gen: u64,
+    epd_key: str,
+    now_ms: u64,
+) -> DispatchDecision {
+    c.focus_gen = gen
+    c.published_gen = .None
+    if !c.enabled || !c.has_oauth_token {
+        return DispatchDecision.Disabled
+    }
+    if c.cache.get_view(epd_key).is_some() {
+        c.published_gen = .Some(gen)
+        return DispatchDecision.CacheHit
+    }
+    if c.in_flight_gen.is_some() {
+        return DispatchDecision.InFlightBusy
+    }
+    if now_ms < c.backoff_until_ms {
+        return DispatchDecision.RateLimited { retry_after_ms: c.backoff_until_ms - now_ms }
+    }
+    c.in_flight_gen = .Some(gen)
+    DispatchDecision.Dispatch { gen }
+}
+
+pub fn MastersClient.on_http_200(mut c: MastersClient, resp_gen: u64, epd_key: str, total_games: u64) -> bool {
+    if c.in_flight_gen == .Some(resp_gen) {
+        c.in_flight_gen = .None
+    }
+    // Bounded operational cache (evict oldest entry when full)
+    if !c.cache.contains(epd_key) && c.cache.len() >= c.max_cache_entries {
+        let evict_key: Option<str> = match c.cache.key_view_at(0u64) {
+            .Some(oldest) => .Some(oldest.to_owned()),
+            .None => .None,
+        }
+        if evict_key is .Some(k) {
+            let _ = c.cache.remove(k)
+        }
+    }
+    c.cache.insert(epd_key.clone(), total_games)
+
+    // Discard stale responses that no longer match current focus
+    if resp_gen == c.focus_gen {
+        c.published_gen = .Some(resp_gen)
+        return true
+    }
+    false
+}
+
+pub fn MastersClient.on_http_429(mut c: MastersClient, resp_gen: u64, now_ms: u64) {
+    if c.in_flight_gen == .Some(resp_gen) {
+        c.in_flight_gen = .None
+    }
+    c.backoff_until_ms = now_ms + RATE_LIMIT_BACKOFF_MS
+}
+
+pub fn MastersClient.on_error(mut c: MastersClient, resp_gen: u64) {
+    if c.in_flight_gen == .Some(resp_gen) {
+        c.in_flight_gen = .None
+    }
+}
