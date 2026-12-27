@@ -1,0 +1,65 @@
+namespace ui_harness
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { fallback } else { v },
+        .None => fallback,
+    }
+}
+
+priv fn filter_specs(move all: Vec<UiStateSpec>, needle: str) -> Vec<UiStateSpec> {
+    if needle.is_empty() {
+        return all
+    }
+    let out = Vec.new<UiStateSpec>()
+    let i = 0u64
+    while i < all.len() {
+        if all[i].id.contains(needle) || all[i].group.contains(needle) {
+            out.push(all[i].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, svg.Error, image.Error } {
+    let out_dir = env_or("JCHESS_HARNESS_OUT", "vrt-out/harness")
+    let mode = env_or("JCHESS_HARNESS_MODE", "all")
+    let filter = env_or("JCHESS_HARNESS_FILTER", "")
+    let scale_str = env_or("JCHESS_HARNESS_SCALE", "1x")
+    let scale = if scale_str == "2x" { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
+
+    let specs = filter_specs(move build_state_catalog(), filter)
+    let t0 = std.sys.Clock.now()
+
+    if mode == "fakeshell" {
+        let i = 0u64
+        while i < specs.len() {
+            let r = step_fakeshell(specs[i])
+            let w = step_headless_window(specs[i])
+            std.sys.Stdio.write_out("[fakeshell] ${r.id}: quads=${r.quads} hits=${r.hits} encoded_quads=${w.quads} a11y=${w.a11y}\n")?
+            i = i + 1u64
+        }
+        let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        std.sys.Stdio.write_out("ui_harness: checked ${specs.len()} states (FakeShell + Window.headless) in ${dt_ms} ms\n")?
+        return 0u8
+    }
+
+    let save_individuals = mode != "grid"
+    let reports = provide { ui.WindowHost } {
+        render_all_gpu(specs.view_of(), out_dir, save_individuals, scale)?
+    }
+
+    let gpu_count = 0u64
+    let i = 0u64
+    while i < reports.len() {
+        let r = reports[i]
+        if r.gpu_rendered { gpu_count = gpu_count + 1u64 }
+        let tag = if r.gpu_rendered { "gpu" } else { "fakeshell" }
+        std.sys.Stdio.write_out("[${tag}] ${r.id} (${r.label}): quads=${r.quads} nodes=${r.hits} a11y=${r.a11y}\n")?
+        i = i + 1u64
+    }
+    let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    std.sys.Stdio.write_out("ui_harness: rendered ${reports.len()} states (${gpu_count} GPU offscreen) in ${dt_ms} ms -> ${out_dir}/grid_portrait.png & ${out_dir}/grid_wide.png\n")?
+    0u8
+}

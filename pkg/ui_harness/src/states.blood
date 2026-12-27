@@ -1,0 +1,440 @@
+namespace ui_harness
+
+/// Declarative recipe for a single deterministic UI state in the headless catalog.
+/// To add a new state or axis, append a new `UiStateSpec` in `build_state_catalog()`
+/// (or add a variant to `StatePreset` / `ViewportPreset` below).
+@derive(Copy, Eq, Show)
+pub enum ViewportPreset {
+    Portrait
+    Landscape
+    Compact
+    Desktop
+}
+
+pub fn ViewportPreset.dims(vp: ViewportPreset) -> (f32, f32, ui_chess.LayoutMode) {
+    match vp {
+        ViewportPreset.Portrait => (412.0, 915.0, ui_chess.LayoutMode.Portrait),
+        ViewportPreset.Landscape => (915.0, 412.0, ui_chess.LayoutMode.Landscape),
+        ViewportPreset.Compact => (320.0, 568.0, ui_chess.LayoutMode.Portrait),
+        ViewportPreset.Desktop => (1120.0, 720.0, ui_chess.LayoutMode.Desktop),
+    }
+}
+
+pub fn ViewportPreset.is_wide(vp: ViewportPreset) -> bool {
+    match vp {
+        ViewportPreset.Landscape | ViewportPreset.Desktop => true,
+        ViewportPreset.Portrait | ViewportPreset.Compact => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PositionPreset {
+    StartEmpty
+    SicilianLive
+    BranchingTree
+    PawnPromotion
+    EndgameSyzygy
+    GameReviewed
+}
+
+pub struct UiStateSpec {
+    pub id: str
+    pub label: str
+    pub group: str
+    pub viewport: ViewportPreset
+    pub ui_theme: ui.tokens.Theme
+    pub board_theme: ui_chess.BoardTheme
+    pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
+    pub position: PositionPreset = PositionPreset.SicilianLive
+    pub tab: ui_chess.PanelTab = ui_chess.PanelTab.Lines
+    pub sheet: ui_chess.SheetState = ui_chess.SheetState.Closed
+    pub banner: ui_chess.StatusBanner = ui_chess.StatusBanner.None
+    pub flipped: bool = false
+    pub engine_paused: bool = false
+    pub show_threat: bool = false
+    pub active_engine_id: str = "stockfish"
+    pub masters_opt_in: bool = false
+}
+
+priv fn sample_opening_book() -> openings.OpeningBook {
+    let tsv = "epd\teco\tname\nrnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -\tB20\tSicilian Defense\nrnbqkbnr/pp2pppp/3p4/8/3NP3/8/PPP2PPP/RNBQKB1R b KQkq -\tB54\tSicilian Open\n"
+    openings.OpeningBook.from_tsv(tsv)
+}
+
+priv fn inject_live_analysis(mut app: ui_chess.BoardApp, engine_name: str, white_cp1: i32, move pv1: Vec<str>, white_cp2: i32, move pv2: Vec<str>, white_cp3: i32, move pv3: Vec<str>) {
+    let gen = app.analysis_inbox.focus_gen
+    let l1 = engine.PvLine {
+        rank: 1u32,
+        depth: 19u32,
+        score: engine.Score.Cp { white_cp: white_cp1 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: move pv1,
+    }
+    let l2 = engine.PvLine {
+        rank: 2u32,
+        depth: 19u32,
+        score: engine.Score.Cp { white_cp: white_cp2 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: move pv2,
+    }
+    let l3 = engine.PvLine {
+        rank: 3u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: white_cp3 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: move pv3,
+    }
+    let snap = engine.AnalysisSnapshot {
+        gen,
+        engine_name: engine_name.clone(),
+        pvs: [l1, l2, l3],
+    }
+    let _ = app.analysis_inbox.post_snapshot(move snap)
+    let _ = app.pump_analysis()
+}
+
+/// Materializes a deterministic `ui_chess.BoardApp` from a `UiStateSpec`.
+pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
+    let app = ui_chess.BoardApp.new()
+    app.set_opening_book(sample_opening_book())
+
+    let (vw, vh, layout) = spec.viewport.dims()
+    app.viewport_w = vw
+    app.viewport_h = vh
+    app.layout_mode = layout
+    // Clean desktop/headless insets so tiles have balanced framing
+    if spec.viewport.is_wide() {
+        app.inset_top = 8.0
+        app.inset_bottom = 8.0
+        app.inset_left = 8.0
+        app.inset_right = 8.0
+    } else {
+        app.inset_top = 12.0
+        app.inset_bottom = 12.0
+        app.inset_left = 0.0
+        app.inset_right = 0.0
+    }
+
+    app.board_theme = spec.board_theme
+    app.surface_mode = match spec.ui_theme {
+        ui.tokens.Theme.Dark => ui_chess.SurfaceMode.Dark,
+        ui.tokens.Theme.Light => ui_chess.SurfaceMode.Light,
+    }
+    app.piece_theme = spec.piece_theme
+    app.active_engine_id = spec.active_engine_id.clone()
+    app.flipped = spec.flipped
+    app.engine_paused = spec.engine_paused
+    app.show_threat = spec.show_threat
+    app.masters_opt_in = spec.masters_opt_in
+
+    match spec.position {
+        PositionPreset.StartEmpty => {
+            // Leave at startpos with empty live analysis (loading/empty state)
+        },
+        PositionPreset.SicilianLive => {
+            let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 *")
+            app.refresh_opening()
+            let eng_lbl = if spec.active_engine_id == "patricia" { "Patricia 5.1" } else { "Stockfish 19" }
+            inject_live_analysis(
+                mut app,
+                eng_lbl,
+                42i32,
+                ["g8f6", "b1c3", "a7a6", "f1e2", "e7e5", "d4b3"],
+                18i32,
+                ["b8c6", "b1c3", "g8f6", "f1c4", "e7e6"],
+                -35i32,
+                ["e7e5", "d4b5", "d6d5", "e4d5"],
+            )
+        },
+        PositionPreset.BranchingTree => {
+            let _ = app.import_pgn("1. e4 c5 2. c3 (2. Nf3 d6 3. d4) (2. Nc3 Nc6) 2... d5 3. exd5 Qxd5 *")
+            app.refresh_opening()
+            inject_live_analysis(
+                mut app,
+                "Stockfish 19",
+                28i32,
+                ["d2d4", "g8f6", "g1f3", "e7e6"],
+                10i32,
+                ["g1f3", "b8c6", "d2d4", "c5d4"],
+                -15i32,
+                ["f1e2", "b8c6", "g1f3"],
+            )
+        },
+        PositionPreset.PawnPromotion => {
+            let _ = app.import_fen("7k/P7/8/8/8/8/8/7K w - - 0 1")
+            app.update(ui_chess.Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 6u8 } })
+            app.update(ui_chess.Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 7u8 } })
+        },
+        PositionPreset.EndgameSyzygy => {
+            let _ = app.import_fen("8/5k2/8/4P3/8/8/4K3/8 w - - 0 42")
+            inject_live_analysis(
+                mut app,
+                "Stockfish 19",
+                480i32,
+                ["e2e3", "f7e6", "e3e4", "e6e7", "e4d5"],
+                320i32,
+                ["e2d3", "f7e6", "d3d4"],
+                0i32,
+                ["e5e6", "f7e6"],
+            )
+        },
+        PositionPreset.GameReviewed => {
+            let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
+            app.refresh_opening()
+            app.update(ui_chess.Msg.RunGameReview)
+        },
+    }
+
+    app.active_tab = spec.tab
+    app.sheet = spec.sheet
+    app.banner = spec.banner
+    app
+}
+
+/// Exhaustive catalog of meaningful `jchess` UI states across themes, tabs, sheets,
+/// banners, game states, and form factors (Portrait, Compact, Landscape, Desktop).
+pub fn build_state_catalog() -> Vec<UiStateSpec> {
+    let out = Vec.new<UiStateSpec>()
+
+    // --- Group 1: Portrait core states & themes (412x915) ---
+    out.push(UiStateSpec {
+        id: "01_portrait_empty_dark",
+        label: "Start (Empty / Waiting)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.StartEmpty,
+    })
+    out.push(UiStateSpec {
+        id: "02_portrait_lines_dark",
+        label: "Sicilian Live (Blood Dark)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.SicilianLive,
+        show_threat: true,
+    })
+    out.push(UiStateSpec {
+        id: "03_portrait_lines_light",
+        label: "Sicilian Live (Blood Light)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.BloodLight,
+        position: PositionPreset.SicilianLive,
+    })
+    out.push(UiStateSpec {
+        id: "04_portrait_indigo_flipped",
+        label: "Flipped (Radiant Indigo)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.RadiantIndigo,
+        piece_theme: assets_svg.PieceTheme.Vertex,
+        position: PositionPreset.SicilianLive,
+        flipped: true,
+    })
+    out.push(UiStateSpec {
+        id: "05_portrait_moves_tree",
+        label: "Moves Tab (Variation Tree)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.BranchingTree,
+        tab: ui_chess.PanelTab.Moves,
+    })
+    out.push(UiStateSpec {
+        id: "06_portrait_masters_tab",
+        label: "Masters Tab (Offline)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Walnut,
+        position: PositionPreset.SicilianLive,
+        tab: ui_chess.PanelTab.Masters,
+    })
+    out.push(UiStateSpec {
+        id: "07_portrait_report_tab",
+        label: "Report Tab (Game Review)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+    })
+    out.push(UiStateSpec {
+        id: "08_portrait_paused_endgame",
+        label: "Endgame Syzygy (Paused)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.EndgameSyzygy,
+        engine_paused: true,
+    })
+
+    // --- Group 2: Portrait overlays, sheets & error banners (412x915) ---
+    out.push(UiStateSpec {
+        id: "09_portrait_promotion",
+        label: "Promotion Picker Overlay",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.PawnPromotion,
+    })
+    out.push(UiStateSpec {
+        id: "10_portrait_sheet_engines",
+        label: "Sheet: Engines",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        active_engine_id: "patricia",
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+    })
+    out.push(UiStateSpec {
+        id: "11_portrait_sheet_appearance",
+        label: "Sheet: Appearance",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Appearance },
+    })
+    out.push(UiStateSpec {
+        id: "12_portrait_sheet_settings",
+        label: "Sheet: Settings",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        show_threat: true,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
+    })
+    out.push(UiStateSpec {
+        id: "13_portrait_sheet_command",
+        label: "Sheet: Command Menu",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandMenu },
+    })
+    out.push(UiStateSpec {
+        id: "14_portrait_sheet_full_pv",
+        label: "Sheet: Full PV Lines",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.FullVariations },
+    })
+    out.push(UiStateSpec {
+        id: "15_portrait_sheet_import",
+        label: "Sheet: Import & Export",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.ImportExport },
+    })
+    out.push(UiStateSpec {
+        id: "16_portrait_banner_error",
+        label: "Banner: Import Error",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        banner: ui_chess.StatusBanner.ImportError,
+    })
+
+    // --- Group 3: Compact Break-UI stress (320x568) ---
+    out.push(UiStateSpec {
+        id: "17_compact_lines_dark",
+        label: "Compact 320x568 Dark",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.SicilianLive,
+    })
+    out.push(UiStateSpec {
+        id: "18_compact_sheet_settings",
+        label: "Compact 320x568 Settings",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.BloodLight,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
+    })
+
+    // --- Group 4: Landscape mobile (915x412) ---
+    out.push(UiStateSpec {
+        id: "19_landscape_lines_dark",
+        label: "Landscape Dark (Lines)",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.SicilianLive,
+        show_threat: true,
+    })
+    out.push(UiStateSpec {
+        id: "20_landscape_moves_light",
+        label: "Landscape Light (Moves)",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.BloodLight,
+        position: PositionPreset.BranchingTree,
+        tab: ui_chess.PanelTab.Moves,
+    })
+    out.push(UiStateSpec {
+        id: "21_landscape_report_dark",
+        label: "Landscape Dark (Report)",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+    })
+    out.push(UiStateSpec {
+        id: "22_landscape_sheet_engines",
+        label: "Landscape Sheet: Engines",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+    })
+
+    // --- Group 5: Desktop (1120x720) ---
+    out.push(UiStateSpec {
+        id: "23_desktop_lines_dark",
+        label: "Desktop 1120x720 Dark",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.SicilianLive,
+        show_threat: true,
+    })
+    out.push(UiStateSpec {
+        id: "24_desktop_report_light",
+        label: "Desktop 1120x720 Light",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.BloodLight,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+    })
+
+    out
+}

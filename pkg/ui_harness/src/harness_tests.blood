@@ -1,0 +1,215 @@
+namespace ui_harness
+
+/// Adapter matching `Scene.input_with`'s `on` signature (`move cmds -> ui.Cmds<Msg>`).
+priv fn harness_on(mut s: ui_chess.BoardApp, move msg: ui_chess.Msg, move cmds: ui.Cmds<ui_chess.Msg>) -> ui.Cmds<ui_chess.Msg> {
+    let c = move cmds
+    ui_chess.on(mut s, move msg, mut c)
+    c
+}
+
+/// Clicks the center of `target_id` using real pointer `Move` -> `Down` -> `Up` events.
+priv fn click_id(
+    mut scene: ui.Scene<ui_chess.Msg>,
+    mut app: ui_chess.BoardApp,
+    target_id: ui.Id,
+) -> bool {
+    let .Some(r) = scene.rect_of(target_id) else { return false }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    scene.input_with(mut app, ui.Input.Move { x: cx, y: cy }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Down { x: cx, y: cy }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Up { x: cx, y: cy }, ui_chess.draw, harness_on)
+    true
+}
+
+/// Pure-Blood VM-safe test: verifies all 24 catalog specs have unique IDs and valid viewport presets.
+test "catalog_metadata_and_unique_ids" {
+    let specs = build_state_catalog()
+    assert specs.len() == 24u64
+
+    let i = 0u64
+    while i < specs.len() {
+        let spec = specs[i]
+        let (vw, vh, _) = spec.viewport.dims()
+        assert vw > 0.0 && vh > 0.0
+        let j = i + 1u64
+        while j < specs.len() {
+            assert spec.id != specs[j].id
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Pure-Blood VM-safe test: verifies every `PositionPreset` materializes a valid `BoardApp`.
+test "catalog_build_all_position_presets" {
+    let specs = build_state_catalog()
+    // Indices covering all 6 PositionPresets: StartEmpty(0), SicilianLive(1), BranchingTree(4),
+    // GameReviewed(6), EndgameSyzygy(7), PawnPromotion(8)
+    let idxs: [u64; 6] = [0u64, 1u64, 4u64, 6u64, 7u64, 8u64]
+    let k = 0u64
+    while k < 6u64 {
+        let spec = specs[idxs[k]]
+        let app = build_app(spec)
+        assert app.tree.cursor < app.tree.nodes.len()
+        assert app.board_theme == spec.board_theme
+        assert app.active_tab == spec.tab
+        assert app.sheet == spec.sheet
+        assert app.banner == spec.banner
+        assert app.flipped == spec.flipped
+        assert app.engine_paused == spec.engine_paused
+        k = k + 1u64
+    }
+}
+
+@tag("native_ui")
+test "exhaustive_catalog_fakeshell_and_headless_window_all_24_states" {
+    let specs = build_state_catalog()
+    assert specs.len() >= 20u64
+
+    let i = 0u64
+    while i < specs.len() {
+        let spec = specs[i]
+        let fs = step_fakeshell(spec)
+        assert fs.quads >= 64u64
+        assert fs.hits >= 64u64
+
+        let hw = step_headless_window(spec)
+        assert hw.quads >= 64u64
+        assert hw.a11y > 0u64
+        i = i + 1u64
+    }
+}
+
+@tag("native_ui")
+test "interaction_pointer_click_opens_sheet_and_scrim_dismisses" {
+    let app = ui_chess.BoardApp.new()
+    app.viewport_w = 412.0
+    app.viewport_h = 915.0
+    app.inset_top = 12.0
+    app.inset_bottom = 12.0
+
+    let scene = ui.Scene.open<ui_chess.Msg>(2048u64, 412.0, 915.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+
+    // Portrait root path: viewport -> root -> opening_bar -> btn_eng_pill
+    let vp = ui.Id.root().child("viewport")
+    let eng_btn = vp.child("root").child("opening_bar").child("btn_eng_pill")
+    assert click_id(mut scene, mut app, eng_btn)
+    assert app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines }
+
+    // Re-step scene so sheet overlay & scrim are laid out, then dismiss via scrim_dismiss
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+    let scrim_id = vp.child("sheet_scrim").child("scrim_dismiss")
+    assert click_id(mut scene, mut app, scrim_id)
+    assert app.sheet == ui_chess.SheetState.Closed
+}
+
+@tag("native_ui")
+test "interaction_tabs_pause_and_keyboard_activation" {
+    let app = ui_chess.BoardApp.new()
+    app.viewport_w = 412.0
+    app.viewport_h = 915.0
+    let scene = ui.Scene.open<ui_chess.Msg>(2048u64, 412.0, 915.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+
+    let tabs = ui.Id.root().child("viewport").child("root").child("workspace").child("ws_tabs")
+    let tab_moves = tabs.child("tab_moves")
+    let tab_masters = tabs.child("tab_masters")
+    let btn_pause = tabs.child("btn_pause")
+
+    // Pointer click Moves tab
+    assert click_id(mut scene, mut app, tab_moves)
+    assert app.active_tab == ui_chess.PanelTab.Moves
+
+    // Activate Masters tab via a11y Activate input
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+    scene.input_with(mut app, ui.Input.Activate { id: tab_masters }, ui_chess.draw, harness_on)
+    assert app.active_tab == ui_chess.PanelTab.Masters
+
+    // Focus + Space key toggles engine pause
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+    scene.input_with(mut app, ui.Input.Focus { id: btn_pause }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Space }, ui_chess.draw, harness_on)
+    assert app.engine_paused
+}
+
+@tag("native_ui")
+test "interaction_play_e2_e4_via_board_pointer_clicks" {
+    let app = ui_chess.BoardApp.new()
+    app.viewport_w = 412.0
+    app.viewport_h = 915.0
+    let scene = ui.Scene.open<ui_chess.Msg>(2048u64, 412.0, 915.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+
+    // Locate the 8x8 board container rect and compute e2 (file 4, rank 1 -> row 6) & e4 (file 4, rank 3 -> row 4)
+    let board_id = ui.Id.root().child("viewport").child("root").child("board_row").child("board_stack").child("board")
+    let .Some(br) = scene.rect_of(board_id) else {
+        assert false
+        return
+    }
+    let sq_w = br.w / 8.0
+    let sq_h = br.h / 8.0
+
+    let e2_x = br.x + 4.5 * sq_w
+    let e2_y = br.y + 6.5 * sq_h
+    scene.input_with(mut app, ui.Input.Move { x: e2_x, y: e2_y }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Down { x: e2_x, y: e2_y }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Up { x: e2_x, y: e2_y }, ui_chess.draw, harness_on)
+    assert app.selected == .Some(chess.Square { file: 4u8, rank: 1u8 })
+
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+
+    let e4_x = br.x + 4.5 * sq_w
+    let e4_y = br.y + 4.5 * sq_h
+    scene.input_with(mut app, ui.Input.Move { x: e4_x, y: e4_y }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Down { x: e4_x, y: e4_y }, ui_chess.draw, harness_on)
+    scene.input_with(mut app, ui.Input.Up { x: e4_x, y: e4_y }, ui_chess.draw, harness_on)
+    assert app.tree.cursor == 1u64
+    assert app.tree.nodes[1u64].san == "e4"
+}
+
+@tag("native_ui")
+test "gpu_offscreen_headless_surface_renders_nonzero_pixels" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let win = ui.Window.open(412.0, 915.0, "smoke", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !win.is_open() { return }
+        defer win.close()
+
+        let spec = build_state_catalog()[1u64]
+        let app = build_app(spec)
+        let scene = ui.Scene.open<ui_chess.Msg>(2048u64, 412.0, 915.0)
+        scene.prefer(.Instant)
+
+        let k1 = scene.step_host_with(app, mut win, ui_chess.draw)
+        let _ = win.present_offscreen(mut scene, k1, false)
+        scene.invalidate()
+        let k2 = scene.step_host_with(app, mut win, ui_chess.draw)
+        let _ = win.present_offscreen(mut scene, k2, false)
+
+        let sz = win.pixel_size()
+        let bytes = sz.byte_len()
+        assert bytes > 0u64
+        let px = Vec.filled<u8>(bytes, 0u8)
+        assert win.read_pixels(mut px) == bytes
+        // Confirm at least one non-black pixel was rendered
+        let any_lit = false
+        let i = 0u64
+        while i < bytes {
+            if px[i] > 16u8 { any_lit = true; break }
+            i = i + 4u64
+        }
+        assert any_lit
+    }
+}
