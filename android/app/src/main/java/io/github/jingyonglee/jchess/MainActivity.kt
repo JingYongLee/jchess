@@ -145,6 +145,8 @@ class MainActivity : ComponentActivity() {
         if (wm.isInstalled()) {
             EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
+        lichessToken = getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
+            .getString("access_token", null)
         bleTransport = BleChessTransport(this) { ev ->
             EngineProcessHost.nativeFeedClipText(ev.toByteArray(StandardCharsets.UTF_8))
         }
@@ -324,9 +326,27 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         val pkce = activePkce ?: return
         val code = LichessOAuthHelper.parseCallbackCode(intent.data, pkce.state) ?: return
-        Toast.makeText(this, "Lichess authorization received", Toast.LENGTH_SHORT).show()
         activePkce = null
-        lichessToken = code
+        Toast.makeText(this, "Completing Lichess sign-in...", Toast.LENGTH_SHORT).show()
+        Thread({
+            val res = LichessOAuthHelper.exchangeCodeForToken(code, pkce.verifier)
+            if (res.isSuccess) {
+                val token = res.getOrThrow()
+                lichessToken = token
+                getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
+                    .edit().putString("access_token", token).apply()
+                runOnUiThread {
+                    Toast.makeText(this, "Connected to Lichess", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                runOnUiThread {
+                    Toast.makeText(this, "Lichess sign-in failed", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, "jchess-oauth-token").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun fetchMastersAsync(fen: String) {
