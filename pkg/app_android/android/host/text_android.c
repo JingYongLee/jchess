@@ -1119,13 +1119,14 @@ bool blood_android_text_rasterize_locale(
         arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
     if (jni_clear_exc(env)) goto cleanup;
 
-    // Compare premultiplied channels: getPixels rounds when undoing premultiplication.
-    bool color = !t->encoded && ink != UINT32_MAX;
-    if (!color) {
+    // Keep all UI text on the R8 mask atlas plane (avoids Android 16/Pixel 11 Skia channel
+    // rounding tripping the RGBA color-emoji plane and sampling R8 as red-on-black).
+    bool color = false;
+    {
         alpha = malloc((size_t)total_px);
         if (!alpha) goto cleanup;
         jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
-        for (size_t off = 0; off < total_px && !color;) {
+        for (size_t off = 0; off < total_px;) {
             jsize n = (jsize)(total_px - off);
             if (n > BLOOD_TEXT_PIXEL_CHUNK) n = BLOOD_TEXT_PIXEL_CHUNK;
             (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
@@ -1133,16 +1134,6 @@ bool blood_android_text_rasterize_locale(
             for (jsize k = 0; k < n; ++k) {
                 uint32_t p = (uint32_t)chunk[k];
                 alpha[off + k] = (uint8_t)(p >> 24);
-                if (!(p >> 24) || (p & 0xffffffu) == (ink & 0xffffffu)) continue;
-                if (!t->encoded) {
-                    color = true;
-                    break;
-                }
-                for (unsigned shift = 0; shift < 24; shift += 8) {
-                    int delta = (int)((p >> shift) & 255) - (int)((ink >> shift) & 255);
-                    if (abs(delta) * (int)(p >> 24) > 255) color = true;
-                }
-                if (color) break;
             }
             off += (size_t)n;
         }
