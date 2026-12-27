@@ -1,84 +1,5 @@
 namespace ui_chess
 
-@derive(Copy, Eq, Hash, Show)
-pub enum BoardTheme {
-    Green
-    Walnut
-    SlateBlue
-    WarmGray
-    Plum
-}
-
-pub fn BoardTheme.id(t: BoardTheme) -> str {
-    match t {
-        BoardTheme.Green => "green",
-        BoardTheme.Walnut => "walnut",
-        BoardTheme.SlateBlue => "slate_blue",
-        BoardTheme.WarmGray => "warm_gray",
-        BoardTheme.Plum => "plum",
-    }
-}
-
-pub fn BoardTheme.label(t: BoardTheme) -> str {
-    match t {
-        BoardTheme.Green => "Green",
-        BoardTheme.Walnut => "Walnut",
-        BoardTheme.SlateBlue => "Slate Blue",
-        BoardTheme.WarmGray => "Warm Gray",
-        BoardTheme.Plum => "Plum",
-    }
-}
-
-pub fn BoardTheme.light_rgb(t: BoardTheme) -> u32 {
-    match t {
-        BoardTheme.Green => 0xE9E5D4u32,
-        BoardTheme.Walnut => 0xF0DFC2u32,
-        BoardTheme.SlateBlue => 0xE1E8ECu32,
-        BoardTheme.WarmGray => 0xE8E3DBu32,
-        BoardTheme.Plum => 0xEDE3E8u32,
-    }
-}
-
-pub fn BoardTheme.dark_rgb(t: BoardTheme) -> u32 {
-    match t {
-        BoardTheme.Green => 0x6A994Fu32,
-        BoardTheme.Walnut => 0xAF8764u32,
-        BoardTheme.SlateBlue => 0x839CACu32,
-        BoardTheme.WarmGray => 0xA59C90u32,
-        BoardTheme.Plum => 0xAD8FA4u32,
-    }
-}
-
-pub fn BoardTheme.last_move_light_rgb(t: BoardTheme) -> u32 {
-    match t {
-        BoardTheme.Green => 0xD3C9BAu32,
-        BoardTheme.Walnut => 0xD5CB92u32,
-        BoardTheme.SlateBlue => 0xD5D5A5u32,
-        BoardTheme.WarmGray => 0xD6CF9Fu32,
-        BoardTheme.Plum => 0xD9D2A3u32,
-    }
-}
-
-pub fn BoardTheme.last_move_dark_rgb(t: BoardTheme) -> u32 {
-    match t {
-        BoardTheme.Green => 0x897565u32,
-        BoardTheme.Walnut => 0x9C995Bu32,
-        BoardTheme.SlateBlue => 0xA5AA70u32,
-        BoardTheme.WarmGray => 0xAAA16Du32,
-        BoardTheme.Plum => 0xAAA16Fu32,
-    }
-}
-
-pub fn BoardTheme.next(t: BoardTheme) -> BoardTheme {
-    match t {
-        BoardTheme.Green => BoardTheme.Walnut,
-        BoardTheme.Walnut => BoardTheme.SlateBlue,
-        BoardTheme.SlateBlue => BoardTheme.WarmGray,
-        BoardTheme.WarmGray => BoardTheme.Plum,
-        BoardTheme.Plum => BoardTheme.Green,
-    }
-}
-
 @derive(Copy, Eq, Show)
 pub enum DragState {
     Idle
@@ -131,6 +52,7 @@ pub enum Msg {
 pub struct BoardApp {
     pub tree: chess.MoveTree
     pub flipped: bool = false
+    pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
     pub reduced_motion: bool = false
@@ -515,11 +437,17 @@ priv fn status_text(s: BoardApp, pos: chess.Position) -> str {
         chess.GameOutcome.Ongoing => {
             let rep = s.tree.repetition_level()
             match rep {
-                chess.RepetitionLevel.Fivefold => "5-fold repetition",
-                chess.RepetitionLevel.Threefold => "3-fold claimable",
-                chess.RepetitionLevel.None => match pos.side {
-                    chess.Side.White => "White to move",
-                    chess.Side.Black => "Black to move",
+                chess.RepetitionLevel.Fivefold => "Fivefold repetition",
+                chess.RepetitionLevel.Threefold => "Threefold repetition",
+                chess.RepetitionLevel.None => {
+                    if s.tree.cursor == 0u64 {
+                        "Starting position"
+                    } else {
+                        match pos.side {
+                            chess.Side.White => "White to move",
+                            chess.Side.Black => "Black to move",
+                        }
+                    }
                 },
             }
         },
@@ -527,6 +455,7 @@ priv fn status_text(s: BoardApp, pos: chess.Position) -> str {
 }
 
 pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
+    let pal = palette_for(s.board_theme, s.surface_mode)
     let pos = s.current_position()
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
         pos.king_square(pos.side)
@@ -539,48 +468,68 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     }
 
     let bg_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x171819u32, 1.0)),
+        bg: .Some(ui.Color.from_rgb(pal.bg, 1.0)),
     })
     let bar_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x212224u32, 1.0)),
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 6.0),
+        bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        corners: ui.CornerShape.Squircle,
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 6.0),
     })
     let btn_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x2A2B2Du32, 1.0)),
-        hover_bg: .Some(ui.Color.from_rgb(0x353637u32, 1.0)),
-        pressed_bg: .Some(ui.Color.from_rgb(0x454648u32, 1.0)),
-        color: .Some(ui.Color.from_rgb(0xF1EFEBu32, 1.0)),
-        radius: 8.0,
+        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+        font: font_body(),
+        text_trim: ui.TextTrim.Cap,
+        corners: ui.CornerShape.Squircle,
+        radius: 10.0,
         pad: ui.Insets.xy(12.0, 10.0),
     })
-    let text_primary = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0xF1EFEBu32, 1.0)),
+    let text_heading = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+        font: font_heading(),
+        text_trim: ui.TextTrim.Cap,
     })
-    let text_muted = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(0xA49E96u32, 1.0)),
+    let text_san = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(pal.ink_muted, 1.0)),
+        font: font_san(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let eval_pill_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xF1EFEBu32, 1.0)),
+        color: .Some(ui.Color.from_rgb(0x121314u32, 1.0)),
+        font: font_eval_mono(),
+        text_trim: ui.TextTrim.Cap,
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
     })
     let dot_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x352A23u32, 0.45)),
-        radius: 6.0,
+        bg: .Some(ui.Color.from_rgb(0x352A23u32, 0.42)),
+        corners: ui.CornerShape.Circle,
     })
 
     v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: bg_style }) { mut v =>
-        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
-            // Reserved fixed-height opening & status banner (CLS = 0)
-            v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            // Calm opening & status header (proportional Outfit)
+            v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
                 let label = if !s.opening_name.is_empty() {
-                    "${s.opening_eco} · ${s.opening_name}"
+                    s.opening_name
                 } else {
                     status_text(s, pos)
                 }
-                v.text("opening_label", label, text_primary)
+                v.text("opening_label", label, text_heading)
             }
 
-            // Reserved fixed-height eval/MultiPV strip (CLS = 0, ready for Slice 3 engines)
-            v.row("engine_strip", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
-                v.text("eval_badge", "0.00", text_primary)
-                v.text("pv_placeholder", status_text(s, pos), text_muted)
+            // Reserved eval strip: tabular mono ONLY on score badge, proportional SAN for line
+            v.row("engine_strip", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center, style: bar_style }) { mut v =>
+                v.text("eval_badge", "0.0", eval_pill_style)
+                v.text("pv_placeholder", status_text(s, pos), text_san)
             }
 
             // 8x8 Chessboard (supports 1:1 drag and tap-to-move)
@@ -637,21 +586,27 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             }
         }
 
-        // Edge-aware Promotion Picker overlay (>=48x48px targets)
+        // Edge-aware Promotion Picker overlay (>=48x48px targets, Squircle + ambient shadow)
         if s.pending_promo.is_some() {
             let scrim_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55)),
                 overlay: true,
             })
             let picker_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x212224u32, 1.0)),
-                radius: 12.0,
-                pad: ui.Insets.all(12.0),
+                bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+                border_w: 1.0,
+                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                corners: ui.CornerShape.Squircle,
+                radius: 16.0,
+                shadow_blur: 16.0,
+                shadow_dy: 6.0,
+                shadow_alpha: 0.28,
+                pad: ui.Insets.all(14.0),
             })
             v.col("promo_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_style }) { mut v =>
                 v.on_key(.Escape, ui.Mods {}, Msg.CancelPromotion)
-                v.col("promo_card", ui.Box { w: .Hug, h: .Hug, gap: 8.0, style: picker_style }) { mut v =>
-                    v.text("promo_title", "Promote pawn", text_primary)
+                v.col("promo_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: picker_style }) { mut v =>
+                    v.text("promo_title", "Promote to", text_heading)
                     v.row("promo_row", ui.Box { w: .Hug, h: .Fixed(52.0), gap: 8.0 }) { mut v =>
                         v.button_box("promo_q", "Q", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Queen })
                         v.button_box("promo_r", "R", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Rook })
@@ -663,15 +618,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             }
         }
 
-        // Bottom Sheet overlay (Appearance / Variations)
+        // Bottom Sheet overlay (Appearance / Variations) with Squircle + ambient shadow
         if s.sheet is SheetState.Open { kind } {
             let scrim_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(0x000000u32, 0.45)),
                 overlay: true,
             })
             let sheet_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x1E1F21u32, 1.0)),
-                radius: 16.0,
+                bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+                border_w: 1.0,
+                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                corners: ui.CornerShape.Squircle,
+                radius: 20.0,
+                shadow_blur: 20.0,
+                shadow_dy: -4.0,
+                shadow_alpha: 0.25,
                 pad: ui.Insets.all(16.0),
             })
             v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, justify: .End, style: scrim_style }) { mut v =>
@@ -679,33 +640,33 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: sheet_style }) { mut v =>
                     match kind {
                         SheetKind.Appearance => {
-                            v.text("sheet_title", "Appearance", text_primary)
-                            v.row("board_themes", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0 }) { mut v =>
+                            v.text("sheet_title", "Appearance", text_heading)
+                            v.row("board_themes", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
                                 v.button_styled("th_green", "Green", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Green })
                                 v.button_styled("th_walnut", "Walnut", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
                                 v.button_styled("th_slate", "Slate", btn_style, Msg.SetBoardTheme { theme: BoardTheme.SlateBlue })
-                                v.button_styled("th_warm", "Warm", btn_style, Msg.SetBoardTheme { theme: BoardTheme.WarmGray })
-                                v.button_styled("th_plum", "Plum", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Plum })
+                                v.button_styled("th_bdark", "Blood Dark", btn_style, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
+                                v.button_styled("th_blight", "Blood Light", btn_style, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
                             }
-                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0 }) { mut v =>
+                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
                                 v.button_styled("pt_regent", "Regent", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
                                 v.button_styled("pt_pebble", "Pebble", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
                                 v.button_styled("pt_vertex", "Vertex", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
                             }
-                            v.row("sheet_actions", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0 }) { mut v =>
-                                v.button_styled("btn_motion", "Toggle Motion", btn_style, Msg.ToggleReducedMotion)
-                                v.button_styled("btn_reset", "Reset Board", btn_style, Msg.ResetBoard)
+                            v.row("sheet_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                                v.button_styled("btn_motion", "Reduce motion", btn_style, Msg.ToggleReducedMotion)
+                                v.button_styled("btn_reset", "New board", btn_style, Msg.ResetBoard)
                                 v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                         SheetKind.Variations => {
-                            v.text("sheet_title", "Move Tree & Variations", text_primary)
+                            v.text("sheet_title", "Lines", text_heading)
                             let path = s.tree.branch_path()
-                            v.text("branch_len", "Plies in branch: ${path.len() - 1u64}", text_muted)
-                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0 }) { mut v =>
+                            v.text("branch_len", "${path.len() - 1u64} half-moves", text_san)
+                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
                                 if s.tree.cursor != 0u64 {
-                                    v.button_styled("btn_promote", "Promote", btn_style, Msg.PromoteVariation { node_id: s.tree.cursor })
-                                    v.button_styled("btn_delete", "Delete", btn_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_promote", "Make main line", btn_style, Msg.PromoteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_delete", "Delete line", btn_style, Msg.DeleteVariation { node_id: s.tree.cursor })
                                 }
                                 v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }

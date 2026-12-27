@@ -128,6 +128,8 @@ pub enum Theme {
     SlateBlue
     WarmGray
     Plum
+    BloodDark
+    BloodLight
 }
 
 priv fn theme_colors(t: Theme) -> (u32, u32, u32, u32) {
@@ -137,6 +139,25 @@ priv fn theme_colors(t: Theme) -> (u32, u32, u32, u32) {
         Theme.SlateBlue => (0xE1E8ECu32, 0x839CACu32, 0xD5D5A5u32, 0xA5AA70u32),
         Theme.WarmGray => (0xE8E3DBu32, 0xA59C90u32, 0xD6CF9Fu32, 0xAAA16Du32),
         Theme.Plum => (0xEDE3E8u32, 0xAD8FA4u32, 0xD9D2A3u32, 0xAAA16Fu32),
+        Theme.BloodDark => (0xEFE4DFu32, 0x8C3B43u32, 0xE2BFA8u32, 0xA8544Eu32),
+        Theme.BloodLight => (0xF5ECE9u32, 0x9E474Eu32, 0xEBD0BEu32, 0xB5625Au32),
+    }
+}
+
+priv fn chrome_colors(t: Theme) -> (u32, u32, u32, u32, u32, u32, u32) {
+    // (bg, surface, elevated, border, ink_primary, ink_muted, accent)
+    match t {
+        Theme.BloodDark => (0x141012u32, 0x1E1719u32, 0x281F22u32, 0x452D32u32, 0xF7EFEFu32, 0xB5A1A4u32, 0xDC2626u32),
+        Theme.BloodLight => (0xFAF5F4u32, 0xFFFFFFu32, 0xF3E8E6u32, 0xE6D4D2u32, 0x261B1Cu32, 0x7A6366u32, 0xB91C1Cu32),
+        _ => (0x171819u32, 0x202123u32, 0x2A2B2Du32, 0x343538u32, 0xF1EFEBu32, 0xA49E96u32, 0xD4C9BCu32),
+    }
+}
+
+pub fn FrameBuf.draw_card(mut fb: FrameBuf, x0: u64, y0: u64, rw: u64, rh: u64, fill_rgb: u32, border_rgb: u32) {
+    // Subtle 1px hairline border + clean inset fill
+    fb.fill_rect(x0, y0, rw, rh, border_rgb, 255u8)
+    if rw > 2u64 && rh > 2u64 {
+        fb.fill_rect(x0 + 1u64, y0 + 1u64, rw - 2u64, rh - 2u64, fill_rgb, 255u8)
     }
 }
 
@@ -145,53 +166,95 @@ pub struct BoardArrow {
     pub from: chess.Square
     pub to: chess.Square
     pub rgb: u32
-    pub alpha: u8 = 215u8
+    pub alpha: u8 = 205u8
+    pub secondary: bool = false
 }
 
 @derive(Copy, Eq)
 pub struct SquareOverlay {
     pub sq: chess.Square
     pub rgb: u32
-    pub alpha: u8 = 160u8
+    pub alpha: u8 = 155u8
 }
 
-pub fn FrameBuf.draw_thick_line(mut fb: FrameBuf, x0: f64, y0: f64, x1: f64, y1: f64, radius: i64, rgb: u32, alpha: u8) {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let dist = std.f64.sqrt(dx * dx + dy * dy)
-    let steps = std.num.max(dist.to_i64(), 1i64)
-    let i = 0i64
-    while i <= steps {
-        let t = i.to_f64() / steps.to_f64()
-        let cx = (x0 + dx * t).to_i64()
-        let cy = (y0 + dy * t).to_i64()
-        fb.fill_circle(cx, cy, radius, rgb, alpha)
-        i = i + 1i64
-    }
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
 }
 
-pub fn FrameBuf.draw_arrow(mut fb: FrameBuf, x0: f64, y0: f64, x1: f64, y1: f64, rgb: u32, alpha: u8) {
+priv fn rgb_hex(rgb: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(7u64)
+    b.push_byte(35u8) // '#'
+    b.push_byte(hex_digit(((rgb >> 20) & 15u32).to_u8()))
+    b.push_byte(hex_digit(((rgb >> 16) & 15u32).to_u8()))
+    b.push_byte(hex_digit(((rgb >> 12) & 15u32).to_u8()))
+    b.push_byte(hex_digit(((rgb >> 8) & 15u32).to_u8()))
+    b.push_byte(hex_digit(((rgb >> 4) & 15u32).to_u8()))
+    b.push_byte(hex_digit((rgb & 15u32).to_u8()))
+    try { b.to_str()? } catch { std.Malformed { .. } => "#FFFFFF" }
+}
+
+/// Renders a crisp, anti-aliased straight Lichess-style vector arrow via `pkg/svg` `<polygon>`
+/// with origin offset (keeping the moving piece visible) and clean triangular head.
+pub fn FrameBuf.draw_lichess_arrow(
+    mut fb: FrameBuf,
+    board_x: u64,
+    board_y: u64,
+    board_px: u64,
+    sq_px: u64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rgb: u32,
+    alpha: u8,
+    secondary: bool,
+) fails { svg.Error } {
     let dx = x1 - x0
     let dy = y1 - y0
     let len = std.f64.sqrt(dx * dx + dy * dy)
-    if len < 2.0 {
+    if len < 4.0 {
         return
     }
     let ux = dx / len
     let uy = dy / len
-    // Shorten shaft slightly so arrowhead sits cleanly at target square center
-    let shaft_x1 = x1 - ux * 12.0
-    let shaft_y1 = y1 - uy * 12.0
-    fb.draw_thick_line(x0, y0, shaft_x1, shaft_y1, 4i64, rgb, alpha)
-
-    // Arrowhead wings
     let px = -uy
     let py = ux
-    let base_x = x1 - ux * 14.0
-    let base_y = y1 - uy * 14.0
-    fb.draw_thick_line(x1, y1, base_x + px * 9.0, base_y + py * 9.0, 3i64, rgb, alpha)
-    fb.draw_thick_line(x1, y1, base_x - px * 9.0, base_y - py * 9.0, 3i64, rgb, alpha)
-    fb.fill_circle(x1.to_i64(), y1.to_i64(), 4i64, rgb, alpha)
+
+    let sq_f = sq_px.to_f64()
+    // Lichess geometry: origin inset 26% of square so origin piece stays crisp
+    let sx = x0 + ux * (sq_f * 0.26)
+    let sy = y0 + uy * (sq_f * 0.26)
+    // End slightly inset from target edge
+    let ex = x1 - ux * (sq_f * 0.06)
+    let ey = y1 - uy * (sq_f * 0.06)
+
+    let shaft_half = if secondary { sq_f * 0.065 } else { sq_f * 0.095 }
+    let head_half = shaft_half * 2.35
+    let head_len = shaft_half * 4.4
+
+    let bx = ex - ux * head_len
+    let by = ey - uy * head_len
+
+    let p1x = (sx + px * shaft_half).to_i64()
+    let p1y = (sy + py * shaft_half).to_i64()
+    let p2x = (bx + px * shaft_half).to_i64()
+    let p2y = (by + py * shaft_half).to_i64()
+    let p3x = (bx + px * head_half).to_i64()
+    let p3y = (by + py * head_half).to_i64()
+    let p4x = ex.to_i64()
+    let p4y = ey.to_i64()
+    let p5x = (bx - px * head_half).to_i64()
+    let p5y = (by - py * head_half).to_i64()
+    let p6x = (bx - px * shaft_half).to_i64()
+    let p6y = (by - py * shaft_half).to_i64()
+    let p7x = (sx - px * shaft_half).to_i64()
+    let p7y = (sy - py * shaft_half).to_i64()
+
+    let hex = rgb_hex(rgb)
+    let op_pct = (alpha.to_u64() * 100u64) / 255u64
+    let svg_str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $board_px $board_px\"><polygon points=\"$p1x,$p1y $p2x,$p2y $p3x,$p3y $p4x,$p4y $p5x,$p5y $p6x,$p6y $p7x,$p7y\" fill=\"$hex\" fill-opacity=\"0.$op_pct\"/></svg>"
+    let surf = svg.render(std.bytes.of_str(svg_str).view_of(), board_px, board_px)?
+    fb.blit_surface(surf, board_x, board_y)
 }
 
 pub struct SnapshotSpec {
@@ -203,8 +266,9 @@ pub struct SnapshotSpec {
     pub selected: Option<chess.Square> = .None
     pub show_promo_overlay: bool = false
     pub white_eval_pct: u64 = 50u64
-    pub header_text: str = "Startpos - White to move"
-    pub eval_badge: str = "+0.20"
+    pub header_text: str = "Starting position"
+    pub header_tag: str = ""
+    pub eval_badge: str = "+0.2"
     pub pv_text: str = "1. e4 e5 2. Nf3 Nc6 3. Bb5"
     pub overlays: Vec<SquareOverlay> = Vec.new<SquareOverlay>()
     pub arrows: Vec<BoardArrow> = Vec.new<BoardArrow>()
@@ -218,44 +282,49 @@ pub fn render_state_png(
     spec: SnapshotSpec,
     out_path: str,
 ) needs { std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
-    let fb = FrameBuf.new(spec.width, spec.height, 0x171819u32)
+    let (bg_rgb, surf_rgb, elev_rgb, border_rgb, ink_pri, ink_mut, accent_rgb) = chrome_colors(spec.theme)
+    let fb = FrameBuf.new(spec.width, spec.height, bg_rgb)
     let pos = tree.current_position()
-    let pad = 10u64
+    let pad = 12u64
 
-    // 1. Reserved opening banner (36px) with real readable text
-    fb.fill_rect(pad, 10u64, spec.width - pad * 2u64, 36u64, 0x212224u32, 255u8)
-    let side_pill = match pos.side {
+    // 1. Calm opening & status header (proportional UI text, subtle hairline border)
+    fb.draw_card(pad, 10u64, spec.width - pad * 2u64, 36u64, surf_rgb, border_rgb)
+    let side_dot = match pos.side {
         chess.Side.White => 0xF1EFEBu32,
-        chess.Side.Black => 0x121314u32,
+        chess.Side.Black => 0x1A1B1Cu32,
     }
-    let side_ink = match pos.side {
-        chess.Side.White => 0x121314u32,
-        chess.Side.Black => 0xF1EFEBu32,
+    fb.fill_circle((pad + 18u64).to_i64(), 28i64, 5i64, border_rgb, 255u8)
+    fb.fill_circle((pad + 18u64).to_i64(), 28i64, 4i64, side_dot, 255u8)
+    fb.draw_text(pad + 32u64, 24u64, spec.header_text, ink_pri, 1u64)
+    if !spec.header_tag.is_empty() {
+        let tw = text_width(spec.header_tag, 1u64) + 14u64
+        let tx = spec.width - pad - tw - 8u64
+        fb.draw_card(tx, 18u64, tw, 20u64, elev_rgb, border_rgb)
+        fb.draw_text_centered(tx, 18u64, tw, 20u64, spec.header_tag, accent_rgb, 1u64)
     }
-    let side_ch = match pos.side {
-        chess.Side.White => "W",
-        chess.Side.Black => "B",
-    }
-    fb.fill_rect(pad + 10u64, 19u64, 18u64, 18u64, side_pill, 255u8)
-    fb.draw_text_centered(pad + 10u64, 19u64, 18u64, 18u64, side_ch, side_ink, 1u64)
-    fb.draw_text(pad + 36u64, 24u64, spec.header_text, 0xF1EFEBu32, 1u64)
 
-    // 2. Reserved eval / MultiPV strip (40px, CLS = 0) with real tabular score + SAN line
-    fb.fill_rect(pad, 54u64, spec.width - pad * 2u64, 40u64, 0x212224u32, 255u8)
-    let eval_bar_w = spec.width - pad * 2u64 - 20u64
-    let white_w = (eval_bar_w * std.num.clamp(spec.white_eval_pct.to_i64(), 5i64, 95i64).to_u64()) / 100u64
-    fb.fill_rect(pad + 10u64, 60u64, eval_bar_w, 7u64, 0x2F3032u32, 255u8)
-    fb.fill_rect(pad + 10u64, 60u64, white_w, 7u64, 0xF1EFEBu32, 255u8)
-    fb.fill_rect(pad + 10u64, 72u64, 42u64, 16u64, 0xF1EFEBu32, 255u8)
-    fb.draw_text_centered(pad + 10u64, 72u64, 42u64, 16u64, spec.eval_badge, 0x121314u32, 1u64)
-    fb.draw_text(pad + 60u64, 77u64, spec.pv_text, 0xD4C9BCu32, 1u64)
+    // 2. Compact eval strip: tabular mono ONLY on score badge, proportional SAN for line
+    fb.draw_card(pad, 54u64, spec.width - pad * 2u64, 36u64, surf_rgb, border_rgb)
+    fb.fill_rect(pad + 8u64, 63u64, 40u64, 18u64, 0xF1EFEBu32, 255u8)
+    fb.draw_mono_centered(pad + 8u64, 63u64, 40u64, 18u64, spec.eval_badge, 0x121314u32, 1u64)
+    fb.draw_text(pad + 58u64, 69u64, spec.pv_text, ink_mut, 1u64)
 
-    // 3. 8x8 Chessboard (square, centered horizontally)
-    let avail_w = spec.width - pad * 2u64
+    // 3. Full-bleed 8x8 Chessboard + slim vertical edge eval bar beside it (droidchess + Take Take Take)
+    let eval_w = 8u64
+    let eval_gap = 6u64
+    let avail_w = spec.width - pad * 2u64 - eval_w - eval_gap
     let sq_px = avail_w / 8u64
     let board_px = sq_px * 8u64
-    let bx = (spec.width - board_px) / 2u64
-    let by = 104u64
+    let bx = pad
+    let by = 100u64
+
+    // Vertical edge eval bar to the right of the board
+    let ex = bx + board_px + eval_gap
+    let clamped_pct = std.num.clamp(spec.white_eval_pct.to_i64(), 5i64, 95i64).to_u64()
+    let white_h = (board_px * clamped_pct) / 100u64
+    let black_h = board_px - white_h
+    fb.fill_rect(ex, by, eval_w, black_h, 0x262729u32, 255u8)
+    fb.fill_rect(ex, by + black_h, eval_w, white_h, 0xF1EFEBu32, 255u8)
 
     let (light_rgb, dark_rgb, lm_light, lm_dark) = theme_colors(spec.theme)
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
@@ -343,20 +412,20 @@ pub fn render_state_png(
         row = row + 1u64
     }
 
-    // 3b. Board arrows (threat arrows, Maia-2 human trap / Stockfish best overlays)
+    // 3b. Anti-aliased straight Lichess vector arrows (rendered via pkg/svg)
     for arr in spec.arrows {
         let fc = if spec.flipped { 7u64 - arr.from.file.to_u64() } else { arr.from.file.to_u64() }
         let fr = if spec.flipped { arr.from.rank.to_u64() } else { 7u64 - arr.from.rank.to_u64() }
         let tc = if spec.flipped { 7u64 - arr.to.file.to_u64() } else { arr.to.file.to_u64() }
         let tr = if spec.flipped { arr.to.rank.to_u64() } else { 7u64 - arr.to.rank.to_u64() }
-        let x0 = (bx + fc * sq_px + sq_px / 2u64).to_f64()
-        let y0 = (by + fr * sq_px + sq_px / 2u64).to_f64()
-        let x1 = (bx + tc * sq_px + sq_px / 2u64).to_f64()
-        let y1 = (by + tr * sq_px + sq_px / 2u64).to_f64()
-        fb.draw_arrow(x0, y0, x1, y1, arr.rgb, arr.alpha)
+        let x0 = (fc * sq_px + sq_px / 2u64).to_f64()
+        let y0 = (fr * sq_px + sq_px / 2u64).to_f64()
+        let x1 = (tc * sq_px + sq_px / 2u64).to_f64()
+        let y1 = (tr * sq_px + sq_px / 2u64).to_f64()
+        fb.draw_lichess_arrow(bx, by, board_px, sq_px, x0, y0, x1, y1, arr.rgb, arr.alpha, arr.secondary)?
     }
 
-    // 4. Bottom navigation bar (>=44px touch targets) with real button labels
+    // 4. Bottom navigation bar (>=44px touch targets, hairline bordered cards)
     let nav_y = by + board_px + 12u64
     if nav_y + 44u64 <= spec.height {
         let nav_labels: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Lines"]
@@ -367,8 +436,8 @@ pub fn render_state_png(
         let bi = 0u64
         while bi < btn_count {
             let x = pad + bi * (btn_w + gap)
-            fb.fill_rect(x, nav_y, btn_w, 44u64, 0x2A2B2Du32, 255u8)
-            fb.draw_text_centered(x, nav_y, btn_w, 44u64, nav_labels[bi], 0xF1EFEBu32, 1u64)
+            fb.draw_card(x, nav_y, btn_w, 44u64, elev_rgb, border_rgb)
+            fb.draw_text_centered(x, nav_y, btn_w, 44u64, nav_labels[bi], ink_pri, 1u64)
             bi = bi + 1u64
         }
     }
@@ -380,8 +449,8 @@ pub fn render_state_png(
         let card_h = 98u64
         let cx = (spec.width - card_w) / 2u64
         let cy = by + (board_px - card_h) / 2u64
-        fb.fill_rect(cx, cy, card_w, card_h, 0x212224u32, 255u8)
-        fb.draw_text_centered(cx, cy + 8u64, card_w, 14u64, "Promote pawn (a7->a8)", 0xF1EFEBu32, 1u64)
+        fb.draw_card(cx, cy, card_w, card_h, surf_rgb, border_rgb)
+        fb.draw_text_centered(cx, cy + 8u64, card_w, 14u64, "Promote to", ink_pri, 1u64)
 
         let kinds: [chess.PieceKind; 4] = [
             chess.PieceKind.Queen,
@@ -393,7 +462,7 @@ pub fn render_state_png(
         while ki < 4u64 {
             let px = cx + 16u64 + ki * 56u64
             let py = cy + 32u64
-            fb.fill_rect(px, py, 48u64, 48u64, 0x2A2B2Du32, 255u8)
+            fb.draw_card(px, py, 48u64, 48u64, elev_rgb, border_rgb)
             let pc = chess.Piece { side: pos.side, kind: kinds[ki] }
             let svg_path = assets_svg.piece_svg_path(spec.piece_theme, pc)
             let bytes = std.sys.Fs.read(svg_path)?
@@ -419,8 +488,8 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
         t2,
         SnapshotSpec {
             selected: .Some(chess.Square { file: 4u8, rank: 1u8 }),
-            header_text: "Selected e2 (2 legal moves)",
-            eval_badge: "+0.22",
+            header_text: "Starting position",
+            eval_badge: "+0.2",
             pv_text: "1. e4 c5 2. Nf3 d6 3. d4",
         },
         "$out_dir/02_selected_e2_legal_dots.png",
@@ -438,8 +507,9 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             theme: Theme.Walnut,
             piece_theme: assets_svg.PieceTheme.Pebble,
             white_eval_pct: 56u64,
-            header_text: "B50 Sicilian Defense",
-            eval_badge: "+0.45",
+            header_text: "Sicilian Defense",
+            header_tag: "B50",
+            eval_badge: "+0.5",
             pv_text: "3. d4 cxd4 4. Nxd4 Nf6 5. Nc3",
         },
         "$out_dir/03_sicilian_pebble_walnut.png",
@@ -457,9 +527,9 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             theme: Theme.SlateBlue,
             piece_theme: assets_svg.PieceTheme.Vertex,
             white_eval_pct: 95u64,
-            header_text: "Checkmate - White wins (1-0)",
+            header_text: "Checkmate - White wins",
             eval_badge: "1-0",
-            pv_text: "4. Qxf7# Scholar's Mate",
+            pv_text: "4. Qxf7#  Scholar's Mate",
         },
         "$out_dir/04_checkmate_vertex_slateblue.png",
     )?
@@ -473,7 +543,7 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             selected: .Some(chess.Square { file: 0u8, rank: 6u8 }),
             show_promo_overlay: true,
             white_eval_pct: 92u64,
-            header_text: "Endgame - Pawn Promotion",
+            header_text: "Endgame",
             eval_badge: "+M8",
             pv_text: "1. a8=Q+ Kg7 2. Qa7+",
         },
@@ -495,28 +565,28 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             piece_theme: assets_svg.PieceTheme.Regent,
             flipped: true,
             white_eval_pct: 53u64,
-            header_text: "E60 King's Indian (320px)",
-            eval_badge: "+0.31",
+            header_text: "King's Indian",
+            header_tag: "E60",
+            eval_badge: "+0.3",
             pv_text: "3. Nc3 Bg7 4. e4 d6",
         },
         "$out_dir/06_compact_320_flipped_plum.png",
     )?
 
-    // 07: Slice 4 Analysis Aids — Blue Only-Move Square + Gold Threat Arrow + Green Best Destination
+    // 07: Slice 4 Analysis Aids — Blue Only-Move Square + Crisp Gold Lichess Threat Arrow
     let t7 = chess.MoveTree.startpos()
     for san in ["e4", "e5", "Nf3", "Nc6", "Bc4", "Nf6", "Ng5"] {
         let m = chess.parse_san_move(t7.current_position(), san)?
         let _ = t7.play_move(m)?
     }
     let ov7 = Vec.new<SquareOverlay>()
-    ov7.push(SquareOverlay { sq: chess.Square { file: 3u8, rank: 4u8 }, rgb: 0x3B82F6u32, alpha: 170u8 })
-    ov7.push(SquareOverlay { sq: chess.Square { file: 6u8, rank: 4u8 }, rgb: 0x22C55Eu32, alpha: 130u8 })
+    ov7.push(SquareOverlay { sq: chess.Square { file: 3u8, rank: 4u8 }, rgb: 0x3B82F6u32, alpha: 155u8 })
     let arr7 = Vec.new<BoardArrow>()
     arr7.push(BoardArrow {
         from: chess.Square { file: 6u8, rank: 4u8 },
         to: chess.Square { file: 5u8, rank: 6u8 },
-        rgb: 0xE2B93Bu32,
-        alpha: 230u8,
+        rgb: 0xD99B26u32,
+        alpha: 210u8,
     })
     render_state_png(
         t7,
@@ -524,16 +594,17 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             theme: Theme.Green,
             piece_theme: assets_svg.PieceTheme.Regent,
             white_eval_pct: 61u64,
-            header_text: "C57 Two Knights - Only Move d5!",
-            eval_badge: "+0.52",
-            pv_text: "4... d5! 5. exd5 Na5 [Threat f7]",
+            header_text: "Two Knights Defense",
+            header_tag: "Only move",
+            eval_badge: "+0.5",
+            pv_text: "4... d5  5. exd5 Na5",
             overlays: ov7,
             arrows: arr7,
         },
         "$out_dir/07_analysis_aids_onlymove_threat.png",
     )?
 
-    // 08: Slice 4 System 1 + System 2 — Stockfish Objective Best (Teal) vs Maia-2 Human Trap (Coral Red)
+    // 08: Slice 4 System 1 + System 2 — Calm copy + Crisp Lichess Arrows (Teal Best vs Coral Trap)
     let t8 = chess.MoveTree.startpos()
     for san in ["e4", "e5", "Nf3", "Nc6", "Bc4", "Nd4"] {
         let m = chess.parse_san_move(t8.current_position(), san)?
@@ -543,14 +614,14 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
     arr8.push(BoardArrow {
         from: chess.Square { file: 5u8, rank: 2u8 },
         to: chess.Square { file: 3u8, rank: 3u8 },
-        rgb: 0x38BDF8u32,
-        alpha: 225u8,
+        rgb: 0x1F8A70u32,
+        alpha: 210u8,
     })
     arr8.push(BoardArrow {
         from: chess.Square { file: 5u8, rank: 2u8 },
         to: chess.Square { file: 4u8, rank: 4u8 },
-        rgb: 0xEF4444u32,
-        alpha: 230u8,
+        rgb: 0xD64545u32,
+        alpha: 210u8,
     })
     render_state_png(
         t8,
@@ -558,34 +629,38 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             theme: Theme.WarmGray,
             piece_theme: assets_svg.PieceTheme.Vertex,
             white_eval_pct: 68u64,
-            header_text: "C50 Blackburne - HUMAN TRAP!",
-            eval_badge: "+1.92",
-            pv_text: "SF: Nxd4 | Maia 62%: Nxe5? (??)",
+            header_text: "Italian Game",
+            header_tag: "Common trap",
+            eval_badge: "+1.9",
+            pv_text: "Nxd4 is best - 62% play Nxe5?",
             arrows: arr8,
         },
         "$out_dir/08_system12_human_trap_maia2.png",
     )?
 
-    // 09: Slice 5 Lc0 VerboseMoveStats — Top 3 Policy/Visit MCTS Arrows
+    // 09: Slice 5 Lc0 — Clean Primary + Secondary Opacity Hierarchy Arrows
     let t9 = chess.MoveTree.startpos()
     let arr9 = Vec.new<BoardArrow>()
     arr9.push(BoardArrow {
         from: chess.Square { file: 4u8, rank: 1u8 },
         to: chess.Square { file: 4u8, rank: 3u8 },
-        rgb: 0x10B981u32,
-        alpha: 235u8,
+        rgb: 0x1F8A70u32,
+        alpha: 210u8,
+        secondary: false,
     })
     arr9.push(BoardArrow {
         from: chess.Square { file: 3u8, rank: 1u8 },
         to: chess.Square { file: 3u8, rank: 3u8 },
-        rgb: 0x38BDF8u32,
-        alpha: 210u8,
+        rgb: 0x2B7BB9u32,
+        alpha: 155u8,
+        secondary: true,
     })
     arr9.push(BoardArrow {
         from: chess.Square { file: 6u8, rank: 0u8 },
         to: chess.Square { file: 5u8, rank: 2u8 },
-        rgb: 0xF59E0Bu32,
-        alpha: 190u8,
+        rgb: 0xD99B26u32,
+        alpha: 145u8,
+        secondary: true,
     })
     render_state_png(
         t9,
@@ -593,9 +668,10 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             theme: Theme.SlateBlue,
             piece_theme: assets_svg.PieceTheme.Pebble,
             white_eval_pct: 54u64,
-            header_text: "Lc0 VerboseMoveStats (MCTS)",
-            eval_badge: "+0.28",
-            pv_text: "e4 P:34% | d4 P:29% | Nf3 P:18%",
+            header_text: "Leela",
+            header_tag: "Policy",
+            eval_badge: "+0.3",
+            pv_text: "e4 (34%)   d4 (29%)   Nf3 (18%)",
             arrows: arr9,
         },
         "$out_dir/09_lc0_verbose_policy_visit_arrows.png",
@@ -612,6 +688,50 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
 
     // 12: Slice 7 iOS App Store (MIT: Patricia + Maia-2) Light Theme + Safe-Area Insets
     render_ios_light_theme_png(t3, "$out_dir/12_ios_app_store_mit_view.png")?
+
+    // 13: Blood Dark Theme Tribute — Obsidian-Oxblood Chrome + Crimson Accent + Lichess Arrows
+    let arr13 = Vec.new<BoardArrow>()
+    arr13.push(BoardArrow {
+        from: chess.Square { file: 5u8, rank: 2u8 },
+        to: chess.Square { file: 3u8, rank: 3u8 },
+        rgb: 0x1F8A70u32,
+        alpha: 215u8,
+    })
+    arr13.push(BoardArrow {
+        from: chess.Square { file: 5u8, rank: 2u8 },
+        to: chess.Square { file: 4u8, rank: 4u8 },
+        rgb: 0xDC2626u32,
+        alpha: 210u8,
+    })
+    render_state_png(
+        t8,
+        SnapshotSpec {
+            theme: Theme.BloodDark,
+            piece_theme: assets_svg.PieceTheme.Regent,
+            white_eval_pct: 68u64,
+            header_text: "Italian Game",
+            header_tag: "Blood Dark",
+            eval_badge: "+1.9",
+            pv_text: "Nxd4 is best - 62% play Nxe5?",
+            arrows: arr13,
+        },
+        "$out_dir/13_blood_theme_dark.png",
+    )?
+
+    // 14: Blood Light Theme Tribute — Warm Porcelain Surface + Terracotta-Crimson Board
+    render_state_png(
+        t3,
+        SnapshotSpec {
+            theme: Theme.BloodLight,
+            piece_theme: assets_svg.PieceTheme.Pebble,
+            white_eval_pct: 56u64,
+            header_text: "Sicilian Defense",
+            header_tag: "Blood Light",
+            eval_badge: "+0.5",
+            pv_text: "3. d4 cxd4 4. Nxd4 Nf6 5. Nc3",
+        },
+        "$out_dir/14_blood_theme_light.png",
+    )?
 }
 
 /// Renders a 390x590 iOS Light Theme portrait view (Dynamic Island safe-area top,
@@ -630,20 +750,19 @@ pub fn render_ios_light_theme_png(
     // Dynamic Island pill at top safe-area
     fb.fill_rect((w - 110u64) / 2u64, 10u64, 110u64, 24u64, 0x111111u32, 255u8)
 
-    // Light-surface opening & MIT engine badge bar (Patricia + Maia-2)
-    fb.fill_rect(pad, 44u64, w - pad * 2u64, 40u64, 0xFFFFFFu32, 255u8)
-    fb.draw_text(pad + 10u64, 60u64, "B50 Sicilian", 0x292826u32, 1u64)
-    fb.fill_rect(w - pad - 122u64, 52u64, 58u64, 22u64, 0x62564Au32, 255u8)
-    fb.draw_text_centered(w - pad - 122u64, 52u64, 58u64, 22u64, "Patricia", 0xFFFFFFu32, 1u64)
-    fb.fill_rect(w - pad - 58u64, 52u64, 48u64, 22u64, 0x10B981u32, 255u8)
-    fb.draw_text_centered(w - pad - 58u64, 52u64, 48u64, 22u64, "Maia-2", 0xFFFFFFu32, 1u64)
+    // Light-surface opening & calm engine pills (no MIT license jargon in nav!)
+    fb.draw_card(pad, 44u64, w - pad * 2u64, 38u64, 0xFFFFFFu32, 0xE6E1D9u32)
+    fb.draw_text(pad + 12u64, 59u64, "Sicilian Defense", 0x292826u32, 1u64)
+    fb.fill_rect(w - pad - 118u64, 52u64, 54u64, 22u64, 0x62564Au32, 255u8)
+    fb.draw_text_centered(w - pad - 118u64, 52u64, 54u64, 22u64, "Patricia", 0xFFFFFFu32, 1u64)
+    fb.fill_rect(w - pad - 58u64, 52u64, 48u64, 22u64, 0x1F8A70u32, 255u8)
+    fb.draw_text_centered(w - pad - 58u64, 52u64, 48u64, 22u64, "Maia", 0xFFFFFFu32, 1u64)
 
-    // Light-surface eval strip with real score & PV
-    fb.fill_rect(pad, 92u64, w - pad * 2u64, 34u64, 0xFFFFFFu32, 255u8)
-    let bar_w = w - pad * 2u64 - 20u64
-    fb.fill_rect(pad + 10u64, 97u64, bar_w, 6u64, 0xDFDBD4u32, 255u8)
-    fb.fill_rect(pad + 10u64, 97u64, (bar_w * 58u64) / 100u64, 6u64, 0x62564Au32, 255u8)
-    fb.draw_text(pad + 10u64, 110u64, "+0.48  3. d4 cxd4 4. Nxd4 Nf6", 0x292826u32, 1u64)
+    // Light-surface eval strip: mono score badge + proportional SAN
+    fb.draw_card(pad, 90u64, w - pad * 2u64, 36u64, 0xFFFFFFu32, 0xE6E1D9u32)
+    fb.fill_rect(pad + 8u64, 99u64, 38u64, 18u64, 0x292826u32, 255u8)
+    fb.draw_mono_centered(pad + 8u64, 99u64, 38u64, 18u64, "+0.5", 0xFFFFFFu32, 1u64)
+    fb.draw_text(pad + 54u64, 105u64, "3. d4 cxd4 4. Nxd4 Nf6", 0x5C564Fu32, 1u64)
 
     // 8x8 Board (Walnut + Pebble SVGs)
     let sq_px = (w - pad * 2u64) / 8u64
@@ -688,9 +807,9 @@ pub fn render_ios_light_theme_png(
         row = row + 1u64
     }
 
-    // Light-surface bottom nav bar with real labels
+    // Light-surface bottom nav bar with clean labels (no MIT jargon)
     let nav_y = by + board_px + 12u64
-    let nav_labels: [str; 6] = ["|<", "<", ">", ">|", "Flip", "MIT"]
+    let nav_labels: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Lines"]
     let btn_count = 6u64
     let gap = 6u64
     let total_w = w - pad * 2u64
@@ -698,7 +817,7 @@ pub fn render_ios_light_theme_png(
     let bi = 0u64
     while bi < btn_count {
         let x = pad + bi * (btn_w + gap)
-        fb.fill_rect(x, nav_y, btn_w, 44u64, 0xFFFFFFu32, 255u8)
+        fb.draw_card(x, nav_y, btn_w, 44u64, 0xFFFFFFu32, 0xE6E1D9u32)
         fb.draw_text_centered(x, nav_y, btn_w, 44u64, nav_labels[bi], 0x292826u32, 1u64)
         bi = bi + 1u64
     }
@@ -762,15 +881,15 @@ pub fn render_masters_sheet_png(
         row = row + 1u64
     }
 
-    // Bottom sheet container (Masters Explorer) with real text
+    // Bottom sheet container (Masters Explorer) — clean copy, no OAuth jargon
     let sheet_y = 298u64
     fb.fill_rect(0u64, sheet_y, w, h - sheet_y, 0x1E1F21u32, 255u8)
-    fb.fill_rect((w - 44u64) / 2u64, sheet_y + 10u64, 44u64, 4u64, 0x555658u32, 255u8)
-    fb.draw_text(16u64, sheet_y + 26u64, "Lichess Masters - 1. e4", 0xF1EFEBu32, 1u64)
-    fb.fill_rect(w - 86u64, sheet_y + 21u64, 70u64, 18u64, 0x10B981u32, 220u8)
-    fb.draw_text_centered(w - 86u64, sheet_y + 21u64, 70u64, 18u64, "OAuth OK", 0x121314u32, 1u64)
+    fb.fill_rect(0u64, sheet_y, w, 1u64, 0x343538u32, 255u8)
+    fb.fill_rect((w - 40u64) / 2u64, sheet_y + 10u64, 40u64, 4u64, 0x555658u32, 255u8)
+    fb.draw_text(16u64, sheet_y + 26u64, "Masters", 0xF1EFEBu32, 1u64)
+    fb.draw_text(74u64, sheet_y + 26u64, "after 1. e4", 0xA49E96u32, 1u64)
 
-    // 4 Master move rows with real SAN, game count, and W/D/L % labels
+    // 4 Master move rows: proportional SAN, tabular mono for counts & W/D/L %
     let sans: [str; 4] = ["c5", "e5", "e6", "c6"]
     let counts: [str; 4] = ["412k", "289k", "118k", "84k"]
     let w_pcts: [u64; 4] = [32u64, 34u64, 36u64, 33u64]
@@ -783,19 +902,19 @@ pub fn render_masters_sheet_png(
     let mi = 0u64
     while mi < 4u64 {
         let ry = sheet_y + 52u64 + mi * 50u64
-        fb.fill_rect(16u64, ry, w - 32u64, 42u64, 0x262729u32, 255u8)
-        fb.fill_rect(24u64, ry + 11u64, 34u64, 20u64, 0x353637u32, 255u8)
-        fb.draw_text_centered(24u64, ry + 11u64, 34u64, 20u64, sans[mi], 0xF1EFEBu32, 1u64)
-        fb.draw_text(66u64, ry + 17u64, counts[mi], 0xA49E96u32, 1u64)
+        fb.draw_card(16u64, ry, w - 32u64, 42u64, 0x262729u32, 0x343538u32)
+        fb.fill_rect(24u64, ry + 11u64, 32u64, 20u64, 0x353637u32, 255u8)
+        fb.draw_text_centered(24u64, ry + 11u64, 32u64, 20u64, sans[mi], 0xF1EFEBu32, 1u64)
+        fb.draw_mono_text(64u64, ry + 17u64, counts[mi], 0xA49E96u32, 1u64)
         let ww = (bar_w * w_pcts[mi]) / 100u64
         let dw = (bar_w * d_pcts[mi]) / 100u64
         let bw = bar_w - ww - dw
         fb.fill_rect(bar_x, ry + 13u64, ww, 16u64, 0xF1EFEBu32, 255u8)
-        fb.draw_text_centered(bar_x, ry + 13u64, ww, 16u64, w_lbls[mi], 0x121314u32, 1u64)
+        fb.draw_mono_centered(bar_x, ry + 13u64, ww, 16u64, w_lbls[mi], 0x121314u32, 1u64)
         fb.fill_rect(bar_x + ww, ry + 13u64, dw, 16u64, 0x77716Au32, 255u8)
-        fb.draw_text_centered(bar_x + ww, ry + 13u64, dw, 16u64, d_lbls[mi], 0xF1EFEBu32, 1u64)
+        fb.draw_mono_centered(bar_x + ww, ry + 13u64, dw, 16u64, d_lbls[mi], 0xF1EFEBu32, 1u64)
         fb.fill_rect(bar_x + ww + dw, ry + 13u64, bw, 16u64, 0x121314u32, 255u8)
-        fb.draw_text_centered(bar_x + ww + dw, ry + 13u64, bw, 16u64, b_lbls[mi], 0xF1EFEBu32, 1u64)
+        fb.draw_mono_centered(bar_x + ww + dw, ry + 13u64, bw, 16u64, b_lbls[mi], 0xF1EFEBu32, 1u64)
         mi = mi + 1u64
     }
 
@@ -855,37 +974,37 @@ pub fn render_desktop_multi_engine_png(
         row = row + 1u64
     }
 
-    // Right panel: 3 concurrent engine cards + Maia-2 System 1 companion card with real text
+    // Right panel: 3 concurrent engine cards + Maia-2 companion card (calm copy, mono only on scores)
     let rx = 472u64
     let rw = 268u64
-    let card_colors: [u32; 4] = [0x38BDF8u32, 0x10B981u32, 0xF59E0Bu32, 0xEF4444u32]
+    let card_colors: [u32; 4] = [0x2B7BB9u32, 0x1F8A70u32, 0xD99B26u32, 0xD64545u32]
     let fill_pcts: [u64; 4] = [68u64, 64u64, 74u64, 62u64]
-    let titles: [str; 4] = ["Stockfish 19", "Lc0 0.32.1", "Patricia 4.0", "Maia-2 (1500)"]
-    let badges: [str; 4] = ["+1.92", "+1.74", "+2.45", "62%"]
+    let titles: [str; 4] = ["Stockfish", "Leela", "Patricia", "Maia 1500"]
+    let badges: [str; 4] = ["+1.9", "+1.7", "+2.4", "62%"]
     let line1s: [str; 4] = [
-        "d22 WDL 78/19/3",
-        "N:12.4k M:42 Q:+0.34",
-        "EAS High Skill 21",
-        "HUMAN TRAP: Nxe5? (??)",
+        "Depth 22",
+        "12k nodes",
+        "Aggressive style",
+        "Common trap: Nxe5?",
     ]
     let line2s: [str; 4] = [
         "4. Nxd4 exd4 5. O-O",
         "4. Nxd4 exd4 5. d3",
-        "4. Nxd4 exd4 5. c3!",
-        "Obj Best: Nxd4 (14%)",
+        "4. Nxd4 exd4 5. c3",
+        "Best: Nxd4 (14% find it)",
     ]
     let ci = 0u64
     while ci < 4u64 {
         let cy = 24u64 + ci * 110u64
-        fb.fill_rect(rx, cy, rw, 98u64, 0x212224u32, 255u8)
-        fb.fill_rect(rx, cy, 5u64, 98u64, card_colors[ci], 255u8)
+        fb.draw_card(rx, cy, rw, 98u64, 0x202123u32, 0x343538u32)
+        fb.fill_rect(rx + 1u64, cy + 1u64, 4u64, 96u64, card_colors[ci], 255u8)
         fb.draw_text(rx + 16u64, cy + 15u64, titles[ci], 0xF1EFEBu32, 1u64)
-        fb.fill_rect(rx + rw - 60u64, cy + 10u64, 46u64, 18u64, 0xF1EFEBu32, 255u8)
-        fb.draw_text_centered(rx + rw - 60u64, cy + 10u64, 46u64, 18u64, badges[ci], 0x121314u32, 1u64)
+        fb.fill_rect(rx + rw - 54u64, cy + 10u64, 42u64, 18u64, 0xF1EFEBu32, 255u8)
+        fb.draw_mono_centered(rx + rw - 54u64, cy + 10u64, 42u64, 18u64, badges[ci], 0x121314u32, 1u64)
         let bar_w = rw - 32u64
         let fw = (bar_w * fill_pcts[ci]) / 100u64
-        fb.fill_rect(rx + 16u64, cy + 38u64, bar_w, 8u64, 0x353637u32, 255u8)
-        fb.fill_rect(rx + 16u64, cy + 38u64, fw, 8u64, card_colors[ci], 235u8)
+        fb.fill_rect(rx + 16u64, cy + 38u64, bar_w, 6u64, 0x353637u32, 255u8)
+        fb.fill_rect(rx + 16u64, cy + 38u64, fw, 6u64, card_colors[ci], 220u8)
         fb.draw_text(rx + 16u64, cy + 56u64, line1s[ci], 0xD4C9BCu32, 1u64)
         fb.draw_text(rx + 16u64, cy + 74u64, line2s[ci], 0xA49E96u32, 1u64)
         ci = ci + 1u64

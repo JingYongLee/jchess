@@ -96,7 +96,61 @@ priv fn glyph_rows(ch: u8) -> [u8; 7] {
     [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 }
 
+/// Computes tight ink bounds `(min_col, max_col)` of a 5x7 glyph for proportional spacing.
+priv fn glyph_bounds(ch: u8) -> (u64, u64) {
+    if ch == 32u8 {
+        return (0u64, 2u64)
+    }
+    let rows = glyph_rows(ch)
+    let min_c = 5u64
+    let max_c = 0u64
+    let found = false
+    let r = 0u64
+    while r < 7u64 {
+        let bits = rows[r]
+        let c = 0u64
+        while c < 5u64 {
+            let mask = (16u8 >> c.to_u8())
+            if (bits & mask) != 0u8 {
+                if c < min_c { min_c = c }
+                if c > max_c { max_c = c }
+                found = true
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    if !found {
+        return (0u64, 2u64)
+    }
+    (min_c, max_c)
+}
+
+/// Proportional UI text width (for Outfit-style headings, openings, buttons, SAN moves).
 pub fn text_width(text: str, scale: u64) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    let sc = if scale == 0u64 { 1u64 } else { scale }
+    let w = 0u64
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let ch = text.byte(i)
+        if ch == 32u8 {
+            w = w + 3u64 * sc
+        } else {
+            let (lo, hi) = glyph_bounds(ch)
+            let gw = (hi - lo + 1u64) * sc
+            w = w + gw + sc
+        }
+        i = i + 1u64
+    }
+    if w > sc { w - sc } else { w }
+}
+
+/// Fixed-width tabular monospace text width (strictly for eval pills, depth, and % counters).
+pub fn mono_width(text: str, scale: u64) -> u64 {
     if text.is_empty() {
         return 0u64
     }
@@ -104,7 +158,40 @@ pub fn text_width(text: str, scale: u64) -> u64 {
     text.len() * 6u64 * sc - sc
 }
 
+/// Draws proportional UI text (natural kerning, non-terminal look).
 pub fn FrameBuf.draw_text(mut fb: FrameBuf, x: u64, y: u64, text: str, rgb: u32, scale: u64) {
+    let sc = if scale == 0u64 { 1u64 } else { scale }
+    let cx = x
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let ch = text.byte(i)
+        if ch == 32u8 {
+            cx = cx + 3u64 * sc
+        } else {
+            let (lo, hi) = glyph_bounds(ch)
+            let rows = glyph_rows(ch)
+            let r = 0u64
+            while r < 7u64 {
+                let bits = rows[r]
+                let c = lo
+                while c <= hi {
+                    let mask = (16u8 >> c.to_u8())
+                    if (bits & mask) != 0u8 {
+                        fb.fill_rect(cx + (c - lo) * sc, y + r * sc, sc, sc, rgb, 255u8)
+                    }
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            cx = cx + (hi - lo + 2u64) * sc
+        }
+        i = i + 1u64
+    }
+}
+
+/// Draws fixed-width tabular monospace text (eval score pills, depth, W/D/L %).
+pub fn FrameBuf.draw_mono_text(mut fb: FrameBuf, x: u64, y: u64, text: str, rgb: u32, scale: u64) {
     let sc = if scale == 0u64 { 1u64 } else { scale }
     let cx = x
     let i = 0u64
@@ -139,4 +226,13 @@ pub fn FrameBuf.draw_text_centered(mut fb: FrameBuf, box_x: u64, box_y: u64, box
     let tx = if box_w > tw { box_x + (box_w - tw) / 2u64 } else { box_x }
     let ty = if box_h > th { box_y + (box_h - th) / 2u64 } else { box_y }
     fb.draw_text(tx, ty, text, rgb, sc)
+}
+
+pub fn FrameBuf.draw_mono_centered(mut fb: FrameBuf, box_x: u64, box_y: u64, box_w: u64, box_h: u64, text: str, rgb: u32, scale: u64) {
+    let sc = if scale == 0u64 { 1u64 } else { scale }
+    let tw = mono_width(text, sc)
+    let th = 7u64 * sc
+    let tx = if box_w > tw { box_x + (box_w - tw) / 2u64 } else { box_x }
+    let ty = if box_h > th { box_y + (box_h - th) / 2u64 } else { box_y }
+    fb.draw_mono_text(tx, ty, text, rgb, sc)
 }
