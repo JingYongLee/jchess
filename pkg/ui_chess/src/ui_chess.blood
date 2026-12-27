@@ -22,6 +22,10 @@ pub enum SheetKind {
     MaiaBreakdown
     About
     BluetoothPlay
+    NewGame
+    MoveContext { node_id: u64 }
+    BoardActions
+    Tablebase
 }
 
 @derive(Copy, Eq, Show)
@@ -97,6 +101,17 @@ pub enum Msg {
     DismissBanner
     RequestClipboardImport
     RequestClipboardCopyFen
+    RequestCopyPgn
+    RequestExportGif
+    RequestExportPng
+    NewGameSet960 { enabled: bool }
+    NewGameStepNum { delta: i32 }
+    NewGameRandomNum
+    NewGameApply
+    OpenMoveContext { node_id: u64 }
+    RequestTablebaseQuery
+    PlayTablebaseMove { index: u64 }
+    EditorToggle960
     RunGameReview
     CancelGameReview
     ConfirmProceed
@@ -225,6 +240,12 @@ pub struct BoardApp {
     pub engine_hash_mb: u32 = 32u32
     pub multipv: u32 = 3u32
     pub chess960: bool = false
+    pub new_game_960: bool = false
+    pub new_game_960_num: u32 = 518u32
+    pub tablebase: TablebaseState = TablebaseState.Idle
+    pub empty_hold_active: bool = false
+    pub empty_hold_x: f32 = 0.0
+    pub empty_hold_y: f32 = 0.0
     pub maia_elo: u32 = 1500u32
     pub maia_elo_oppo: u32 = 1500u32
     pub maia_blitz: bool = false
@@ -401,6 +422,7 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     s.practicality_badges.clear()
     s.human_trap_uci = .None
     s.static_eval_summary = ""
+    s.tablebase = TablebaseState.Idle
     s.storage_dirty = true
     s.refresh_opening()
 }
@@ -475,6 +497,40 @@ pub fn BoardApp.recompute_practicality(mut s: BoardApp) {
         }
         s.practicality_badges = badges
     }
+}
+
+/// Applies on-demand 7-piece Lichess Tablebase payloads (`TB_OK|<cat>|<dtz>|<san:uci:cat:dtz,...>` or `TB_ERR`).
+pub fn BoardApp.apply_tablebase_payload(mut s: BoardApp, payload: str) {
+    if payload == "TB_ERR" {
+        s.tablebase = TablebaseState.Failed
+        return
+    }
+    if !payload.starts_with("TB_OK|") {
+        return
+    }
+    let parts = payload.split("|")
+    if parts.len() < 4u64 {
+        s.tablebase = TablebaseState.Failed
+        return
+    }
+    let cat = parts[1u64].clone()
+    let dtz = std.num.parse_i32(parts[2u64]) ?? 0i32
+    let moves = Vec.new<TablebaseMoveRow>()
+    for item in parts[3u64].split(",") {
+        if item.is_empty() {
+            continue
+        }
+        let kv = item.split(":")
+        if kv.len() >= 4u64 {
+            moves.push(TablebaseMoveRow {
+                san: kv[0u64].clone(),
+                uci: kv[1u64].clone(),
+                category: kv[2u64].clone(),
+                dtz: std.num.parse_i32(kv[3u64]) ?? 0i32,
+            })
+        }
+    }
+    s.tablebase = TablebaseState.Ready { category: cat, dtz, moves }
 }
 
 /// Applies status or inference results pushed from Android's on-device Maia-2 ONNX Runtime.
@@ -683,6 +739,7 @@ pub fn BoardApp.current_search_request(s: BoardApp) -> engine.SearchRequest {
 pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
     let ok = try {
         let pos = chess.Position.from_fen(fen)?
+        s.chess960 = pos.chess960
         s.tree = chess.MoveTree.new(pos)
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
@@ -702,6 +759,7 @@ pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
 pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
     let ok = try {
         let game = chess.parse_pgn(pgn)?
+        s.chess960 = game.tree.nodes[0u64].pos.chess960
         s.tree = game.tree
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
@@ -1053,6 +1111,85 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         Msg.RequestClipboardCopyFen => {
             s.push_effect(HostEffect.ClipboardCopyFen { fen: s.current_position().to_fen() })
         },
+        Msg.RequestCopyPgn => {
+            s.push_effect(HostEffect.CopyPgn { pgn: chess.export_pgn(s.tree, "*") })
+            s.sheet = SheetState.Closed
+        },
+        Msg.RequestExportPng => {
+            s.push_effect(HostEffect.ExportPng {
+                fen: s.current_position().to_fen(),
+                theme_id: s.board_theme.id(),
+                piece_theme: s.piece_theme.id(),
+                flipped: s.flipped,
+            })
+            s.sheet = SheetState.Closed
+        },
+        Msg.RequestExportGif => {
+            let path = s.tree.branch_path()
+            let fens = Vec.with_capacity<str>(path.len())
+            for nid in path {
+                fens.push(s.tree.nodes[nid].pos.to_fen())
+            }
+            s.push_effect(HostEffect.ExportGif {
+                fens_csv: std.text.join(fens, ";;"),
+                theme_id: s.board_theme.id(),
+                piece_theme: s.piece_theme.id(),
+                flipped: s.flipped,
+            })
+            s.sheet = SheetState.Closed
+        },
+        Msg.NewGameSet960 { enabled } => {
+            s.new_game_960 = enabled
+        },
+        Msg.NewGameStepNum { delta } => {
+            let next = (s.new_game_960_num.to_i64() + delta.to_i64() + 960i64) % 960i64
+            s.new_game_960_num = next.to_u32()
+        },
+        Msg.NewGameRandomNum => {
+            let seed = s.new_game_960_num.to_u64() * 1103515245u64 + s.tree.nodes.len() * 12345u64 + 31337u64
+            s.new_game_960_num = (seed % 960u64).to_u32()
+        },
+        Msg.NewGameApply => {
+            s.chess960 = s.new_game_960
+            s.tree = if s.new_game_960 {
+                chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
+            } else {
+                chess.MoveTree.startpos()
+            }
+            s.interaction = BoardInteraction.Idle
+            s.review_state = ReviewState.Idle
+            s.sheet = SheetState.Closed
+            s.on_position_changed()
+        },
+        Msg.OpenMoveContext { node_id } => {
+            if node_id != 0u64 && node_id < s.tree.nodes.len() {
+                let _ = s.tree.go_to(node_id)
+                s.sheet = SheetState.Open { kind: SheetKind.MoveContext { node_id } }
+            }
+        },
+        Msg.RequestTablebaseQuery => {
+            let fen = s.current_position().to_fen()
+            s.tablebase = TablebaseState.Loading { fen: fen.clone() }
+            s.sheet = SheetState.Open { kind: SheetKind.Tablebase }
+            s.push_effect(HostEffect.TablebaseQuery { fen })
+        },
+        Msg.PlayTablebaseMove { index } => {
+            let uci_opt: Option<str> = match s.tablebase {
+                TablebaseState.Ready { moves, .. } => {
+                    if index < moves.len() { .Some(moves[index].uci.clone()) } else { .None }
+                },
+                _ => .None,
+            }
+            if uci_opt is .Some(u) {
+                if parse_uci_squares(u) is .Some((from, to)) {
+                    let _ = try_move_squares(mut s, from, to)
+                    s.sheet = SheetState.Closed
+                }
+            }
+        },
+        Msg.EditorToggle960 => {
+            s.editor_pos.chess960 = !s.editor_pos.chess960
+        },
         Msg.RunGameReview => {
             let q = s.tree.branch_path()
             if q.len() > 1u64 {
@@ -1384,7 +1521,11 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 PlayOpponent.Berserk => { s.active_engine_id = "berserk" },
                 _ => {},
             }
-            s.tree = chess.MoveTree.startpos()
+            s.tree = if s.chess960 {
+                chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
+            } else {
+                chess.MoveTree.startpos()
+            }
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
             s.sheet = SheetState.Closed
@@ -1449,7 +1590,11 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.play.draw_offered_by_peer = false
             s.play.ai_requested_cursor = .None
             s.play.clock = ClockState.for_tc(s.play.tc)
-            s.tree = chess.MoveTree.startpos()
+            s.tree = if s.chess960 {
+                chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
+            } else {
+                chess.MoveTree.startpos()
+            }
             s.interaction = BoardInteraction.Idle
             s.on_position_changed()
             if s.play.opponent == PlayOpponent.BluetoothPeer {
@@ -1624,6 +1769,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             match ev.kind {
                 ui.DragKind.Start => {
                     s.drag_rect = ev.rect
+                    s.empty_hold_active = false
                     if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(sq) {
                         if pos.piece_at(sq) is .Some(pc) {
                             if pc.side == pos.side {
@@ -1633,12 +1779,22 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                             }
                         } else {
                             s.interaction = BoardInteraction.Idle
+                            s.empty_hold_active = true
+                            s.empty_hold_x = ev.x
+                            s.empty_hold_y = ev.y
                         }
                     } else {
                         s.interaction = BoardInteraction.Idle
                     }
                 },
                 ui.DragKind.Move => {
+                    if s.empty_hold_active {
+                        let edx = ev.x - s.empty_hold_x
+                        let edy = ev.y - s.empty_hold_y
+                        if edx * edx + edy * edy > 36.0 {
+                            s.empty_hold_active = false
+                        }
+                    }
                     match s.interaction {
                         BoardInteraction.PendingDrag { from, start_x, start_y } => {
                             let dx = ev.x - start_x
@@ -1654,6 +1810,14 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                     }
                 },
                 ui.DragKind.End => {
+                    if s.empty_hold_active {
+                        s.empty_hold_active = false
+                        let edx = ev.x - s.empty_hold_x
+                        let edy = ev.y - s.empty_hold_y
+                        if edx * edx + edy * edy <= 36.0 && s.sheet == SheetState.Closed {
+                            s.sheet = SheetState.Open { kind: SheetKind.BoardActions }
+                        }
+                    }
                     match s.interaction {
                         BoardInteraction.Dragging { from, x: _, y: _ } => {
                             if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(to) {
@@ -1912,11 +2076,13 @@ priv fn draw_two_tab_workspace(
             v.button_styled("tab_moves", "Moves", if !is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Moves })
             v.button_styled("tab_masters", "Masters", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
-            if total_pieces <= 7u32 && !is_compact {
+            if total_pieces <= 7u32 && !pos.castling.white_king_side.is_some() && !pos.castling.white_queen_side.is_some() && !pos.castling.black_king_side.is_some() && !pos.castling.black_queen_side.is_some() {
+                v.button_styled("tb_chip", "TB ${total_pieces}p", kit.tape_chip, Msg.RequestTablebaseQuery)
+            } else if total_pieces <= 7u32 && !is_compact {
                 v.text("tb_chip", "TB ${total_pieces}p", kit.text_side_muted)
             }
             if !is_masters && s.tree.cursor != 0u64 {
-                v.button_styled("btn_mv_act", if s.show_move_actions { "Hide" } else { "Actions" }, if s.show_move_actions { kit.tab_active } else { kit.tab_idle }, Msg.ToggleMoveActions)
+                v.button_styled("btn_mv_ctx", "•••", kit.tab_idle, Msg.OpenMoveContext { node_id: s.tree.cursor })
             }
         }
 
@@ -2002,9 +2168,16 @@ priv fn draw_two_tab_workspace(
                             while c < tr.node_ids.len() {
                                 let nid = tr.node_ids[c]
                                 let lbl = tr.labels[c]
-                                let st = if nid == s.tree.cursor { kit.tape_active } else { kit.tape_chip }
-                                // Unique per-node key `"mv_${nid}"` so every move in a row is directly clickable!
-                                v.button_styled("mv_${nid}", lbl, st, Msg.SelectNode { node_id: nid })
+                                let is_cur = nid == s.tree.cursor
+                                let st = if is_cur { kit.tape_active } else { kit.tape_chip }
+                                // Unique per-node key `"mv_${nid}"` so every move is directly clickable;
+                                // tapping the active move chip opens its contextual MoveContext sheet.
+                                let tap_msg = if is_cur {
+                                    Msg.OpenMoveContext { node_id: nid }
+                                } else {
+                                    Msg.SelectNode { node_id: nid }
+                                }
+                                v.button_styled("mv_${nid}", lbl, st, tap_msg)
                                 c = c + 1u64
                             }
                         }
@@ -2077,6 +2250,56 @@ priv fn count_total_pieces(pos: chess.Position) -> u32 {
         i = i + 1u64
     }
     n
+}
+
+/// Returns up to 5 surplus pieces (`side` minus opponent) ordered Q, R, B, N, P for miniature
+/// `14x14dp` side-row material badges (zero extra vertical height).
+priv fn surplus_pieces_for_side(pos: chess.Position, side: chess.Side) -> Vec<chess.Piece> {
+    let w_cnt: [i32; 5] = [0i32, 0i32, 0i32, 0i32, 0i32]
+    let b_cnt: [i32; 5] = [0i32, 0i32, 0i32, 0i32, 0i32]
+    let i = 0u64
+    while i < 64u64 {
+        let sq = chess.Square { file: (i % 8u64).to_u8(), rank: (i / 8u64).to_u8() }
+        if pos.piece_at(sq) is .Some(p) {
+            let slot: Option<u64> = match p.kind {
+                chess.PieceKind.Queen => .Some(0u64),
+                chess.PieceKind.Rook => .Some(1u64),
+                chess.PieceKind.Bishop => .Some(2u64),
+                chess.PieceKind.Knight => .Some(3u64),
+                chess.PieceKind.Pawn => .Some(4u64),
+                chess.PieceKind.King => .None,
+            }
+            if slot is .Some(k) {
+                match p.side {
+                    chess.Side.White => { w_cnt[k] = w_cnt[k] + 1i32 },
+                    chess.Side.Black => { b_cnt[k] = b_cnt[k] + 1i32 },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let kinds: [chess.PieceKind; 5] = [
+        chess.PieceKind.Queen,
+        chess.PieceKind.Rook,
+        chess.PieceKind.Bishop,
+        chess.PieceKind.Knight,
+        chess.PieceKind.Pawn,
+    ]
+    let out = Vec.new<chess.Piece>()
+    let k = 0u64
+    while k < 5u64 && out.len() < 5u64 {
+        let diff = match side {
+            chess.Side.White => w_cnt[k] - b_cnt[k],
+            chess.Side.Black => b_cnt[k] - w_cnt[k],
+        }
+        let d = 0i32
+        while d < diff && out.len() < 5u64 {
+            out.push(chess.Piece { side, kind: kinds[k] })
+            d = d + 1i32
+        }
+        k = k + 1u64
+    }
+    out
 }
 
 /// Returns `(left_label, castling_label)` for the slim Top/Bottom side row:
@@ -2211,6 +2434,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let bot_side = if s.flipped { chess.Side.Black } else { chess.Side.White }
     let (top_left_lbl, top_cast_lbl) = side_row_labels(pos, top_side)
     let (bot_left_lbl, bot_cast_lbl) = side_row_labels(pos, bot_side)
+    let top_surplus = surplus_pieces_for_side(pos, top_side)
+    let bot_surplus = surplus_pieces_for_side(pos, bot_side)
     let total_pieces = count_total_pieces(pos)
     let turn_dot_active = kit.turn_dot_active
     let turn_dot_idle = kit.turn_dot_idle
@@ -2401,8 +2626,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.row("top_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
                     let top_turn = pos.side == top_side
                     v.rect("tdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if top_turn { turn_dot_active } else { turn_dot_idle } })
-                    v.row("tl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.row("tl_g", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
                         v.text("top_lbl", top_left_lbl, if top_turn { text_side_active } else { text_side_muted })
+                        let tsi = 0u64
+                        while tsi < top_surplus.len() {
+                            if s.piece_atlas.get(top_surplus[tsi]) is .Some(sp_id) {
+                                v.image("tsp_${tsi}", ui.Size { w: 14.0, h: 14.0 }, sp_id)
+                            }
+                            tsi = tsi + 1u64
+                        }
                     }
                     if s.play.is_active() && s.play.tc.base_ms > 0i64 {
                         let top_ms = match top_side {
@@ -2515,8 +2747,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.row("bot_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
                     let bot_turn = pos.side == bot_side
                     v.rect("bdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if bot_turn { turn_dot_active } else { turn_dot_idle } })
-                    v.row("bl_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.row("bl_g", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
                         v.text("bot_lbl", bot_left_lbl, if bot_turn { text_side_active } else { text_side_muted })
+                        let bsi = 0u64
+                        while bsi < bot_surplus.len() {
+                            if s.piece_atlas.get(bot_surplus[bsi]) is .Some(sp_id) {
+                                v.image("bsp_${bsi}", ui.Size { w: 14.0, h: 14.0 }, sp_id)
+                            }
+                            bsi = bsi + 1u64
+                        }
                     }
                     if s.play.is_active() && s.play.tc.base_ms > 0i64 {
                         let bot_ms = match bot_side {
@@ -2777,10 +3016,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.row("ie_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("ie_save", "Save game", kit.btn_default, Msg.SaveCurrentGame)
                                 v.button_styled("ie_edit", "Board editor", kit.btn_default, Msg.OpenSheet { kind: SheetKind.BoardEditor })
-                                v.button_styled("ie_reset", "Reset", kit.btn_default, Msg.ResetBoard)
-                            }
-                            v.col("ie_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_toggle_row(mut v, kit, "ie_960", "Chess960 (Fischer Random)", s.chess960, Msg.ToggleChess960)
+                                v.button_styled("ie_new", "New Game", kit.btn_default, Msg.OpenSheet { kind: SheetKind.NewGame })
                             }
                             if !s.saved_games.is_empty() {
                                 v.text("sg_hdr", "Saved games", kit.text_side_muted)
@@ -2838,25 +3074,40 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         },
                         SheetKind.CommandMenu => {
                             draw_sheet_header(mut v, kit, "Menu")
-                            v.row("cmd_row0", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                            // Top 2 prominent Bento CTA tiles
+                            v.row("cmd_bento", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 10.0, align: .Center }) { mut v =>
                                 v.button_styled("cm_play", "Play Game", kit.btn_active, Msg.OpenSheet { kind: SheetKind.PlaySetup })
                                 v.button_styled("cm_rpt", "Game Report", kit.btn_default, Msg.RunGameReview)
                             }
-                            v.row("cmd_row1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("cm_new", "New line", kit.btn_default, Msg.ResetBoard)
-                                v.button_styled("cm_ble", "Bluetooth 2P", kit.btn_default, Msg.OpenSheet { kind: SheetKind.BluetoothPlay })
+                            // Group 1 — Game & Board
+                            v.text("cm_g1_h", "Game & Board", kit.text_side_muted)
+                            v.col("cm_g1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                let has_moves = s.tree.nodes.len() > 1u64
+                                draw_menu_row(mut v, kit, "cm_new", "New Game / Chess960…", if s.chess960 { "960" } else { "Std" }, has_moves, Msg.OpenSheet { kind: SheetKind.NewGame })
+                                draw_hairline(mut v, kit, "cm_h1")
+                                draw_menu_row(mut v, kit, "cm_ed", "Board Editor", "", false, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                                draw_hairline(mut v, kit, "cm_h2")
+                                draw_menu_row(mut v, kit, "cm_sg", "Saved Games", "${s.saved_games.len()}", false, Msg.OpenSheet { kind: SheetKind.ImportExport })
+                                draw_hairline(mut v, kit, "cm_h3")
+                                draw_menu_row(mut v, kit, "cm_ble", "Bluetooth 2-Player", "Offline", false, Msg.OpenSheet { kind: SheetKind.BluetoothPlay })
                             }
-                            v.row("cmd_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("cm_paste", "Paste PGN / FEN", kit.btn_default, Msg.RequestClipboardImport)
-                                v.button_styled("cm_copy", "Copy FEN", kit.btn_default, Msg.RequestClipboardCopyFen)
+                            // Group 2 — Import, Export & Share
+                            v.text("cm_g2_h", "Import, Export & Share", kit.text_side_muted)
+                            v.col("cm_g2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_menu_row(mut v, kit, "cm_paste", "Paste PGN / FEN / Lichess URL", "", false, Msg.RequestClipboardImport)
+                                draw_hairline(mut v, kit, "cm_h4")
+                                draw_menu_row(mut v, kit, "cm_cfen", "Copy FEN", "", false, Msg.RequestClipboardCopyFen)
+                                draw_hairline(mut v, kit, "cm_h5")
+                                draw_menu_row(mut v, kit, "cm_cpgn", "Copy PGN", "", false, Msg.RequestCopyPgn)
+                                draw_hairline(mut v, kit, "cm_h6")
+                                draw_menu_row(mut v, kit, "cm_gif", "Export & Share GIF", "${s.tree.branch_path().len()}f", false, Msg.RequestExportGif)
+                                draw_hairline(mut v, kit, "cm_h7")
+                                draw_menu_row(mut v, kit, "cm_png", "Export & Share PNG", "", false, Msg.RequestExportPng)
                             }
-                            v.row("cmd_row3", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("cm_app", "Appearance", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Appearance })
-                                v.button_styled("cm_eng", "Engines", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Engines })
-                            }
-                            v.row("cmd_row4", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("cm_imp", "Import & Games", kit.btn_default, Msg.OpenSheet { kind: SheetKind.ImportExport })
-                                v.button_styled("cm_set", "Settings", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Settings })
+                            // Group 3 — Customize (Engines & Settings are 1-tap in top header)
+                            v.text("cm_g3_h", "Customize", kit.text_side_muted)
+                            v.col("cm_g3", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_menu_row(mut v, kit, "cm_app", "Appearance", s.board_theme.id(), false, Msg.OpenSheet { kind: SheetKind.Appearance })
                             }
                         },
                         SheetKind.FullVariations => {
@@ -2975,6 +3226,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     chess.Side.Black => "Black to move",
                                 }
                                 v.button_styled("ed_side", side_lbl, kit.btn_default, Msg.EditorToggleSide)
+                                v.button_styled("ed_960", if s.editor_pos.chess960 { "960" } else { "Std" }, if s.editor_pos.chess960 { kit.btn_active } else { kit.btn_default }, Msg.EditorToggle960)
                                 v.button_styled("ed_clear", "Clear", kit.btn_default, Msg.EditorClearBoard)
                                 v.button_styled("ed_apply", "Apply", kit.btn_active, Msg.EditorApply)
                             }
@@ -3005,6 +3257,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("sd_w", "White", if s.play.side_choice == PlaySideChoice.White { kit.btn_active } else { kit.btn_default }, Msg.PlaySelectSide { side: PlaySideChoice.White })
                                 v.button_styled("sd_r", "Random", if s.play.side_choice == PlaySideChoice.Random { kit.btn_active } else { kit.btn_default }, Msg.PlaySelectSide { side: PlaySideChoice.Random })
                                 v.button_styled("sd_b", "Black", if s.play.side_choice == PlaySideChoice.Black { kit.btn_active } else { kit.btn_default }, Msg.PlaySelectSide { side: PlaySideChoice.Black })
+                            }
+                            v.row("ps_var", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.button_styled("pv_std", "Standard", if !s.chess960 { kit.btn_active } else { kit.btn_default }, Msg.ToggleChess960)
+                                v.button_styled("pv_960", "Chess960 #${s.new_game_960_num}", if s.chess960 { kit.btn_active } else { kit.btn_default }, Msg.ToggleChess960)
                             }
                             v.text("ps_tc_l", "Time control (${s.play.tc.label()})", kit.text_side_muted)
                             v.row("ps_tc1", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
@@ -3105,6 +3361,86 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.row("ab_a1", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("aa1", "Outfit & IBM Plex Mono · SIL OFL 1.1", kit.text_primary) }
                                 draw_hairline(mut v, kit, "ab_h5")
                                 v.row("ab_a2", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("aa2", "Lichess Chess Openings · CC0 1.0", kit.text_primary) }
+                            }
+                        },
+                        SheetKind.NewGame => {
+                            draw_sheet_header(mut v, kit, "New Game")
+                            if s.tree.nodes.len() > 1u64 {
+                                v.text("ng_warn", "Starting a new game discards your current analysis.", kit.text_destructive)
+                            }
+                            v.text("ng_vl", "Variant", kit.text_side_muted)
+                            v.row("ng_var", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("ng_std", "Standard", if !s.new_game_960 { kit.btn_active } else { kit.btn_default }, Msg.NewGameSet960 { enabled: false })
+                                v.button_styled("ng_960", "Chess960", if s.new_game_960 { kit.btn_active } else { kit.btn_default }, Msg.NewGameSet960 { enabled: true })
+                            }
+                            if s.new_game_960 {
+                                v.col("ng_960_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    draw_stepper_row(mut v, kit, "ng_num", "Position # (0-959)", "#${s.new_game_960_num}", Msg.NewGameStepNum { delta: -1i32 }, Msg.NewGameStepNum { delta: 1i32 })
+                                    draw_hairline(mut v, kit, "ng_h1")
+                                    draw_menu_row(mut v, kit, "ng_rnd", "Random Chess960 position", "Shuffle", false, Msg.NewGameRandomNum)
+                                }
+                            }
+                            v.row("ng_go", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("ng_cancel", "Cancel", kit.btn_default, Msg.CloseSheet)
+                                v.button_styled("ng_start", if s.tree.nodes.len() > 1u64 { "Discard & Start" } else { "Start" }, kit.btn_active, Msg.NewGameApply)
+                            }
+                        },
+                        SheetKind.MoveContext { node_id } => {
+                            let san_t = if node_id < s.tree.nodes.len() { s.tree.nodes[node_id].san.clone() } else { "Move" }
+                            draw_sheet_header(mut v, kit, "Move: ${san_t}")
+                            v.col("mc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_menu_row(mut v, kit, "mc_prom", "Promote variation", "", false, Msg.PromoteVariation { node_id })
+                                draw_hairline(mut v, kit, "mc_h1")
+                                draw_menu_row(mut v, kit, "mc_fen", "Copy FEN at this move", "", false, Msg.RequestClipboardCopyFen)
+                                draw_hairline(mut v, kit, "mc_h2")
+                                draw_menu_row(mut v, kit, "mc_rpt", "Run Game Report", "", false, Msg.RunGameReview)
+                                draw_hairline(mut v, kit, "mc_h3")
+                                draw_menu_row(mut v, kit, "mc_del", "Delete from here", "", true, Msg.DeleteVariation { node_id })
+                            }
+                        },
+                        SheetKind.BoardActions => {
+                            draw_sheet_header(mut v, kit, "Board Shortcuts")
+                            v.col("ba_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_menu_row(mut v, kit, "ba_ed", "Board Editor", "", false, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                                draw_hairline(mut v, kit, "ba_h1")
+                                draw_menu_row(mut v, kit, "ba_paste", "Paste PGN / FEN / Lichess URL", "", false, Msg.RequestClipboardImport)
+                                draw_hairline(mut v, kit, "ba_h2")
+                                draw_menu_row(mut v, kit, "ba_fen", "Copy FEN", "", false, Msg.RequestClipboardCopyFen)
+                                draw_hairline(mut v, kit, "ba_h3")
+                                draw_menu_row(mut v, kit, "ba_pgn", "Copy PGN", "", false, Msg.RequestCopyPgn)
+                                draw_hairline(mut v, kit, "ba_h4")
+                                draw_menu_row(mut v, kit, "ba_gif", "Export & Share GIF", "", false, Msg.RequestExportGif)
+                                draw_hairline(mut v, kit, "ba_h5")
+                                draw_menu_row(mut v, kit, "ba_png", "Export & Share PNG", "", false, Msg.RequestExportPng)
+                            }
+                        },
+                        SheetKind.Tablebase => {
+                            draw_sheet_header(mut v, kit, "Lichess 7-Piece Tablebase")
+                            match s.tablebase {
+                                TablebaseState.Loading { .. } => {
+                                    v.text("tb_ld", "Querying Lichess Syzygy tablebase…", kit.text_muted)
+                                },
+                                TablebaseState.Failed => {
+                                    v.text("tb_err", "Tablebase unavailable offline or >7 pieces.", kit.text_muted)
+                                    v.button_styled("tb_ret", "Retry", kit.btn_default, Msg.RequestTablebaseQuery)
+                                },
+                                TablebaseState.Ready { category, dtz, moves } => {
+                                    v.text("tb_sum", "Position: ${category}  (DTZ ${dtz})", kit.text_side_active)
+                                    v.col("tb_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        let ti = 0u64
+                                        while ti < moves.len() {
+                                            let tm = moves[ti]
+                                            if ti > 0u64 {
+                                                draw_hairline(mut v, kit, "tb_hl_${ti}")
+                                            }
+                                            draw_menu_row(mut v, kit, "tb_m_${ti}", tm.san, "${tm.category} · DTZ ${tm.dtz}", false, Msg.PlayTablebaseMove { index: ti })
+                                            ti = ti + 1u64
+                                        }
+                                    }
+                                },
+                                TablebaseState.Idle => {
+                                    v.button_styled("tb_go", "Query Tablebase", kit.btn_active, Msg.RequestTablebaseQuery)
+                                },
                             }
                         },
                         SheetKind.BluetoothPlay => {

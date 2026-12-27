@@ -457,6 +457,71 @@ test "uncapped_dfs_variation_tree_and_confirm_dialogs" {
     assert app.portrait_board_scale >= 0.60 && app.portrait_board_scale < 1.0
 }
 
+test "chess960_new_game_move_context_tablebase_and_export_effects" {
+    let app = BoardApp.new()
+    // 1. New Game Chess960 (#0 != standard #518)
+    app.update(Msg.OpenSheet { kind: SheetKind.NewGame })
+    app.update(Msg.NewGameSet960 { enabled: true })
+    app.update(Msg.NewGameStepNum { delta: -518i32 })
+    assert app.new_game_960
+    assert app.new_game_960_num == 0u32
+    app.update(Msg.NewGameApply)
+    assert app.chess960
+    assert app.sheet == SheetState.Closed
+    assert app.tree.current_position().to_fen() != chess.Position.startpos().to_fen()
+
+    // 2. Move Context sheet & targeted node actions
+    app.update(Msg.OpenSheet { kind: SheetKind.NewGame })
+    app.update(Msg.NewGameSet960 { enabled: false })
+    app.update(Msg.NewGameApply)
+    assert !app.chess960
+    assert app.import_pgn("1. e4 e5 (1... c5 2. Nf3) 2. Nf3 *")
+    app.update(Msg.OpenMoveContext { node_id: 2u64 })
+    assert app.sheet == SheetState.Open { kind: SheetKind.MoveContext { node_id: 2u64 } }
+    app.update(Msg.DeleteVariation { node_id: 2u64 })
+    app.update(Msg.ConfirmProceed)
+    app.update(Msg.CloseSheet)
+    assert app.sheet == SheetState.Closed
+
+    // 3. Export & CopyPgn FIFO HostEffects
+    app.host_effects.clear()
+    app.update(Msg.RequestCopyPgn)
+    app.update(Msg.RequestExportPng)
+    app.update(Msg.RequestExportGif)
+    assert app.host_effects.len() == 3u64
+    let saw_pgn = false
+    let saw_png = false
+    let saw_gif = false
+    for eff in app.host_effects {
+        match eff {
+            HostEffect.CopyPgn { pgn: _ } => { saw_pgn = true }
+            HostEffect.ExportPng { fen: _, theme_id: _, piece_theme: _, flipped: _ } => { saw_png = true }
+            HostEffect.ExportGif { fens_csv: _, theme_id: _, piece_theme: _, flipped: _ } => { saw_gif = true }
+            _ => {}
+        }
+    }
+    assert saw_pgn && saw_png && saw_gif
+
+    // 4. 7-piece Tablebase query + payload + clickable move
+    assert app.import_fen("8/8/8/4K3/8/8/4P3/4k3 w - - 0 1")
+    app.host_effects.clear()
+    app.update(Msg.RequestTablebaseQuery)
+    assert app.sheet == SheetState.Open { kind: SheetKind.Tablebase }
+    assert app.host_effects.len() == 1u64
+    app.apply_tablebase_payload("TB_OK|win|14|Kf6:e5f6:win:13")
+    match app.tablebase {
+        TablebaseState.Ready { category, dtz, moves } => {
+            assert category == "win"
+            assert dtz == 14i32
+            assert moves.len() == 1u64
+        }
+        _ => { assert false }
+    }
+    app.update(Msg.PlayTablebaseMove { index: 0u64 })
+    assert app.sheet == SheetState.Closed
+    assert app.tree.nodes.len() == 2u64
+}
+
 @tag("native_ui")
 test "vrt_tier1_sheet_scrim_dismiss_and_report_render" {
     let app = BoardApp.new()

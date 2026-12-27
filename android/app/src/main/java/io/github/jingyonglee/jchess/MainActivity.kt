@@ -174,8 +174,14 @@ class MainActivity : ComponentActivity() {
                 ""
             }
             if (text.isNotEmpty()) {
-                EngineProcessHost.nativeFeedClipText(text.toByteArray(StandardCharsets.UTF_8))
-                Toast.makeText(this, "Imported from clipboard", Toast.LENGTH_SHORT).show()
+                val lichessMatch = Regex("""https?://(?:www\.)?lichess\.org/([A-Za-z0-9]{8})(?:/|\?|$)""").find(text)
+                if (lichessMatch != null) {
+                    val gameId = lichessMatch.groupValues[1]
+                    fetchPublicLichessGameAsync(gameId)
+                } else {
+                    EngineProcessHost.nativeFeedClipText(text.toByteArray(StandardCharsets.UTF_8))
+                    Toast.makeText(this, "Imported from clipboard", Toast.LENGTH_SHORT).show()
+                }
             } else {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
             }
@@ -183,6 +189,47 @@ class MainActivity : ComponentActivity() {
             val fen = req.removePrefix("COPY:")
             cm.setPrimaryClip(ClipData.newPlainText("jchess FEN", fen))
             Toast.makeText(this, "FEN copied", Toast.LENGTH_SHORT).show()
+        } else if (req.startsWith("COPY_PGN:")) {
+            val pgn = req.removePrefix("COPY_PGN:")
+            cm.setPrimaryClip(ClipData.newPlainText("jchess PGN", pgn))
+            Toast.makeText(this, "PGN copied", Toast.LENGTH_SHORT).show()
+        } else if (req.startsWith("EXPORT_PNG|")) {
+            val parts = req.split("|", limit = 4)
+            if (parts.size >= 4) {
+                val themeId = parts[1]
+                val flipped = parts[2] == "1"
+                val fen = parts[3]
+                Toast.makeText(this, "Rendering PNG...", Toast.LENGTH_SHORT).show()
+                maia2Executor.execute {
+                    try {
+                        val file = BoardExportHelper.exportAndSharePng(this, fen, themeId, flipped)
+                        runOnUiThread { BoardExportHelper.launchShareIntent(this, file, "image/png", "Share Chess Position (PNG)") }
+                    } catch (_: Exception) {
+                        runOnUiThread { Toast.makeText(this, "PNG export failed", Toast.LENGTH_SHORT).show() }
+                    }
+                }
+            }
+        } else if (req.startsWith("EXPORT_GIF|")) {
+            val parts = req.split("|", limit = 4)
+            if (parts.size >= 4) {
+                val themeId = parts[1]
+                val flipped = parts[2] == "1"
+                val fens = parts[3].split(";;").filter { it.isNotBlank() }
+                if (fens.isNotEmpty()) {
+                    Toast.makeText(this, "Encoding animated GIF (${fens.size} frames)...", Toast.LENGTH_SHORT).show()
+                    maia2Executor.execute {
+                        try {
+                            val file = BoardExportHelper.exportAndShareGif(this, fens, themeId, flipped)
+                            runOnUiThread { BoardExportHelper.launchShareIntent(this, file, "image/gif", "Share Chess Game (GIF)") }
+                        } catch (_: Exception) {
+                            runOnUiThread { Toast.makeText(this, "GIF export failed", Toast.LENGTH_SHORT).show() }
+                        }
+                    }
+                }
+            }
+        } else if (req.startsWith("TABLEBASE:")) {
+            val fen = req.removePrefix("TABLEBASE:")
+            fetchTablebaseAsync(fen)
         } else if (req == "OAUTH") {
             val pkce = LichessOAuthHelper.createPkceSession()
             activePkce = pkce
@@ -307,6 +354,72 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     Toast.makeText(this, "Maia-2 download failed", Toast.LENGTH_SHORT).show()
                 }
+            }
+        }
+    }
+
+    private fun fetchPublicLichessGameAsync(gameId: String) {
+        Toast.makeText(this, "Fetching Lichess game $gameId...", Toast.LENGTH_SHORT).show()
+        maia2Executor.execute {
+            try {
+                val url = java.net.URL("https://lichess.org/game/export/$gameId?clocks=false&evals=false&opening=true")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 15_000
+                    setRequestProperty("Accept", "application/x-chess-pgn")
+                }
+                if (conn.responseCode == 200) {
+                    val pgn = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
+                    if (pgn.isNotEmpty()) {
+                        EngineProcessHost.nativeFeedClipText(pgn.toByteArray(StandardCharsets.UTF_8))
+                        runOnUiThread { Toast.makeText(this, "Imported Lichess game $gameId", Toast.LENGTH_SHORT).show() }
+                        return@execute
+                    }
+                }
+                runOnUiThread { Toast.makeText(this, "Lichess game not found ($gameId)", Toast.LENGTH_SHORT).show() }
+            } catch (_: Exception) {
+                runOnUiThread { Toast.makeText(this, "Could not fetch Lichess game", Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun fetchTablebaseAsync(fen: String) {
+        maia2Executor.execute {
+            try {
+                val enc = java.net.URLEncoder.encode(fen, "UTF-8")
+                val url = java.net.URL("https://tablebase.lichess.org/standard?fen=$enc&dtc=never")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 10_000
+                    readTimeout = 12_000
+                    setRequestProperty("Accept", "application/json")
+                }
+                if (conn.responseCode != 200) {
+                    EngineProcessHost.nativeFeedClipText("TB_ERR".toByteArray(StandardCharsets.UTF_8))
+                    return@execute
+                }
+                val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                val root = org.json.JSONObject(body)
+                val cat = root.optString("category", "unknown")
+                val dtz = root.optInt("dtz", 0)
+                val arr = root.optJSONArray("moves")
+                val rows = ArrayList<String>()
+                if (arr != null) {
+                    val limit = minOf(arr.length(), 8)
+                    for (i in 0 until limit) {
+                        val m = arr.getJSONObject(i)
+                        val san = m.optString("san", "")
+                        val uci = m.optString("uci", "")
+                        val mc = m.optString("category", "")
+                        val md = m.optInt("dtz", 0)
+                        if (san.isNotEmpty() && uci.isNotEmpty()) {
+                            rows.add("$san:$uci:$mc:$md")
+                        }
+                    }
+                }
+                val payload = "TB_OK|$cat|$dtz|${rows.joinToString(",")}"
+                EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+            } catch (_: Exception) {
+                EngineProcessHost.nativeFeedClipText("TB_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }

@@ -362,6 +362,20 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.ClipboardCopyFen { fen } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("COPY:${fen}").view_of())
             },
+            ui_chess.HostEffect.CopyPgn { pgn } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("COPY_PGN:${pgn}").view_of())
+            },
+            ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme: _, flipped } => {
+                let fl = if flipped { "1" } else { "0" }
+                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPORT_PNG|${theme_id}|${fl}|${fen}").view_of())
+            },
+            ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme: _, flipped } => {
+                let fl = if flipped { "1" } else { "0" }
+                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPORT_GIF|${theme_id}|${fl}|${fens_csv}").view_of())
+            },
+            ui_chess.HostEffect.TablebaseQuery { fen } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("TABLEBASE:${fen}").view_of())
+            },
             ui_chess.HostEffect.MastersQuery { fen } => {
                 s.last_masters_fen = fen.clone()
                 let _ = Bridge.clip_push_req(std.bytes.of_str("MASTERS:${fen}").view_of())
@@ -467,6 +481,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             } else if clip_text == "LC0_ERR" {
                 s.app.lc0_downloading = false
                 s.app.banner = ui_chess.StatusBanner.WeightMissing
+            } else if clip_text.starts_with("TB_") {
+                s.app.apply_tablebase_payload(clip_text)
             } else if clip_text.starts_with("BLE_") {
                 s.app.apply_ble_payload(clip_text)
             } else {

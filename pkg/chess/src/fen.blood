@@ -283,3 +283,99 @@ pub fn Position.to_fen(p: Position) -> str {
 pub fn Position.repetition_key(p: Position) -> str {
     p.to_epd()
 }
+
+/// Generates the canonical Chess960 (Fischer Random) starting position for Scharnagl
+/// index `num` in `0..=959` (518 == standard chess starting position).
+pub fn chess960_startpos(num: u32) -> Position {
+    let n = num % 960u32
+    let back: [Option<PieceKind>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+
+    // 1. Light-square bishop (files b=1, d=3, f=5, h=7)
+    let b1 = (n % 4u32) * 2u32 + 1u32
+    back[b1.to_u64()] = .Some(PieceKind.Bishop)
+    let n1 = n / 4u32
+
+    // 2. Dark-square bishop (files a=0, c=2, e=4, g=6)
+    let b2 = (n1 % 4u32) * 2u32
+    back[b2.to_u64()] = .Some(PieceKind.Bishop)
+    let n2 = n1 / 4u32
+
+    // 3. Queen in one of the 6 remaining empty squares
+    let q_slot = n2 % 6u32
+    let n3 = n2 / 6u32
+    let empty_i = 0u32
+    let f = 0u64
+    while f < 8u64 {
+        if back[f].is_none() {
+            if empty_i == q_slot {
+                back[f] = .Some(PieceKind.Queen)
+                break
+            }
+            empty_i = empty_i + 1u32
+        }
+        f = f + 1u64
+    }
+
+    // 4. Two knights in one of 10 combinations of the 5 remaining empty squares
+    let kn_a: [u32; 10] = [0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 2u32, 2u32, 3u32]
+    let kn_b: [u32; 10] = [1u32, 2u32, 3u32, 4u32, 2u32, 3u32, 4u32, 3u32, 4u32, 4u32]
+    let ka = kn_a[n3.to_u64()]
+    let kb = kn_b[n3.to_u64()]
+    empty_i = 0u32
+    f = 0u64
+    while f < 8u64 {
+        if back[f].is_none() {
+            if empty_i == ka || empty_i == kb {
+                back[f] = .Some(PieceKind.Knight)
+            }
+            empty_i = empty_i + 1u32
+        }
+        f = f + 1u64
+    }
+
+    // 5. Remaining 3 squares receive Rook, King, Rook in left-to-right order
+    let rkr_idx = 0u32
+    let qs_rook_file = 0u8
+    let ks_rook_file = 7u8
+    f = 0u64
+    while f < 8u64 {
+        if back[f].is_none() {
+            if rkr_idx == 0u32 {
+                back[f] = .Some(PieceKind.Rook)
+                qs_rook_file = f.to_u8()
+            } else if rkr_idx == 1u32 {
+                back[f] = .Some(PieceKind.King)
+            } else {
+                back[f] = .Some(PieceKind.Rook)
+                ks_rook_file = f.to_u8()
+            }
+            rkr_idx = rkr_idx + 1u32
+        }
+        f = f + 1u64
+    }
+
+    let board = Vec.filled<Option<Piece>>(64u64, .None)
+    let file_i = 0u64
+    while file_i < 8u64 {
+        let k = back[file_i] ?? PieceKind.Pawn
+        board[file_i] = .Some(Piece { side: Side.White, kind: k })
+        board[8u64 + file_i] = .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
+        board[48u64 + file_i] = .Some(Piece { side: Side.Black, kind: PieceKind.Pawn })
+        board[56u64 + file_i] = .Some(Piece { side: Side.Black, kind: k })
+        file_i = file_i + 1u64
+    }
+    Position {
+        board,
+        side: Side.White,
+        castling: CastlingRights {
+            white_king_side: .Some(ks_rook_file),
+            white_queen_side: .Some(qs_rook_file),
+            black_king_side: .Some(ks_rook_file),
+            black_queen_side: .Some(qs_rook_file),
+        },
+        ep_square: .None,
+        halfmove: 0u32,
+        fullmove: 1u32,
+        chess960: true,
+    }
+}
