@@ -1,0 +1,87 @@
+namespace engine
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecutionPolicy {
+    /// Mobile default: at most 1 active continuous search engine (battery/thermal cap).
+    MobileSingle
+    /// Desktop: up to `max_slots` concurrent search engines side-by-side.
+    DesktopConcurrent { max_slots: u64 }
+}
+
+/// Manages 1..N `EngineSession` slots under either `MobileSingle` or `DesktopConcurrent` policy.
+pub struct MultiEngineCoordinator {
+    pub policy: ExecutionPolicy
+    pub active_slot: u64 = 0u64
+    pub slots: Vec<EngineSession> = Vec.new<EngineSession>()
+}
+
+pub fn MultiEngineCoordinator.new(policy: ExecutionPolicy) -> MultiEngineCoordinator {
+    MultiEngineCoordinator { policy }
+}
+
+pub fn MultiEngineCoordinator.add_slot(mut c: MultiEngineCoordinator, move session: EngineSession) -> u64 {
+    let idx = c.slots.len()
+    c.slots.push(move session)
+    idx
+}
+
+/// Switches the primary active slot. Under `MobileSingle`, stops any other searching slot
+/// so at most 1 continuous search runs on mobile.
+pub fn MultiEngineCoordinator.select_slot(mut c: MultiEngineCoordinator, slot_idx: u64) -> Vec<(u64, Vec<str>)> {
+    let emitted = Vec.new<(u64, Vec<str>)>()
+    if slot_idx >= c.slots.len() {
+        return emitted
+    }
+    if c.policy == ExecutionPolicy.MobileSingle {
+        let i = 0u64
+        while i < c.slots.len() {
+            if i != slot_idx {
+                let stop_cmds = c.slots[i].request_stop()
+                if !stop_cmds.is_empty() {
+                    emitted.push((i, stop_cmds))
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    c.active_slot = slot_idx
+    emitted
+}
+
+/// Dispatches `req` to either the single active slot (`MobileSingle`) or up to `max_slots`
+/// concurrent slots (`DesktopConcurrent`).
+pub fn MultiEngineCoordinator.broadcast_search(mut c: MultiEngineCoordinator, req: SearchRequest) -> Vec<(u64, Vec<str>)> {
+    let emitted = Vec.new<(u64, Vec<str>)>()
+    match c.policy {
+        ExecutionPolicy.MobileSingle => {
+            if c.active_slot < c.slots.len() {
+                let cmds = c.slots[c.active_slot].request_search(req.clone_req())
+                if !cmds.is_empty() {
+                    emitted.push((c.active_slot, cmds))
+                }
+            }
+        },
+        ExecutionPolicy.DesktopConcurrent { max_slots } => {
+            let limit = std.num.min(max_slots, c.slots.len())
+            let i = 0u64
+            while i < limit {
+                let cmds = c.slots[i].request_search(req.clone_req())
+                if !cmds.is_empty() {
+                    emitted.push((i, cmds))
+                }
+                i = i + 1u64
+            }
+        },
+    }
+    emitted
+}
+
+pub fn MultiEngineCoordinator.active_searching_count(c: MultiEngineCoordinator) -> u64 {
+    let count = 0u64
+    for s in c.slots {
+        if s.state is EngineState.Searching { .. } {
+            count = count + 1u64
+        }
+    }
+    count
+}

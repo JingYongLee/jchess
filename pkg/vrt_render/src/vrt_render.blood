@@ -519,6 +519,122 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
         },
         "$out_dir/08_system12_human_trap_maia2.png",
     )?
+
+    // 09: Slice 5 Lc0 VerboseMoveStats — Top 3 Policy/Visit MCTS Arrows
+    let t9 = chess.MoveTree.startpos()
+    let arr9 = Vec.new<BoardArrow>()
+    arr9.push(BoardArrow {
+        from: chess.Square { file: 4u8, rank: 1u8 },
+        to: chess.Square { file: 4u8, rank: 3u8 },
+        rgb: 0x10B981u32, // #1 Visit/Policy e2e4 (Emerald)
+        alpha: 235u8,
+    })
+    arr9.push(BoardArrow {
+        from: chess.Square { file: 3u8, rank: 1u8 },
+        to: chess.Square { file: 3u8, rank: 3u8 },
+        rgb: 0x38BDF8u32, // #2 Visit/Policy d2d4 (Sky)
+        alpha: 210u8,
+    })
+    arr9.push(BoardArrow {
+        from: chess.Square { file: 6u8, rank: 0u8 },
+        to: chess.Square { file: 5u8, rank: 2u8 },
+        rgb: 0xF59E0Bu32, // #3 Visit/Policy g1f3 (Amber)
+        alpha: 190u8,
+    })
+    render_state_png(
+        t9,
+        SnapshotSpec {
+            theme: Theme.SlateBlue,
+            piece_theme: assets_svg.PieceTheme.Pebble,
+            white_eval_pct: 54u64,
+            arrows: arr9,
+        },
+        "$out_dir/09_lc0_verbose_policy_visit_arrows.png",
+    )?
+
+    // 10: Slice 5 Desktop Landscape (760x480) — Board Left + 3 Concurrent Engine Cards + Maia-2 Strip Right
+    render_desktop_multi_engine_png(t8, "$out_dir/10_desktop_multi_engine_compare.png")?
+}
+
+/// Renders a 760x480 Desktop landscape multi-engine comparison layout:
+/// left = 8x8 board (440x440), right = 3 concurrent engine cards (Stockfish, Lc0, Patricia) + Maia-2 bar.
+pub fn render_desktop_multi_engine_png(
+    tree: chess.MoveTree,
+    out_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
+    let w = 760u64
+    let h = 480u64
+    let fb = FrameBuf.new(w, h, 0x171819u32)
+    let pos = tree.current_position()
+
+    // Left: 8x8 board (sq = 54px -> 432x432)
+    let sq_px = 54u64
+    let bx = 20u64
+    let by = 24u64
+    let (light_rgb, dark_rgb, lm_light, lm_dark) = theme_colors(Theme.Green)
+    let piece_inset = (sq_px * 7u64) / 100u64
+    let piece_px = sq_px - piece_inset * 2u64
+    let cache = Map.new<str, svg.Surface>()
+
+    let row = 0u64
+    while row < 8u64 {
+        let col = 0u64
+        while col < 8u64 {
+            let file = col.to_u8()
+            let rank = (7u64 - row).to_u8()
+            let sq = chess.Square { file, rank }
+            let is_light = ((file.to_u64() + rank.to_u64()) % 2u64) == 1u64
+            let sq_rgb = if is_light { light_rgb } else { dark_rgb }
+            if tree.nodes[tree.cursor].mv is .Some(lm) {
+                if lm.from == sq || lm.to == sq {
+                    sq_rgb = if is_light { lm_light } else { lm_dark }
+                }
+            }
+            let sx = bx + col * sq_px
+            let sy = by + row * sq_px
+            fb.fill_rect(sx, sy, sq_px, sq_px, sq_rgb, 255u8)
+            if pos.piece_at(sq) is .Some(pc) {
+                let svg_path = assets_svg.piece_svg_path(assets_svg.PieceTheme.Regent, pc)
+                if !cache.contains(svg_path) {
+                    let bytes = std.sys.Fs.read(svg_path)?
+                    let surf = assets_svg.rasterize_svg_piece(bytes.view_of(), piece_px)?
+                    cache.insert(svg_path.clone(), move surf)
+                }
+                if cache.get_view(svg_path) is .Some(surf) {
+                    fb.blit_surface(surf, sx + piece_inset, sy + piece_inset)
+                }
+            }
+            col = col + 1u64
+        }
+        row = row + 1u64
+    }
+
+    // Right panel: 3 concurrent engine cards + Maia-2 System 1 companion card
+    let rx = 472u64
+    let rw = 268u64
+    let card_colors: [u32; 4] = [0x38BDF8u32, 0x10B981u32, 0xF59E0Bu32, 0xEF4444u32]
+    let fill_pcts: [u64; 4] = [68u64, 64u64, 74u64, 62u64]
+    let ci = 0u64
+    while ci < 4u64 {
+        let cy = 24u64 + ci * 110u64
+        fb.fill_rect(rx, cy, rw, 98u64, 0x212224u32, 255u8)
+        // Accent badge on left of card
+        fb.fill_rect(rx, cy, 5u64, 98u64, card_colors[ci], 255u8)
+        // Title bar & score pill
+        fb.fill_rect(rx + 16u64, cy + 14u64, 120u64, 12u64, 0xF1EFEBu32, 210u8)
+        fb.fill_rect(rx + rw - 64u64, cy + 12u64, 50u64, 18u64, 0xF1EFEBu32, 255u8)
+        // WDL / eval bar
+        let bar_w = rw - 32u64
+        let fw = (bar_w * fill_pcts[ci]) / 100u64
+        fb.fill_rect(rx + 16u64, cy + 40u64, bar_w, 8u64, 0x353637u32, 255u8)
+        fb.fill_rect(rx + 16u64, cy + 40u64, fw, 8u64, card_colors[ci], 235u8)
+        // PV / telemetry lines
+        fb.fill_rect(rx + 16u64, cy + 58u64, 210u64, 9u64, 0xA49E96u32, 180u8)
+        fb.fill_rect(rx + 16u64, cy + 74u64, 165u64, 9u64, 0xA49E96u32, 130u8)
+        ci = ci + 1u64
+    }
+
+    fb.write_png(out_path)?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, svg.Error, image.Error, chess.FenError, chess.NotationError } {

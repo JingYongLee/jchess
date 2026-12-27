@@ -312,3 +312,92 @@ test "toby2_desktop_remote_uci_adapter" {
     assert cmds.contains("setoption name Rating Source value FIDE")
     assert cmds.contains("setoption name Time Control value 900+10")
 }
+
+test "catalog_ios_app_store_mit_compliance_and_all_9_engines" {
+    let cat = builtin_catalog()
+    assert cat.len() == 9u64
+    let app_store_local = 0u64
+    for p in cat {
+        if p.availability.ios_app_store_local {
+            // Hard legal invariant: only MIT engines may ship locally on iOS App Store
+            assert p.license == LicenseKind.Mit
+            app_store_local = app_store_local + 1u64
+        }
+    }
+    assert app_store_local == 2u64
+}
+
+test "patricia_berserk_reckless_plentychess_obsidian_adapters" {
+    // Patricia (MIT): Skill_Level 1..21 + Move_Overhead
+    let sp = EngineSession.new(EngineConfig {})
+    let _ = sp.start()
+    let _ = sp.on_line("id name Patricia 4.0")
+    let _ = sp.on_line("option name Skill_Level type spin default 21 min 1 max 21")
+    let _ = sp.on_line("option name Move_Overhead type spin default 10 min 0 max 5000")
+    let _ = sp.on_line("uciok")
+    assert sp.engine_kind == EngineKind.Patricia
+    assert sp.caps.skill_level
+    let pcmds = build_patricia_options(PatriciaConfig { skill_level: 14u32 }, sp.options.view_of())
+    assert pcmds.contains("setoption name Skill_Level value 14")
+    assert build_move_overhead_option(25u32, sp.options.view_of()) == .Some("setoption name Move_Overhead value 25")
+
+    // Berserk (GPLv3): Contempt, Normalize, SoftNodes, MoveOverhead
+    let sb = EngineSession.new(EngineConfig {})
+    let _ = sb.start()
+    let _ = sb.on_line("id name Berserk 13")
+    let _ = sb.on_line("option name UCI_ShowWDL type check default true")
+    let _ = sb.on_line("option name Contempt type spin default 0 min -100 max 100")
+    let _ = sb.on_line("option name Normalize type check default true")
+    let _ = sb.on_line("option name SoftNodes type check default false")
+    let _ = sb.on_line("option name MoveOverhead type spin default 10 min 0 max 2000")
+    let _ = sb.on_line("uciok")
+    assert sb.engine_kind == EngineKind.Berserk
+    assert sb.caps.contempt
+    assert sb.caps.wdl
+    let bcmds = build_berserk_options(BerserkConfig { contempt: 35i32, normalize: true, soft_nodes: true }, sb.options.view_of())
+    assert bcmds.contains("setoption name Contempt value 35")
+    assert bcmds.contains("setoption name SoftNodes value true")
+    assert build_move_overhead_option(15u32, sb.options.view_of()) == .Some("setoption name MoveOverhead value 15")
+
+    assert detect_engine_kind("Reckless 0.8") == EngineKind.Reckless
+    assert detect_engine_kind("PlentyChess 8.0") == EngineKind.PlentyChess
+    assert detect_engine_kind("Obsidian 15.0") == EngineKind.Obsidian
+}
+
+priv fn ready_session(name: str) -> EngineSession {
+    let s = EngineSession.new(EngineConfig {})
+    let _ = s.start()
+    let _ = s.on_line("id name $name")
+    let _ = s.on_line("uciok")
+    let _ = s.on_line("readyok")
+    s
+}
+
+test "multi_engine_coordinator_mobile_single_vs_desktop_concurrent" {
+    // MobileSingle: enforces at most 1 searching engine and stops previous on switch
+    let mob = MultiEngineCoordinator.new(ExecutionPolicy.MobileSingle)
+    let _ = mob.add_slot(ready_session("Stockfish 19"))
+    let _ = mob.add_slot(ready_session("Patricia 4.0"))
+    let req = SearchRequest {
+        gen: 1u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    }
+    let e1 = mob.broadcast_search(req)
+    assert e1.len() == 1u64
+    assert mob.active_searching_count() == 1u64
+
+    let switch_cmds = mob.select_slot(1u64)
+    assert switch_cmds.len() == 1u64
+    assert mob.active_searching_count() == 0u64
+
+    // DesktopConcurrent: fans out to 3 concurrent engines simultaneously
+    let desk = MultiEngineCoordinator.new(ExecutionPolicy.DesktopConcurrent { max_slots: 3u64 })
+    let _ = desk.add_slot(ready_session("Stockfish 19"))
+    let _ = desk.add_slot(ready_session("Lc0 0.32.1"))
+    let _ = desk.add_slot(ready_session("Patricia 4.0"))
+    let e2 = desk.broadcast_search(req)
+    assert e2.len() == 3u64
+    assert desk.active_searching_count() == 3u64
+}
