@@ -96,6 +96,7 @@ pub enum Msg {
     DismissBanner
     RequestClipboardImport
     RequestClipboardCopyFen
+    RunGameReview
 }
 
 pub struct BoardApp {
@@ -141,6 +142,9 @@ pub struct BoardApp {
     pub storage_dirty: bool = false
     pub review: Option<analysis.GameReviewSummary> = .None
     pub active_key_moment: u64 = 0u64
+    pub node_eval_ids: Vec<u64> = Vec.new<u64>()
+    pub node_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
+    pub node_eval_best: Vec<str> = Vec.new<str>()
 }
 
 pub const DRAG_SLOP_PX: f32 = 5.0
@@ -186,10 +190,108 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     s.refresh_opening()
 }
 
-/// Drains coalesced engine/Maia-2 updates for the current frame into `live_analysis`.
+priv fn static_material_cp(pos: chess.Position) -> i32 {
+    let score: i32 = 0i32
+    let sq_i = 0u64
+    while sq_i < 64u64 {
+        let sq = chess.Square { file: (sq_i % 8u64).to_u8(), rank: (sq_i / 8u64).to_u8() }
+        if pos.piece_at(sq) is .Some(p) {
+            let val: i32 = match p.kind {
+                chess.PieceKind.Pawn => 100i32,
+                chess.PieceKind.Knight => 320i32,
+                chess.PieceKind.Bishop => 330i32,
+                chess.PieceKind.Rook => 500i32,
+                chess.PieceKind.Queen => 900i32,
+                chess.PieceKind.King => 0i32,
+            }
+            match p.side {
+                chess.Side.White => { score = score + val },
+                chess.Side.Black => { score = score - val },
+            }
+        }
+        sq_i = sq_i + 1u64
+    }
+    score
+}
+
+priv fn BoardApp.record_node_eval(mut s: BoardApp, node_id: u64, score: engine.Score, best_uci: str) {
+    let i = 0u64
+    while i < s.node_eval_ids.len() {
+        if s.node_eval_ids[i] == node_id {
+            s.node_eval_scores[i] = score
+            s.node_eval_best[i] = best_uci.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    s.node_eval_ids.push(node_id)
+    s.node_eval_scores.push(score)
+    s.node_eval_best.push(best_uci.clone())
+}
+
+priv fn BoardApp.lookup_node_eval(s: BoardApp, node_id: u64) -> Option<(engine.Score, str)> {
+    let i = 0u64
+    while i < s.node_eval_ids.len() {
+        if s.node_eval_ids[i] == node_id {
+            return .Some((s.node_eval_scores[i], s.node_eval_best[i].clone()))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Drains coalesced engine/Maia-2 updates for the current frame into `live_analysis`
+/// and caches the top evaluation per `MoveTree` node for instant Game Reports.
 pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
     let pos = s.current_position()
-    s.analysis_inbox.drain_frame(pos, mut s.live_analysis)
+    let updated = s.analysis_inbox.drain_frame(pos, mut s.live_analysis)
+    if updated && !s.live_analysis.pvs.is_empty() {
+        let top = s.live_analysis.pvs[0u64]
+        let best_uci = s.live_analysis.best_uci ?? ""
+        s.record_node_eval(s.tree.cursor, top.score, best_uci)
+    }
+    updated
+}
+
+/// Runs an offline White vs. Black Game Report over the active branch of `MoveTree`,
+/// combining cached live engine evaluations with a deterministic static fallback.
+pub fn BoardApp.run_game_review(mut s: BoardApp) {
+    let path = s.tree.branch_path()
+    let inputs = Vec.new<analysis.ReviewMoveInput>()
+    let i = 1u64
+    while i < path.len() {
+        let prev_id = path[i - 1u64]
+        let cur_id = path[i]
+        let prev_pos = s.tree.nodes[prev_id].pos
+        let cur_node = s.tree.nodes[cur_id]
+        let cur_pos = cur_node.pos
+        let uci_str = match cur_node.mv {
+            .Some(m) => m.to_uci(s.chess960),
+            .None => "",
+        }
+        let (best_score, best_uci) = match s.lookup_node_eval(prev_id) {
+            .Some((sc, bu)) => (sc, if bu.is_empty() { uci_str.clone() } else { bu }),
+            .None => (engine.Score.Cp { white_cp: static_material_cp(prev_pos) }, uci_str.clone()),
+        }
+        let played_score = match s.lookup_node_eval(cur_id) {
+            .Some((sc, _)) => sc,
+            .None => engine.Score.Cp { white_cp: static_material_cp(cur_pos) },
+        }
+        let is_mate = chess.is_in_check(cur_pos, cur_pos.side) && chess.legal_moves(cur_pos).is_empty()
+        inputs.push(analysis.ReviewMoveInput {
+            ply: i.to_u32(),
+            san: cur_node.san.clone(),
+            uci: uci_str,
+            mover: prev_pos.side,
+            best_uci,
+            best_score,
+            played_score,
+            is_checkmate: is_mate,
+        })
+        i = i + 1u64
+    }
+    s.review = .Some(analysis.compute_game_review(inputs.view_of()))
+    s.active_key_moment = 0u64
 }
 
 /// Builds a `SearchRequest` for the current board position tagged with the active focus generation.
@@ -442,6 +544,10 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.RequestClipboardCopyFen => {
             s.pending_clipboard_action = 2u8
+        },
+        Msg.RunGameReview => {
+            s.run_game_review()
+            s.sheet = SheetState.Open { kind: SheetKind.GameReview }
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
@@ -1386,7 +1492,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.text("rev_phases", "Opening ${rev.white.opening_accuracy_pct}%/${rev.black.opening_accuracy_pct}%  Mid ${rev.white.middlegame_accuracy_pct}%/${rev.black.middlegame_accuracy_pct}%  End ${rev.white.endgame_accuracy_pct}%/${rev.black.endgame_accuracy_pct}%", text_san)
                                 v.text("rev_counts", "W: !! ${rev.white.brilliant_count} ? ${rev.white.mistake_count} ?? ${rev.white.blunder_count}  |  B: !! ${rev.black.brilliant_count} ? ${rev.black.mistake_count} ?? ${rev.black.blunder_count}", text_san)
                             } else {
-                                v.text("rev_empty", "Analyze a game to view White vs. Black accuracy.", text_san)
+                                v.text("rev_empty", "Run a review to compute White vs. Black accuracy.", text_san)
+                            }
+                            v.row("rev_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("rev_run", "Analyze Game", btn_active_style, Msg.RunGameReview)
                             }
                         },
                         SheetKind.Engines => {
@@ -1451,7 +1560,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.row("set_row", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
                                 v.button_styled("s_arr", if s.show_arrows { "Arrows: On" } else { "Arrows: Off" }, if s.show_arrows { btn_active_style } else { btn_style }, Msg.ToggleArrows)
                                 v.button_styled("s_thr", if s.show_threat { "Threat: On" } else { "Threat: Off" }, if s.show_threat { btn_active_style } else { btn_style }, Msg.ToggleThreat)
-                                v.button_styled("s_elo", "Elo +100", btn_style, Msg.StepMaiaElo { delta: 100i32 })
+                                v.button_styled("s_rep", "Report", btn_style, Msg.RunGameReview)
                                 v.button_styled("s_imp", "Import", btn_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
                                 v.button_styled("s_mst", "Masters", btn_style, Msg.OpenSheet { kind: SheetKind.Masters })
                             }
