@@ -26,6 +26,7 @@ pub struct Session {
     pub pending_uci_head: u64 = 0u64
     pub last_engine_gen: u64 = 999_999_999u64
     pub synced_engine_id: str = "stockfish"
+    pub synced_paused: bool = false
     pub synced_threads: u32 = 2u32
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
@@ -66,6 +67,20 @@ priv fn sync_android_engine_focus(mut s: Session) {
         s.app.on_position_changed()
         s.last_engine_gen = 999_999_999u64
         s.dirty = true
+    }
+
+    // 0b. Live engine pause/resume toggle
+    if s.app.engine_paused != s.synced_paused {
+        s.synced_paused = s.app.engine_paused
+        if s.synced_paused {
+            s.pending_uci_cmds.push("stop")
+        } else {
+            s.last_engine_gen = 999_999_999u64
+        }
+        s.dirty = true
+    }
+    if s.synced_paused {
+        return
     }
 
     // 1. Live engine option sync (Threads / Hash / MultiPV)
@@ -416,10 +431,11 @@ pub fn blood_android_event(
 
         let req = s.surface.requests(0u32, s.dirty)
         s.dirty = false
-        // Keep requesting Choreographer EV_TICK frames while Stockfish is active
-        let engine_active = s.engine_session.state == engine.State.Starting
-            || s.engine_session.state is engine.State.Searching { .. }
-            || s.engine_session.state is engine.State.Stopping { .. }
+        // Keep requesting Choreographer EV_TICK frames while engine is active and not paused
+        let engine_active = !s.app.engine_paused
+            && (s.engine_session.state == engine.State.Starting
+                || s.engine_session.state is engine.State.Searching { .. }
+                || s.engine_session.state is engine.State.Stopping { .. })
         if engine_active {
             req = req | ui.android.REQ_WANTS_FRAME
         }
