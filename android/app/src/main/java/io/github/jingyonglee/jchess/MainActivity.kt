@@ -2,8 +2,10 @@ package io.github.jingyonglee.jchess
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.system.Os
 import android.widget.Toast
@@ -18,9 +20,20 @@ import org.bloodlang.ui.BloodView
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
+    private var bloodView: BloodView? = null
     private var engineHost: EngineProcessHost? = null
     private var activePkce: LichessOAuthHelper.PkceSession? = null
+    private var pendingIconKey: String? = null
     @Volatile private var lichessToken: String? = null
+
+    private val launcherAliases = mapOf(
+        "green" to "io.github.jingyonglee.jchess.MainActivityGreen",
+        "ruby" to "io.github.jingyonglee.jchess.MainActivityRuby",
+        "slate" to "io.github.jingyonglee.jchess.MainActivitySlate",
+        "walnut" to "io.github.jingyonglee.jchess.MainActivityWalnut",
+        "indigo" to "io.github.jingyonglee.jchess.MainActivityIndigo",
+        "porcelain" to "io.github.jingyonglee.jchess.MainActivityPorcelain",
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,7 +63,10 @@ class MainActivity : ComponentActivity() {
         System.loadLibrary("jchess")
         val view = BloodView(this, BloodView.Blending.SRGB)
         view.id = R.id.blood_surface
-        view.setDarkStatusBarIcons(false)
+        val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
+            .getString("active_launcher_icon", "green")
+        view.setDarkStatusBarIcons(savedIcon == "porcelain")
+        bloodView = view
         setContentView(view)
 
         if (engineMap.isNotEmpty()) {
@@ -86,7 +102,43 @@ class MainActivity : ComponentActivity() {
         } else if (req.startsWith("MASTERS:")) {
             val fen = req.removePrefix("MASTERS:")
             fetchMastersAsync(fen)
+        } else if (req.startsWith("THEME:")) {
+            val key = req.removePrefix("THEME:")
+            if (launcherAliases.containsKey(key)) {
+                pendingIconKey = key
+                bloodView?.setDarkStatusBarIcons(key == "porcelain")
+            }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        applyPendingLauncherIconIfNeeded()
+    }
+
+    private fun applyPendingLauncherIconIfNeeded() {
+        val targetKey = pendingIconKey ?: return
+        val prefs = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
+        val currentKey = prefs.getString("active_launcher_icon", "green") ?: "green"
+        if (targetKey == currentKey) return
+        val targetClass = launcherAliases[targetKey] ?: return
+        val pm = packageManager
+        // Enable the new launcher alias BEFORE disabling old ones so the icon never vanishes.
+        pm.setComponentEnabledSetting(
+            ComponentName(this, targetClass),
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+            PackageManager.DONT_KILL_APP,
+        )
+        for ((key, cls) in launcherAliases) {
+            if (key != targetKey) {
+                pm.setComponentEnabledSetting(
+                    ComponentName(this, cls),
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+        }
+        prefs.edit().putString("active_launcher_icon", targetKey).apply()
     }
 
     override fun onNewIntent(intent: Intent) {

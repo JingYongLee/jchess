@@ -31,6 +31,7 @@ pub struct Session {
     pub synced_threads: u32 = 2u32
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
+    pub synced_icon_key: str = ""
     pub dirty: bool = false
     pub fonts_bound: bool = false
 }
@@ -188,7 +189,25 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
     s.pending_uci_cmds.clear()
     s.pending_uci_head = 0u64
 
-    // 3. Clipboard & Masters/OAuth bridge
+    // 3. Clipboard, Masters/OAuth & Theme-Adaptive Launcher Icon bridge
+    let icon_key = if s.app.surface_mode == ui_chess.SurfaceMode.Light
+        || s.app.board_theme == ui_chess.BoardTheme.BloodLight
+    {
+        "porcelain"
+    } else {
+        match s.app.board_theme {
+            ui_chess.BoardTheme.BloodDark => "ruby",
+            ui_chess.BoardTheme.SlateBlue => "slate",
+            ui_chess.BoardTheme.Walnut => "walnut",
+            ui_chess.BoardTheme.RadiantIndigo => "indigo",
+            _ => "green",
+        }
+    }
+    if icon_key != s.synced_icon_key {
+        let theme_req = "THEME:${icon_key}"
+        s.synced_icon_key = icon_key
+        let _ = Bridge.clip_push_req(std.bytes.of_str(theme_req).view_of())
+    }
     if s.app.pending_clipboard_action == 1u8 {
         s.app.pending_clipboard_action = 0u8
         let _ = Bridge.clip_push_req(std.bytes.of_str("PASTE").view_of())
