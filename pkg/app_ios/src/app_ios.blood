@@ -1,0 +1,82 @@
+namespace app_ios
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BuildFlavor {
+    /// Apple App Store compliant: local MIT engines only (Patricia + Maia-2) + Remote/BYO UCI.
+    AppStoreMit
+    /// Personal / sideloaded build: full local in-process staticlib engines + Remote/BYO UCI.
+    SideloadFull
+}
+
+pub fn local_engines_for_flavor(flavor: BuildFlavor) -> Vec<engine.EngineProfile> {
+    let all = engine.builtin_catalog()
+    let out = Vec.new<engine.EngineProfile>()
+    for p in move all {
+        let allowed = match flavor {
+            BuildFlavor.AppStoreMit => p.availability.ios_app_store_local,
+            BuildFlavor.SideloadFull => p.availability.ios_sideload_local,
+        }
+        if allowed {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+@export("jchess_ios_abi_version")
+pub fn jchess_ios_abi_version() -> u32 {
+    1u32
+}
+
+@export("jchess_ios_local_engine_count")
+pub fn jchess_ios_local_engine_count(sideload_flag: u8) -> u64 {
+    let flavor = if sideload_flag != 0u8 {
+        BuildFlavor.SideloadFull
+    } else {
+        BuildFlavor.AppStoreMit
+    }
+    local_engines_for_flavor(flavor).len()
+}
+
+@export("jchess_ios_open")
+pub fn jchess_ios_open() -> u64 {
+    1u64
+}
+
+@export("jchess_ios_close")
+pub fn jchess_ios_close(handle: u64) -> bool {
+    handle != 0u64
+}
+
+@export("jchess_ios_event")
+pub fn jchess_ios_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    t_ns: u64,
+    reduce_motion: bool,
+) -> u32 {
+    if handle == 0u64 {
+        return 0u32
+    }
+    let app = ui_chess.BoardApp.new()
+    app.reduced_motion = reduce_motion
+    let surface = ui.ios.Surface.new<ui_chess.Msg>(512u64, .Dark)
+    let ev = ui.engine.HostEvent {
+        kind,
+        mods,
+        a,
+        b,
+        t_ns,
+    }
+    if kind == 1u32 {
+        provide { ui.WindowHost } {
+            surface.frame(app, handle)
+        }
+    } else {
+        ui.ios.route(mut surface.window, mut app, ev)
+    }
+    surface.requests(0u32, false)
+}

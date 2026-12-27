@@ -560,6 +560,99 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
     let m_e4 = chess.parse_san_move(t11.current_position(), "e4")?
     let _ = t11.play_move(m_e4)?
     render_masters_sheet_png(t11, "$out_dir/11_masters_explorer_sheet.png")?
+
+    // 12: Slice 7 iOS App Store (MIT: Patricia + Maia-2) Light Theme + Safe-Area Insets
+    render_ios_light_theme_png(t3, "$out_dir/12_ios_app_store_mit_view.png")?
+}
+
+/// Renders a 390x590 iOS Light Theme portrait view (Dynamic Island safe-area top,
+/// Light Analysis `#F7F6F2` surface, Walnut board, Pebble SVGs, Patricia + Maia-2 badges,
+/// and bottom Home Indicator).
+pub fn render_ios_light_theme_png(
+    tree: chess.MoveTree,
+    out_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
+    let w = 390u64
+    let h = 590u64
+    let fb = FrameBuf.new(w, h, 0xF7F6F2u32)
+    let pos = tree.current_position()
+    let pad = 12u64
+
+    // Dynamic Island pill at top safe-area
+    fb.fill_rect((w - 110u64) / 2u64, 10u64, 110u64, 24u64, 0x111111u32, 255u8)
+
+    // Light-surface opening & MIT engine badge bar (Patricia + Maia-2)
+    fb.fill_rect(pad, 44u64, w - pad * 2u64, 40u64, 0xFFFFFFu32, 255u8)
+    fb.fill_rect(pad + 10u64, 56u64, 110u64, 14u64, 0x292826u32, 220u8)
+    fb.fill_rect(w - pad - 112u64, 52u64, 48u64, 22u64, 0x62564Au32, 255u8)
+    fb.fill_rect(w - pad - 58u64, 52u64, 48u64, 22u64, 0x10B981u32, 255u8)
+
+    // Light-surface eval strip
+    fb.fill_rect(pad, 92u64, w - pad * 2u64, 34u64, 0xFFFFFFu32, 255u8)
+    let bar_w = w - pad * 2u64 - 20u64
+    fb.fill_rect(pad + 10u64, 104u64, bar_w, 10u64, 0xDFDBD4u32, 255u8)
+    fb.fill_rect(pad + 10u64, 104u64, (bar_w * 58u64) / 100u64, 10u64, 0x62564Au32, 255u8)
+
+    // 8x8 Board (Walnut + Pebble SVGs)
+    let sq_px = (w - pad * 2u64) / 8u64
+    let board_px = sq_px * 8u64
+    let bx = (w - board_px) / 2u64
+    let by = 136u64
+    let (light_rgb, dark_rgb, lm_light, lm_dark) = theme_colors(Theme.Walnut)
+    let piece_inset = (sq_px * 7u64) / 100u64
+    let piece_px = sq_px - piece_inset * 2u64
+    let cache = Map.new<str, svg.Surface>()
+
+    let row = 0u64
+    while row < 8u64 {
+        let col = 0u64
+        while col < 8u64 {
+            let file = col.to_u8()
+            let rank = (7u64 - row).to_u8()
+            let sq = chess.Square { file, rank }
+            let is_light = ((file.to_u64() + rank.to_u64()) % 2u64) == 1u64
+            let sq_rgb = if is_light { light_rgb } else { dark_rgb }
+            if tree.nodes[tree.cursor].mv is .Some(lm) {
+                if lm.from == sq || lm.to == sq {
+                    sq_rgb = if is_light { lm_light } else { lm_dark }
+                }
+            }
+            let sx = bx + col * sq_px
+            let sy = by + row * sq_px
+            fb.fill_rect(sx, sy, sq_px, sq_px, sq_rgb, 255u8)
+            if pos.piece_at(sq) is .Some(pc) {
+                let svg_path = assets_svg.piece_svg_path(assets_svg.PieceTheme.Pebble, pc)
+                if !cache.contains(svg_path) {
+                    let bytes = std.sys.Fs.read(svg_path)?
+                    let surf = assets_svg.rasterize_svg_piece(bytes.view_of(), piece_px)?
+                    cache.insert(svg_path.clone(), move surf)
+                }
+                if cache.get_view(svg_path) is .Some(surf) {
+                    fb.blit_surface(surf, sx + piece_inset, sy + piece_inset)
+                }
+            }
+            col = col + 1u64
+        }
+        row = row + 1u64
+    }
+
+    // Light-surface bottom nav bar
+    let nav_y = by + board_px + 12u64
+    let btn_count = 6u64
+    let gap = 6u64
+    let total_w = w - pad * 2u64
+    let btn_w = (total_w - gap * (btn_count - 1u64)) / btn_count
+    let bi = 0u64
+    while bi < btn_count {
+        let x = pad + bi * (btn_w + gap)
+        fb.fill_rect(x, nav_y, btn_w, 44u64, 0xFFFFFFu32, 255u8)
+        fb.fill_rect(x + btn_w / 3u64, nav_y + 18u64, btn_w / 3u64, 8u64, 0x62564Au32, 220u8)
+        bi = bi + 1u64
+    }
+
+    // iOS Home Indicator
+    fb.fill_rect((w - 134u64) / 2u64, h - 14u64, 134u64, 5u64, 0x292826u32, 200u8)
+    fb.write_png(out_path)?
 }
 
 /// Renders a 390x560 portrait view with the Lichess Masters Explorer bottom sheet

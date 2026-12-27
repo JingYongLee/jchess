@@ -14,6 +14,7 @@ concurrency:
 env:
   BLOOD_VERSION: "0.0.24"
   BLOOD_LINUX_X64_SHA256: "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+  BLOOD_MACOS_ARM64_SHA256: "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7"
 
 jobs:
   blood-verify:
@@ -90,4 +91,41 @@ jobs:
           path: |
             build/android/arm64-v8a/libjchess.so
             build/android/jchess_android.h
+          retention-days: 7
+
+  ios-staticlib:
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (macOS arm64, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
+          echo "${BLOOD_MACOS_ARM64_SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Build iOS simulator arm64 staticlib & C header
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          ./scripts/build_ios_staticlib.sh
+
+      - name: Upload iOS staticlib artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-sim-arm64-staticlib
+          path: |
+            build/ios/libjchess_ios.a
+            build/ios/jchess_ios.h
           retention-days: 7
