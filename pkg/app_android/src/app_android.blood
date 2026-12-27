@@ -35,6 +35,7 @@ pub struct Session {
     pub synced_contempt: i32 = 0i32
     pub synced_lc0_vms: bool = true
     pub synced_icon_key: str = ""
+    pub synced_keep_screen: bool = false
     pub last_maia2_key: str = ""
     pub dirty: bool = false
     pub fonts_bound: bool = false
@@ -63,7 +64,12 @@ priv fn sync_android_engine_focus(mut s: Session) {
             mobile_profile: true,
         }
         s.engine_session = engine.Session.new(move cfg)
-        if s.synced_engine_id == "stockfish" || s.synced_engine_id == "patricia" || s.synced_engine_id == "berserk" {
+        if s.synced_engine_id == "stockfish"
+            || s.synced_engine_id == "patricia"
+            || s.synced_engine_id == "berserk"
+            || s.synced_engine_id == "plentychess"
+            || s.synced_engine_id == "lc0"
+        {
             s.app.banner = ui_chess.StatusBanner.None
             let start_cmds = s.engine_session.start()
             enqueue_uci_cmds(mut s, move start_cmds)
@@ -153,6 +159,29 @@ priv fn sync_android_engine_focus(mut s: Session) {
         }
     }
 
+    // 1c. Play mode: AI move generation (Maia-2 or Stockfish/Patricia/Berserk)
+    let pos_now = s.app.current_position()
+    if s.app.play.is_ai_turn(pos_now.side) {
+        if s.app.play.opponent == ui_chess.PlayOpponent.Maia2 {
+            if s.app.maia2_pred is .Some(mp) {
+                if !mp.top_moves.is_empty() {
+                    let mv_uci = mp.top_moves[0u64].uci_move.clone()
+                    let _ = s.app.apply_external_uci_move(mv_uci)
+                    s.dirty = true
+                }
+            }
+            return
+        }
+        if s.app.play.ai_requested_cursor != s.app.tree.cursor {
+            let fen = pos_now.to_fen()
+            s.pending_uci_cmds.push("stop")
+            s.pending_uci_cmds.push("position fen ${fen}")
+            s.pending_uci_cmds.push("go movetime 350")
+            s.app.play.ai_requested_cursor = s.app.tree.cursor
+        }
+        return
+    }
+
     // 2. Active board focus generation -> position + go infinite
     let want_gen = s.app.analysis_inbox.focus_gen
     if want_gen != s.last_engine_gen {
@@ -193,6 +222,14 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
                     }
                     s.app.run_game_review()
                     s.dirty = true
+                }
+            } else if s.app.play.is_ai_turn(s.app.current_position().side) && line.starts_with("bestmove ") {
+                let parts = line.split(" ")
+                if parts.len() >= 2u64 {
+                    let bm = parts[1u64].clone()
+                    if s.app.apply_external_uci_move(bm) {
+                        s.dirty = true
+                    }
                 }
             } else if !s.app.review_in_progress && !s.engine_session.snapshot.pvs.is_empty() {
                 let snap = s.engine_session.snapshot.duplicate()
@@ -257,6 +294,38 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
         let sfx_req = "SFX:${sfx}"
         let _ = Bridge.clip_push_req(std.bytes.of_str(sfx_req).view_of())
     }
+    let want_keep = s.app.play.active && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
+    if want_keep != s.synced_keep_screen {
+        s.synced_keep_screen = want_keep
+        let ks = if want_keep { "KEEP_SCREEN:1" } else { "KEEP_SCREEN:0" }
+        let _ = Bridge.clip_push_req(std.bytes.of_str(ks).view_of())
+    }
+    if s.app.pending_saf_action == 1u8 {
+        s.app.pending_saf_action = 0u8
+        let _ = Bridge.clip_push_req(std.bytes.of_str("SAF_IMPORT").view_of())
+    } else if s.app.pending_saf_action == 2u8 {
+        s.app.pending_saf_action = 0u8
+        let pgn = chess.export_pgn(s.app.tree, "*")
+        let req_s = "SAF_EXPORT:${pgn}"
+        let _ = Bridge.clip_push_req(std.bytes.of_str(req_s).view_of())
+    } else if s.app.pending_saf_action == 3u8 {
+        s.app.pending_saf_action = 0u8
+        let pgn = chess.export_pgn(s.app.tree, "*")
+        let req_s = "SHARE_PGN:${pgn}"
+        let _ = Bridge.clip_push_req(std.bytes.of_str(req_s).view_of())
+    }
+    if !s.app.pending_ble_cmd.is_empty() {
+        let bc = s.app.pending_ble_cmd.clone()
+        s.app.pending_ble_cmd = ""
+        let req_b = "BLE_CMD:${bc}"
+        let _ = Bridge.clip_push_req(std.bytes.of_str(req_b).view_of())
+    }
+    if !s.app.pending_ble_move_uci.is_empty() {
+        let bm = s.app.pending_ble_move_uci.clone()
+        s.app.pending_ble_move_uci = ""
+        let req_m = "BLE_MOVE:${bm}"
+        let _ = Bridge.clip_push_req(std.bytes.of_str(req_m).view_of())
+    }
     if s.app.pending_maia2_download {
         s.app.pending_maia2_download = false
         let _ = Bridge.clip_push_req(std.bytes.of_str("MAIA2_DL").view_of())
@@ -292,6 +361,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
                 s.app.apply_masters_payload(clip_text)
             } else if clip_text.starts_with("MAIA2_") {
                 s.app.apply_maia2_payload(clip_text)
+            } else if clip_text.starts_with("BLE_") {
+                s.app.apply_ble_payload(clip_text)
             } else {
                 if !s.app.import_fen(clip_text) {
                     let _ = s.app.import_pgn(clip_text)
@@ -500,7 +571,13 @@ pub fn blood_android_event(
                 s.dirty = true
             }
         } else if kind == 1u32 {
-            // EV_TICK: upload SVG piece & icon atlases to Vulkan host, pump Stockfish, render frame
+            // EV_TICK: tick chess clock, upload SVG atlases, pump Stockfish, render frame
+            if s.app.play.active && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
+                if s.app.play.clock.tick(s.app.play.tc, s.app.current_position().side, now_ns) is .Some(flag_res) {
+                    s.app.play.result = flag_res
+                }
+                s.dirty = true
+            }
             provide { Bridge, std.sys.SystemFs, ui.WindowHost } {
                 let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
                     && s.app.piece_atlas.theme == s.app.piece_theme
@@ -574,7 +651,8 @@ pub fn blood_android_event(
             && (s.engine_session.state == engine.State.Starting
                 || s.engine_session.state is engine.State.Searching { .. }
                 || s.engine_session.state is engine.State.Stopping { .. })
-        if engine_active {
+        let clock_active = s.app.play.active && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
+        if engine_active || clock_active {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         // Request predictive Back when a modal sheet or promotion picker is open

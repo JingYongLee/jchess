@@ -1,0 +1,260 @@
+namespace ui_chess
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BonusMode {
+    Fischer
+    SimpleDelay
+    Bronstein
+}
+
+pub fn BonusMode.label(m: BonusMode) -> str {
+    match m {
+        BonusMode.Fischer => "Fischer",
+        BonusMode.SimpleDelay => "Simple",
+        BonusMode.Bronstein => "Bronstein",
+    }
+}
+
+pub fn BonusMode.next(m: BonusMode) -> BonusMode {
+    match m {
+        BonusMode.Fischer => BonusMode.SimpleDelay,
+        BonusMode.SimpleDelay => BonusMode.Bronstein,
+        BonusMode.Bronstein => BonusMode.Fischer,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimeControl {
+    pub base_ms: i64 = 300_000i64
+    pub bonus_ms: i64 = 0i64
+    pub bonus_mode: BonusMode = BonusMode.Fischer
+}
+
+pub fn TimeControl.untimed() -> TimeControl {
+    TimeControl { base_ms: 0i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+}
+
+pub fn TimeControl.label(tc: TimeControl) -> str {
+    if tc.base_ms <= 0i64 {
+        return "Untimed"
+    }
+    let mins = tc.base_ms / 60_000i64
+    let secs = tc.bonus_ms / 1000i64
+    match tc.bonus_mode {
+        BonusMode.Fischer => "${mins}+${secs}",
+        BonusMode.SimpleDelay => "${mins} d${secs}",
+        BonusMode.Bronstein => "${mins} b${secs}",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlayOpponent {
+    Maia2
+    Stockfish
+    Patricia
+    Berserk
+    PassAndPlay
+    BluetoothPeer
+}
+
+pub fn PlayOpponent.label(o: PlayOpponent) -> str {
+    match o {
+        PlayOpponent.Maia2 => "Maia-2",
+        PlayOpponent.Stockfish => "Stockfish 19",
+        PlayOpponent.Patricia => "Patricia 5.1",
+        PlayOpponent.Berserk => "Berserk 14",
+        PlayOpponent.PassAndPlay => "Pass & Play",
+        PlayOpponent.BluetoothPeer => "Bluetooth 2P",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlaySideChoice {
+    White
+    Random
+    Black
+}
+
+@derive(Copy, Eq, Show)
+pub enum GameResult {
+    Ongoing
+    WhiteWins { reason: u8 }
+    BlackWins { reason: u8 }
+    Draw { reason: u8 }
+}
+
+// Reason codes (avoids allocating strings in Copy enum):
+// 1 = checkmate, 2 = time, 3 = resignation, 4 = stalemate, 5 = agreement, 6 = repetition/50-move/material
+pub fn GameResult.label(r: GameResult) -> str {
+    match r {
+        GameResult.Ongoing => "",
+        GameResult.WhiteWins { reason } => {
+            if reason == 2u8 { "White wins on time" }
+            else if reason == 3u8 { "White wins · Black resigned" }
+            else { "White wins by checkmate" }
+        },
+        GameResult.BlackWins { reason } => {
+            if reason == 2u8 { "Black wins on time" }
+            else if reason == 3u8 { "Black wins · White resigned" }
+            else { "Black wins by checkmate" }
+        },
+        GameResult.Draw { reason } => {
+            if reason == 4u8 { "Draw by stalemate" }
+            else if reason == 5u8 { "Draw by agreement" }
+            else { "Draw" }
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClockState {
+    pub white_ms: i64 = 300_000i64
+    pub black_ms: i64 = 300_000i64
+    pub delay_remaining_ms: i64 = 0i64
+    pub turn_spent_ms: i64 = 0i64
+    pub last_tick_ns: u64 = 0u64
+}
+
+pub fn ClockState.for_tc(tc: TimeControl) -> ClockState {
+    ClockState {
+        white_ms: tc.base_ms,
+        black_ms: tc.base_ms,
+        delay_remaining_ms: if tc.bonus_mode == BonusMode.SimpleDelay { tc.bonus_ms } else { 0i64 },
+        turn_spent_ms: 0i64,
+        last_tick_ns: 0u64,
+    }
+}
+
+/// Advances the active player's clock by elapsed time since `last_tick_ns`.
+/// Returns `Some(GameResult)` if the active player flagged (reached 0 ms).
+pub fn ClockState.tick(mut c: ClockState, tc: TimeControl, side: chess.Side, now_ns: u64) -> Option<GameResult> {
+    if tc.base_ms <= 0i64 || now_ns == 0u64 {
+        return .None
+    }
+    if c.last_tick_ns == 0u64 || now_ns <= c.last_tick_ns {
+        c.last_tick_ns = now_ns
+        return .None
+    }
+    let dt_ms: i64 = std.num.min(((now_ns - c.last_tick_ns) / 1_000_000u64).to_i64(), 1000i64)
+    c.last_tick_ns = now_ns
+    if dt_ms <= 0i64 {
+        return .None
+    }
+
+    let burn_ms = dt_ms
+    if tc.bonus_mode == BonusMode.SimpleDelay && c.delay_remaining_ms > 0i64 {
+        if c.delay_remaining_ms >= burn_ms {
+            c.delay_remaining_ms = c.delay_remaining_ms - burn_ms
+            burn_ms = 0i64
+        } else {
+            burn_ms = burn_ms - c.delay_remaining_ms
+            c.delay_remaining_ms = 0i64
+        }
+    }
+    c.turn_spent_ms = c.turn_spent_ms + burn_ms
+
+    match side {
+        chess.Side.White => {
+            c.white_ms = std.num.max(0i64, c.white_ms - burn_ms)
+            if c.white_ms == 0i64 {
+                return .Some(GameResult.BlackWins { reason: 2u8 })
+            }
+        },
+        chess.Side.Black => {
+            c.black_ms = std.num.max(0i64, c.black_ms - burn_ms)
+            if c.black_ms == 0i64 {
+                return .Some(GameResult.WhiteWins { reason: 2u8 })
+            }
+        },
+    }
+    .None
+}
+
+/// Applies Fischer increment, Bronstein refund, or Simple Delay reset when `mover` finishes a move.
+pub fn ClockState.on_move_completed(mut c: ClockState, tc: TimeControl, mover: chess.Side) {
+    if tc.base_ms <= 0i64 {
+        return
+    }
+    match tc.bonus_mode {
+        BonusMode.Fischer => {
+            match mover {
+                chess.Side.White => { c.white_ms = c.white_ms + tc.bonus_ms },
+                chess.Side.Black => { c.black_ms = c.black_ms + tc.bonus_ms },
+            }
+        },
+        BonusMode.Bronstein => {
+            let refund = std.num.min(c.turn_spent_ms, tc.bonus_ms)
+            match mover {
+                chess.Side.White => { c.white_ms = c.white_ms + refund },
+                chess.Side.Black => { c.black_ms = c.black_ms + refund },
+            }
+        },
+        BonusMode.SimpleDelay => {},
+    }
+    c.turn_spent_ms = 0i64
+    c.delay_remaining_ms = if tc.bonus_mode == BonusMode.SimpleDelay { tc.bonus_ms } else { 0i64 }
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+/// Formats chess clock strictly for tabular monospace display:
+/// `MM:SS` above 20s, and `00:SS.T` (tenths of a second) under 20s.
+pub fn format_clock_ms(ms: i64) -> str {
+    let clamped = std.num.max(0i64, ms)
+    if clamped < 20_000i64 {
+        let secs = clamped / 1000i64
+        let tenths = (clamped % 1000i64) / 100i64
+        return "00:${pad2(secs)}.${tenths}"
+    }
+    let total_secs = (clamped + 999i64) / 1000i64
+    let mins = total_secs / 60i64
+    let secs = total_secs % 60i64
+    "${pad2(mins)}:${pad2(secs)}"
+}
+
+pub struct PlaySession {
+    pub active: bool = false
+    pub opponent: PlayOpponent = PlayOpponent.Maia2
+    pub side_choice: PlaySideChoice = PlaySideChoice.White
+    pub human_side: chess.Side = chess.Side.White
+    pub tc: TimeControl = TimeControl {}
+    pub clock: ClockState = ClockState {}
+    pub result: GameResult = GameResult.Ongoing
+    pub hide_eval_during_play: bool = true
+    pub auto_queen: bool = false
+    pub resign_armed: bool = false
+    pub draw_offered_by_peer: bool = false
+    pub takeback_requested_by_peer: bool = false
+    pub ai_requested_cursor: u64 = 999_999_999u64
+    pub custom_minutes: u32 = 5u32
+    pub custom_bonus_sec: u32 = 0u32
+}
+
+pub fn PlaySession.idle() -> PlaySession {
+    PlaySession {}
+}
+
+pub fn PlaySession.is_ai_turn(p: PlaySession, side_to_move: chess.Side) -> bool {
+    if !p.active || p.result != GameResult.Ongoing {
+        return false
+    }
+    match p.opponent {
+        PlayOpponent.PassAndPlay | PlayOpponent.BluetoothPeer => false,
+        _ => side_to_move != p.human_side,
+    }
+}
+
+pub fn PlaySession.is_human_turn(p: PlaySession, side_to_move: chess.Side) -> bool {
+    if !p.active {
+        return true
+    }
+    if p.result != GameResult.Ongoing {
+        return false
+    }
+    match p.opponent {
+        PlayOpponent.PassAndPlay => true,
+        _ => side_to_move == p.human_side,
+    }
+}

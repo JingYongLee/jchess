@@ -1,16 +1,21 @@
 package io.github.jingyonglee.jchess
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.system.Os
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -25,12 +30,50 @@ class MainActivity : ComponentActivity() {
     private var engineHost: EngineProcessHost? = null
     private var maia2WeightManager: Maia2WeightManager? = null
     private var maia2Engine: Maia2InferenceEngine? = null
+    private var bleTransport: BleChessTransport? = null
+    private var pendingExportPgn: String = ""
+    private var pendingBleAction: String? = null
     private val maia2Executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "jchess-maia2-ort").apply { isDaemon = true }
     }
     private var activePkce: LichessOAuthHelper.PkceSession? = null
     private var pendingIconKey: String? = null
     @Volatile private var lichessToken: String? = null
+
+    private val openPgnLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            val text = contentResolver.openInputStream(uri)?.bufferedReader(StandardCharsets.UTF_8)?.readText()?.trim().orEmpty()
+            if (text.isNotEmpty()) {
+                EngineProcessHost.nativeFeedClipText(text.toByteArray(StandardCharsets.UTF_8))
+                Toast.makeText(this, "Imported PGN file", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not read PGN file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val exportPgnLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/x-chess-pgn")) { uri ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(pendingExportPgn.toByteArray(StandardCharsets.UTF_8))
+            }
+            Toast.makeText(this, "Exported PGN file", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not save PGN file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val blePermLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        val action = pendingBleAction
+        pendingBleAction = null
+        if (grants.values.all { it } && action != null) {
+            dispatchBleCmd(action)
+        } else {
+            EngineProcessHost.nativeFeedClipText("BLE_STATUS|Bluetooth permission denied".toByteArray(StandardCharsets.UTF_8))
+        }
+    }
 
     private val launcherAliases = mapOf(
         "green" to "io.github.jingyonglee.jchess.MainActivityGreen",
@@ -102,6 +145,9 @@ class MainActivity : ComponentActivity() {
         if (wm.isInstalled()) {
             EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
+        bleTransport = BleChessTransport(this) { ev ->
+            EngineProcessHost.nativeFeedClipText(ev.toByteArray(StandardCharsets.UTF_8))
+        }
     }
 
     private fun handleClipboardRequest(req: String) {
@@ -148,6 +194,66 @@ class MainActivity : ComponentActivity() {
             }
         } else if (req.startsWith("SFX:")) {
             SoundPlayer.play(req.removePrefix("SFX:"))
+        } else if (req == "KEEP_SCREEN:1") {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else if (req == "KEEP_SCREEN:0") {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else if (req == "SAF_IMPORT") {
+            openPgnLauncher.launch(arrayOf("*/*"))
+        } else if (req.startsWith("SAF_EXPORT:")) {
+            pendingExportPgn = req.removePrefix("SAF_EXPORT:")
+            exportPgnLauncher.launch("jchess_game.pgn")
+        } else if (req.startsWith("SHARE_PGN:")) {
+            val pgn = req.removePrefix("SHARE_PGN:")
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "jchess game (PGN)")
+                putExtra(Intent.EXTRA_TEXT, pgn)
+            }
+            startActivity(Intent.createChooser(send, "Share PGN"))
+        } else if (req.startsWith("BLE_CMD:")) {
+            val cmd = req.removePrefix("BLE_CMD:")
+            ensureBlePermissionsThen(cmd)
+        } else if (req.startsWith("BLE_MOVE:")) {
+            bleTransport?.sendPacket("BLE_MOVE|${req.removePrefix("BLE_MOVE:")}")
+        }
+    }
+
+    private fun ensureBlePermissionsThen(cmd: String) {
+        if (cmd == "DISCONNECT") {
+            bleTransport?.stop()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val needed = arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            )
+            val missing = needed.filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                pendingBleAction = cmd
+                blePermLauncher.launch(missing.toTypedArray())
+                return
+            }
+        }
+        dispatchBleCmd(cmd)
+    }
+
+    private fun dispatchBleCmd(cmd: String) {
+        val ble = bleTransport ?: return
+        when {
+            cmd.startsWith("HOST:") -> ble.startHost(cmd.removePrefix("HOST:"))
+            cmd == "SCAN" -> ble.startScan()
+            cmd.startsWith("CONNECT:") -> ble.connectPeer(cmd.removePrefix("CONNECT:").toIntOrNull() ?: 0)
+            cmd == "DRAW_OFFER" -> ble.sendPacket("BLE_DRAW_OFFER")
+            cmd == "DRAW_ACCEPT" -> ble.sendPacket("BLE_DRAW_ACCEPT")
+            cmd == "DRAW_DECLINE" -> ble.sendPacket("BLE_DRAW_DECLINE")
+            cmd == "RESIGN" -> ble.sendPacket("BLE_RESIGN")
+            cmd == "REMATCH" -> ble.sendPacket("BLE_REMATCH")
+            cmd == "DISCONNECT" -> ble.stop()
         }
     }
 
@@ -274,6 +380,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        bleTransport?.stop()
+        bleTransport = null
         engineHost?.stop()
         engineHost = null
         maia2Engine?.close()

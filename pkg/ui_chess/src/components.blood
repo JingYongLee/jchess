@@ -320,23 +320,98 @@ pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.
     }
 }
 
-/// Sculpted Linear/Oura floating capsule dock (5 equal nav/flip controls) + detached circular Menu button.
+/// Tournament-grade tabular monospace clock capsule:
+/// - `MM:SS` above 20s, `00:SS.T` under 20s
+/// - High-contrast active pill vs dimmed idle pill
+/// - Amber warning `< 30s`, crimson alert `< 10s`
+/// - Explicit `dXs` shield badge when Simple Delay is protecting the clock
+pub fn draw_clock_pill(
+    mut v: ui.View<Msg>,
+    pal: Palette,
+    id: str,
+    ms: i64,
+    is_active: bool,
+    delay_ms: i64,
+) {
+    let txt = format_clock_ms(ms)
+    let is_crit = ms > 0i64 && ms < 10_000i64
+    let is_warn = !is_crit && ms > 0i64 && ms < 30_000i64
+    let bg_rgb: u32 = if !is_active {
+        pal.surface_l3
+    } else if is_crit {
+        0xDC2626u32
+    } else if is_warn {
+        0xD97706u32
+    } else {
+        pal.accent
+    }
+    let ink_rgb: u32 = if !is_active {
+        pal.ink_muted
+    } else {
+        0xFFFFFFu32
+    }
+    let box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg_rgb, 1.0)),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(8.0, 2.0),
+    })
+    let tx_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(ink_rgb, 1.0)),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    let display = if is_active && delay_ms > 0i64 {
+        let ds = (delay_ms + 999i64) / 1000i64
+        "d${ds}s ${txt}"
+    } else {
+        txt
+    }
+    v.row(id, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.text("clk_t", display, tx_st)
+    }
+}
+
+/// Sculpted Linear/Oura floating capsule dock (5 equal nav/flip controls in Analysis mode,
+/// or Takeback / Draw / 2-tap Resign / Flip during active Play mode) + detached circular Menu button.
 pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 10.0, align: .Center }) { mut v =>
-        v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 2.0, align: .Center, style: kit.dock_capsule }) { mut v =>
-            let msgs: [Msg; 5] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard]
-            let lbls: [str; 5] = ["|<", "<", ">", ">|", "Flip"]
-            let bi = 0u64
-            while bi < 5u64 {
-                v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
-                    v.on_click(msgs[bi])
-                    if s.icon_atlas.get(bi) is .Some(iid) {
-                        v.image("ic", ui.Size { w: 19.0, h: 19.0 }, iid)
+        v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 4.0, align: .Center, style: kit.dock_capsule }) { mut v =>
+            if s.play.active && s.play.result == GameResult.Ongoing {
+                v.row("pb_tb", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                    v.on_click(Msg.PlayTakeback)
+                    v.text("t_tb", "Undo", kit.text_primary)
+                }
+                v.row("pb_dr", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                    v.on_click(Msg.PlayOfferDraw)
+                    v.text("t_dr", "Draw", kit.text_primary)
+                }
+                v.row("pb_rs", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: if s.play.resign_armed { kit.btn_active } else { kit.dock_icon_hit } }) { mut v =>
+                    v.on_click(Msg.PlayResignTap)
+                    v.text("t_rs", if s.play.resign_armed { "Confirm?" } else { "Resign" }, kit.text_primary)
+                }
+                v.row("pb_fl", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                    v.on_click(Msg.FlipBoard)
+                    if s.icon_atlas.get(4u64) is .Some(fid) {
+                        v.image("ic_fl", ui.Size { w: 18.0, h: 18.0 }, fid)
                     } else {
-                        v.text("lbl", lbls[bi], kit.text_primary)
+                        v.text("t_fl", "Flip", kit.text_primary)
                     }
                 }
-                bi = bi + 1u64
+            } else {
+                let msgs: [Msg; 5] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard]
+                let lbls: [str; 5] = ["|<", "<", ">", ">|", "Flip"]
+                let bi = 0u64
+                while bi < 5u64 {
+                    v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                        v.on_click(msgs[bi])
+                        if s.icon_atlas.get(bi) is .Some(iid) {
+                            v.image("ic", ui.Size { w: 19.0, h: 19.0 }, iid)
+                        } else {
+                            v.text("lbl", lbls[bi], kit.text_primary)
+                        }
+                    }
+                    bi = bi + 1u64
+                }
             }
         }
         v.row("dock_menu", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: kit.menu_circle }) { mut v =>
