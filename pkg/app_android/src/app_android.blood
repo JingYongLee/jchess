@@ -25,6 +25,7 @@ pub struct Session {
     pub pending_uci_cmds: Vec<str> = Vec.new<str>()
     pub pending_uci_head: u64 = 0u64
     pub last_engine_gen: u64 = 999_999_999u64
+    pub synced_engine_id: str = "stockfish"
     pub synced_threads: u32 = 2u32
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
@@ -39,6 +40,34 @@ priv fn enqueue_uci_cmds(mut s: Session, move cmds: Vec<str>) {
 }
 
 priv fn sync_android_engine_focus(mut s: Session) {
+    // 0. Live engine binary switch (Stockfish 19 <-> Patricia 5.1, etc.)
+    if s.app.active_engine_id != s.synced_engine_id {
+        s.synced_engine_id = s.app.active_engine_id.clone()
+        s.synced_threads = s.app.engine_threads
+        s.synced_hash_mb = s.app.engine_hash_mb
+        s.synced_multipv = s.app.multipv
+        s.pending_uci_cmds.clear()
+        s.pending_uci_head = 0u64
+        s.pending_uci_cmds.push("__SWITCH__:${s.synced_engine_id}")
+        let cfg = engine.Config {
+            hash_mb: s.synced_hash_mb,
+            threads: s.synced_threads,
+            multipv: s.synced_multipv,
+            mobile_profile: true,
+        }
+        s.engine_session = engine.Session.new(move cfg)
+        if s.synced_engine_id == "stockfish" || s.synced_engine_id == "patricia" {
+            s.app.banner = ui_chess.StatusBanner.None
+            let start_cmds = s.engine_session.start()
+            enqueue_uci_cmds(mut s, move start_cmds)
+        } else {
+            s.app.banner = ui_chess.StatusBanner.WeightMissing
+        }
+        s.app.on_position_changed()
+        s.last_engine_gen = 999_999_999u64
+        s.dirty = true
+    }
+
     // 1. Live engine option sync (Threads / Hash / MultiPV)
     let opts_changed = s.app.engine_threads != s.synced_threads
         || s.app.engine_hash_mb != s.synced_hash_mb

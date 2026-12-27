@@ -23,6 +23,13 @@ class MainActivity : ComponentActivity() {
         val openingsFile = extractAssetIfMissing("openings/names.tsv", File(filesDir, "openings/names.tsv"))
         extractAssetTree("pieces", File(filesDir, "pieces"))
         val stockfishPath = File(applicationInfo.nativeLibraryDir, "libstockfish.so").absolutePath
+        val patriciaPath = File(applicationInfo.nativeLibraryDir, "libpatricia.so").absolutePath
+        val lc0Path = File(applicationInfo.nativeLibraryDir, "liblc0.so").absolutePath
+        val engineMap = buildMap {
+            if (File(stockfishPath).exists()) put("stockfish", stockfishPath)
+            if (File(patriciaPath).exists()) put("patricia", patriciaPath)
+            if (File(lc0Path).exists()) put("lc0", lc0Path)
+        }
 
         Os.setenv("JCHESS_DB_PATH", dbPath, true)
         Os.setenv("JCHESS_ASSETS_DIR", filesDir.absolutePath, true)
@@ -39,8 +46,8 @@ class MainActivity : ComponentActivity() {
         view.setDarkStatusBarIcons(false)
         setContentView(view)
 
-        if (File(stockfishPath).exists()) {
-            engineHost = EngineProcessHost(stockfishPath) { req ->
+        if (engineMap.isNotEmpty()) {
+            engineHost = EngineProcessHost(engineMap) { req ->
                 runOnUiThread { handleClipboardRequest(req) }
             }.also { it.start() }
         }
