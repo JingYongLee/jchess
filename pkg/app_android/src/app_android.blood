@@ -32,6 +32,7 @@ pub struct Session {
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
     pub synced_icon_key: str = ""
+    pub last_maia2_key: str = ""
     pub dirty: bool = false
     pub fonts_bound: bool = false
 }
@@ -59,10 +60,12 @@ priv fn sync_android_engine_focus(mut s: Session) {
             mobile_profile: true,
         }
         s.engine_session = engine.Session.new(move cfg)
-        if s.synced_engine_id == "stockfish" || s.synced_engine_id == "patricia" {
+        if s.synced_engine_id == "stockfish" || s.synced_engine_id == "patricia" || s.synced_engine_id == "berserk" {
             s.app.banner = ui_chess.StatusBanner.None
             let start_cmds = s.engine_session.start()
             enqueue_uci_cmds(mut s, move start_cmds)
+        } else if s.synced_engine_id == "maia2" && s.app.maia2_installed {
+            s.app.banner = ui_chess.StatusBanner.None
         } else {
             s.app.banner = ui_chess.StatusBanner.WeightMissing
         }
@@ -224,6 +227,31 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
         s.app.pending_masters_action = 0u8
         let _ = Bridge.clip_push_req(std.bytes.of_str("OAUTH").view_of())
     }
+    if !s.app.pending_sfx.is_empty() {
+        let sfx = s.app.pending_sfx.clone()
+        s.app.pending_sfx = ""
+        let sfx_req = "SFX:${sfx}"
+        let _ = Bridge.clip_push_req(std.bytes.of_str(sfx_req).view_of())
+    }
+    if s.app.pending_maia2_download {
+        s.app.pending_maia2_download = false
+        let _ = Bridge.clip_push_req(std.bytes.of_str("MAIA2_DL").view_of())
+    }
+    if s.app.maia2_installed {
+        let m_key = "${s.app.tree.cursor}|${s.app.maia_elo}"
+        if m_key != s.last_maia2_key {
+            s.last_maia2_key = m_key
+            let pos = s.app.current_position()
+            let legals = chess.legal_moves(pos)
+            let ucis = Vec.with_capacity<str>(legals.len())
+            for lm in legals {
+                ucis.push(lm.to_uci(pos.chess960))
+            }
+            let csv = std.text.join(ucis, ",")
+            let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${pos.to_fen()}|${csv}"
+            let _ = Bridge.clip_push_req(std.bytes.of_str(pred_req).view_of())
+        }
+    }
     let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
     if clip_n > 0u64 {
         let clip_text = try {
@@ -238,6 +266,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
         if !clip_text.is_empty() {
             if clip_text.starts_with("MASTERS_") {
                 s.app.apply_masters_payload(clip_text)
+            } else if clip_text.starts_with("MAIA2_") {
+                s.app.apply_maia2_payload(clip_text)
             } else {
                 if !s.app.import_fen(clip_text) {
                     let _ = s.app.import_pgn(clip_text)
@@ -498,7 +528,7 @@ pub fn blood_android_event(
                 t_ns: now_ns,
             }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
-            if s.app.storage_dirty {
+            if s.app.storage_dirty || s.app.pending_save_game || s.app.pending_delete_game_id.is_some() {
                 provide { std.sys.SystemFs } {
                     let _ = s.app.flush_auto_save()
                 }

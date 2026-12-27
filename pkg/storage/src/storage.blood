@@ -19,6 +19,13 @@ pub struct NetManifestRow {
     pub size_bytes: u64
 }
 
+pub struct SavedGameRow {
+    pub id: i64
+    pub title: str
+    pub pgn: str
+    pub ply_count: u32
+}
+
 priv fn text_param(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
 }
@@ -49,6 +56,7 @@ priv fn cell_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 {
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS session_state (id INTEGER PRIMARY KEY CHECK (id = 1), pgn TEXT NOT NULL, cursor_node INTEGER NOT NULL, board_theme TEXT NOT NULL, piece_theme TEXT NOT NULL, flipped INTEGER NOT NULL, engine_id TEXT NOT NULL, multipv INTEGER NOT NULL, aids_enabled INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS net_manifest (id TEXT PRIMARY KEY, engine_id TEXT NOT NULL, sha256 TEXT NOT NULL, local_path TEXT NOT NULL, size_bytes INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS saved_games (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, pgn TEXT NOT NULL, ply_count INTEGER NOT NULL)")?
 }
 
 pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -155,5 +163,70 @@ pub fn try_list_net_manifests(path: str) -> Vec<NetManifestRow> needs { std.sys.
         list_net_manifests(path)?
     } catch {
         bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Vec.new<NetManifestRow>()
+    }
+}
+
+pub fn save_game(path: str, title: str, pgn: str, ply_count: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(3u64)
+    params.push(text_param(title))
+    params.push(text_param(pgn))
+    params.push(bsqlite.OwnedVal.Int(ply_count.to_i64()))
+    let _ = db.exec_params("INSERT INTO saved_games (title, pgn, ply_count) VALUES (?1, ?2, ?3)", params.view_of())?
+}
+
+pub fn list_saved_games(path: str) -> Vec<SavedGameRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let rows = db.query("SELECT id, title, pgn, ply_count FROM saved_games ORDER BY id DESC LIMIT 20")?
+    let out = Vec.with_capacity<SavedGameRow>(rows.len())
+    let i = 0u64
+    while i < rows.len() {
+        out.push(SavedGameRow {
+            id: cell_i64(rows, i, 0u64),
+            title: cell_text(rows, i, 1u64),
+            pgn: cell_text(rows, i, 2u64),
+            ply_count: std.num.max(cell_i64(rows, i, 3u64), 0i64).to_u32(),
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn delete_saved_game(path: str, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    params.push(bsqlite.OwnedVal.Int(id))
+    let _ = db.exec_params("DELETE FROM saved_games WHERE id = ?1", params.view_of())?
+}
+
+pub fn try_save_game(path: str, title: str, pgn: str, ply_count: u32) -> bool needs { std.sys.Fs } {
+    try {
+        save_game(path, title, pgn, ply_count)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false
+    }
+}
+
+pub fn try_list_saved_games(path: str) -> Vec<SavedGameRow> needs { std.sys.Fs } {
+    try {
+        list_saved_games(path)?
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => Vec.new<SavedGameRow>()
+    }
+}
+
+pub fn try_delete_saved_game(path: str, id: i64) -> bool needs { std.sys.Fs } {
+    try {
+        delete_saved_game(path, id)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false
     }
 }

@@ -105,6 +105,12 @@ pub enum Msg {
     RequestMastersQuery
     RequestLichessAuth
     PlayMastersMove { index: u64 }
+    RequestMaia2Download
+    ScrubSparkline { bucket: u64, total_buckets: u64 }
+    ToggleSound
+    SaveCurrentGame
+    LoadSavedGame { index: u64 }
+    DeleteSavedGame { id: i64 }
 }
 
 pub struct MastersMoveRow {
@@ -168,6 +174,18 @@ pub struct BoardApp {
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
     pub node_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
     pub node_eval_best: Vec<str> = Vec.new<str>()
+    pub maia2_installed: bool = false
+    pub maia2_downloading: bool = false
+    pub pending_maia2_download: bool = false
+    pub maia2_pred: Option<analysis.Maia2Prediction> = .None
+    pub practicality_badges: Vec<analysis.PracticalityBadge> = Vec.new<analysis.PracticalityBadge>()
+    pub human_trap_uci: Option<str> = .None
+    pub sound_enabled: bool = true
+    pub pending_sfx: str = ""
+    pub saved_games: Vec<storage.SavedGameRow> = Vec.new<storage.SavedGameRow>()
+    pub pending_save_game: bool = false
+    pub pending_delete_game_id: Option<i64> = .None
+    pub drag_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
 pub const DRAG_SLOP_PX: f32 = 5.0
@@ -241,6 +259,9 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     let next_gen = s.analysis_inbox.advance_focus()
     s.live_analysis.clear_for_gen(next_gen)
+    s.maia2_pred = .None
+    s.practicality_badges.clear()
+    s.human_trap_uci = .None
     s.storage_dirty = true
     s.refresh_opening()
 }
@@ -295,6 +316,76 @@ priv fn BoardApp.lookup_node_eval(s: BoardApp, node_id: u64) -> Option<(engine.S
     .None
 }
 
+/// Recomputes deterministic System 1 (Maia-2) + System 2 (Stockfish/Patricia) practicality badges.
+pub fn BoardApp.recompute_practicality(mut s: BoardApp) {
+    s.practicality_badges.clear()
+    s.human_trap_uci = .None
+    if s.maia2_pred is .Some(pred) {
+        let pos = s.current_position()
+        let badges = analysis.analyze_practicality(pos, s.live_analysis.pvs.view_of(), pred)
+        for b in badges {
+            if b is analysis.PracticalityBadge.HumanTrap { uci_move, .. } {
+                if s.human_trap_uci.is_none() {
+                    s.human_trap_uci = .Some(uci_move.clone())
+                }
+            }
+        }
+        s.practicality_badges = badges
+    }
+}
+
+/// Applies status or inference results pushed from Android's on-device Maia-2 ONNX Runtime.
+/// Payload formats:
+/// - `MAIA2_READY`
+/// - `MAIA2_ERR`
+/// - `MAIA2_OK|<elo>|<win_pct_int>|<uci1>:<pct1>,<uci2>:<pct2>,...`
+pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
+    if payload == "MAIA2_READY" {
+        s.maia2_installed = true
+        s.maia2_downloading = false
+        if s.banner == StatusBanner.WeightMissing {
+            s.banner = StatusBanner.None
+        }
+        return
+    }
+    if payload == "MAIA2_ERR" {
+        s.maia2_downloading = false
+        s.banner = StatusBanner.WeightMissing
+        return
+    }
+    if !payload.starts_with("MAIA2_OK|") {
+        return
+    }
+    let parts = payload.split("|")
+    if parts.len() < 4u64 {
+        return
+    }
+    let elo = std.num.parse_u32(parts[1u64]) ?? s.maia_elo
+    let win_pct = std.num.parse_u32(parts[2u64]) ?? 50u32
+    let moves = Vec.new<analysis.HumanMoveProb>()
+    for item in parts[3u64].split(",") {
+        if item.is_empty() {
+            continue
+        }
+        let kv = item.split(":")
+        if kv.len() >= 2u64 {
+            let pct_x10 = std.num.parse_u32(kv[1u64]) ?? 0u32
+            moves.push(analysis.HumanMoveProb {
+                uci_move: kv[0u64].clone(),
+                prob: pct_x10.to_f64() / 1000.0,
+            })
+        }
+    }
+    s.maia2_installed = true
+    s.maia2_pred = .Some(analysis.Maia2Prediction {
+        elo_self: elo,
+        elo_oppo: elo,
+        win_prob: win_pct.to_f64() / 100.0,
+        top_moves: move moves,
+    })
+    s.recompute_practicality()
+}
+
 /// Drains coalesced engine/Maia-2 updates for the current frame into `live_analysis`
 /// and caches the top evaluation per `MoveTree` node for instant Game Reports.
 pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
@@ -306,6 +397,9 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
         s.record_node_eval(s.tree.cursor, top.score, best_uci)
         if top.pv_uci.len() >= 2u64 {
             s.live_analysis.threat_uci = .Some(top.pv_uci[1u64].clone())
+        }
+        if s.maia2_pred.is_some() {
+            s.recompute_practicality()
         }
     }
     updated
@@ -460,8 +554,11 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
         s.selected = .Some(from)
         return true
     }
+    let mv = matches[0u64]
+    let was_capture = pos.piece_at(mv.to).is_some() || mv.is_ep
+    let was_castle = mv.is_castle()
     let played = try {
-        let _ = s.tree.play_move(matches[0u64])?
+        let _ = s.tree.play_move(mv)?
         true
     } catch {
         chess.NotationError { .. } => false
@@ -469,6 +566,18 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
     if played {
         s.selected = .None
         s.pending_promo = .None
+        if s.sound_enabled {
+            let next_pos = s.current_position()
+            if chess.is_in_check(next_pos, next_pos.side) {
+                s.pending_sfx = "check"
+            } else if was_castle {
+                s.pending_sfx = "castle"
+            } else if was_capture {
+                s.pending_sfx = "capture"
+            } else {
+                s.pending_sfx = "move"
+            }
+        }
         s.on_position_changed()
     }
     played
@@ -564,7 +673,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.active_tab = tab
         },
         Msg.SelectEngineIndex { idx } => {
-            let ids: [str; 5] = ["stockfish", "lc0", "patricia", "maia2", "toby2"]
+            let ids: [str; 5] = ["stockfish", "lc0", "patricia", "maia2", "berserk"]
             if idx < 5u64 {
                 s.active_engine_id = ids[idx].clone()
                 s.storage_dirty = true
@@ -646,6 +755,87 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                     let _ = try_move_squares(mut s, from, to)
                 }
             }
+        },
+        Msg.RequestMaia2Download => {
+            if !s.maia2_installed && !s.maia2_downloading {
+                s.maia2_downloading = true
+                s.pending_maia2_download = true
+            }
+        },
+        Msg.ScrubSparkline { bucket, total_buckets } => {
+            if total_buckets > 0u64 {
+                let path = s.tree.branch_path()
+                if path.len() >= 2u64 {
+                    let max_idx = path.len() - 1u64
+                    let target_idx = if total_buckets <= 1u64 {
+                        max_idx
+                    } else {
+                        std.num.min((bucket * max_idx) / (total_buckets - 1u64), max_idx)
+                    }
+                    let nid = path[target_idx]
+                    if nid != s.tree.cursor {
+                        s.tree.cursor = nid
+                        s.selected = .None
+                        s.pending_promo = .None
+                        s.drag = DragState.Idle
+                        s.on_position_changed()
+                    }
+                }
+            }
+        },
+        Msg.ToggleSound => {
+            s.sound_enabled = !s.sound_enabled
+            s.storage_dirty = true
+        },
+        Msg.SaveCurrentGame => {
+            let pgn = chess.export_pgn(s.tree, "*")
+            let ply_count = (s.tree.branch_path().len() - 1u64).to_u32()
+            let title = if !s.opening_name.is_empty() {
+                "${s.opening_name} (${ply_count} ply)"
+            } else {
+                "Saved Game (${ply_count} ply)"
+            }
+            let next_id: i64 = (s.saved_games.len() + 1u64).to_i64()
+            let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+            next_list.push(storage.SavedGameRow {
+                id: next_id,
+                title,
+                pgn,
+                ply_count,
+            })
+            for g in s.saved_games {
+                next_list.push(storage.SavedGameRow {
+                    id: g.id,
+                    title: g.title.clone(),
+                    pgn: g.pgn.clone(),
+                    ply_count: g.ply_count,
+                })
+            }
+            s.saved_games = next_list
+            s.pending_save_game = true
+        },
+        Msg.LoadSavedGame { index } => {
+            if index < s.saved_games.len() {
+                let pgn = s.saved_games[index].pgn.clone()
+                if s.import_pgn(pgn) {
+                    s.sheet = SheetState.Closed
+                }
+            }
+        },
+        Msg.DeleteSavedGame { id } => {
+            let kept = Vec.new<storage.SavedGameRow>()
+            for g in s.saved_games {
+                if g.id != id {
+                    kept.push(storage.SavedGameRow {
+                        id: g.id,
+                        title: g.title.clone(),
+                        pgn: g.pgn.clone(),
+                        ply_count: g.ply_count,
+                    })
+                }
+            }
+            s.saved_games = kept
+            s.pending_delete_game_id = .Some(id)
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
@@ -760,6 +950,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             let pos = s.current_position()
             match ev.kind {
                 ui.DragKind.Start => {
+                    s.drag_rect = ev.rect
                     if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(sq) {
                         if pos.piece_at(sq) is .Some(pc) {
                             if pc.side == pos.side {
@@ -975,11 +1166,54 @@ priv fn collect_tree_rows(tree: chess.MoveTree) -> Vec<TreeRow> {
     rows
 }
 
+priv fn uci_to_san_single(pos: chess.Position, uci: str) -> str {
+    let legals = chess.legal_moves(pos)
+    for lm in legals {
+        if lm.to_uci(pos.chess960) == uci {
+            return chess.move_to_san(pos, lm)
+        }
+    }
+    uci.clone()
+}
+
+priv fn format_maia2_summary(
+    pos: chess.Position,
+    pred: analysis.Maia2Prediction,
+    badges: [analysis.PracticalityBadge],
+) -> str {
+    for b in badges {
+        match b {
+            analysis.PracticalityBadge.HumanTrap { uci_move, human_prob, .. } => {
+                let san = uci_to_san_single(pos, uci_move)
+                let pct = (human_prob * 100.0).to_i64()
+                return "Human trap: ${san} (${pct}% @ ${pred.elo_self})"
+            },
+            analysis.PracticalityBadge.OnlyComputerMove { uci_move, .. } => {
+                let san = uci_to_san_single(pos, uci_move)
+                return "Only move: ${san} (<5% @ ${pred.elo_self})"
+            },
+        }
+    }
+    if !pred.top_moves.is_empty() {
+        let m0 = pred.top_moves[0u64]
+        let san0 = uci_to_san_single(pos, m0.uci_move)
+        let p0 = (m0.prob * 100.0).to_i64()
+        if pred.top_moves.len() >= 2u64 {
+            let m1 = pred.top_moves[1u64]
+            let san1 = uci_to_san_single(pos, m1.uci_move)
+            let p1 = (m1.prob * 100.0).to_i64()
+            return "Maia-2 (${pred.elo_self}): ${san0} ${p0}% · ${san1} ${p1}%"
+        }
+        return "Maia-2 (${pred.elo_self}): ${san0} ${p0}%"
+    }
+    ""
+}
+
 priv fn engine_display_name(id: str) -> str {
     if id == "patricia" { return "Patricia 5.1" }
+    if id == "berserk" { return "Berserk 14" }
     if id == "lc0" { return "Leela (Lc0)" }
     if id == "maia2" { return "Maia-2" }
-    if id == "toby2" { return "Toby 2" }
     "Stockfish 19"
 }
 
@@ -1255,6 +1489,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if s.arrow_overlay_id is .Some(aid) {
                             v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                         }
+                        if s.drag is DragState.Dragging { from, x, y } {
+                            if pos.piece_at(from) is .Some(drag_pc) {
+                                let lift_px = piece_px * 1.12
+                                let rx = if s.drag_rect.w > 0.0 { x - s.drag_rect.x } else { board_px * 0.5 }
+                                let ry = if s.drag_rect.h > 0.0 { y - s.drag_rect.y } else { board_px * 0.5 }
+                                let lx = std.num.clamp((rx - lift_px * 0.5).to_i64(), 0i64, (board_px - lift_px).to_i64()).to_f32()
+                                let ly = std.num.clamp((ry - lift_px * 0.5).to_i64(), 0i64, (board_px - lift_px).to_i64()).to_f32()
+                                v.col("drag_ghost", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets { top: ly, right: 0.0, bottom: 0.0, left: lx } }) { mut v =>
+                                    if s.piece_atlas.get(drag_pc) is .Some(img_id) {
+                                        v.image("drag_img", ui.Size { w: lift_px, h: lift_px }, img_id)
+                                    }
+                                }
+                            }
+                        }
                     }
                     v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
                         if s.flipped {
@@ -1497,6 +1745,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if s.arrow_overlay_id is .Some(aid) {
                             v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                         }
+                        if s.drag is DragState.Dragging { from, x, y } {
+                            if pos.piece_at(from) is .Some(drag_pc) {
+                                let lift_px = piece_px * 1.12
+                                let rx = if s.drag_rect.w > 0.0 { x - s.drag_rect.x } else { board_px * 0.5 }
+                                let ry = if s.drag_rect.h > 0.0 { y - s.drag_rect.y } else { board_px * 0.5 }
+                                let lx = std.num.clamp((rx - lift_px * 0.5).to_i64(), 0i64, (board_px - lift_px).to_i64()).to_f32()
+                                let ly = std.num.clamp((ry - lift_px * 0.5).to_i64(), 0i64, (board_px - lift_px).to_i64()).to_f32()
+                                v.col("drag_ghost", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets { top: ly, right: 0.0, bottom: 0.0, left: lx } }) { mut v =>
+                                    if s.piece_atlas.get(drag_pc) is .Some(img_id) {
+                                        v.image("drag_img", ui.Size { w: lift_px, h: lift_px }, img_id)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
@@ -1592,6 +1854,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         if total_pieces <= 7u32 {
                             v.text("tb_hint", "Endgame (${total_pieces} pieces) - Syzygy eligible", text_side_muted)
+                        }
+                        if s.maia2_pred is .Some(mpred) {
+                            let maia_lbl = format_maia2_summary(pos, mpred, s.practicality_badges.view_of())
+                            if !maia_lbl.is_empty() {
+                                v.text("maia_hint", maia_lbl, text_side_active)
+                            }
                         }
                         v.col("ws_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
                         v.row("move_tape", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
@@ -1785,11 +2053,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.row("eng_pick_1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("e_sf", "Stockfish 19", if s.active_engine_id == "stockfish" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 0u64 })
                                 v.button_styled("e_pat", "Patricia 5.1", if s.active_engine_id == "patricia" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 2u64 })
-                                v.button_styled("e_lc0", "Leela", if s.active_engine_id == "lc0" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 1u64 })
+                                v.button_styled("e_ber", "Berserk 14", if s.active_engine_id == "berserk" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 4u64 })
                             }
                             v.row("eng_pick_2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("e_lc0", "Leela (Lc0)", if s.active_engine_id == "lc0" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 1u64 })
                                 v.button_styled("e_maia", "Maia-2", if s.active_engine_id == "maia2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 3u64 })
-                                v.button_styled("e_toby", "Toby 2", if s.active_engine_id == "toby2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 4u64 })
+                            }
+                            let maia_btn_lbl = if s.maia2_installed {
+                                "Maia-2 ONNX Ready (${s.maia_elo} Elo)"
+                            } else if s.maia2_downloading {
+                                "Downloading Maia-2 ONNX..."
+                            } else {
+                                "Download Maia-2 ONNX (42 MB)"
+                            }
+                            v.row("maia_dl_row", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
+                                v.button_styled("btn_maia_dl", maia_btn_lbl, if s.maia2_installed { kit.btn_default } else { kit.btn_active }, Msg.RequestMaia2Download)
                             }
                             v.text("eng_cfg_lbl", "Search settings", kit.text_side_muted)
                             v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
@@ -1801,16 +2079,38 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         },
                         SheetKind.ImportExport => {
-                            draw_sheet_header(mut v, kit, "Import & Export")
+                            draw_sheet_header(mut v, kit, "Import, Export & Games")
                             v.row("ie_row1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("ie_paste", "Paste PGN / FEN", kit.btn_active, Msg.RequestClipboardImport)
                                 v.button_styled("ie_copy", "Copy FEN", kit.btn_default, Msg.RequestClipboardCopyFen)
                             }
+                            v.row("ie_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("ie_save", "Save game", kit.btn_default, Msg.SaveCurrentGame)
+                                v.button_styled("ie_reset", "Reset board", kit.btn_default, Msg.ResetBoard)
+                            }
                             v.col("ie_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_toggle_row(mut v, kit, "ie_960", "Chess960 (Fischer Random)", s.chess960, Msg.ToggleChess960)
                             }
-                            v.row("ie_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("ie_reset", "Reset board", kit.btn_default, Msg.ResetBoard)
+                            if !s.saved_games.is_empty() {
+                                v.text("sg_hdr", "Saved games", kit.text_side_muted)
+                                v.col("sg_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    let gi = 0u64
+                                    let max_g = std.num.min(s.saved_games.len(), 5u64)
+                                    while gi < max_g {
+                                        let row = s.saved_games[gi]
+                                        if gi > 0u64 {
+                                            draw_hairline(mut v, kit, "sg_hl_${gi}")
+                                        }
+                                        v.row_at("sg_row", gi, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                            v.row("sg_tap", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                                v.on_click(Msg.LoadSavedGame { index: gi })
+                                                v.text("sg_t", row.title, kit.text_primary)
+                                            }
+                                            v.button_styled("sg_del", "Del", kit.tape_chip, Msg.DeleteSavedGame { id: row.id })
+                                        }
+                                        gi = gi + 1u64
+                                    }
+                                }
                             }
                         },
                         SheetKind.Masters => {
@@ -1828,6 +2128,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_hairline(mut v, kit, "hl_s1")
                                 draw_toggle_row(mut v, kit, "s_thr", "Threat arrow", s.show_threat, Msg.ToggleThreat)
                                 draw_hairline(mut v, kit, "hl_s2")
+                                draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
+                                draw_hairline(mut v, kit, "hl_s3")
                                 draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
                             }
                             v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>

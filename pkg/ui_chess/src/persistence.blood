@@ -67,6 +67,7 @@ pub fn BoardApp.auto_restore_from_db(
         return false
     }
     s.storage_db_path = .Some(db_path.clone())
+    s.saved_games = storage.try_list_saved_games(db_path)
     match storage.try_load_session(db_path) {
         .Some(snap) => {
             s.apply_storage_snapshot(snap)
@@ -87,14 +88,34 @@ pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
 /// Flushes pending state mutations (`MoveTree`, appearance, engine prefs) to SQLite.
 /// Safe to call every event turn: no-ops when `storage_dirty` is `false`.
 pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    let saved_any = false
+    if s.storage_db_path is .Some(path) {
+        if s.pending_save_game {
+            s.pending_save_game = false
+            if !s.saved_games.is_empty() {
+                let g = s.saved_games[0u64]
+                if storage.try_save_game(path, g.title, g.pgn, g.ply_count) {
+                    s.saved_games = storage.try_list_saved_games(path)
+                    saved_any = true
+                }
+            }
+        }
+        if s.pending_delete_game_id is .Some(del_id) {
+            s.pending_delete_game_id = .None
+            if storage.try_delete_saved_game(path, del_id) {
+                s.saved_games = storage.try_list_saved_games(path)
+                saved_any = true
+            }
+        }
+    }
     if !s.storage_dirty {
-        return false
+        return saved_any
     }
     if s.save_to_db() {
         s.storage_dirty = false
         return true
     }
-    false
+    saved_any
 }
 
 /// Cold-launch bootstrap helper: creates `BoardApp`, restores persisted SQLite state

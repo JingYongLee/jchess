@@ -423,37 +423,52 @@ pub fn draw_advantage_sparkline(mut v: ui.View<Msg>, pal: Palette, cps: [i32], c
     let line_col = ui.Color.from_rgb(pal.accent, 1.0)
     let cur_col = ui.Color.from_rgb(pal.ink_primary, 0.70)
     let n = cps.len()
-    v.canvas_static("adv_spark", ui.Size { w, h }) { mut c =>
-        let mid_y = h * 0.5
-        c.line(
-            ui.canvas.Pt { x: 0.0, y: mid_y },
-            ui.canvas.Pt { x: w, y: mid_y },
-            ui.canvas.StrokeStyle { width: 1.0, ink: base_col },
-        )
-        if n >= 2u64 {
-            let step: u64 = if n > 100u64 { n / 100u64 } else { 1u64 }
-            let prev_x: f32 = 0.0
-            let prev_y: f32 = mid_y - (cps[0u64].to_f32() / 800.0) * (h * 0.42)
-            let i = step
-            while i < n {
-                let fx = (i.to_f32() / (n - 1u64).to_f32()) * w
-                let fy = mid_y - (cps[i].to_f32() / 800.0) * (h * 0.42)
-                c.line(
-                    ui.canvas.Pt { x: prev_x, y: prev_y },
-                    ui.canvas.Pt { x: fx, y: fy },
-                    ui.canvas.StrokeStyle { width: 2.0, ink: line_col },
-                )
-                prev_x = fx
-                prev_y = fy
-                i = i + step
+    v.stack("adv_spark_wrap", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.canvas_static("adv_spark", ui.Size { w, h }) { mut c =>
+            let mid_y = h * 0.5
+            c.line(
+                ui.canvas.Pt { x: 0.0, y: mid_y },
+                ui.canvas.Pt { x: w, y: mid_y },
+                ui.canvas.StrokeStyle { width: 1.0, ink: base_col },
+            )
+            if n >= 2u64 {
+                let step: u64 = if n > 100u64 { n / 100u64 } else { 1u64 }
+                let prev_x: f32 = 0.0
+                let prev_y: f32 = mid_y - (cps[0u64].to_f32() / 800.0) * (h * 0.42)
+                let i = step
+                while i < n {
+                    let fx = (i.to_f32() / (n - 1u64).to_f32()) * w
+                    let fy = mid_y - (cps[i].to_f32() / 800.0) * (h * 0.42)
+                    c.line(
+                        ui.canvas.Pt { x: prev_x, y: prev_y },
+                        ui.canvas.Pt { x: fx, y: fy },
+                        ui.canvas.StrokeStyle { width: 2.0, ink: line_col },
+                    )
+                    prev_x = fx
+                    prev_y = fy
+                    i = i + step
+                }
+                if cursor_ply > 0u64 && cursor_ply <= n {
+                    let cx = ((cursor_ply - 1u64).to_f32() / (n - 1u64).to_f32()) * w
+                    c.line(
+                        ui.canvas.Pt { x: cx, y: 2.0 },
+                        ui.canvas.Pt { x: cx, y: h - 2.0 },
+                        ui.canvas.StrokeStyle { width: 1.5, ink: cur_col },
+                    )
+                }
             }
-            if cursor_ply > 0u64 && cursor_ply <= n {
-                let cx = ((cursor_ply - 1u64).to_f32() / (n - 1u64).to_f32()) * w
-                c.line(
-                    ui.canvas.Pt { x: cx, y: 2.0 },
-                    ui.canvas.Pt { x: cx, y: h - 2.0 },
-                    ui.canvas.StrokeStyle { width: 1.5, ink: cur_col },
-                )
+        }
+        // Tap-to-scrub overlay: 16 interactive hit buckets jumping directly to that ply
+        if n >= 2u64 {
+            let buckets: u64 = std.num.min(n, 16u64)
+            v.row("spark_scrub", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 0.0 }) { mut v =>
+                let bi = 0u64
+                while bi < buckets {
+                    v.col_at("sb", bi, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.on_click(Msg.ScrubSparkline { bucket: bi, total_buckets: buckets })
+                    }
+                    bi = bi + 1u64
+                }
             }
         }
     }

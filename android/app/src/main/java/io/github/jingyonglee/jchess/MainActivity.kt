@@ -16,12 +16,18 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
 import org.bloodlang.ui.BloodView
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     private var bloodView: BloodView? = null
     private var engineHost: EngineProcessHost? = null
+    private var maia2WeightManager: Maia2WeightManager? = null
+    private var maia2Engine: Maia2InferenceEngine? = null
+    private val maia2Executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "jchess-maia2-ort").apply { isDaemon = true }
+    }
     private var activePkce: LichessOAuthHelper.PkceSession? = null
     private var pendingIconKey: String? = null
     @Volatile private var lichessToken: String? = null
@@ -44,10 +50,12 @@ class MainActivity : ComponentActivity() {
         extractAssetTree("pieces", File(filesDir, "pieces"))
         val stockfishPath = File(applicationInfo.nativeLibraryDir, "libstockfish.so").absolutePath
         val patriciaPath = File(applicationInfo.nativeLibraryDir, "libpatricia.so").absolutePath
+        val berserkPath = File(applicationInfo.nativeLibraryDir, "libberserk.so").absolutePath
         val lc0Path = File(applicationInfo.nativeLibraryDir, "liblc0.so").absolutePath
         val engineMap = buildMap {
             if (File(stockfishPath).exists()) put("stockfish", stockfishPath)
             if (File(patriciaPath).exists()) put("patricia", patriciaPath)
+            if (File(berserkPath).exists()) put("berserk", berserkPath)
             if (File(lc0Path).exists()) put("lc0", lc0Path)
         }
 
@@ -73,6 +81,13 @@ class MainActivity : ComponentActivity() {
             engineHost = EngineProcessHost(engineMap) { req ->
                 runOnUiThread { handleClipboardRequest(req) }
             }.also { it.start() }
+        }
+
+        val wm = Maia2WeightManager(File(filesDir, "weights"))
+        maia2WeightManager = wm
+        maia2Engine = Maia2InferenceEngine(wm.weightFile())
+        if (wm.isInstalled()) {
+            EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
     }
 
@@ -108,6 +123,51 @@ class MainActivity : ComponentActivity() {
                 pendingIconKey = key
                 bloodView?.setDarkStatusBarIcons(key == "porcelain")
             }
+        } else if (req == "MAIA2_DL") {
+            downloadMaia2Async()
+        } else if (req.startsWith("MAIA2_PRED|")) {
+            val parts = req.split("|")
+            if (parts.size >= 4) {
+                val elo = parts[1].toIntOrNull() ?: 1500
+                val fen = parts[2]
+                val legals = parts[3].split(",").filter { it.isNotEmpty() }
+                runMaia2PredictAsync(elo, fen, legals)
+            }
+        } else if (req.startsWith("SFX:")) {
+            SoundPlayer.play(req.removePrefix("SFX:"))
+        }
+    }
+
+    private fun downloadMaia2Async() {
+        val wm = maia2WeightManager ?: return
+        Toast.makeText(this, "Downloading Maia-2 ONNX (~42 MB)...", Toast.LENGTH_SHORT).show()
+        maia2Executor.execute {
+            val res = wm.downloadAndVerify()
+            if (res.isSuccess) {
+                EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
+                runOnUiThread {
+                    Toast.makeText(this, "Maia-2 ONNX ready", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                EngineProcessHost.nativeFeedClipText("MAIA2_ERR".toByteArray(StandardCharsets.UTF_8))
+                runOnUiThread {
+                    Toast.makeText(this, "Maia-2 download failed", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun runMaia2PredictAsync(elo: Int, fen: String, legals: List<String>) {
+        val eng = maia2Engine ?: return
+        maia2Executor.execute {
+            val pred = eng.predict(fen, elo, legals) ?: return@execute
+            val winPct = (pred.winProb * 100.0).toInt().coerceIn(0, 100)
+            val movesCsv = pred.topMoves.joinToString(",") { m ->
+                val pctX10 = (m.prob * 1000.0).toInt().coerceIn(0, 1000)
+                "${m.uci}:$pctX10"
+            }
+            val payload = "MAIA2_OK|${pred.elo}|$winPct|$movesCsv"
+            EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
         }
     }
 
@@ -203,6 +263,9 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         engineHost?.stop()
         engineHost = null
+        maia2Engine?.close()
+        maia2Engine = null
+        maia2Executor.shutdownNow()
         super.onDestroy()
     }
 

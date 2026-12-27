@@ -22,10 +22,10 @@ class Maia2WeightManager(private val weightsDir: File) {
 
     companion object {
         val MAIA2_RAPID_FP16 = WeightSpec(
-            id = "maia2_rapid_fp16",
-            fileName = "maia2_rapid_fp16.onnx",
-            url = "https://huggingface.co/CSSLab/maia2/resolve/main/rapid_fp16.onnx",
-            expectedSha256 = "", // Verified against manifest when pinned release hash is supplied
+            id = "maia2_rapid_onnx",
+            fileName = "maia2_rapid.onnx",
+            url = "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx",
+            expectedSha256 = "",
             sizeBytes = 44_040_192L,
         )
     }
