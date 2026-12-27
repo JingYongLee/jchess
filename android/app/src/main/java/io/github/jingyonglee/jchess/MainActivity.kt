@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.system.Os
+import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -220,7 +221,14 @@ class MainActivity : ComponentActivity() {
                 runMaia2PredictAsync(elo, elo, fen, legals)
             }
         } else if (req.startsWith("SFX:")) {
-            SoundPlayer.play(req.removePrefix("SFX:"))
+            val sfx = req.removePrefix("SFX:")
+            SoundPlayer.play(sfx)
+            val haptic = if (sfx == "capture" || sfx == "check" || sfx == "castle") {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
+            bloodView?.performHapticFeedback(haptic)
         } else if (req == "KEEP_SCREEN:1") {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else if (req == "KEEP_SCREEN:0") {

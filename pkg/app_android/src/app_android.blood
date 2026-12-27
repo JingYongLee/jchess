@@ -38,6 +38,7 @@ pub struct Session {
     pub synced_minimal: bool = false
     pub synced_lc0_vms: bool = true
     pub synced_lc0_weights: str = ""
+    pub review_multipv_overridden: bool = false
     pub synced_icon_key: str = ""
     pub synced_keep_screen: bool = false
     pub last_tick_ns: u64 = 0u64
@@ -162,33 +163,57 @@ priv fn sync_android_engine_focus(mut s: Session) {
         s.last_engine_gen = .None
     }
 
-    // 1b. Live 150ms/ply Game Review pass when Analyze Game is active
+    // 1b. Fast on-demand Game Review pass (`MultiPV 1`, skip cached nodes, `go nodes 15000`)
     match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
         ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
-            if idx >= queue.len() {
+            if !s.review_multipv_overridden {
+                s.review_multipv_overridden = true
+                s.pending_uci_cmds.push("stop")
+                s.pending_uci_cmds.push("setoption name MultiPV value 1")
+            }
+            // Skip any nodes that already have a cached live engine eval!
+            let cur_idx = idx
+            while cur_idx < queue.len() && s.app.has_node_eval(queue[cur_idx]) {
+                cur_idx = cur_idx + 1u64
+            }
+            if cur_idx >= queue.len() {
+                if s.review_multipv_overridden {
+                    s.review_multipv_overridden = false
+                    s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                }
                 s.app.run_game_review()
                 s.last_engine_gen = .None
                 s.dirty = true
-            } else if sent_idx != .Some(idx) {
-                let nid = queue[idx]
+            } else if sent_idx != .Some(cur_idx) {
+                let nid = queue[cur_idx]
                 if nid < s.app.tree.nodes.len() {
                     let fen = s.app.tree.nodes[nid].pos.to_fen()
                     s.pending_uci_cmds.push("stop")
                     s.pending_uci_cmds.push("position fen ${fen}")
-                    s.pending_uci_cmds.push("go movetime 150")
-                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx: .Some(idx) }
+                    s.pending_uci_cmds.push("go nodes 15000")
+                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
                     s.dirty = true
                 } else {
+                    if s.review_multipv_overridden {
+                        s.review_multipv_overridden = false
+                        s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                    }
                     s.app.run_game_review()
                 }
                 return
             } else {
-                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx }
+                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
                 return
             }
         },
         other => {
             s.app.review_state = move other
+            if s.review_multipv_overridden {
+                s.review_multipv_overridden = false
+                s.pending_uci_cmds.push("stop")
+                s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                s.last_engine_gen = .None
+            }
         },
     }
 
@@ -255,6 +280,10 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                             }
                             let next_idx = idx + 1u64
                             if next_idx >= queue.len() {
+                                if s.review_multipv_overridden {
+                                    s.review_multipv_overridden = false
+                                    s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                                }
                                 s.app.run_game_review()
                                 s.last_engine_gen = .None
                             } else {
@@ -629,7 +658,10 @@ pub fn blood_android_event(
                 s.dirty = true
             }
         } else if kind == ui.android.EV_BACK {
-            if s.app.interaction.pending_promotion().is_some() {
+            if s.app.confirm_dialog is ui_chess.ConfirmDialogState.Pending { .. } {
+                s.app.update(ui_chess.Msg.ConfirmDismiss)
+                s.dirty = true
+            } else if s.app.interaction.pending_promotion().is_some() {
                 s.app.update(ui_chess.Msg.CancelPromotion)
                 s.dirty = true
             } else if s.app.sheet is ui_chess.SheetState.Open { .. } {
@@ -744,8 +776,11 @@ pub fn blood_android_event(
         if engine_active || clock_active || s.app.play.resign_armed {
             req = req | ui.android.REQ_WANTS_FRAME
         }
-        // Request predictive Back when a modal sheet or promotion picker is open
-        if s.app.sheet is ui_chess.SheetState.Open { .. } || s.app.interaction.pending_promotion().is_some() {
+        // Request predictive Back when a confirmation dialog, modal sheet, or promotion picker is open
+        if s.app.confirm_dialog is ui_chess.ConfirmDialogState.Pending { .. }
+            || s.app.sheet is ui_chess.SheetState.Open { .. }
+            || s.app.interaction.pending_promotion().is_some()
+        {
             req = req | ui.android.REQ_BACK
         }
         // Capture both touch axes during active chess piece drag

@@ -399,14 +399,49 @@ test "report_review_and_sheet_dismiss_state" {
     app.update(Msg.StepEnd)
     app.update(Msg.RunGameReview)
     assert app.review_state is ReviewState.Running { .. }
-    app.run_game_review()
+    assert app.sheet == SheetState.Open { kind: SheetKind.GameReview }
+    app.update(Msg.CancelGameReview)
     assert app.review_state is ReviewState.Complete { .. }
-    assert app.active_tab == PanelTab.Report
 
     app.update(Msg.OpenSheet { kind: SheetKind.Settings })
     assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
     app.update(Msg.CloseSheet)
     assert app.sheet == SheetState.Closed
+}
+
+test "uncapped_dfs_variation_tree_and_confirm_dialogs" {
+    let app = BoardApp.new()
+    // Reset on empty startpos has zero friction (no confirm dialog)
+    app.update(Msg.ResetBoard)
+    assert app.confirm_dialog == ConfirmDialogState.None
+
+    // Import 14-ply game with nested sidelines
+    assert app.import_pgn("1. e4 c5 (1... e5 2. Nf3 Nc6 (2... Nf6 3. Nxe5 d6)) 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 6. Be3 e5 7. Nb3 Be6 *")
+    let rows = collect_tree_rows(app.tree, app)
+    let total_nodes = 0u64
+    let max_depth = 0u32
+    for r in rows {
+        total_nodes = total_nodes + r.node_ids.len()
+        if r.depth > max_depth {
+            max_depth = r.depth
+        }
+    }
+    // All mainline + nested depth-1 and depth-2 sideline moves must appear (uncapped)
+    assert total_nodes >= 20u64
+    assert max_depth >= 2u32
+
+    // Destructive ResetBoard with moves opens ConfirmAction.NewLine; Dismiss preserves tree
+    app.update(Msg.ResetBoard)
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.NewLine }
+    app.update(Msg.ConfirmDismiss)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.tree.nodes.len() > 1u64
+
+    // ConfirmProceed actually resets tree cleanly
+    app.update(Msg.ResetBoard)
+    app.update(Msg.ConfirmProceed)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.tree.nodes.len() == 1u64
 }
 
 @tag("native_ui")

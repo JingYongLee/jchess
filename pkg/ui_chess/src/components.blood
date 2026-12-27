@@ -377,25 +377,26 @@ pub fn draw_clock_pill(
     }
 }
 
-/// Sculpted Linear/Oura floating capsule dock (5 equal nav/flip controls in Analysis mode,
-/// or Takeback / Draw / 2-tap Resign / Flip during active Play mode) + detached circular Menu button.
+/// Sculpted Linear/Oura board-adjacent quick action bar:
+/// - Analysis mode: Flip | Engine On/Off | |< | < | > | >| + detached circular Menu button
+/// - Play mode: Undo | Draw | 2-tap Resign (3s auto-disarm) | Flip + detached circular Menu button
 pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
-    v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 10.0, align: .Center }) { mut v =>
-        v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 4.0, align: .Center, style: kit.dock_capsule }) { mut v =>
+    v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 2.0, align: .Center, style: kit.dock_capsule }) { mut v =>
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
-                v.row("pb_tb", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                v.row("pb_tb", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.PlayTakeback)
                     v.text("t_tb", "Undo", kit.text_primary)
                 }
-                v.row("pb_dr", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                v.row("pb_dr", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.PlayOfferDraw)
                     v.text("t_dr", "Draw", kit.text_primary)
                 }
-                v.row("pb_rs", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: if s.play.resign_armed { kit.btn_active } else { kit.dock_icon_hit } }) { mut v =>
+                v.row("pb_rs", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: if s.play.resign_armed { kit.btn_active } else { kit.dock_icon_hit } }) { mut v =>
                     v.on_click(Msg.PlayResignTap)
                     v.text("t_rs", if s.play.resign_armed { "Confirm?" } else { "Resign" }, kit.text_primary)
                 }
-                v.row("pb_fl", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                v.row("pb_fl", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.FlipBoard)
                     if s.icon_atlas.get(4u64) is .Some(fid) {
                         v.image("ic_fl", ui.Size { w: 18.0, h: 18.0 }, fid)
@@ -404,14 +405,28 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                     }
                 }
             } else {
-                let msgs: [Msg; 5] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard]
-                let lbls: [str; 5] = ["|<", "<", ">", ">|", "Flip"]
+                // Flip
+                v.row("dock_flip", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                    v.on_click(Msg.FlipBoard)
+                    if s.icon_atlas.get(4u64) is .Some(fid) {
+                        v.image("ic_fl", ui.Size { w: 18.0, h: 18.0 }, fid)
+                    } else {
+                        v.text("lbl_fl", "Flip", kit.text_primary)
+                    }
+                }
+                // Engine On/Off (decoupled from arrows per Lichess v2)
+                v.row("dock_eng", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: if s.engine_paused { kit.dock_icon_hit } else { kit.tab_active } }) { mut v =>
+                    v.on_click(Msg.ToggleEnginePause)
+                    v.text("lbl_eng", if s.engine_paused { "Off" } else { "On" }, if s.engine_paused { kit.text_side_muted } else { kit.text_side_active })
+                }
+                let msgs: [Msg; 4] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd]
+                let lbls: [str; 4] = ["|<", "<", ">", ">|"]
                 let bi = 0u64
-                while bi < 5u64 {
-                    v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                while bi < 4u64 {
+                    v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                         v.on_click(msgs[bi])
                         if s.icon_atlas.get(bi) is .Some(iid) {
-                            v.image("ic", ui.Size { w: 19.0, h: 19.0 }, iid)
+                            v.image("ic", ui.Size { w: 18.0, h: 18.0 }, iid)
                         } else {
                             v.text("lbl", lbls[bi], kit.text_primary)
                         }
@@ -420,12 +435,86 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 }
             }
         }
-        v.row("dock_menu", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: kit.menu_circle }) { mut v =>
+        v.row("dock_menu", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: kit.menu_circle }) { mut v =>
             v.on_click(Msg.OpenSheet { kind: SheetKind.CommandMenu })
             if s.icon_atlas.get(5u64) is .Some(mid) {
-                v.image("ic_m", ui.Size { w: 19.0, h: 19.0 }, mid)
+                v.image("ic_m", ui.Size { w: 18.0, h: 18.0 }, mid)
             } else {
                 v.text("lbl_m", "Menu", kit.text_primary)
+            }
+        }
+    }
+}
+
+/// Persistent cinematic bottom Engine Strip (always visible alongside Moves and Masters).
+/// Shows active engine + depth + 2-3 MultiPV lines (1-2 on compact 320dp) + Maia-2 human-prior chip.
+pub fn draw_engine_strip(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    s: BoardApp,
+    pos: chess.Position,
+    is_compact: bool,
+    maia_summary: str,
+) {
+    if s.play.is_active() && s.play.hide_eval_during_play {
+        return
+    }
+    let max_pvs: u64 = if is_compact { 2u64 } else { 3u64 }
+    let pv_count = std.num.min(s.live_analysis.pvs.len(), max_pvs)
+    v.col("engine_strip", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.card }) { mut v =>
+        v.row("es_hdr", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+            let eng_lbl = engine.short_name_for_id(s.active_engine_id)
+            let depth_s = if pv_count > 0u64 { " · d${s.live_analysis.pvs[0u64].depth}" } else { "" }
+            v.row("es_title_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.on_click(Msg.OpenSheet { kind: SheetKind.FullVariations })
+                v.text("es_title", "${eng_lbl}${depth_s}", kit.text_side_active)
+            }
+            if !maia_summary.is_empty() && !is_compact {
+                v.row("es_maia", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v =>
+                    v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
+                    v.text("es_mt", maia_summary, kit.text_side_muted)
+                }
+            }
+            v.button_styled("es_full", "Full", kit.tab_idle, Msg.OpenSheet { kind: SheetKind.FullVariations })
+        }
+        if pv_count == 0u64 {
+            v.row("es_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("es_ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
+                    v.text("eval_badge", "0.0", kit.eval_white_text)
+                }
+                let st_msg = if s.engine_paused { "Engine paused" } else { "Analyzing..." }
+                v.text("pv_line", st_msg, kit.text_muted)
+            }
+        } else {
+            let pi = 0u64
+            while pi < pv_count {
+                let pv = s.live_analysis.pvs[pi]
+                let sc = format_eval_label(pv.score)
+                let white_adv = match pv.score {
+                    engine.Score.Cp { white_cp } => white_cp >= 0i32,
+                    engine.Score.Mate { white_mate } => white_mate > 0i32,
+                }
+                let pill_bg = if white_adv { kit.eval_white_box } else { kit.eval_black_box }
+                let pill_tx = if white_adv { kit.eval_white_text } else { kit.eval_black_text }
+                let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 5u64)
+                v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.on_click(Msg.PlayPvLine { index: pi })
+                    v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
+                        if pi == 0u64 {
+                            v.text("eval_badge", sc, pill_tx)
+                        } else {
+                            v.text("ev_t", sc, pill_tx)
+                        }
+                    }
+                    if pi == 0u64 {
+                        v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("pv_line", line_san, kit.text_primary)
+                        }
+                    } else {
+                        v.text("ln_t", line_san, kit.text_muted)
+                    }
+                }
+                pi = pi + 1u64
             }
         }
     }
@@ -633,16 +722,22 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
         }
         v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
         v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
-            let run_lbl = match s.review_state {
-                ReviewState.Running { queue, idx, .. } => "Reviewing ${idx}/${queue.len()}...",
-                _ => "Analyze Game",
-            }
-            v.button_styled("rp_run", run_lbl, kit.btn_active, Msg.RunGameReview)
-            if s.review_state is ReviewState.Complete { summary: rev, .. } {
-                if !rev.key_moments.is_empty() {
-                    v.button_styled("km_p", "< Key", kit.tape_chip, Msg.PrevKeyMoment)
-                    v.button_styled("km_n", "Key >", kit.tape_chip, Msg.NextKeyMoment)
-                }
+            match s.review_state {
+                ReviewState.Running { queue, idx, .. } => {
+                    v.row("rp_prog", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("rp_pt", "Reviewing ${idx}/${queue.len()}...", kit.text_side_active)
+                    }
+                    v.button_styled("rp_cancel", "Cancel", kit.btn_default, Msg.CancelGameReview)
+                },
+                _ => {
+                    v.button_styled("rp_run", "Analyze Game", kit.btn_active, Msg.RunGameReview)
+                    if s.review_state is ReviewState.Complete { summary: rev, .. } {
+                        if !rev.key_moments.is_empty() {
+                            v.button_styled("km_p", "< Key", kit.tape_chip, Msg.PrevKeyMoment)
+                            v.button_styled("km_n", "Key >", kit.tape_chip, Msg.NextKeyMoment)
+                        }
+                    }
+                },
             }
         }
     }
