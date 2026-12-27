@@ -19,6 +19,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.Build
 import android.os.ParcelUuid
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -167,6 +168,7 @@ class BleChessTransport(
         val dev = discoveredDevices.getOrNull(index) ?: return
         stopScanOnly()
         onEvent("BLE_STATUS|Connecting...")
+        @Suppress("DEPRECATION")
         clientGatt = dev.connectGatt(context, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -187,12 +189,23 @@ class BleChessTransport(
                 }
             }
 
+            override fun onCharacteristicChanged(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
+            ) {
+                val msg = value.toString(StandardCharsets.UTF_8).trim()
+                if (msg.isNotEmpty()) onEvent(msg)
+            }
+
             @Deprecated("Deprecated in API 33")
+            @Suppress("DEPRECATION")
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
                 val msg = characteristic.value?.toString(StandardCharsets.UTF_8)?.trim().orEmpty()
                 if (msg.isNotEmpty()) onEvent(msg)
             }
-        })
+        }, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, null)
     }
 
     fun sendPacket(payload: String) {
@@ -200,15 +213,27 @@ class BleChessTransport(
         val guest = connectedGuest
         val sChar = serverChar
         if (guest != null && sChar != null) {
-            sChar.value = bytes
-            gattServer?.notifyCharacteristicChanged(guest, sChar, false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gattServer?.notifyCharacteristicChanged(guest, sChar, false, bytes)
+            } else {
+                @Suppress("DEPRECATION")
+                sChar.value = bytes
+                @Suppress("DEPRECATION")
+                gattServer?.notifyCharacteristicChanged(guest, sChar, false)
+            }
             return
         }
         val cGatt = clientGatt
         val cChar = clientChar
         if (cGatt != null && cChar != null) {
-            cChar.value = bytes
-            cGatt.writeCharacteristic(cChar)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                cGatt.writeCharacteristic(cChar, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            } else {
+                @Suppress("DEPRECATION")
+                cChar.value = bytes
+                @Suppress("DEPRECATION")
+                cGatt.writeCharacteristic(cChar)
+            }
         }
     }
 

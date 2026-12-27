@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Automated regression guardrails for jchess (font bindings, R8 atlas, 16 KiB APK .so, icon safe-zones)."""
+"""Automated regression guardrails for jchess (font bindings, R8 atlas, 16 KiB APK .so, icon safe-zones, OAuth)."""
+
+from __future__ import annotations
 
 from pathlib import Path
 import re
@@ -80,6 +82,21 @@ def check_gear_icon_aspect_ratio() -> None:
         print(f"OK: Settings gear SVG path aspect ratio W/H = {ratio:.4f}")
 
 
+def check_oauth_redirect_parity() -> None:
+    expected_scheme = "io.github.jingyonglee.jchess"
+    kt = (ROOT / "android/app/src/main/java/io/github/jingyonglee/jchess/LichessOAuthHelper.kt").read_text()
+    manifest = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text()
+    plist = (ROOT / "ios/Info.plist").read_text()
+
+    if f'const val REDIRECT_SCHEME = "{expected_scheme}"' not in kt:
+        fail(f"LichessOAuthHelper.kt missing REDIRECT_SCHEME = {expected_scheme}")
+    if f'android:scheme="{expected_scheme}"' not in manifest:
+        fail(f"AndroidManifest.xml missing OAuth android:scheme={expected_scheme}")
+    if f"<string>{expected_scheme}</string>" not in plist:
+        fail(f"ios/Info.plist missing CFBundleURLSchemes {expected_scheme}")
+    print(f"OK: reverse-domain OAuth redirect URI parity ({expected_scheme}://oauth/lichess)")
+
+
 def check_apk_16k_alignment() -> None:
     apks = sorted((ROOT / "android/app/build/outputs/apk").rglob("*.apk"))
     if not apks:
@@ -109,6 +126,7 @@ def main() -> None:
     check_r8_text_atlas_guard()
     check_icon_safe_zones()
     check_gear_icon_aspect_ratio()
+    check_oauth_redirect_parity()
     check_apk_16k_alignment()
     if ERRORS:
         sys.exit(1)

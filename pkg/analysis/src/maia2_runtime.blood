@@ -1,36 +1,5 @@
 namespace analysis
 
-/// Official Maia-2 FP16 ONNX / CoreML weight specification (MIT code + weights).
-pub struct Maia2WeightSpec {
-    pub id: str
-    pub time_control: Maia2TimeControl
-    pub filename: str
-    pub download_url: str
-    pub expected_sha256: str
-    pub expected_size_bytes: u64
-}
-
-pub fn maia2_builtin_weight_specs() -> Vec<Maia2WeightSpec> {
-    let out = Vec.new<Maia2WeightSpec>()
-    out.push(Maia2WeightSpec {
-        id: "maia2-rapid-fp16-onnx",
-        time_control: Maia2TimeControl.Rapid,
-        filename: "maia2_rapid_fp16.onnx",
-        download_url: "https://huggingface.co/CSSLab/maia-2/resolve/main/maia2_rapid_fp16.onnx",
-        expected_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        expected_size_bytes: 44_040_192u64,
-    })
-    out.push(Maia2WeightSpec {
-        id: "maia2-blitz-fp16-onnx",
-        time_control: Maia2TimeControl.Blitz,
-        filename: "maia2_blitz_fp16.onnx",
-        download_url: "https://huggingface.co/CSSLab/maia-2/resolve/main/maia2_blitz_fp16.onnx",
-        expected_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        expected_size_bytes: 44_040_192u64,
-    })
-    out
-}
-
 priv fn hex_nibble(n: u8) -> str {
     if n == 0u8 { return "0" }
     if n == 1u8 { return "1" }
@@ -62,57 +31,6 @@ pub fn sha256_hex(data: [u8]) -> str {
         i = i + 1u64
     }
     std.text.join(parts, "")
-}
-
-/// Verifies that `local_path` exists and its SHA-256 matches `expected_sha256`.
-/// Returns the verified file size in bytes.
-pub fn verify_weight_file(
-    local_path: str,
-    expected_sha256: str,
-) -> u64 needs { std.sys.Fs } fails { Maia2Error } {
-    let bytes = std.sys.Fs.read(local_path) catch {
-        std.sys.IoError { .. } => fail Maia2Error { msg: "unable to read weight file: $local_path" }
-    }
-    let actual = sha256_hex(bytes.view_of())
-    let want = expected_sha256.lower()
-    if actual != want {
-        fail Maia2Error { msg: "SHA-256 mismatch for $local_path: expected $want, got $actual" }
-    }
-    bytes.len()
-}
-
-/// Verifies a downloaded Maia-2 weight file's SHA-256 and records it in `storage.net_manifest`.
-pub fn register_verified_maia2_weight(
-    db_path: str,
-    spec: Maia2WeightSpec,
-    local_path: str,
-) -> storage.NetManifestRow needs { std.sys.Fs } fails { Maia2Error } {
-    let size_bytes = verify_weight_file(local_path, spec.expected_sha256)?
-    let row = storage.NetManifestRow {
-        id: spec.id.clone(),
-        engine_id: "maia2",
-        sha256: spec.expected_sha256.lower(),
-        local_path: local_path.clone(),
-        size_bytes,
-    }
-    if !storage.try_upsert_net_manifest(db_path, row) {
-        fail Maia2Error { msg: "failed to persist net_manifest for ${spec.id}" }
-    }
-    row
-}
-
-/// Looks up a previously verified Maia-2 weight row in `storage.net_manifest`.
-pub fn find_installed_maia2_weight(
-    db_path: str,
-    spec_id: str,
-) -> Option<storage.NetManifestRow> needs { std.sys.Fs } {
-    let rows = storage.try_list_net_manifests(db_path)
-    for r in move rows {
-        if r.id == spec_id && r.engine_id == "maia2" {
-            return .Some(move r)
-        }
-    }
-    .None
 }
 
 /// JSON wire payload for ONNX Runtime (Android/Desktop) & CoreML (iOS) Maia-2 inference bridge.
