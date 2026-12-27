@@ -20,9 +20,29 @@ pub struct Session {
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
     let app = ui_chess.BoardApp.restore_snapshot(snapshot)
+    provide { std.sys.SystemFs } {
+        let _ = app.load_openings_from_path("assets/openings/names.tsv")
+    }
     let surface = ui.android.Surface.new<ui_chess.Msg>(1024u64, .Dark)
     let session = Session { surface, app }
     std.hot.box_new<Session>(move session)
+}
+
+@export("blood_android_configure_paths")
+pub fn blood_android_configure_paths(handle: u64, db_path: [u8], openings_path: [u8]) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let db_str = try { std.text.from_utf8_slice(db_path)? } catch { std.Malformed { .. } => return false }
+    let op_str = try { std.text.from_utf8_slice(openings_path)? } catch { std.Malformed { .. } => return false }
+    let ok = std.hot.try_with_box_mut<Session, bool>(handle) { mut s =>
+        provide { std.sys.SystemFs } {
+            let loaded_op = s.app.load_openings_from_path(op_str)
+            let restored = s.app.auto_restore_from_db(db_str)
+            loaded_op || restored
+        }
+    }
+    ok ?? false
 }
 
 @export("blood_android_close")
@@ -82,6 +102,11 @@ pub fn blood_android_event(
                 t_ns: now_ns,
             }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+            if s.app.storage_dirty {
+                provide { std.sys.SystemFs } {
+                    let _ = s.app.flush_auto_save()
+                }
+            }
             if s.app.tree.cursor != prev_cursor || s.app.board_theme != prev_theme || s.app.flipped != prev_flip {
                 s.dirty = true
             }

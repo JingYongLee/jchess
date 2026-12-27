@@ -50,6 +50,23 @@ pub fn jchess_ios_open(snapshot: [u8]) -> u64 {
     std.hot.box_new<IosSession>(IosSession { surface, app })
 }
 
+@export("jchess_ios_configure_paths")
+pub fn jchess_ios_configure_paths(handle: u64, db_path: [u8], openings_path: [u8]) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let db_str = try { std.text.from_utf8_slice(db_path)? } catch { std.Malformed { .. } => return false }
+    let op_str = try { std.text.from_utf8_slice(openings_path)? } catch { std.Malformed { .. } => return false }
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        provide { std.sys.SystemFs } {
+            let loaded_op = s.app.load_openings_from_path(op_str)
+            let restored = s.app.auto_restore_from_db(db_str)
+            loaded_op || restored
+        }
+    }
+    ok ?? false
+}
+
 @export("jchess_ios_close")
 pub fn jchess_ios_close(handle: u64) -> bool {
     if handle == 0u64 {
@@ -86,6 +103,11 @@ pub fn jchess_ios_event(
             }
         } else {
             ui.ios.route(mut s.surface.window, mut s.app, ev)
+            if s.app.storage_dirty {
+                provide { std.sys.SystemFs } {
+                    let _ = s.app.flush_auto_save()
+                }
+            }
         }
         s.surface.requests(0u32, false)
     }

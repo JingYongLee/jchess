@@ -316,3 +316,46 @@ test "analysis_inbox_coalescing_stale_drop_and_system12_overlays" {
     assert !app.analysis_inbox.post_snapshot(move stale)
     assert app.analysis_inbox.stale_drops == 1u64
 }
+
+test "board_app_storage_snapshot_and_live_opening_book_update" {
+    let tsv = "epd\teco\tname\nrnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -\tB00\tKing's Pawn Game\nrnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -\tB20\tSicilian Defense\n"
+    let book = openings.OpeningBook.from_tsv(tsv)
+
+    let app = BoardApp.new()
+    app.set_opening_book(move book)
+    assert app.opening_name == ""
+
+    // Play 1. e4 c5 -> opening banner updates live to Sicilian Defense and marks storage_dirty
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    assert app.opening_eco == "B00"
+    assert app.opening_name == "King's Pawn Game"
+    assert app.storage_dirty
+
+    app.update(Msg.TapSquare { sq: chess.Square { file: 2u8, rank: 6u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 2u8, rank: 4u8 } })
+    assert app.opening_eco == "B20"
+    assert app.opening_name == "Sicilian Defense"
+
+    // Change appearance & flip
+    app.update(Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
+    app.update(Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
+    app.update(Msg.FlipBoard)
+
+    // Round-trip through storage.SessionSnapshot into a fresh BoardApp with opening book
+    let snap = app.to_storage_snapshot()
+    assert snap.board_theme == "blood_dark"
+    assert snap.piece_theme == "vertex"
+    assert snap.flipped
+
+    let restored = BoardApp.new()
+    restored.set_opening_book(openings.OpeningBook.from_tsv(tsv))
+    restored.apply_storage_snapshot(snap)
+    assert restored.tree.cursor == 2u64
+    assert restored.board_theme == BoardTheme.BloodDark
+    assert restored.piece_theme == assets_svg.PieceTheme.Vertex
+    assert restored.flipped
+    assert restored.opening_eco == "B20"
+    assert restored.opening_name == "Sicilian Defense"
+    assert !restored.storage_dirty
+}

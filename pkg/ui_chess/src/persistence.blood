@@ -1,0 +1,110 @@
+namespace ui_chess
+
+/// Converts the current `BoardApp` state into a `storage.SessionSnapshot` for SQLite persistence.
+pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
+    storage.SessionSnapshot {
+        pgn: chess.export_pgn(s.tree, "*"),
+        cursor_node: s.tree.cursor,
+        board_theme: s.board_theme.id(),
+        piece_theme: s.piece_theme.id(),
+        flipped: s.flipped,
+        engine_id: s.active_engine_id.clone(),
+        multipv: s.multipv,
+        aids_enabled: s.show_arrows,
+    }
+}
+
+/// Applies a loaded `storage.SessionSnapshot` into `BoardApp` and refreshes the opening banner.
+pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSnapshot) {
+    let _ = try {
+        let game = chess.parse_pgn(snap.pgn)?
+        s.tree = game.tree
+        let _ = s.tree.go_to(snap.cursor_node)
+        true
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => false
+    }
+    s.board_theme = board_theme_from_id(snap.board_theme)
+    s.piece_theme = assets_svg.piece_theme_from_id(snap.piece_theme)
+    s.flipped = snap.flipped
+    if !snap.engine_id.is_empty() {
+        s.active_engine_id = snap.engine_id.clone()
+    }
+    s.multipv = std.num.clamp(snap.multipv, 1u32, 5u32)
+    s.show_arrows = snap.aids_enabled
+    s.selected = .None
+    s.pending_promo = .None
+    s.drag = DragState.Idle
+    s.on_position_changed()
+    s.storage_dirty = false
+}
+
+/// Loads an offline Lichess `names.tsv` opening book from `path` into `BoardApp`.
+/// Returns `true` if loaded, `false` if the file is unavailable or malformed.
+pub fn BoardApp.load_openings_from_path(
+    mut s: BoardApp,
+    path: str,
+) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        let book = openings.OpeningBook.load_file(path)?
+        s.set_opening_book(move book)
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+}
+
+/// Configures the SQLite database path and restores any previously persisted session.
+/// Returns `true` if an existing session row was restored.
+pub fn BoardApp.auto_restore_from_db(
+    mut s: BoardApp,
+    db_path: str,
+) -> bool needs { std.sys.Fs } {
+    if db_path.is_empty() {
+        return false
+    }
+    s.storage_db_path = .Some(db_path.clone())
+    match storage.try_load_session(db_path) {
+        .Some(snap) => {
+            s.apply_storage_snapshot(snap)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Persists `BoardApp` immediately to its configured SQLite database path (if any).
+pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        return storage.try_save_session(path, s.to_storage_snapshot())
+    }
+    false
+}
+
+/// Flushes pending state mutations (`MoveTree`, appearance, engine prefs) to SQLite.
+/// Safe to call every event turn: no-ops when `storage_dirty` is `false`.
+pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    if !s.storage_dirty {
+        return false
+    }
+    if s.save_to_db() {
+        s.storage_dirty = false
+        return true
+    }
+    false
+}
+
+/// Cold-launch bootstrap helper: creates `BoardApp`, restores persisted SQLite state
+/// (if `db_path` exists), and loads the offline opening book (`openings_path`).
+pub fn BoardApp.bootstrap(
+    db_path: str,
+    openings_path: str,
+) -> BoardApp needs { std.sys.Fs } {
+    let app = BoardApp.new()
+    let _ = app.load_openings_from_path(openings_path)
+    let _ = app.auto_restore_from_db(db_path)
+    app
+}
