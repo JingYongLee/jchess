@@ -62,6 +62,24 @@ def check_icon_safe_zones() -> None:
     print("OK: Android adaptive icon & splash safe-zone scales verified")
 
 
+def check_gear_icon_aspect_ratio() -> None:
+    snap = (ROOT / "pkg/ui_chess/src/snapshot.blood").read_text()
+    m = re.search(r'<circle cx=\\"12\\" cy=\\"12\\".*?<path d=\\"([^\\"]+)\\"', snap)
+    if not m:
+        fail("Could not locate Settings gear SVG path in pkg/ui_chess/src/snapshot.blood")
+        return
+    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m.group(1))]
+    xs = nums[0::2]
+    ys = nums[1::2]
+    w = max(xs) - min(xs)
+    h = max(ys) - min(ys)
+    ratio = w / h if h > 0 else 0.0
+    if not (0.95 <= ratio <= 1.05):
+        fail(f"Settings gear SVG path is oval (W/H = {ratio:.3f}, expected 0.95..1.05)")
+    else:
+        print(f"OK: Settings gear SVG path aspect ratio W/H = {ratio:.4f}")
+
+
 def check_apk_16k_alignment() -> None:
     apks = sorted((ROOT / "android/app/build/outputs/apk").rglob("*.apk"))
     if not apks:
@@ -90,6 +108,7 @@ def main() -> None:
     check_font_face_bindings()
     check_r8_text_atlas_guard()
     check_icon_safe_zones()
+    check_gear_icon_aspect_ratio()
     check_apk_16k_alignment()
     if ERRORS:
         sys.exit(1)
