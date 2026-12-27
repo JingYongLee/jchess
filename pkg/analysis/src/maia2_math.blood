@@ -1,0 +1,355 @@
+namespace analysis
+
+/// Maps a human Elo rating into the exact CSSLab/maia2 11-bin category (0..=10):
+/// `<1100 -> 0`, `1100..1199 -> 1`, ..., `>=2000 -> 10`.
+pub fn maia2_elo_category(elo: u32) -> i64 {
+    if elo < 1100u32 {
+        return 0i64
+    }
+    if elo >= 2000u32 {
+        return 10i64
+    }
+    ((elo - 1100u32) / 100u32 + 1u32).to_i64()
+}
+
+priv fn file_letter(file: u64) -> str {
+    let letters: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    if file < 8u64 { letters[file].clone() } else { "a" }
+}
+
+priv fn rank_digit(rank: u64) -> str {
+    let digits: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
+    if rank < 8u64 { digits[rank].clone() } else { "1" }
+}
+
+priv fn sq_name_from_idx(sq: u64) -> str {
+    "${file_letter(sq % 8u64)}${rank_digit(sq / 8u64)}"
+}
+
+/// Mirrors a UCI move vertically (`1<->8`, `2<->7`, ...) so Black-to-move positions
+/// map cleanly into Maia-2's canonical White-to-move policy dictionary.
+pub fn maia2_mirror_move(uci: str) -> str {
+    let n = uci.len()
+    if n < 4u64 {
+        return uci.clone()
+    }
+    let f1 = uci.byte(0u64)
+    let r1 = 57u8 - (uci.byte(1u64) - 48u8)
+    let f2 = uci.byte(2u64)
+    let r2 = 57u8 - (uci.byte(3u64) - 48u8)
+    let out = Vec.with_capacity<u8>(n)
+    out.push(f1)
+    out.push(r1)
+    out.push(f2)
+    out.push(r2)
+    let i = 4u64
+    while i < n {
+        out.push(uci.byte(i))
+        i = i + 1u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => uci.clone() }
+}
+
+/// Encodes a FEN string into the exact CSSLab/maia2 `18 × 8 × 8` (`1152`) float32 tensor:
+/// - Channels 0..5: Side-to-move P, N, B, R, Q, K (mirrored vertically when Black to move)
+/// - Channels 6..11: Opponent P, N, B, R, Q, K
+/// - Channel 12: Turn (always 1.0 after mirroring to White-to-move)
+/// - Channels 13..16: Castling WK, WQ, BK, BQ (swapped when Black to move)
+/// - Channel 17: En passant target square
+pub fn encode_maia2_board_18x8x8(fen: str) -> Vec<f32> {
+    let out = Vec.filled<f32>(1152u64, 0.0f32)
+    let parts = Vec.new<str>()
+    for p in fen.trim().split(" ") {
+        if p.len() > 0u64 {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() < 4u64 {
+        return out
+    }
+    let placement = parts[0u64]
+    let mirror = parts[1u64] == "b"
+    let castling = parts[2u64]
+    let ep = parts[3u64]
+
+    let ranks = Vec.new<str>()
+    for rk in placement.split("/") {
+        ranks.push(rk.clone())
+    }
+    if ranks.len() == 8u64 {
+        let fen_rank = 0u64
+        while fen_rank < 8u64 {
+            let rank = 7u64 - fen_rank
+            let file = 0u64
+            let rk_str = ranks[fen_rank]
+            let ri_ch = 0u64
+            while ri_ch < rk_str.len() {
+                let ch = rk_str.byte(ri_ch)
+                if ch >= 49u8 && ch <= 56u8 {
+                    file = file + (ch - 48u8).to_u64()
+                } else if file < 8u64 {
+                    let is_white = ch >= 65u8 && ch <= 90u8
+                    let lower = if is_white { ch + 32u8 } else { ch }
+                    let type_idx = if lower == 112u8 {
+                        0u64
+                    } else if lower == 110u8 {
+                        1u64
+                    } else if lower == 98u8 {
+                        2u64
+                    } else if lower == 114u8 {
+                        3u64
+                    } else if lower == 113u8 {
+                        4u64
+                    } else if lower == 107u8 {
+                        5u64
+                    } else {
+                        99u64
+                    }
+                    if type_idx < 6u64 {
+                        let eff_white = if mirror { !is_white } else { is_white }
+                        let eff_rank = if mirror { 7u64 - rank } else { rank }
+                        let channel = type_idx + if eff_white { 0u64 } else { 6u64 }
+                        out[channel * 64u64 + eff_rank * 8u64 + file] = 1.0f32
+                    }
+                    file = file + 1u64
+                }
+                ri_ch = ri_ch + 1u64
+            }
+            fen_rank = fen_rank + 1u64
+        }
+    }
+
+    // Channel 12: turn plane (always 1.0)
+    let sq = 0u64
+    while sq < 64u64 {
+        out[12u64 * 64u64 + sq] = 1.0f32
+        sq = sq + 1u64
+    }
+
+    // Channels 13..16: castling rights
+    let wk = castling.contains("K")
+    let wq = castling.contains("Q")
+    let bk = castling.contains("k")
+    let bq = castling.contains("q")
+    let c0 = if mirror { bk } else { wk }
+    let c1 = if mirror { bq } else { wq }
+    let c2 = if mirror { wk } else { bk }
+    let c3 = if mirror { wq } else { bq }
+    let rights: [bool; 4] = [c0, c1, c2, c3]
+    let ri = 0u64
+    while ri < 4u64 {
+        if rights[ri] {
+            let base = (13u64 + ri) * 64u64
+            let s = 0u64
+            while s < 64u64 {
+                out[base + s] = 1.0f32
+                s = s + 1u64
+            }
+        }
+        ri = ri + 1u64
+    }
+
+    // Channel 17: en passant target square
+    if ep.len() == 2u64 && ep.byte(0u64) >= 97u8 && ep.byte(0u64) <= 104u8 && ep.byte(1u64) >= 49u8 && ep.byte(1u64) <= 56u8 {
+        let ef = (ep.byte(0u64) - 97u8).to_u64()
+        let er = (ep.byte(1u64) - 49u8).to_u64()
+        let eff_rank = if mirror { 7u64 - er } else { er }
+        out[17u64 * 64u64 + eff_rank * 8u64 + ef] = 1.0f32
+    }
+    out
+}
+
+/// Builds the exact 1,880-move Maia-2 canonical move dictionary matching `python-chess`
+/// `scan_reversed` bitboard iteration order for Queen + Knight attacks from each square 0..63,
+/// followed by White 7th-rank pawn promotions (`q`, `r`, `b`, `n`).
+pub fn build_maia2_move_index_map() -> std.Map<str, u64> {
+    let map = std.Map.new<str, u64>()
+    let next_idx = 0u64
+
+    let q_df: [i64; 8] = [1i64, -1i64, 0i64, 0i64, 1i64, 1i64, -1i64, -1i64]
+    let q_dr: [i64; 8] = [0i64, 0i64, 1i64, -1i64, 1i64, -1i64, 1i64, -1i64]
+    let n_df: [i64; 8] = [1i64, 2i64, 2i64, 1i64, -1i64, -2i64, -2i64, -1i64]
+    let n_dr: [i64; 8] = [2i64, 1i64, -1i64, -2i64, -2i64, -1i64, 1i64, 2i64]
+
+    let rank = 0u64
+    while rank < 8u64 {
+        let file = 0u64
+        while file < 8u64 {
+            let from_sq = rank * 8u64 + file
+            let from_str = sq_name_from_idx(from_sq)
+
+            let q_mask = 0u64
+            let d = 0u64
+            while d < 8u64 {
+                let nf = file.to_i64() + q_df[d]
+                let nr = rank.to_i64() + q_dr[d]
+                while nf >= 0i64 && nf < 8i64 && nr >= 0i64 && nr < 8i64 {
+                    q_mask = q_mask | (1u64 << (nr.to_u64() * 8u64 + nf.to_u64()))
+                    nf = nf + q_df[d]
+                    nr = nr + q_dr[d]
+                }
+                d = d + 1u64
+            }
+            let ts = 64u64
+            while ts > 0u64 {
+                ts = ts - 1u64
+                if ((q_mask >> ts) & 1u64) != 0u64 {
+                    map.insert("${from_str}${sq_name_from_idx(ts)}", next_idx)
+                    next_idx = next_idx + 1u64
+                }
+            }
+
+            let n_mask = 0u64
+            let j = 0u64
+            while j < 8u64 {
+                let nf = file.to_i64() + n_df[j]
+                let nr = rank.to_i64() + n_dr[j]
+                if nf >= 0i64 && nf < 8i64 && nr >= 0i64 && nr < 8i64 {
+                    n_mask = n_mask | (1u64 << (nr.to_u64() * 8u64 + nf.to_u64()))
+                }
+                j = j + 1u64
+            }
+            let ns = 64u64
+            while ns > 0u64 {
+                ns = ns - 1u64
+                if ((n_mask >> ns) & 1u64) != 0u64 {
+                    map.insert("${from_str}${sq_name_from_idx(ns)}", next_idx)
+                    next_idx = next_idx + 1u64
+                }
+            }
+
+            file = file + 1u64
+        }
+        rank = rank + 1u64
+    }
+
+    let promos: [str; 4] = ["q", "r", "b", "n"]
+    let f = 0u64
+    while f < 8u64 {
+        let fc = file_letter(f)
+        let p = 0u64
+        while p < 4u64 {
+            map.insert("${fc}7${fc}8${promos[p]}", next_idx)
+            next_idx = next_idx + 1u64
+            p = p + 1u64
+        }
+        if f > 0u64 {
+            let lc = file_letter(f - 1u64)
+            let lp = 0u64
+            while lp < 4u64 {
+                map.insert("${fc}7${lc}8${promos[lp]}", next_idx)
+                next_idx = next_idx + 1u64
+                lp = lp + 1u64
+            }
+        }
+        if f < 7u64 {
+            let rc = file_letter(f + 1u64)
+            let rp = 0u64
+            while rp < 4u64 {
+                map.insert("${fc}7${rc}8${promos[rp]}", next_idx)
+                next_idx = next_idx + 1u64
+                rp = rp + 1u64
+            }
+        }
+        f = f + 1u64
+    }
+    map
+}
+
+/// Masks raw 1,880-element Maia-2 policy logits to the legal moves of `fen`, computes softmax
+/// probabilities, converts the value head into `[0, 1]` win probability, and formats the
+/// top-5 moves into the canonical wire payload `MAIA2|<elo>|<win_pct>|<uci>:<pct>,...`.
+pub fn decode_maia2_logits_to_payload(
+    fen: str,
+    elo_self: u32,
+    legal_moves_csv: str,
+    logits: [f32],
+    value_raw: f32,
+    has_value: bool,
+) -> str {
+    let parts = Vec.new<str>()
+    for p in fen.trim().split(" ") {
+        if p.len() > 0u64 {
+            parts.push(p.clone())
+        }
+    }
+    let is_black = parts.len() >= 2u64 && parts[1u64] == "b"
+
+    let win_prob = if has_value {
+        let v = value_raw.to_f64()
+        let norm = if v >= -1.0 && v <= 1.0 {
+            (v + 1.0) * 0.5
+        } else {
+            1.0 / (1.0 + std.f64.exp(-v))
+        }
+        if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+    } else {
+        0.5
+    }
+
+    let move_map = build_maia2_move_index_map()
+    let ucis = Vec.new<str>()
+    let raw_scores = Vec.new<f64>()
+    let max_logit = -1_000_000_000.0
+    for item in legal_moves_csv.split(",") {
+        let uci = item.trim()
+        if uci.len() >= 4u64 {
+            let canonical = if is_black { maia2_mirror_move(uci) } else { uci }
+            let idx = try { move_map.get(canonical)? } catch { std.NotFound { .. } => 999_999u64 }
+            if idx < logits.len() {
+                let l = logits[idx].to_f64()
+                if l > max_logit {
+                    max_logit = l
+                }
+                ucis.push(uci.clone())
+                raw_scores.push(l)
+            }
+        }
+    }
+    if ucis.len() == 0u64 {
+        return ""
+    }
+
+    let exps = Vec.with_capacity<f64>(ucis.len())
+    let sum_exp = 0.0
+    let i = 0u64
+    while i < raw_scores.len() {
+        let ex = std.f64.exp(raw_scores[i] - max_logit)
+        exps.push(ex)
+        sum_exp = sum_exp + ex
+        i = i + 1u64
+    }
+
+    // Selection-pick top 5 descending
+    let used = Vec.filled<bool>(ucis.len(), false)
+    let moves_buf = ""
+    let picked = 0u64
+    let limit = if ucis.len() < 5u64 { ucis.len() } else { 5u64 }
+    while picked < limit {
+        let best_i = 0u64
+        let best_v = -1.0
+        let k = 0u64
+        while k < ucis.len() {
+            if !used[k] && exps[k] > best_v {
+                best_v = exps[k]
+                best_i = k
+            }
+            k = k + 1u64
+        }
+        used[best_i] = true
+        let pct_x10 = if sum_exp > 0.0 {
+            let v = ((exps[best_i] / sum_exp) * 1000.0).to_i64()
+            if v < 0i64 { 0i64 } else if v > 1000i64 { 1000i64 } else { v }
+        } else {
+            0i64
+        }
+        if picked > 0u64 {
+            moves_buf = "${moves_buf},"
+        }
+        moves_buf = "${moves_buf}${ucis[best_i]}:${pct_x10}"
+        picked = picked + 1u64
+    }
+    let win_pct_raw = (win_prob * 100.0).to_i64()
+    let win_pct = if win_pct_raw < 0i64 { 0i64 } else if win_pct_raw > 100i64 { 100i64 } else { win_pct_raw }
+    "MAIA2_OK|${elo_self}|${win_pct}|${moves_buf}"
+}

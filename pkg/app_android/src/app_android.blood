@@ -365,13 +365,13 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.CopyPgn { pgn } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("COPY_PGN:${pgn}").view_of())
             },
-            ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme: _, flipped } => {
+            ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
                 let fl = if flipped { "1" } else { "0" }
-                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPORT_PNG|${theme_id}|${fl}|${fen}").view_of())
+                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPORT_PNG|${theme_id}|${piece_theme}|${fl}|${fen}").view_of())
             },
-            ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme: _, flipped } => {
+            ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
                 let fl = if flipped { "1" } else { "0" }
-                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPORT_GIF|${theme_id}|${fl}|${fens_csv}").view_of())
+                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPORT_GIF|${theme_id}|${piece_theme}|${fl}|${fens_csv}").view_of())
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("TABLEBASE:${fen}").view_of())
@@ -826,4 +826,83 @@ pub fn blood_android_snapshot(handle: u64, mut out: [u8]) -> u64 {
         needed
     }
     res ?? 0u64
+}
+
+@export("jchess_export_png_file")
+pub fn jchess_export_png_file(
+    fen: [u8],
+    theme_id: [u8],
+    piece_theme: [u8],
+    flipped: bool,
+    assets_dir: [u8],
+    out_path: [u8],
+) -> bool {
+    let fen_s = try { std.text.from_utf8_slice(fen)? } catch { std.Malformed { .. } => return false }
+    let theme_s = try { std.text.from_utf8_slice(theme_id)? } catch { std.Malformed { .. } => return false }
+    let piece_s = try { std.text.from_utf8_slice(piece_theme)? } catch { std.Malformed { .. } => return false }
+    let assets_s = try { std.text.from_utf8_slice(assets_dir)? } catch { std.Malformed { .. } => return false }
+    let out_s = try { std.text.from_utf8_slice(out_path)? } catch { std.Malformed { .. } => return false }
+    provide { std.sys.SystemFs } {
+        vrt_render.export_board_png_file(fen_s, theme_s, piece_s, flipped, assets_s, out_s)
+    }
+}
+
+@export("jchess_export_gif_file")
+pub fn jchess_export_gif_file(
+    fens_csv: [u8],
+    theme_id: [u8],
+    piece_theme: [u8],
+    flipped: bool,
+    assets_dir: [u8],
+    out_path: [u8],
+) -> bool {
+    let fens_s = try { std.text.from_utf8_slice(fens_csv)? } catch { std.Malformed { .. } => return false }
+    let theme_s = try { std.text.from_utf8_slice(theme_id)? } catch { std.Malformed { .. } => return false }
+    let piece_s = try { std.text.from_utf8_slice(piece_theme)? } catch { std.Malformed { .. } => return false }
+    let assets_s = try { std.text.from_utf8_slice(assets_dir)? } catch { std.Malformed { .. } => return false }
+    let out_s = try { std.text.from_utf8_slice(out_path)? } catch { std.Malformed { .. } => return false }
+    provide { std.sys.SystemFs } {
+        vrt_render.export_board_gif_file(fens_s, theme_s, piece_s, flipped, assets_s, out_s)
+    }
+}
+
+@export("jchess_maia2_elo_category")
+pub fn jchess_maia2_elo_category(elo: u32) -> i64 {
+    analysis.maia2_elo_category(elo)
+}
+
+@export("jchess_maia2_encode_board")
+pub fn jchess_maia2_encode_board(fen: [u8], mut out: [f32]) -> u64 {
+    let fen_s = try { std.text.from_utf8_slice(fen)? } catch { std.Malformed { .. } => return 0u64 }
+    let tensor = analysis.encode_maia2_board_18x8x8(fen_s)
+    let n = if out.len() < tensor.len() { out.len() } else { tensor.len() }
+    let i = 0u64
+    while i < n {
+        out[i] = tensor[i]
+        i = i + 1u64
+    }
+    n
+}
+
+@export("jchess_maia2_decode_logits")
+pub fn jchess_maia2_decode_logits(
+    fen: [u8],
+    elo_self: u32,
+    legal_csv: [u8],
+    logits: [f32],
+    value_raw: f32,
+    has_value: bool,
+    mut out: [u8],
+) -> u64 {
+    let fen_s = try { std.text.from_utf8_slice(fen)? } catch { std.Malformed { .. } => return 0u64 }
+    let legal_s = try { std.text.from_utf8_slice(legal_csv)? } catch { std.Malformed { .. } => return 0u64 }
+    let payload = analysis.decode_maia2_logits_to_payload(fen_s, elo_self, legal_s, logits, value_raw, has_value)
+    let bytes = std.bytes.of_str(payload)
+    let n = if out.len() < bytes.len() { out.len() } else { bytes.len() }
+    let i = 0u64
+    while i < n {
+        out[i] = bytes[i]
+        i = i + 1u64
+    }
+    n
 }

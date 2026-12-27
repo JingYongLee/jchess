@@ -194,33 +194,46 @@ class MainActivity : ComponentActivity() {
             cm.setPrimaryClip(ClipData.newPlainText("jchess PGN", pgn))
             Toast.makeText(this, "PGN copied", Toast.LENGTH_SHORT).show()
         } else if (req.startsWith("EXPORT_PNG|")) {
-            val parts = req.split("|", limit = 4)
-            if (parts.size >= 4) {
+            val parts = req.split("|", limit = 5)
+            if (parts.size >= 5) {
                 val themeId = parts[1]
-                val flipped = parts[2] == "1"
-                val fen = parts[3]
+                val pieceTheme = parts[2]
+                val flipped = parts[3] == "1"
+                val fen = parts[4]
+                val assetsDir = filesDir.absolutePath
                 Toast.makeText(this, "Rendering PNG...", Toast.LENGTH_SHORT).show()
                 maia2Executor.execute {
                     try {
-                        val file = BoardExportHelper.exportAndSharePng(this, fen, themeId, flipped)
-                        runOnUiThread { BoardExportHelper.launchShareIntent(this, file, "image/png", "Share Chess Position (PNG)") }
+                        val file = BoardExportHelper.exportPng(this, fen, themeId, pieceTheme, flipped, assetsDir)
+                        if (file != null) {
+                            runOnUiThread { BoardExportHelper.launchShareIntent(this, file, "image/png", "Share Chess Position (PNG)") }
+                        } else {
+                            runOnUiThread { Toast.makeText(this, "PNG export failed", Toast.LENGTH_SHORT).show() }
+                        }
                     } catch (_: Exception) {
                         runOnUiThread { Toast.makeText(this, "PNG export failed", Toast.LENGTH_SHORT).show() }
                     }
                 }
             }
         } else if (req.startsWith("EXPORT_GIF|")) {
-            val parts = req.split("|", limit = 4)
-            if (parts.size >= 4) {
+            val parts = req.split("|", limit = 5)
+            if (parts.size >= 5) {
                 val themeId = parts[1]
-                val flipped = parts[2] == "1"
-                val fens = parts[3].split(";;").filter { it.isNotBlank() }
-                if (fens.isNotEmpty()) {
-                    Toast.makeText(this, "Encoding animated GIF (${fens.size} frames)...", Toast.LENGTH_SHORT).show()
+                val pieceTheme = parts[2]
+                val flipped = parts[3] == "1"
+                val fensCsv = parts[4]
+                val frameCount = fensCsv.split(";;").count { it.isNotBlank() }
+                val assetsDir = filesDir.absolutePath
+                if (frameCount > 0) {
+                    Toast.makeText(this, "Encoding animated GIF ($frameCount frames)...", Toast.LENGTH_SHORT).show()
                     maia2Executor.execute {
                         try {
-                            val file = BoardExportHelper.exportAndShareGif(this, fens, themeId, flipped)
-                            runOnUiThread { BoardExportHelper.launchShareIntent(this, file, "image/gif", "Share Chess Game (GIF)") }
+                            val file = BoardExportHelper.exportGif(this, fensCsv, themeId, pieceTheme, flipped, assetsDir)
+                            if (file != null) {
+                                runOnUiThread { BoardExportHelper.launchShareIntent(this, file, "image/gif", "Share Chess Game (GIF)") }
+                            } else {
+                                runOnUiThread { Toast.makeText(this, "GIF export failed", Toast.LENGTH_SHORT).show() }
+                            }
                         } catch (_: Exception) {
                             runOnUiThread { Toast.makeText(this, "GIF export failed", Toast.LENGTH_SHORT).show() }
                         }
@@ -473,14 +486,8 @@ class MainActivity : ComponentActivity() {
     private fun runMaia2PredictAsync(eloSelf: Int, eloOppo: Int, fen: String, legals: List<String>) {
         val eng = maia2Engine ?: return
         maia2Executor.execute {
-            val pred = eng.predict(fen, eloSelf, eloOppo, legals) ?: return@execute
-            val winPct = (pred.winProb * 100.0).toInt().coerceIn(0, 100)
-            val movesCsv = pred.topMoves.joinToString(",") { m ->
-                val pctX10 = (m.prob * 1000.0).toInt().coerceIn(0, 1000)
-                "${m.uci}:$pctX10"
-            }
-            val payload = "MAIA2_OK|${pred.elo}|$winPct|$movesCsv"
-            EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+            val payloadBytes = eng.predictPayload(fen, eloSelf, eloOppo, legals) ?: return@execute
+            EngineProcessHost.nativeFeedClipText(payloadBytes)
         }
     }
 

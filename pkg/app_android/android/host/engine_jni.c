@@ -141,6 +141,183 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmd(
     return arr;
 }
 
+extern int32_t blood_thread_enter(void);
+extern bool jchess_export_png_file(
+    const uint8_t *fen_ptr, size_t fen_len,
+    const uint8_t *theme_ptr, size_t theme_len,
+    const uint8_t *piece_ptr, size_t piece_len,
+    bool flipped,
+    const uint8_t *assets_ptr, size_t assets_len,
+    const uint8_t *out_ptr, size_t out_len
+);
+extern bool jchess_export_gif_file(
+    const uint8_t *fens_ptr, size_t fens_len,
+    const uint8_t *theme_ptr, size_t theme_len,
+    const uint8_t *piece_ptr, size_t piece_len,
+    bool flipped,
+    const uint8_t *assets_ptr, size_t assets_len,
+    const uint8_t *out_ptr, size_t out_len
+);
+extern int64_t jchess_maia2_elo_category(uint32_t elo);
+extern uint64_t jchess_maia2_encode_board(
+    const uint8_t *fen_ptr, size_t fen_len,
+    float *out_ptr, size_t out_len
+);
+extern uint64_t jchess_maia2_decode_logits(
+    const uint8_t *fen_ptr, size_t fen_len,
+    uint32_t elo_self,
+    const uint8_t *legal_ptr, size_t legal_len,
+    const float *logits_ptr, size_t logits_len,
+    float value_raw,
+    bool has_value,
+    uint8_t *out_ptr, size_t out_len
+);
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportPng(
+    JNIEnv *env, jclass cls,
+    jbyteArray fen, jbyteArray theme, jbyteArray piece,
+    jboolean flipped, jbyteArray assetsDir, jbyteArray outPath
+) {
+    (void)cls;
+    if (!fen || !theme || !piece || !assetsDir || !outPath) return JNI_FALSE;
+    blood_thread_enter();
+    jsize fen_len = (*env)->GetArrayLength(env, fen);
+    jsize theme_len = (*env)->GetArrayLength(env, theme);
+    jsize piece_len = (*env)->GetArrayLength(env, piece);
+    jsize assets_len = (*env)->GetArrayLength(env, assetsDir);
+    jsize out_len = (*env)->GetArrayLength(env, outPath);
+    jbyte *fen_b = (*env)->GetByteArrayElements(env, fen, NULL);
+    jbyte *theme_b = (*env)->GetByteArrayElements(env, theme, NULL);
+    jbyte *piece_b = (*env)->GetByteArrayElements(env, piece, NULL);
+    jbyte *assets_b = (*env)->GetByteArrayElements(env, assetsDir, NULL);
+    jbyte *out_b = (*env)->GetByteArrayElements(env, outPath, NULL);
+    bool ok = false;
+    if (fen_b && theme_b && piece_b && assets_b && out_b) {
+        ok = jchess_export_png_file(
+            (const uint8_t *)fen_b, (size_t)fen_len,
+            (const uint8_t *)theme_b, (size_t)theme_len,
+            (const uint8_t *)piece_b, (size_t)piece_len,
+            flipped == JNI_TRUE,
+            (const uint8_t *)assets_b, (size_t)assets_len,
+            (const uint8_t *)out_b, (size_t)out_len
+        );
+    }
+    if (fen_b) (*env)->ReleaseByteArrayElements(env, fen, fen_b, JNI_ABORT);
+    if (theme_b) (*env)->ReleaseByteArrayElements(env, theme, theme_b, JNI_ABORT);
+    if (piece_b) (*env)->ReleaseByteArrayElements(env, piece, piece_b, JNI_ABORT);
+    if (assets_b) (*env)->ReleaseByteArrayElements(env, assetsDir, assets_b, JNI_ABORT);
+    if (out_b) (*env)->ReleaseByteArrayElements(env, outPath, out_b, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportGif(
+    JNIEnv *env, jclass cls,
+    jbyteArray fensCsv, jbyteArray theme, jbyteArray piece,
+    jboolean flipped, jbyteArray assetsDir, jbyteArray outPath
+) {
+    (void)cls;
+    if (!fensCsv || !theme || !piece || !assetsDir || !outPath) return JNI_FALSE;
+    blood_thread_enter();
+    jsize fens_len = (*env)->GetArrayLength(env, fensCsv);
+    jsize theme_len = (*env)->GetArrayLength(env, theme);
+    jsize piece_len = (*env)->GetArrayLength(env, piece);
+    jsize assets_len = (*env)->GetArrayLength(env, assetsDir);
+    jsize out_len = (*env)->GetArrayLength(env, outPath);
+    jbyte *fens_b = (*env)->GetByteArrayElements(env, fensCsv, NULL);
+    jbyte *theme_b = (*env)->GetByteArrayElements(env, theme, NULL);
+    jbyte *piece_b = (*env)->GetByteArrayElements(env, piece, NULL);
+    jbyte *assets_b = (*env)->GetByteArrayElements(env, assetsDir, NULL);
+    jbyte *out_b = (*env)->GetByteArrayElements(env, outPath, NULL);
+    bool ok = false;
+    if (fens_b && theme_b && piece_b && assets_b && out_b) {
+        ok = jchess_export_gif_file(
+            (const uint8_t *)fens_b, (size_t)fens_len,
+            (const uint8_t *)theme_b, (size_t)theme_len,
+            (const uint8_t *)piece_b, (size_t)piece_len,
+            flipped == JNI_TRUE,
+            (const uint8_t *)assets_b, (size_t)assets_len,
+            (const uint8_t *)out_b, (size_t)out_len
+        );
+    }
+    if (fens_b) (*env)->ReleaseByteArrayElements(env, fensCsv, fens_b, JNI_ABORT);
+    if (theme_b) (*env)->ReleaseByteArrayElements(env, theme, theme_b, JNI_ABORT);
+    if (piece_b) (*env)->ReleaseByteArrayElements(env, piece, piece_b, JNI_ABORT);
+    if (assets_b) (*env)->ReleaseByteArrayElements(env, assetsDir, assets_b, JNI_ABORT);
+    if (out_b) (*env)->ReleaseByteArrayElements(env, outPath, out_b, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2EloCategory(
+    JNIEnv *env, jclass cls, jint elo
+) {
+    (void)env;
+    (void)cls;
+    blood_thread_enter();
+    uint32_t uelo = elo > 0 ? (uint32_t)elo : 0u;
+    return (jlong)jchess_maia2_elo_category(uelo);
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2EncodeBoard(
+    JNIEnv *env, jclass cls, jbyteArray fen
+) {
+    (void)cls;
+    if (!fen) return NULL;
+    blood_thread_enter();
+    jsize fen_len = (*env)->GetArrayLength(env, fen);
+    jbyte *fen_b = (*env)->GetByteArrayElements(env, fen, NULL);
+    if (!fen_b) return NULL;
+    float buf[1152];
+    uint64_t n = jchess_maia2_encode_board((const uint8_t *)fen_b, (size_t)fen_len, buf, 1152);
+    (*env)->ReleaseByteArrayElements(env, fen, fen_b, JNI_ABORT);
+    if (n != 1152) return NULL;
+    jfloatArray arr = (*env)->NewFloatArray(env, 1152);
+    if (!arr) return NULL;
+    (*env)->SetFloatArrayRegion(env, arr, 0, 1152, buf);
+    return arr;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2DecodeLogits(
+    JNIEnv *env, jclass cls,
+    jbyteArray fen, jint eloSelf, jbyteArray legalCsv,
+    jfloatArray logits, jfloat valueRaw, jboolean hasValue
+) {
+    (void)cls;
+    if (!fen || !legalCsv || !logits) return NULL;
+    blood_thread_enter();
+    jsize fen_len = (*env)->GetArrayLength(env, fen);
+    jsize legal_len = (*env)->GetArrayLength(env, legalCsv);
+    jsize logits_len = (*env)->GetArrayLength(env, logits);
+    jbyte *fen_b = (*env)->GetByteArrayElements(env, fen, NULL);
+    jbyte *legal_b = (*env)->GetByteArrayElements(env, legalCsv, NULL);
+    jfloat *logits_f = (*env)->GetFloatArrayElements(env, logits, NULL);
+    uint8_t out_buf[1024];
+    uint64_t n = 0;
+    if (fen_b && legal_b && logits_f) {
+        n = jchess_maia2_decode_logits(
+            (const uint8_t *)fen_b, (size_t)fen_len,
+            eloSelf > 0 ? (uint32_t)eloSelf : 1500u,
+            (const uint8_t *)legal_b, (size_t)legal_len,
+            (const float *)logits_f, (size_t)logits_len,
+            (float)valueRaw,
+            hasValue == JNI_TRUE,
+            out_buf, sizeof(out_buf)
+        );
+    }
+    if (fen_b) (*env)->ReleaseByteArrayElements(env, fen, fen_b, JNI_ABORT);
+    if (legal_b) (*env)->ReleaseByteArrayElements(env, legalCsv, legal_b, JNI_ABORT);
+    if (logits_f) (*env)->ReleaseFloatArrayElements(env, logits, logits_f, JNI_ABORT);
+    if (n == 0) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
+    if (!arr) return NULL;
+    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)out_buf);
+    return arr;
+}
+
 // Registers nativeFeedLine / nativePopCmd on io/github/jingyonglee/jchess/EngineProcessHost
 // during JNI_OnLoad so hidden cdylib symbol visibility never blocks ART lookup.
 void jchess_register_engine_jni(uint64_t vm_raw) {
@@ -160,8 +337,13 @@ void jchess_register_engine_jni(uint64_t vm_raw) {
         { "nativePopCmd", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmd },
         { "nativePopClipReq", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq },
         { "nativeFeedClipText", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedClipText },
+        { "nativeExportPng", "([B[B[BZ[B[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportPng },
+        { "nativeExportGif", "([B[B[BZ[B[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportGif },
+        { "nativeMaia2EloCategory", "(I)J", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2EloCategory },
+        { "nativeMaia2EncodeBoard", "([B)[F", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2EncodeBoard },
+        { "nativeMaia2DecodeLogits", "([BI[B[FFZ)[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2DecodeLogits },
     };
-    if ((*env)->RegisterNatives(env, cls, methods, 4) != 0) {
+    if ((*env)->RegisterNatives(env, cls, methods, 9) != 0) {
         (*env)->ExceptionClear(env);
     }
     (*env)->DeleteLocalRef(env, cls);

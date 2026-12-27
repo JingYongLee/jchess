@@ -139,5 +139,41 @@ class EngineProcessHost(
 
         @JvmStatic
         external fun nativeFeedClipText(text: ByteArray): Boolean
+
+        @JvmStatic
+        external fun nativeExportPng(
+            fen: ByteArray,
+            themeId: ByteArray,
+            pieceTheme: ByteArray,
+            flipped: Boolean,
+            assetsDir: ByteArray,
+            outPath: ByteArray,
+        ): Boolean
+
+        @JvmStatic
+        external fun nativeExportGif(
+            fensCsv: ByteArray,
+            themeId: ByteArray,
+            pieceTheme: ByteArray,
+            flipped: Boolean,
+            assetsDir: ByteArray,
+            outPath: ByteArray,
+        ): Boolean
+
+        @JvmStatic
+        external fun nativeMaia2EloCategory(elo: Int): Long
+
+        @JvmStatic
+        external fun nativeMaia2EncodeBoard(fen: ByteArray): FloatArray?
+
+        @JvmStatic
+        external fun nativeMaia2DecodeLogits(
+            fen: ByteArray,
+            eloSelf: Int,
+            legalCsv: ByteArray,
+            logits: FloatArray,
+            valueRaw: Float,
+            hasValue: Boolean,
+        ): ByteArray?
     }
 }

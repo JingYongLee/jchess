@@ -222,3 +222,54 @@ test "game_review_white_vs_black_accuracy_and_key_moments" {
     assert report.key_moments[1u64].label == "Blunder"
     assert report.key_moments[2u64].label == "Checkmate"
 }
+
+test "maia2_board_tensor_elo_buckets_move_dict_and_logit_decoding" {
+    // 1. Elo category bucketing parity
+    assert maia2_elo_category(900u32) == 0i64
+    assert maia2_elo_category(1099u32) == 0i64
+    assert maia2_elo_category(1100u32) == 1i64
+    assert maia2_elo_category(1500u32) == 5i64
+    assert maia2_elo_category(1999u32) == 9i64
+    assert maia2_elo_category(2000u32) == 10i64
+    assert maia2_elo_category(2400u32) == 10i64
+
+    // 2. Move mirroring & exact 1,880-move canonical dictionary
+    assert maia2_mirror_move("e7e5") == "e2e4"
+    assert maia2_mirror_move("e2e1q") == "e7e8q"
+    let move_map = build_maia2_move_index_map()
+    assert move_map.len() == 1880u64
+    let e2e4_idx = move_map.get("e2e4")?
+    let d2d4_idx = move_map.get("d2d4")?
+    let _ = move_map.get("e7e8q")?
+
+    // 3. Startpos 18x8x8 encoding (White to move)
+    let start_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+    let t_start = encode_maia2_board_18x8x8(start_fen)
+    assert t_start.len() == 1152u64
+    // White pawn on e2 => channel 0, rank 1, file 4
+    assert t_start[0u64 * 64u64 + 1u64 * 8u64 + 4u64] == 1.0f32
+    // Black king on e8 => channel 11, rank 7, file 4
+    assert t_start[11u64 * 64u64 + 7u64 * 8u64 + 4u64] == 1.0f32
+    // Turn plane 12 & castling planes 13..16 all set
+    assert t_start[12u64 * 64u64] == 1.0f32
+    assert t_start[13u64 * 64u64] == 1.0f32
+    assert t_start[16u64 * 64u64] == 1.0f32
+
+    // 4. Black-to-move mirroring after 1. e4 (ep e3 -> mirrored rank 7-2 = 5)
+    let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+    let t_blk = encode_maia2_board_18x8x8(after_e4)
+    // Black pawn on e7 mirrored to side-to-move channel 0, rank 7-6=1, file 4
+    assert t_blk[0u64 * 64u64 + 1u64 * 8u64 + 4u64] == 1.0f32
+    // White pawn on e4 mirrored to opponent channel 6, rank 7-3=4, file 4
+    assert t_blk[6u64 * 64u64 + 4u64 * 8u64 + 4u64] == 1.0f32
+    // En passant e3 (rank 2, file 4) mirrored to channel 17, rank 5, file 4
+    assert t_blk[17u64 * 64u64 + 5u64 * 8u64 + 4u64] == 1.0f32
+
+    // 5. Logit decoding (Black to move: e7e5 mirrors to e2e4; d7d5 mirrors to d2d4)
+    let logits = Vec.filled<f32>(1880u64, 0.0f32)
+    logits[e2e4_idx] = 3.0f32
+    logits[d2d4_idx] = 1.0f32
+    let payload = decode_maia2_logits_to_payload(after_e4, 1500u32, "e7e5,d7d5", logits.view_of(), 0.2f32, true)
+    assert payload.starts_with("MAIA2_OK|1500|60|e7e5:")
+    assert payload.contains(",d7d5:")
+}
