@@ -153,11 +153,11 @@ test "maia2_sha256_weight_verification_and_wire_codec" {
     assert pred.top_moves[0u64].uci_move == "c7c5"
 }
 
-test "game_review_accuracy_medals_and_key_moments" {
+test "game_review_white_vs_black_accuracy_and_key_moments" {
     let inputs = Vec.new<ReviewMoveInput>()
-    // Opening move (ply 6): solid best
+    // White opening move (ply 5): best
     inputs.push(ReviewMoveInput {
-        ply: 6u32,
+        ply: 5u32,
         san: "Nf3",
         uci: "g1f3",
         mover: chess.Side.White,
@@ -165,41 +165,42 @@ test "game_review_accuracy_medals_and_key_moments" {
         best_score: engine.Score.Cp { white_cp: 40i32 },
         played_score: engine.Score.Cp { white_cp: 40i32 },
     })
-    // Middlegame brilliant queen sacrifice (ply 24)
+    // Black opening move (ply 6): good
     inputs.push(ReviewMoveInput {
-        ply: 24u32,
-        san: "Qxh7+",
+        ply: 6u32,
+        san: "d6",
+        uci: "d7d6",
+        mover: chess.Side.Black,
+        best_uci: "b8c6",
+        best_score: engine.Score.Cp { white_cp: 35i32 },
+        played_score: engine.Score.Cp { white_cp: 45i32 },
+    })
+    // White middlegame brilliant sacrifice (ply 23)
+    inputs.push(ReviewMoveInput {
+        ply: 23u32,
+        san: "Bxh7+",
         uci: "d3h7",
         mover: chess.Side.White,
         best_uci: "d3h7",
-        best_score: engine.Score.Cp { white_cp: 480i32 },
-        played_score: engine.Score.Cp { white_cp: 480i32 },
+        best_score: engine.Score.Cp { white_cp: 380i32 },
+        played_score: engine.Score.Cp { white_cp: 380i32 },
         is_sacrifice: true,
         is_only_move: true,
         dodged_human_trap: true,
     })
-    // Middlegame mistake (ply 32)
+    // Black middlegame mistake (ply 24)
     inputs.push(ReviewMoveInput {
-        ply: 32u32,
-        san: "Rad1",
-        uci: "a1d1",
-        mover: chess.Side.White,
-        best_uci: "f1e1",
-        best_score: engine.Score.Cp { white_cp: 250i32 },
-        played_score: engine.Score.Cp { white_cp: 40i32 },
+        ply: 24u32,
+        san: "Kh8",
+        uci: "g8h8",
+        mover: chess.Side.Black,
+        best_uci: "g8h7",
+        best_score: engine.Score.Cp { white_cp: 120i32 },
+        played_score: engine.Score.Cp { white_cp: 420i32 },
     })
-    // Endgame perfection + smothered mate (plies 64, 66)
+    // White endgame checkmate (ply 63)
     inputs.push(ReviewMoveInput {
-        ply: 64u32,
-        san: "Qg8+",
-        uci: "b3g8",
-        mover: chess.Side.White,
-        best_uci: "b3g8",
-        best_score: engine.Score.Mate { white_mate: 2i32 },
-        played_score: engine.Score.Mate { white_mate: 2i32 },
-    })
-    inputs.push(ReviewMoveInput {
-        ply: 66u32,
+        ply: 63u32,
         san: "Nf7#",
         uci: "h6f7",
         mover: chess.Side.White,
@@ -207,19 +208,17 @@ test "game_review_accuracy_medals_and_key_moments" {
         best_score: engine.Score.Mate { white_mate: 1i32 },
         played_score: engine.Score.Mate { white_mate: 1i32 },
         is_checkmate: true,
-        is_smothered_mate: true,
     })
 
-    let summary = compute_game_review(inputs.view_of())
-    assert summary.brilliant_count == 1u32
-    assert summary.best_count == 3u32
-    assert summary.mistake_count == 1u32
-    assert summary.endgame_accuracy >= 99.0
-    assert summary.medals.contains(MedalKind.BrilliantMove)
-    assert summary.medals.contains(MedalKind.QueenSacrifice)
-    assert summary.medals.contains(MedalKind.SmotheredMate)
-    assert summary.medals.contains(MedalKind.EndgamePerfection)
-    assert summary.key_moments.len() == 3u64
-    assert summary.key_moments[0u64].callout == "QUEEN SACRIFICE!"
-    assert summary.key_moments[2u64].callout == "SMOTHERED MATE!"
+    let report = compute_game_review(inputs.view_of())
+    assert report.white.brilliant_count == 1u32
+    assert report.white.best_count == 2u32
+    assert report.white.overall_accuracy_pct == 100u32
+    assert report.black.good_count == 1u32
+    assert report.black.blunder_count == 1u32
+    assert report.black.overall_accuracy_pct < report.white.overall_accuracy_pct
+    assert report.key_moments.len() == 3u64
+    assert report.key_moments[0u64].label == "Brilliant"
+    assert report.key_moments[1u64].label == "Blunder"
+    assert report.key_moments[2u64].label == "Checkmate"
 }

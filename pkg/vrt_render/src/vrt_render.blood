@@ -153,11 +153,52 @@ priv fn chrome_colors(t: Theme) -> (u32, u32, u32, u32, u32, u32, u32) {
     }
 }
 
+/// Unified anti-aliased rounded squircle card with 1px hairline border — shared across
+/// all Android, iOS, and Desktop screens so every surface belongs to one cohesive design system.
 pub fn FrameBuf.draw_card(mut fb: FrameBuf, x0: u64, y0: u64, rw: u64, rh: u64, fill_rgb: u32, border_rgb: u32) {
-    // Subtle 1px hairline border + clean inset fill
-    fb.fill_rect(x0, y0, rw, rh, border_rgb, 255u8)
-    if rw > 2u64 && rh > 2u64 {
-        fb.fill_rect(x0 + 1u64, y0 + 1u64, rw - 2u64, rh - 2u64, fill_rgb, 255u8)
+    if rw < 4u64 || rh < 4u64 {
+        fb.fill_rect(x0, y0, rw, rh, fill_rgb, 255u8)
+        return
+    }
+    let rad: f64 = if rh >= 34u64 && rw >= 34u64 { 10.0 } else { 7.0 }
+    let fr = ((fill_rgb >> 16) & 255u32).to_u8()
+    let fg = ((fill_rgb >> 8) & 255u32).to_u8()
+    let fb_c = (fill_rgb & 255u32).to_u8()
+    let br = ((border_rgb >> 16) & 255u32).to_u8()
+    let bg_c = ((border_rgb >> 8) & 255u32).to_u8()
+    let bb = (border_rgb & 255u32).to_u8()
+
+    let w_f = rw.to_f64()
+    let h_f = rh.to_f64()
+    let dy = 0u64
+    while dy < rh {
+        let py = dy.to_f64() + 0.5
+        let dx = 0u64
+        while dx < rw {
+            let px = dx.to_f64() + 0.5
+            // Signed distance to rounded box (negative inside, 0 on outer edge)
+            let cx = if px < rad { rad - px } else if px > w_f - rad { px - (w_f - rad) } else { 0.0 }
+            let cy = if py < rad { rad - py } else if py > h_f - rad { py - (h_f - rad) } else { 0.0 }
+            let dist = if cx > 0.0 && cy > 0.0 {
+                std.f64.sqrt(cx * cx + cy * cy) - rad
+            } else {
+                let ex = if px < w_f - px { px } else { w_f - px }
+                let ey = if py < h_f - py { py } else { h_f - py }
+                let edge = if ex < ey { ex } else { ey }
+                -edge
+            }
+            if dist <= 0.5 {
+                let cov = std.num.clamp(0.5 - dist, 0.0, 1.0)
+                let a = (cov * 255.0).to_u8()
+                if dist >= -1.1 {
+                    blend_pixel(mut fb, x0 + dx, y0 + dy, br, bg_c, bb, a)
+                } else {
+                    blend_pixel(mut fb, x0 + dx, y0 + dy, fr, fg, fb_c, a)
+                }
+            }
+            dx = dx + 1u64
+        }
+        dy = dy + 1u64
     }
 }
 
@@ -845,14 +886,11 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
     // 15: Appearance Bottom Sheet — Visual Board Swatches (with Blood Dark & Blood Light) + Piece Picker
     render_appearance_sheet_png(t3, "$out_dir/15_appearance_sheet_blood_themes.png")?
 
-    // 16: Phase 5 Radiant Indigo — `!! BRILLIANT` Floating Pill, Cyan Ripple, Inline `h7` Chip & Key-Moment Scrubber
-    render_radiant_indigo_brilliant_png("$out_dir/16_radiant_indigo_brilliant_scrubber.png")?
+    // 16: Radiant Indigo Analysis Board — Unified Toolbar + Key-Moment Scrubber + Straight Star Arrow
+    render_radiant_indigo_analysis_png("$out_dir/16_radiant_indigo_analysis_scrubber.png")?
 
-    // 17: Phase 5 Blood Dark — Living Crimson Fluid Eval Bar, Fiery Checkmate + Tipped King & `SMOTHERED MATE!` Pill
-    render_blood_dark_fluid_checkmate_png("$out_dir/17_blood_dark_fluid_checkmate_fx.png")?
-
-    // 18: Phase 5 Game Review & Medals Sheet — Velvety Crimson Celebration Header, Glowing Medals & Neon Accuracy Bars
-    render_game_review_medals_sheet_png("$out_dir/18_game_review_medals_accuracy_sheet.png")?
+    // 17: White vs. Black Game Report Sheet — Dual-Side Accuracy, Phase Bars & Key Turning Points
+    render_game_report_white_vs_black_png("$out_dir/17_game_report_white_vs_black.png")?
 }
 
 /// Renders a 390x560 iOS Light Theme portrait view (clean safe-area spacing — no fake Dynamic Island
