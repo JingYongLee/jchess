@@ -220,19 +220,20 @@ pub fn FrameBuf.draw_radial_glow(
 /// Renders a crisp circular move-quality corner badge (`!!`, `!`, `?`, `??`) on the destination square.
 pub fn FrameBuf.draw_move_badge(
     mut fb: FrameBuf,
+    fonts: FontSet,
     sx: u64,
     sy: u64,
     sq_px: u64,
     badge: MoveBadge,
 ) fails { svg.Error } {
-    let sz = 16u64
+    let sz = 17u64
     let bx = sx + sq_px - sz + 2u64
     let by = if sy >= 2u64 { sy - 2u64 } else { sy }
     let hex = rgb_hex(badge.bg_rgb)
     let markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><circle cx=\"10\" cy=\"10\" r=\"9\" fill=\"$hex\" stroke=\"#FFFFFF\" stroke-width=\"1.4\"/></svg>"
     let surf = svg.render(std.bytes.of_str(markup).view_of(), sz, sz)?
     fb.blit_surface(surf, bx, by)
-    fb.draw_text_centered(bx, by, sz, sz, badge.label, badge.fg_rgb, 1u64)
+    fb.draw_ttf_centered(fonts.semibold, bx, by, sz, sz, 11.0, badge.label, badge.fg_rgb)?
 }
 
 priv fn hex_digit(n: u8) -> u8 {
@@ -342,11 +343,12 @@ pub fn render_state_png(
     out_path: str,
 ) needs { std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
     let (bg_rgb, surf_rgb, elev_rgb, border_rgb, ink_pri, ink_mut, accent_rgb) = chrome_colors(spec.theme)
+    let fonts = FontSet.load()?
     let fb = FrameBuf.new(spec.width, spec.height, bg_rgb)
     let pos = tree.current_position()
     let pad = 12u64
 
-    // 1. Calm opening & status header (proportional UI text, subtle hairline border)
+    // 1. Calm opening & status header (real Outfit SemiBold, subtle hairline border)
     fb.draw_card(pad, 10u64, spec.width - pad * 2u64, 36u64, surf_rgb, border_rgb)
     let side_dot = match pos.side {
         chess.Side.White => 0xF1EFEBu32,
@@ -354,19 +356,21 @@ pub fn render_state_png(
     }
     fb.fill_circle((pad + 18u64).to_i64(), 28i64, 5i64, border_rgb, 255u8)
     fb.fill_circle((pad + 18u64).to_i64(), 28i64, 4i64, side_dot, 255u8)
-    fb.draw_text(pad + 32u64, 24u64, spec.header_text, ink_pri, 1u64)
+    fb.draw_ttf(fonts.semibold, (pad + 32u64).to_f64(), 33.0, 14.0, spec.header_text, ink_pri)?
     if !spec.header_tag.is_empty() {
-        let tw = text_width(spec.header_tag, 1u64) + 14u64
+        let tw = fonts.regular.measure_width(spec.header_tag, 11.5).to_u64() + 16u64
         let tx = spec.width - pad - tw - 8u64
         fb.draw_card(tx, 18u64, tw, 20u64, elev_rgb, border_rgb)
-        fb.draw_text_centered(tx, 18u64, tw, 20u64, spec.header_tag, accent_rgb, 1u64)
+        fb.draw_ttf_centered(fonts.regular, tx, 18u64, tw, 20u64, 11.5, spec.header_tag, accent_rgb)?
     }
 
-    // 2. Compact eval strip: tabular mono ONLY on score badge, proportional SAN for line
+    // 2. Compact eval strip: IBM Plex Mono ONLY on score badge, real Outfit Regular for SAN line
     fb.draw_card(pad, 54u64, spec.width - pad * 2u64, 36u64, surf_rgb, border_rgb)
-    fb.fill_rect(pad + 8u64, 63u64, 40u64, 18u64, 0xF1EFEBu32, 255u8)
-    fb.draw_mono_centered(pad + 8u64, 63u64, 40u64, 18u64, spec.eval_badge, 0x121314u32, 1u64)
-    fb.draw_text(pad + 58u64, 69u64, spec.pv_text, ink_mut, 1u64)
+    let badge_bg = if spec.theme == Theme.BloodLight { 0x261B1Cu32 } else { 0xF1EFEBu32 }
+    let badge_fg = if spec.theme == Theme.BloodLight { 0xFFFDFBu32 } else { 0x121314u32 }
+    fb.fill_rect(pad + 8u64, 62u64, 44u64, 20u64, badge_bg, 255u8)
+    fb.draw_ttf_centered(fonts.mono_bold, pad + 8u64, 62u64, 44u64, 20u64, 11.5, spec.eval_badge, badge_fg)?
+    fb.draw_ttf(fonts.regular, (pad + 60u64).to_f64(), 76.5, 12.5, spec.pv_text, ink_mut)?
 
     // 3. Full-bleed 8x8 Chessboard + slim vertical edge eval bar beside it (droidchess + Take Take Take)
     let eval_w = 8u64
@@ -446,15 +450,15 @@ pub fn render_state_png(
                     fb.fill_rect(sx, sy, sq_px, sq_px, ov.rgb, ov.alpha)
                 }
             }
-            // Crisp rank/file coordinates on board edges
+            // Crisp rank/file coordinates on board edges (real Outfit SemiBold)
             let coord_rgb = if is_light { dark_rgb } else { light_rgb }
             if col == 0u64 {
                 let rank_ch = ["1", "2", "3", "4", "5", "6", "7", "8"][rank.to_u64()]
-                fb.draw_text(sx + 2u64, sy + 2u64, rank_ch, coord_rgb, 1u64)
+                fb.draw_ttf(fonts.semibold, (sx + 2u64).to_f64(), (sy + 10u64).to_f64(), 9.5, rank_ch, coord_rgb)?
             }
             if row == 7u64 {
                 let file_ch = ["a", "b", "c", "d", "e", "f", "g", "h"][file.to_u64()]
-                fb.draw_text(sx + sq_px - 7u64, sy + sq_px - 9u64, file_ch, coord_rgb, 1u64)
+                fb.draw_ttf(fonts.semibold, (sx + sq_px - 8u64).to_f64(), (sy + sq_px - 2u64).to_f64(), 9.5, file_ch, coord_rgb)?
             }
 
             if pos.piece_at(sq) is .Some(pc) {
@@ -498,7 +502,7 @@ pub fn render_state_png(
     for badge in spec.badges {
         let bc = if spec.flipped { 7u64 - badge.sq.file.to_u64() } else { badge.sq.file.to_u64() }
         let br = if spec.flipped { badge.sq.rank.to_u64() } else { 7u64 - badge.sq.rank.to_u64() }
-        fb.draw_move_badge(bx + bc * sq_px, by + br * sq_px, sq_px, badge)?
+        fb.draw_move_badge(fonts, bx + bc * sq_px, by + br * sq_px, sq_px, badge)?
     }
 
     // 4. Bottom navigation bar (>=44px touch targets, crisp SVG vector icons)
@@ -533,7 +537,7 @@ pub fn render_state_png(
         let cx = (spec.width - card_w) / 2u64
         let cy = by + (board_px - card_h) / 2u64
         fb.draw_card(cx, cy, card_w, card_h, surf_rgb, border_rgb)
-        fb.draw_text_centered(cx, cy + 8u64, card_w, 14u64, "Promote to", ink_pri, 1u64)
+        fb.draw_ttf_centered(fonts.semibold, cx, cy + 6u64, card_w, 20u64, 13.0, "Promote to", ink_pri)?
 
         let kinds: [chess.PieceKind; 4] = [
             chess.PieceKind.Queen,
@@ -851,23 +855,24 @@ pub fn render_ios_light_theme_png(
 ) needs { std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
     let w = 390u64
     let h = 560u64
+    let fonts = FontSet.load()?
     let fb = FrameBuf.new(w, h, 0xF7F6F2u32)
     let pos = tree.current_position()
     let pad = 12u64
 
-    // Light-surface opening & calm engine pills (no MIT jargon, no fake hardware cutout)
+    // Light-surface opening & calm engine pills (real Outfit SemiBold & Regular)
     fb.draw_card(pad, 10u64, w - pad * 2u64, 36u64, 0xFFFFFFu32, 0xE6E1D9u32)
-    fb.draw_text(pad + 12u64, 24u64, "Sicilian Defense", 0x292826u32, 1u64)
+    fb.draw_ttf(fonts.semibold, (pad + 12u64).to_f64(), 33.0, 14.0, "Sicilian Defense", 0x292826u32)?
     fb.fill_rect(w - pad - 118u64, 17u64, 54u64, 22u64, 0x62564Au32, 255u8)
-    fb.draw_text_centered(w - pad - 118u64, 17u64, 54u64, 22u64, "Patricia", 0xFFFFFFu32, 1u64)
+    fb.draw_ttf_centered(fonts.regular, w - pad - 118u64, 17u64, 54u64, 22u64, 11.5, "Patricia", 0xFFFFFFu32)?
     fb.fill_rect(w - pad - 58u64, 17u64, 48u64, 22u64, 0x1F8A70u32, 255u8)
-    fb.draw_text_centered(w - pad - 58u64, 17u64, 48u64, 22u64, "Maia", 0xFFFFFFu32, 1u64)
+    fb.draw_ttf_centered(fonts.regular, w - pad - 58u64, 17u64, 48u64, 22u64, 11.5, "Maia", 0xFFFFFFu32)?
 
-    // Light-surface eval strip: mono score badge + proportional SAN
+    // Light-surface eval strip: IBM Plex Mono ONLY on score badge, Outfit Regular for SAN
     fb.draw_card(pad, 54u64, w - pad * 2u64, 36u64, 0xFFFFFFu32, 0xE6E1D9u32)
-    fb.fill_rect(pad + 8u64, 63u64, 38u64, 18u64, 0x292826u32, 255u8)
-    fb.draw_mono_centered(pad + 8u64, 63u64, 38u64, 18u64, "+0.5", 0xFFFFFFu32, 1u64)
-    fb.draw_text(pad + 54u64, 69u64, "3. d4 cxd4 4. Nxd4 Nf6", 0x5C564Fu32, 1u64)
+    fb.fill_rect(pad + 8u64, 62u64, 42u64, 20u64, 0x292826u32, 255u8)
+    fb.draw_ttf_centered(fonts.mono_bold, pad + 8u64, 62u64, 42u64, 20u64, 11.5, "+0.5", 0xFFFFFFu32)?
+    fb.draw_ttf(fonts.regular, (pad + 58u64).to_f64(), 76.5, 12.5, "3. d4 cxd4 4. Nxd4 Nf6", 0x5C564Fu32)?
 
     // 8x8 Board (Walnut + Pebble SVGs) + slim vertical edge eval strip
     let eval_w = 8u64
@@ -1004,15 +1009,16 @@ pub fn render_appearance_sheet_png(
         row = row + 1u64
     }
 
-    // Half-height Appearance sheet
+    // Half-height Appearance sheet (real Outfit SemiBold & Regular)
+    let fonts = FontSet.load()?
     let sheet_y = 286u64
     fb.fill_rect(0u64, sheet_y, w, h - sheet_y, 0x1E1719u32, 255u8)
     fb.fill_rect(0u64, sheet_y, w, 1u64, 0x452D32u32, 255u8)
     fb.fill_rect((w - 40u64) / 2u64, sheet_y + 10u64, 40u64, 4u64, 0x6A4E54u32, 255u8)
-    fb.draw_text(16u64, sheet_y + 24u64, "Appearance", 0xF7EFEFu32, 1u64)
+    fb.draw_ttf(fonts.semibold, 16.0, (sheet_y + 34u64).to_f64(), 15.0, "Appearance", 0xF7EFEFu32)?
 
     // Board theme visual swatches (4 on row 1, 3 on row 2 — Blood Dark selected!)
-    fb.draw_text(16u64, sheet_y + 46u64, "Board", 0xB5A1A4u32, 1u64)
+    fb.draw_ttf(fonts.regular, 16.0, (sheet_y + 54u64).to_f64(), 12.0, "Board", 0xB5A1A4u32)?
     let themes: [Theme; 7] = [
         Theme.Green,
         Theme.Walnut,
@@ -1045,12 +1051,12 @@ pub fn render_appearance_sheet_png(
         if ti == 5u64 || ti == 6u64 {
             fb.draw_nav_icon(cx + cw - 20u64, cy + 8u64, 14u64, 14u64, NavIcon.BloodDrop, 0xDC2626u32, 13u64)?
         }
-        fb.draw_text(cx + 8u64, cy + 40u64, names[ti], 0xF7EFEFu32, 1u64)
+        fb.draw_ttf(fonts.regular, (cx + 8u64).to_f64(), (cy + 48u64).to_f64(), 11.5, names[ti], 0xF7EFEFu32)?
         ti = ti + 1u64
     }
 
     // Piece set row
-    fb.draw_text(16u64, sheet_y + 196u64, "Pieces", 0xB5A1A4u32, 1u64)
+    fb.draw_ttf(fonts.regular, 16.0, (sheet_y + 204u64).to_f64(), 12.0, "Pieces", 0xB5A1A4u32)?
     let pnames: [str; 3] = ["Regent", "Pebble", "Vertex"]
     let pthemes: [assets_svg.PieceTheme; 3] = [
         assets_svg.PieceTheme.Regent,
@@ -1069,7 +1075,7 @@ pub fn render_appearance_sheet_png(
         let kbytes = std.sys.Fs.read(kpath)?
         let ksurf = assets_svg.rasterize_svg_piece(kbytes.view_of(), 26u64)?
         fb.blit_surface(ksurf, px + 10u64, py + 9u64)
-        fb.draw_text(px + 44u64, py + 18u64, pnames[pi], 0xF7EFEFu32, 1u64)
+        fb.draw_ttf(fonts.regular, (px + 44u64).to_f64(), (py + 26u64).to_f64(), 13.0, pnames[pi], 0xF7EFEFu32)?
         pi = pi + 1u64
     }
 
@@ -1130,15 +1136,16 @@ pub fn render_masters_sheet_png(
         row = row + 1u64
     }
 
-    // Bottom sheet container (Masters Explorer) — clean copy, no OAuth jargon
+    // Bottom sheet container (Masters Explorer) — real Outfit SemiBold & Regular (no mono!)
+    let fonts = FontSet.load()?
     let sheet_y = 298u64
     fb.fill_rect(0u64, sheet_y, w, h - sheet_y, 0x1E1F21u32, 255u8)
     fb.fill_rect(0u64, sheet_y, w, 1u64, 0x343538u32, 255u8)
     fb.fill_rect((w - 40u64) / 2u64, sheet_y + 10u64, 40u64, 4u64, 0x555658u32, 255u8)
-    fb.draw_text(16u64, sheet_y + 26u64, "Masters", 0xF1EFEBu32, 1u64)
-    fb.draw_text(74u64, sheet_y + 26u64, "after 1. e4", 0xA49E96u32, 1u64)
+    fb.draw_ttf(fonts.semibold, 16.0, (sheet_y + 34u64).to_f64(), 15.0, "Masters", 0xF1EFEBu32)?
+    fb.draw_ttf(fonts.regular, 82.0, (sheet_y + 34u64).to_f64(), 13.0, "after 1. e4", 0xA49E96u32)?
 
-    // 4 Master move rows: proportional SAN, tabular mono for counts & W/D/L %
+    // 4 Master move rows: real Outfit SemiBold for SAN, Outfit Regular for counts & W/D/L %
     let sans: [str; 4] = ["c5", "e5", "e6", "c6"]
     let counts: [str; 4] = ["412k", "289k", "118k", "84k"]
     let w_pcts: [u64; 4] = [32u64, 34u64, 36u64, 33u64]
@@ -1153,17 +1160,17 @@ pub fn render_masters_sheet_png(
         let ry = sheet_y + 52u64 + mi * 50u64
         fb.draw_card(16u64, ry, w - 32u64, 42u64, 0x262729u32, 0x343538u32)
         fb.fill_rect(24u64, ry + 11u64, 32u64, 20u64, 0x353637u32, 255u8)
-        fb.draw_text_centered(24u64, ry + 11u64, 32u64, 20u64, sans[mi], 0xF1EFEBu32, 1u64)
-        fb.draw_mono_text(64u64, ry + 17u64, counts[mi], 0xA49E96u32, 1u64)
+        fb.draw_ttf_centered(fonts.semibold, 24u64, ry + 11u64, 32u64, 20u64, 12.5, sans[mi], 0xF1EFEBu32)?
+        fb.draw_ttf(fonts.regular, 64.0, (ry + 25u64).to_f64(), 11.5, counts[mi], 0xA49E96u32)?
         let ww = (bar_w * w_pcts[mi]) / 100u64
         let dw = (bar_w * d_pcts[mi]) / 100u64
         let bw = bar_w - ww - dw
-        fb.fill_rect(bar_x, ry + 13u64, ww, 16u64, 0xF1EFEBu32, 255u8)
-        fb.draw_mono_centered(bar_x, ry + 13u64, ww, 16u64, w_lbls[mi], 0x121314u32, 1u64)
-        fb.fill_rect(bar_x + ww, ry + 13u64, dw, 16u64, 0x77716Au32, 255u8)
-        fb.draw_mono_centered(bar_x + ww, ry + 13u64, dw, 16u64, d_lbls[mi], 0xF1EFEBu32, 1u64)
-        fb.fill_rect(bar_x + ww + dw, ry + 13u64, bw, 16u64, 0x121314u32, 255u8)
-        fb.draw_mono_centered(bar_x + ww + dw, ry + 13u64, bw, 16u64, b_lbls[mi], 0xF1EFEBu32, 1u64)
+        fb.fill_rect(bar_x, ry + 12u64, ww, 18u64, 0xF1EFEBu32, 255u8)
+        fb.draw_ttf_centered(fonts.semibold, bar_x, ry + 12u64, ww, 18u64, 10.5, w_lbls[mi], 0x121314u32)?
+        fb.fill_rect(bar_x + ww, ry + 12u64, dw, 18u64, 0x77716Au32, 255u8)
+        fb.draw_ttf_centered(fonts.semibold, bar_x + ww, ry + 12u64, dw, 18u64, 10.5, d_lbls[mi], 0xF1EFEBu32)?
+        fb.fill_rect(bar_x + ww + dw, ry + 12u64, bw, 18u64, 0x121314u32, 255u8)
+        fb.draw_ttf_centered(fonts.semibold, bar_x + ww + dw, ry + 12u64, bw, 18u64, 10.5, b_lbls[mi], 0xF1EFEBu32)?
         mi = mi + 1u64
     }
 
@@ -1223,7 +1230,8 @@ pub fn render_desktop_multi_engine_png(
         row = row + 1u64
     }
 
-    // Right panel: 3 concurrent engine cards + Maia-2 companion card (calm copy, mono only on scores)
+    // Right panel: 3 concurrent engine cards + Maia-2 companion card (Outfit + mono ONLY on scores)
+    let fonts = FontSet.load()?
     let rx = 472u64
     let rw = 268u64
     let card_colors: [u32; 4] = [0x2B7BB9u32, 0x1F8A70u32, 0xD99B26u32, 0xD64545u32]
@@ -1247,15 +1255,15 @@ pub fn render_desktop_multi_engine_png(
         let cy = 24u64 + ci * 110u64
         fb.draw_card(rx, cy, rw, 98u64, 0x202123u32, 0x343538u32)
         fb.fill_rect(rx + 1u64, cy + 1u64, 4u64, 96u64, card_colors[ci], 255u8)
-        fb.draw_text(rx + 16u64, cy + 15u64, titles[ci], 0xF1EFEBu32, 1u64)
-        fb.fill_rect(rx + rw - 54u64, cy + 10u64, 42u64, 18u64, 0xF1EFEBu32, 255u8)
-        fb.draw_mono_centered(rx + rw - 54u64, cy + 10u64, 42u64, 18u64, badges[ci], 0x121314u32, 1u64)
+        fb.draw_ttf(fonts.semibold, (rx + 16u64).to_f64(), (cy + 24u64).to_f64(), 14.0, titles[ci], 0xF1EFEBu32)?
+        fb.fill_rect(rx + rw - 54u64, cy + 10u64, 44u64, 20u64, 0xF1EFEBu32, 255u8)
+        fb.draw_ttf_centered(fonts.mono_bold, rx + rw - 54u64, cy + 10u64, 44u64, 20u64, 11.5, badges[ci], 0x121314u32)?
         let bar_w = rw - 32u64
         let fw = (bar_w * fill_pcts[ci]) / 100u64
         fb.fill_rect(rx + 16u64, cy + 38u64, bar_w, 6u64, 0x353637u32, 255u8)
         fb.fill_rect(rx + 16u64, cy + 38u64, fw, 6u64, card_colors[ci], 220u8)
-        fb.draw_text(rx + 16u64, cy + 56u64, line1s[ci], 0xD4C9BCu32, 1u64)
-        fb.draw_text(rx + 16u64, cy + 74u64, line2s[ci], 0xA49E96u32, 1u64)
+        fb.draw_ttf(fonts.regular, (rx + 16u64).to_f64(), (cy + 64u64).to_f64(), 12.5, line1s[ci], 0xD4C9BCu32)?
+        fb.draw_ttf(fonts.regular, (rx + 16u64).to_f64(), (cy + 83u64).to_f64(), 12.0, line2s[ci], 0xA49E96u32)?
         ci = ci + 1u64
     }
 
