@@ -1,5 +1,6 @@
 package io.github.jingyonglee.jchess
 
+import android.util.Log
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -45,8 +46,8 @@ class EngineProcessHost(private val executablePath: String) {
                             }
                         }
                     }
-                } catch (_: Exception) {
-                    // Clean shutdown or process terminated
+                } catch (t: Throwable) {
+                    Log.e("jchess_uci", "reader error", t)
                 }
             }, "jchess-uci-reader").apply {
                 isDaemon = true
@@ -69,8 +70,8 @@ class EngineProcessHost(private val executablePath: String) {
                     }
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
-                } catch (_: Exception) {
-                    // Clean shutdown or process terminated
+                } catch (t: Throwable) {
+                    Log.e("jchess_uci", "writer error", t)
                 }
             }, "jchess-uci-writer").apply {
                 isDaemon = true

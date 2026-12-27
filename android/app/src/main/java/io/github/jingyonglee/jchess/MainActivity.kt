@@ -16,9 +16,11 @@ class MainActivity : ComponentActivity() {
 
         val dbPath = File(filesDir, "jchess.db").absolutePath
         val openingsFile = extractAssetIfMissing("openings/names.tsv", File(filesDir, "openings/names.tsv"))
+        extractAssetTree("pieces", File(filesDir, "pieces"))
         val stockfishPath = File(applicationInfo.nativeLibraryDir, "libstockfish.so").absolutePath
 
         Os.setenv("JCHESS_DB_PATH", dbPath, true)
+        Os.setenv("JCHESS_ASSETS_DIR", filesDir.absolutePath, true)
         if (openingsFile != null) {
             Os.setenv("JCHESS_OPENINGS_PATH", openingsFile.absolutePath, true)
         }
@@ -41,6 +43,30 @@ class MainActivity : ComponentActivity() {
         engineHost?.stop()
         engineHost = null
         super.onDestroy()
+    }
+
+    private fun extractAssetTree(assetDir: String, targetDir: File) {
+        val entries = try {
+            assets.list(assetDir) ?: return
+        } catch (_: Exception) {
+            return
+        }
+        if (entries.isEmpty()) return
+        targetDir.mkdirs()
+        for (entry in entries) {
+            val childAsset = "$assetDir/$entry"
+            val childFile = File(targetDir, entry)
+            val sub = try {
+                assets.list(childAsset)
+            } catch (_: Exception) {
+                null
+            }
+            if (sub != null && sub.isNotEmpty()) {
+                extractAssetTree(childAsset, childFile)
+            } else {
+                extractAssetIfMissing(childAsset, childFile)
+            }
+        }
     }
 
     private fun extractAssetIfMissing(assetPath: String, target: File): File? {

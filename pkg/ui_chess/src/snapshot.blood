@@ -43,6 +43,17 @@ pub fn BoardApp.upload_piece_atlas(
     mut win: ui.Window,
     size_px: u64,
 ) needs { std.sys.Fs, ui.WindowHost } fails { std.sys.IoError, svg.Error } {
+    s.upload_piece_atlas_from_dir(mut win, "assets", size_px)?
+}
+
+/// Same as `upload_piece_atlas`, reading piece SVGs relative to `assets_dir`
+/// (e.g. Android `filesDir` where `MainActivity` extracts `pieces/<theme>/<piece>.svg`).
+pub fn BoardApp.upload_piece_atlas_from_dir(
+    mut s: BoardApp,
+    mut win: ui.Window,
+    assets_dir: str,
+    size_px: u64,
+) needs { std.sys.Fs, ui.WindowHost } fails { std.sys.IoError, svg.Error } {
     if s.piece_atlas.size_px == size_px && s.piece_atlas.theme == s.piece_theme {
         if s.piece_atlas.ids[0u64].is_some() {
             return
@@ -72,11 +83,69 @@ pub fn BoardApp.upload_piece_atlas(
         let ki = 0u64
         while ki < 6u64 {
             let pc = chess.Piece { side: sides[si], kind: kinds[ki] }
-            let path = assets_svg.piece_svg_path(s.piece_theme, pc)
+            let rel_path = assets_svg.piece_svg_path(s.piece_theme, pc)
+            let path = if assets_dir.is_empty() || assets_dir == "assets" {
+                rel_path
+            } else {
+                // rel_path starts with "assets/pieces/..." -> strip leading "assets/"
+                let trimmed = rel_path.replace("assets/", "")
+                "$assets_dir/$trimmed"
+            }
             let bytes = std.sys.Fs.read(path)?
             let surf = assets_svg.rasterize_svg_piece(bytes.view_of(), size_px)?
             let id = win.upload_image(surf.pixels.view_of(), surf.width, surf.height)
             s.piece_atlas.ids[piece_atlas_slot(pc)] = .Some(id)
+            ki = ki + 1u64
+        }
+        si = si + 1u64
+    }
+    s.piece_atlas.theme = s.piece_theme
+    s.piece_atlas.size_px = size_px
+}
+
+/// Uploads all 12 traced SVG pieces directly to an Android/iOS `ui.WindowHost` handle
+/// (used by `BloodView` / `ui.android.Surface`, which borrows `handle` per frame).
+pub fn BoardApp.upload_piece_atlas_to_host(
+    mut s: BoardApp,
+    host_handle: u64,
+    assets_dir: str,
+    size_px: u64,
+) needs { std.sys.Fs, ui.WindowHost } fails { std.sys.IoError, svg.Error } {
+    if host_handle == 0u64 {
+        return
+    }
+    if s.piece_atlas.size_px == size_px && s.piece_atlas.theme == s.piece_theme {
+        if s.piece_atlas.ids[0u64].is_some() {
+            return
+        }
+    }
+    let sides: [chess.Side; 2] = [chess.Side.White, chess.Side.Black]
+    let kinds: [chess.PieceKind; 6] = [
+        chess.PieceKind.King,
+        chess.PieceKind.Queen,
+        chess.PieceKind.Rook,
+        chess.PieceKind.Bishop,
+        chess.PieceKind.Knight,
+        chess.PieceKind.Pawn,
+    ]
+    let si = 0u64
+    while si < 2u64 {
+        let ki = 0u64
+        while ki < 6u64 {
+            let pc = chess.Piece { side: sides[si], kind: kinds[ki] }
+            let rel_path = assets_svg.piece_svg_path(s.piece_theme, pc)
+            let path = if assets_dir.is_empty() || assets_dir == "assets" {
+                rel_path
+            } else {
+                let trimmed = rel_path.replace("assets/", "")
+                "$assets_dir/$trimmed"
+            }
+            let bytes = std.sys.Fs.read(path)?
+            let surf = assets_svg.rasterize_svg_piece(bytes.view_of(), size_px)?
+            let raw_id = ui.WindowHost.image(host_handle, 0u64, surf.pixels.view_of(), surf.width, surf.height).to_u32()
+            if raw_id != 0u32 {
+                s.piece_atlas.ids[piece_atlas_slot(pc)] = .Some(ui.ImageId { raw: raw_id })
+            }
             ki = ki + 1u64
         }
         si = si + 1u64

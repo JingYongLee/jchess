@@ -19,6 +19,7 @@ pub struct Session {
     pub surface: ui.android.Surface<ui_chess.Msg>
     pub app: ui_chess.BoardApp
     pub engine_session: engine.Session
+    pub assets_dir: str = "assets"
     pub pending_uci_cmds: Vec<str> = Vec.new<str>()
     pub pending_uci_head: u64 = 0u64
     pub last_engine_gen: u64 = 999_999_999u64
@@ -80,10 +81,11 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
 
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let (db_path, openings_path) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir) = provide { std.sys.SystemEnv } {
         (
             std.sys.Env.var("JCHESS_DB_PATH") ?? "",
             std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
+            std.sys.Env.var("JCHESS_ASSETS_DIR") ?? "assets",
         )
     }
     let app = if !snapshot.is_empty() {
@@ -113,6 +115,7 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
         surface,
         app,
         engine_session,
+        assets_dir,
         pending_uci_cmds: start_cmds,
     }
     std.hot.box_new<Session>(move session)
@@ -233,15 +236,41 @@ pub fn blood_android_event(
             s.fonts_bound = true
         }
 
-        // Edge-to-edge system bar insets
+        // Edge-to-edge system bar insets (propagate directly into BoardApp root padding)
         if kind == ui.android.EV_EDGES {
             if ui.android.Edges.decode(text) is .Some(edges) {
-                let _ = s.surface.set_insets(edges.combined())
+                let comb = edges.combined()
+                let _ = s.surface.set_insets(comb)
+                if comb.top > 0.0 {
+                    s.app.inset_top = comb.top
+                }
+                if comb.bottom > 0.0 {
+                    s.app.inset_bottom = comb.bottom
+                }
+                s.dirty = true
             }
         } else if kind == 1u32 {
-            // EV_TICK: pump live Stockfish bridge on render thread & render frame
-            provide { Bridge, ui.WindowHost } {
+            // EV_TICK: upload SVG piece atlas to Vulkan host, pump Stockfish, and render frame
+            provide { Bridge, std.sys.SystemFs, ui.WindowHost } {
+                let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
+                    && s.app.piece_atlas.theme == s.app.piece_theme
+                if !had_atlas {
+                    let uploaded = try {
+                        s.app.upload_piece_atlas_to_host(handle, s.assets_dir, 128u64)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+                    }
+                    if uploaded {
+                        s.dirty = true
+                    }
+                }
                 flush_engine_bridge(mut s)
+                if s.dirty {
+                    s.surface.inner.window.pending = s.surface.inner.window.pending.join(
+                        ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+                    )
+                }
                 s.surface.frame(s.app, handle)
             }
         } else {
@@ -268,6 +297,13 @@ pub fn blood_android_event(
 
         let req = s.surface.requests(0u32, s.dirty)
         s.dirty = false
+        // Keep requesting Choreographer EV_TICK frames while Stockfish is active
+        let engine_active = s.engine_session.state == engine.State.Starting
+            || s.engine_session.state is engine.State.Searching { .. }
+            || s.engine_session.state is engine.State.Stopping { .. }
+        if engine_active {
+            req = req | ui.android.REQ_WANTS_FRAME
+        }
         // Request predictive Back when a modal sheet or promotion picker is open
         if s.app.sheet is ui_chess.SheetState.Open { .. } || s.app.pending_promo.is_some() {
             req = req | ui.android.REQ_BACK
