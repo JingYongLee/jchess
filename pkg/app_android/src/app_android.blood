@@ -2,12 +2,17 @@ namespace app_android
 
 extern service Bridge {
     fn register(vm: u64) -> i32 = "blood_android_register_view";
+    fn register_engine_jni(vm: u64) = "jchess_register_engine_jni";
+    fn push_cmd(cmd: [u8]) -> bool = "jchess_engine_push_cmd";
+    fn pop_line(mut out: [u8]) -> u64 = "jchess_engine_pop_line";
 }
 
 @export("JNI_OnLoad")
 pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
     let _ = reserved
-    Bridge.register(vm)
+    let ver = Bridge.register(vm)
+    Bridge.register_engine_jni(vm)
+    ver
 }
 
 pub struct Session {
@@ -35,6 +40,42 @@ priv fn sync_android_engine_focus(mut s: Session) {
         enqueue_uci_cmds(mut s, move cmds)
         s.last_engine_gen = want_gen
     }
+}
+
+priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
+    // 1. Drain up to 24 stdout lines from Stockfish ring buffer -> engine.Session -> AnalysisInbox
+    let scratch = Vec.filled<u8>(2048u64, 0u8)
+    let count = 0u64
+    while count < 24u64 {
+        let n = Bridge.pop_line(mut scratch.view_of_mut())
+        if n == 0u64 {
+            break
+        }
+        let line = try { std.text.from_utf8_slice(scratch.slice(0u64, n))? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
+        if !line.is_empty() {
+            let follow_up = s.engine_session.on_line(line)
+            enqueue_uci_cmds(mut s, move follow_up)
+            if !s.engine_session.snapshot.pvs.is_empty() {
+                let snap = s.engine_session.snapshot.duplicate()
+                let _ = s.app.analysis_inbox.post_snapshot(move snap)
+                if s.app.pump_analysis() {
+                    s.dirty = true
+                }
+            }
+        }
+        count = count + 1u64
+    }
+
+    // 2. Sync active board focus generation -> push queued UCI commands to Stockfish ring buffer
+    sync_android_engine_focus(mut s)
+    while s.pending_uci_head < s.pending_uci_cmds.len() {
+        let cmd = s.pending_uci_cmds[s.pending_uci_head]
+        let bytes = std.bytes.of_str(cmd)
+        let _ = Bridge.push_cmd(bytes.view_of())
+        s.pending_uci_head = s.pending_uci_head + 1u64
+    }
+    s.pending_uci_cmds.clear()
+    s.pending_uci_head = 0u64
 }
 
 @export("blood_android_open")
@@ -198,9 +239,9 @@ pub fn blood_android_event(
                 let _ = s.surface.set_insets(edges.combined())
             }
         } else if kind == 1u32 {
-            // EV_TICK: sync engine focus & render frame
-            sync_android_engine_focus(mut s)
-            provide { ui.WindowHost } {
+            // EV_TICK: pump live Stockfish bridge on render thread & render frame
+            provide { Bridge, ui.WindowHost } {
+                flush_engine_bridge(mut s)
                 s.surface.frame(s.app, handle)
             }
         } else {

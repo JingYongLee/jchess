@@ -8,6 +8,8 @@ import java.io.File
 import org.bloodlang.ui.BloodView
 
 class MainActivity : ComponentActivity() {
+    private var engineHost: EngineProcessHost? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -29,6 +31,16 @@ class MainActivity : ComponentActivity() {
         view.id = R.id.blood_surface
         view.setDarkStatusBarIcons(false)
         setContentView(view)
+
+        if (File(stockfishPath).exists()) {
+            engineHost = EngineProcessHost(stockfishPath).also { it.start() }
+        }
+    }
+
+    override fun onDestroy() {
+        engineHost?.stop()
+        engineHost = null
+        super.onDestroy()
     }
 
     private fun extractAssetIfMissing(assetPath: String, target: File): File? {

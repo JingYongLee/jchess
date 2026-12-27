@@ -18,6 +18,36 @@ pub enum SheetKind {
     Appearance
     Variations
     GameReview
+    Engines
+    ImportExport
+    Masters
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayoutMode {
+    Portrait
+    Landscape
+    Desktop
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelTab {
+    Lines
+    Moves
+    Masters
+    Report
+    Engines
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusBanner {
+    None
+    EngineWarming
+    WeightMissing
+    MastersSignedOut
+    MastersRateLimited
+    ImportError
 }
 
 @derive(Copy, Eq, Show)
@@ -54,11 +84,23 @@ pub enum Msg {
     ClearAnalysis
     PrevKeyMoment
     NextKeyMoment
+    SetLayoutMode { mode: LayoutMode }
+    SelectPanelTab { tab: PanelTab }
+    SelectEngineIndex { idx: u64 }
+    StepThreads { delta: i32 }
+    StepHashMb { delta: i32 }
+    StepMultiPv { delta: i32 }
+    ToggleChess960
+    StepMaiaElo { delta: i32 }
+    ToggleMastersOptIn
+    DismissBanner
 }
 
 pub struct BoardApp {
     pub tree: chess.MoveTree
     pub flipped: bool = false
+    pub layout_mode: LayoutMode = LayoutMode.Portrait
+    pub active_tab: PanelTab = PanelTab.Lines
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
@@ -67,6 +109,7 @@ pub struct BoardApp {
     pub pending_promo: Option<PendingPromotion> = .None
     pub drag: DragState = DragState.Idle
     pub sheet: SheetState = SheetState.Closed
+    pub banner: StatusBanner = StatusBanner.None
     pub opening_eco: str = ""
     pub opening_name: str = ""
     pub opening_book: Option<openings.OpeningBook> = .None
@@ -76,7 +119,12 @@ pub struct BoardApp {
     pub show_arrows: bool = true
     pub show_threat: bool = false
     pub active_engine_id: str = "stockfish"
+    pub engine_threads: u32 = 2u32
+    pub engine_hash_mb: u32 = 32u32
     pub multipv: u32 = 3u32
+    pub chess960: bool = false
+    pub maia_elo: u32 = 1500u32
+    pub masters_opt_in: bool = false
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
     pub review: Option<analysis.GameReviewSummary> = .None
@@ -141,6 +189,46 @@ pub fn BoardApp.current_search_request(s: BoardApp) -> engine.SearchRequest {
         moves_uci: Vec.new<str>(),
         side_to_move: pos.side,
     }
+}
+
+/// Imports a FEN string into `BoardApp`, resetting the `MoveTree` or surfacing `StatusBanner.ImportError`.
+pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
+    let ok = try {
+        let pos = chess.Position.from_fen(fen)?
+        s.tree = chess.MoveTree.new(pos)
+        s.selected = .None
+        s.pending_promo = .None
+        s.drag = DragState.Idle
+        s.banner = StatusBanner.None
+        s.on_position_changed()
+        true
+    } catch {
+        chess.FenError { .. } => false
+    }
+    if !ok {
+        s.banner = StatusBanner.ImportError
+    }
+    ok
+}
+
+/// Imports a PGN string (including nested variations & comments) into `BoardApp`.
+pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
+    let ok = try {
+        let game = chess.parse_pgn(pgn)?
+        s.tree = game.tree
+        s.selected = .None
+        s.pending_promo = .None
+        s.drag = DragState.Idle
+        s.banner = StatusBanner.None
+        s.on_position_changed()
+        true
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => false
+    }
+    if !ok {
+        s.banner = StatusBanner.ImportError
+    }
+    ok
 }
 
 pub fn BoardApp.current_position(s: BoardApp) -> chess.Position {
@@ -287,6 +375,55 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                     s.on_position_changed()
                 }
             }
+        },
+        Msg.SetLayoutMode { mode } => {
+            s.layout_mode = mode
+        },
+        Msg.SelectPanelTab { tab } => {
+            s.active_tab = tab
+        },
+        Msg.SelectEngineIndex { idx } => {
+            let ids: [str; 5] = ["stockfish", "lc0", "patricia", "maia2", "toby2"]
+            if idx < 5u64 {
+                s.active_engine_id = ids[idx].clone()
+                s.storage_dirty = true
+            }
+        },
+        Msg.StepThreads { delta } => {
+            let next = s.engine_threads.to_i64() + delta.to_i64()
+            s.engine_threads = std.num.clamp(next, 1i64, 16i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.StepHashMb { delta } => {
+            let next = s.engine_hash_mb.to_i64() + delta.to_i64()
+            s.engine_hash_mb = std.num.clamp(next, 8i64, 2048i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.StepMultiPv { delta } => {
+            let next = s.multipv.to_i64() + delta.to_i64()
+            s.multipv = std.num.clamp(next, 1i64, 5i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.ToggleChess960 => {
+            s.chess960 = !s.chess960
+            s.storage_dirty = true
+        },
+        Msg.StepMaiaElo { delta } => {
+            let next = s.maia_elo.to_i64() + delta.to_i64()
+            s.maia_elo = std.num.clamp(next, 1100i64, 1900i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.ToggleMastersOptIn => {
+            s.masters_opt_in = !s.masters_opt_in
+            if s.masters_opt_in {
+                s.banner = StatusBanner.MastersSignedOut
+            } else {
+                s.banner = StatusBanner.None
+            }
+            s.storage_dirty = true
+        },
+        Msg.DismissBanner => {
+            s.banner = StatusBanner.None
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
@@ -793,6 +930,39 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Honest status / offline / rate-limit banner when active
+            if s.banner != StatusBanner.None {
+                let banner_msg = match s.banner {
+                    StatusBanner.EngineWarming => "Engine warming up...",
+                    StatusBanner.WeightMissing => "Neural weights not downloaded",
+                    StatusBanner.MastersSignedOut => "Connect Lichess OAuth to query Masters",
+                    StatusBanner.MastersRateLimited => "Lichess rate limit reached - retrying in 60s",
+                    StatusBanner.ImportError => "Invalid FEN or PGN format",
+                    StatusBanner.None => "",
+                }
+                v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                    v.text("banner_text", banner_msg, text_san)
+                    v.button_styled("banner_close", "Dismiss", btn_style, Msg.DismissBanner)
+                }
+            }
+
+            // Always-visible Move & Variation Tape (tap any move to jump)
+            v.row("move_tape", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center, style: bar_style }) { mut v =>
+                let path = s.tree.branch_path()
+                if path.len() <= 1u64 {
+                    v.text("tape_empty", "Play a move or import PGN/FEN", text_san)
+                } else {
+                    let start_idx = if path.len() > 7u64 { path.len() - 6u64 } else { 1u64 }
+                    let ti = start_idx
+                    while ti < path.len() {
+                        let nid = path[ti]
+                        let san = s.tree.nodes[nid].san
+                        v.button_styled("mv", san, btn_style, Msg.SelectNode { node_id: nid })
+                        ti = ti + 1u64
+                    }
+                }
+            }
+
             // Navigation & sheet action bar (>=44px touch targets)
             v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
                 v.button_styled("btn_start", "|<", btn_style, Msg.StepStart)
@@ -800,8 +970,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.button_styled("btn_fwd", ">", btn_style, Msg.StepForward)
                 v.button_styled("btn_end", ">|", btn_style, Msg.StepEnd)
                 v.button_styled("btn_flip", "Flip", btn_style, Msg.FlipBoard)
+                v.button_styled("btn_engines", "Engines", btn_style, Msg.OpenSheet { kind: SheetKind.Engines })
                 v.button_styled("btn_appear", "Themes", btn_style, Msg.OpenSheet { kind: SheetKind.Appearance })
-                v.button_styled("btn_vars", "Lines", btn_style, Msg.OpenSheet { kind: SheetKind.Variations })
+                v.button_styled("btn_settings", "More", btn_style, Msg.OpenSheet { kind: SheetKind.Settings })
             }
         }
 
@@ -901,6 +1072,55 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.text("rev_empty", "Analyze a game to view White vs. Black accuracy.", text_san)
                             }
                             v.row("rev_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
+                        SheetKind.Engines => {
+                            v.text("sheet_title", "Engines", text_heading)
+                            v.text("eng_active", "Active: ${s.active_engine_id} · ${s.engine_threads}T · ${s.engine_hash_mb} MB · MultiPV ${s.multipv}", text_san)
+                            v.row("eng_pick", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("e_sf", "Stockfish", btn_style, Msg.SelectEngineIndex { idx: 0u64 })
+                                v.button_styled("e_lc0", "Leela", btn_style, Msg.SelectEngineIndex { idx: 1u64 })
+                                v.button_styled("e_pat", "Patricia", btn_style, Msg.SelectEngineIndex { idx: 2u64 })
+                                v.button_styled("e_maia", "Maia-2", btn_style, Msg.SelectEngineIndex { idx: 3u64 })
+                                v.button_styled("e_toby", "Toby 2", btn_style, Msg.SelectEngineIndex { idx: 4u64 })
+                            }
+                            v.row("eng_knobs", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("t_dec", "-T", btn_style, Msg.StepThreads { delta: -1i32 })
+                                v.button_styled("t_inc", "+T", btn_style, Msg.StepThreads { delta: 1i32 })
+                                v.button_styled("h_dec", "-Hash", btn_style, Msg.StepHashMb { delta: -32i32 })
+                                v.button_styled("h_inc", "+Hash", btn_style, Msg.StepHashMb { delta: 32i32 })
+                                v.button_styled("p_inc", "PV+", btn_style, Msg.StepMultiPv { delta: 1i32 })
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
+                        SheetKind.ImportExport => {
+                            v.text("sheet_title", "Import & Export", text_heading)
+                            v.text("fen_cur", pos.to_fen(), text_san)
+                            v.row("ie_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                                v.button_styled("ie_960", if s.chess960 { "Chess960: On" } else { "Chess960: Off" }, btn_style, Msg.ToggleChess960)
+                                v.button_styled("ie_reset", "Reset board", btn_style, Msg.ResetBoard)
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
+                        SheetKind.Masters => {
+                            v.text("sheet_title", "Masters Explorer", text_heading)
+                            let m_status = if s.masters_opt_in { "Opt-in enabled (Lichess OAuth required)" } else { "Offline by default - opt in to query Masters" }
+                            v.text("masters_state", m_status, text_san)
+                            v.row("m_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                                v.button_styled("m_opt", if s.masters_opt_in { "Disable" } else { "Enable opt-in" }, btn_style, Msg.ToggleMastersOptIn)
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
+                        SheetKind.Settings => {
+                            v.text("sheet_title", "Settings", text_heading)
+                            v.text("set_maia", "Maia-2 target Elo: ${s.maia_elo} · GPLv3 Corresponding Source", text_san)
+                            v.row("set_row", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("s_arr", if s.show_arrows { "Arrows: On" } else { "Arrows: Off" }, btn_style, Msg.ToggleArrows)
+                                v.button_styled("s_thr", if s.show_threat { "Threat: On" } else { "Threat: Off" }, btn_style, Msg.ToggleThreat)
+                                v.button_styled("s_elo", "Elo +100", btn_style, Msg.StepMaiaElo { delta: 100i32 })
+                                v.button_styled("s_imp", "Import", btn_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
+                                v.button_styled("s_mst", "Masters", btn_style, Msg.OpenSheet { kind: SheetKind.Masters })
                                 v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },

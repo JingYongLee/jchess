@@ -359,3 +359,36 @@ test "board_app_storage_snapshot_and_live_opening_book_update" {
     assert restored.opening_name == "Sicilian Defense"
     assert !restored.storage_dirty
 }
+
+test "board_app_parity_sheets_import_fen_pgn_and_engine_knobs" {
+    let app = BoardApp.new()
+
+    // Import valid PGN and invalid FEN (honest error banner)
+    assert app.import_pgn("1. e4 c5 2. Nf3 d6 *")
+    assert app.tree.nodes.len() == 5u64
+    assert app.banner == StatusBanner.None
+    assert !app.import_fen("not-a-valid-fen")
+    assert app.banner == StatusBanner.ImportError
+    app.update(Msg.DismissBanner)
+    assert app.banner == StatusBanner.None
+
+    // Engine selector + clamped Threads / Hash / MultiPV knobs
+    app.update(Msg.OpenSheet { kind: SheetKind.Engines })
+    app.update(Msg.SelectEngineIndex { idx: 1u64 })
+    assert app.active_engine_id == "lc0"
+    app.update(Msg.StepThreads { delta: 2i32 })
+    assert app.engine_threads == 4u32
+    app.update(Msg.StepHashMb { delta: 96i32 })
+    assert app.engine_hash_mb == 128u32
+    app.update(Msg.StepMultiPv { delta: 10i32 })
+    assert app.multipv == 5u32
+
+    // Layout mode, tabs, Maia Elo, Masters opt-in
+    app.update(Msg.SetLayoutMode { mode: LayoutMode.Landscape })
+    app.update(Msg.SelectPanelTab { tab: PanelTab.Masters })
+    app.update(Msg.StepMaiaElo { delta: 100i32 })
+    assert app.maia_elo == 1600u32
+    app.update(Msg.ToggleMastersOptIn)
+    assert app.masters_opt_in
+    assert app.banner == StatusBanner.MastersSignedOut
+}
