@@ -1,0 +1,263 @@
+namespace analysis
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MoveQuality {
+    Best
+    Good
+    Inaccuracy
+    Mistake
+    Blunder
+}
+
+pub fn MoveQuality.symbol(q: MoveQuality) -> str {
+    match q {
+        MoveQuality.Best => "★",
+        MoveQuality.Good => "✓",
+        MoveQuality.Inaccuracy => "?!",
+        MoveQuality.Mistake => "?",
+        MoveQuality.Blunder => "??",
+    }
+}
+
+/// Empirical Lichess winning-chance model (0.0..100.0) from `mover`'s perspective:
+/// `100 / (1 + exp(-0.00368208 * white_cp))`, inverted for Black.
+/// Forced mates map to 100.0 (mover mating) or 0.0 (mover getting mated).
+pub fn winning_chance(score: engine.Score, mover: chess.Side) -> f64 {
+    let white_wc: f64 = match score {
+        engine.Score.Mate { white_mate } => {
+            if white_mate > 0i32 { 100.0 }
+            else if white_mate < 0i32 { 0.0 }
+            else { 50.0 }
+        },
+        engine.Score.Cp { white_cp } => {
+            let x = -0.00368208 * white_cp.to_f64()
+            100.0 / (1.0 + std.f64.exp(x))
+        },
+    }
+    match mover {
+        chess.Side.White => white_wc,
+        chess.Side.Black => 100.0 - white_wc,
+    }
+}
+
+/// Deterministic move-quality classification (matches `droidchess` thresholds):
+/// - `Best`: played move equals reference search's best move
+/// - `Blunder`: loss >= 20 pp
+/// - `Mistake`: loss >= 10 pp
+/// - `Inaccuracy`: loss >= 5 pp
+/// - `Good`: loss < 5 pp
+pub fn classify_played_move(
+    best_uci: str,
+    played_uci: str,
+    best_score: engine.Score,
+    played_score: engine.Score,
+    mover: chess.Side,
+) -> MoveQuality {
+    if played_uci == best_uci {
+        return MoveQuality.Best
+    }
+    let wc_best = winning_chance(best_score, mover)
+    let wc_played = winning_chance(played_score, mover)
+    let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
+
+    if loss >= 20.0 {
+        return MoveQuality.Blunder
+    }
+    if loss >= 10.0 {
+        return MoveQuality.Mistake
+    }
+    if loss >= 5.0 {
+        return MoveQuality.Inaccuracy
+    }
+    MoveQuality.Good
+}
+
+/// Detects an "only move" when either:
+/// 1. Only 1 legal move exists in `pos`, OR
+/// 2. Rank-1 and Rank-2 PVs are both exact (`ScoreBound.Exact`), depth >= 12,
+///    and the winning-chance gap is >= 15.0 percentage points.
+pub fn detect_only_move(pos: chess.Position, pvs: [engine.PvLine]) -> Option<str> {
+    let legals = chess.legal_moves(pos)
+    if legals.is_empty() {
+        return .None
+    }
+    if legals.len() == 1u64 {
+        return .Some(legals[0u64].to_uci(pos.chess960))
+    }
+
+    let pv1_idx: Option<u64> = .None
+    let pv2_idx: Option<u64> = .None
+    let i = 0u64
+    while i < pvs.len() {
+        if pvs[i].rank == 1u32 { pv1_idx = .Some(i) }
+        if pvs[i].rank == 2u32 { pv2_idx = .Some(i) }
+        i = i + 1u64
+    }
+    let i1 = match pv1_idx { .Some(v) => v, .None => return .None }
+    let i2 = match pv2_idx { .Some(v) => v, .None => return .None }
+
+    let p1 = pvs[i1]
+    let p2 = pvs[i2]
+    if p1.depth < 12u32 || p2.depth < 12u32 {
+        return .None
+    }
+    if p1.bound != engine.ScoreBound.Exact || p2.bound != engine.ScoreBound.Exact {
+        return .None
+    }
+    if p1.pv_uci.is_empty() {
+        return .None
+    }
+    let gap = winning_chance(p1.score, pos.side) - winning_chance(p2.score, pos.side)
+    if gap >= 15.0 {
+        return .Some(p1.pv_uci[0u64].clone())
+    }
+    .None
+}
+
+/// Constructs the hypothetical null-move position for threat analysis:
+/// - Suppressed in check and terminal positions (returns `.None`)
+/// - Flips side to move, expires en-passant rights, and resets halfmove clock
+///   so the fabricated pass cannot trigger a false 50-move draw.
+pub fn build_threat_null_position(pos: chess.Position) -> Option<chess.Position> {
+    if chess.is_in_check(pos, pos.side) {
+        return .None
+    }
+    if chess.outcome(pos) != chess.GameOutcome.Ongoing {
+        return .None
+    }
+    let null_pos = pos.duplicate()
+    null_pos.side = pos.side.other()
+    null_pos.ep_square = .None
+    null_pos.halfmove = 0u32
+    .Some(null_pos)
+}
+
+// --- Maia-2 Human Probability Companion (MIT, Tang et al. NeurIPS 2024) ---
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Maia2TimeControl {
+    Rapid
+    Blitz
+}
+
+pub struct Maia2Request {
+    pub fen: str
+    pub elo_self: u32 = 1500u32
+    pub elo_oppo: u32 = 1500u32
+    pub time_control: Maia2TimeControl = Maia2TimeControl.Rapid
+}
+
+pub struct HumanMoveProb {
+    pub uci_move: str
+    pub prob: f64
+}
+
+/// Strictly separated human-prediction output (never conflated with objective eval or Lc0 policy).
+pub struct Maia2Prediction {
+    pub elo_self: u32
+    pub elo_oppo: u32
+    pub win_prob: f64
+    pub top_moves: Vec<HumanMoveProb>
+}
+
+pub struct Maia2Error {
+    pub msg: str
+}
+
+/// Native on-device ML companion service (CoreML on iOS, ORT-XNNPACK/QNN on Android, ORT on Desktop).
+pub service Maia2Backend {
+    fn predict(req: Maia2Request) -> Maia2Prediction fails { Maia2Error }
+}
+
+// --- System 1 + System 2 Deterministic Practicality / Human Trap Layer ---
+
+pub enum PracticalityBadge {
+    /// Maia-2's likely human move (>= 25% human probability) is an objective blunder (>= 15 pp loss).
+    HumanTrap { uci_move: str, human_prob: f64, loss_pp: f64 }
+    /// Objective only-move (>= 15 pp gap) has < 5% Maia-2 human probability.
+    OnlyComputerMove { uci_move: str, human_prob: f64, gap_pp: f64 }
+}
+
+priv fn find_human_prob(pred: Maia2Prediction, uci: str) -> f64 {
+    for hm in pred.top_moves {
+        if hm.uci_move == uci {
+            return hm.prob
+        }
+    }
+    0.0
+}
+
+priv fn find_pv_score(pvs: [engine.PvLine], uci: str) -> Option<engine.Score> {
+    for pv in pvs {
+        if !pv.pv_uci.is_empty() && pv.pv_uci[0u64] == uci {
+            return .Some(pv.score)
+        }
+    }
+    .None
+}
+
+/// Evaluates deterministic System 1 (Maia-2 human prior) vs System 2 (objective search)
+/// divergences without ever mixing human probabilities into objective scores.
+pub fn analyze_practicality(
+    pos: chess.Position,
+    pvs: [engine.PvLine],
+    maia: Maia2Prediction,
+) -> Vec<PracticalityBadge> {
+    let badges = Vec.new<PracticalityBadge>()
+    if pvs.is_empty() {
+        return badges
+    }
+
+    // Locate rank-1 best line
+    let best_idx: Option<u64> = .None
+    let i = 0u64
+    while i < pvs.len() {
+        if pvs[i].rank == 1u32 && !pvs[i].pv_uci.is_empty() {
+            best_idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let bi = match best_idx { .Some(v) => v, .None => return badges }
+    let best_pv = pvs[bi]
+    let best_uci = best_pv.pv_uci[0u64]
+    let best_wc = winning_chance(best_pv.score, pos.side)
+
+    // 1. Only Computer Move: objective only-move that < 5% of humans at target Elo find
+    if detect_only_move(pos, pvs) is .Some(only_uci) {
+        let hp = find_human_prob(maia, only_uci)
+        if hp < 0.05 {
+            let second_wc = if pvs.len() >= 2u64 {
+                let s_idx = if bi == 0u64 { 1u64 } else { 0u64 }
+                winning_chance(pvs[s_idx].score, pos.side)
+            } else {
+                0.0
+            }
+            let gap = if best_wc > second_wc { best_wc - second_wc } else { 0.0 }
+            badges.push(PracticalityBadge.OnlyComputerMove {
+                uci_move: only_uci,
+                human_prob: hp,
+                gap_pp: gap,
+            })
+        }
+    }
+
+    // 2. Human Trap: top Maia-2 move (>= 25% human prob) is NOT best and loses >= 15 pp objectively
+    for hm in maia.top_moves {
+        if hm.prob >= 0.25 && hm.uci_move != best_uci {
+            if find_pv_score(pvs, hm.uci_move) is .Some(sc) {
+                let hm_wc = winning_chance(sc, pos.side)
+                let loss = if best_wc > hm_wc { best_wc - hm_wc } else { 0.0 }
+                if loss >= 15.0 {
+                    badges.push(PracticalityBadge.HumanTrap {
+                        uci_move: hm.uci_move.clone(),
+                        human_prob: hm.prob,
+                        loss_pp: loss,
+                    })
+                }
+            }
+        }
+    }
+
+    badges
+}

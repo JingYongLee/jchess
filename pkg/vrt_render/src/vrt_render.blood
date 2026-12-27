@@ -140,6 +140,60 @@ priv fn theme_colors(t: Theme) -> (u32, u32, u32, u32) {
     }
 }
 
+@derive(Copy, Eq)
+pub struct BoardArrow {
+    pub from: chess.Square
+    pub to: chess.Square
+    pub rgb: u32
+    pub alpha: u8 = 215u8
+}
+
+@derive(Copy, Eq)
+pub struct SquareOverlay {
+    pub sq: chess.Square
+    pub rgb: u32
+    pub alpha: u8 = 160u8
+}
+
+pub fn FrameBuf.draw_thick_line(mut fb: FrameBuf, x0: f64, y0: f64, x1: f64, y1: f64, radius: i64, rgb: u32, alpha: u8) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    let steps = std.num.max(dist.to_i64(), 1i64)
+    let i = 0i64
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let cx = (x0 + dx * t).to_i64()
+        let cy = (y0 + dy * t).to_i64()
+        fb.fill_circle(cx, cy, radius, rgb, alpha)
+        i = i + 1i64
+    }
+}
+
+pub fn FrameBuf.draw_arrow(mut fb: FrameBuf, x0: f64, y0: f64, x1: f64, y1: f64, rgb: u32, alpha: u8) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 2.0 {
+        return
+    }
+    let ux = dx / len
+    let uy = dy / len
+    // Shorten shaft slightly so arrowhead sits cleanly at target square center
+    let shaft_x1 = x1 - ux * 12.0
+    let shaft_y1 = y1 - uy * 12.0
+    fb.draw_thick_line(x0, y0, shaft_x1, shaft_y1, 4i64, rgb, alpha)
+
+    // Arrowhead wings
+    let px = -uy
+    let py = ux
+    let base_x = x1 - ux * 14.0
+    let base_y = y1 - uy * 14.0
+    fb.draw_thick_line(x1, y1, base_x + px * 9.0, base_y + py * 9.0, 3i64, rgb, alpha)
+    fb.draw_thick_line(x1, y1, base_x - px * 9.0, base_y - py * 9.0, 3i64, rgb, alpha)
+    fb.fill_circle(x1.to_i64(), y1.to_i64(), 4i64, rgb, alpha)
+}
+
 pub struct SnapshotSpec {
     pub width: u64 = 390u64
     pub height: u64 = 560u64
@@ -149,6 +203,8 @@ pub struct SnapshotSpec {
     pub selected: Option<chess.Square> = .None
     pub show_promo_overlay: bool = false
     pub white_eval_pct: u64 = 50u64
+    pub overlays: Vec<SquareOverlay> = Vec.new<SquareOverlay>()
+    pub arrows: Vec<BoardArrow> = Vec.new<BoardArrow>()
 }
 
 /// Renders a canonical UI state (dark chrome, reserved opening & eval bar, 8x8 board,
@@ -236,6 +292,11 @@ pub fn render_state_png(
             let sx = bx + col * sq_px
             let sy = by + row * sq_px
             fb.fill_rect(sx, sy, sq_px, sq_px, sq_rgb, 255u8)
+            for ov in spec.overlays {
+                if ov.sq == sq {
+                    fb.fill_rect(sx, sy, sq_px, sq_px, ov.rgb, ov.alpha)
+                }
+            }
 
             if pos.piece_at(sq) is .Some(pc) {
                 let svg_path = assets_svg.piece_svg_path(spec.piece_theme, pc)
@@ -259,6 +320,19 @@ pub fn render_state_png(
             col = col + 1u64
         }
         row = row + 1u64
+    }
+
+    // 3b. Board arrows (threat arrows, Maia-2 human trap / Stockfish best overlays)
+    for arr in spec.arrows {
+        let fc = if spec.flipped { 7u64 - arr.from.file.to_u64() } else { arr.from.file.to_u64() }
+        let fr = if spec.flipped { arr.from.rank.to_u64() } else { 7u64 - arr.from.rank.to_u64() }
+        let tc = if spec.flipped { 7u64 - arr.to.file.to_u64() } else { arr.to.file.to_u64() }
+        let tr = if spec.flipped { arr.to.rank.to_u64() } else { 7u64 - arr.to.rank.to_u64() }
+        let x0 = (bx + fc * sq_px + sq_px / 2u64).to_f64()
+        let y0 = (by + fr * sq_px + sq_px / 2u64).to_f64()
+        let x1 = (bx + tc * sq_px + sq_px / 2u64).to_f64()
+        let y1 = (by + tr * sq_px + sq_px / 2u64).to_f64()
+        fb.draw_arrow(x0, y0, x1, y1, arr.rgb, arr.alpha)
     }
 
     // 4. Bottom navigation bar (>=44px touch targets)
@@ -386,6 +460,64 @@ pub fn render_all_canonical_states(out_dir: str) needs { std.sys.Fs } fails { st
             white_eval_pct: 53u64,
         },
         "$out_dir/06_compact_320_flipped_plum.png",
+    )?
+
+    // 07: Slice 4 Analysis Aids — Blue Only-Move Square + Gold Threat Arrow + Green Best Destination
+    let t7 = chess.MoveTree.startpos()
+    for san in ["e4", "e5", "Nf3", "Nc6", "Bc4", "Nf6", "Ng5"] {
+        let m = chess.parse_san_move(t7.current_position(), san)?
+        let _ = t7.play_move(m)?
+    }
+    let ov7 = Vec.new<SquareOverlay>()
+    ov7.push(SquareOverlay { sq: chess.Square { file: 3u8, rank: 4u8 }, rgb: 0x3B82F6u32, alpha: 170u8 }) // d5 only-move blue
+    ov7.push(SquareOverlay { sq: chess.Square { file: 6u8, rank: 4u8 }, rgb: 0x22C55Eu32, alpha: 130u8 }) // g5 played best green
+    let arr7 = Vec.new<BoardArrow>()
+    arr7.push(BoardArrow {
+        from: chess.Square { file: 6u8, rank: 4u8 },
+        to: chess.Square { file: 5u8, rank: 6u8 },
+        rgb: 0xE2B93Bu32, // Gold threat arrow Ng5->f7
+        alpha: 230u8,
+    })
+    render_state_png(
+        t7,
+        SnapshotSpec {
+            theme: Theme.Green,
+            piece_theme: assets_svg.PieceTheme.Regent,
+            white_eval_pct: 61u64,
+            overlays: ov7,
+            arrows: arr7,
+        },
+        "$out_dir/07_analysis_aids_onlymove_threat.png",
+    )?
+
+    // 08: Slice 4 System 1 + System 2 — Stockfish Objective Best (Teal) vs Maia-2 Human Trap (Coral Red)
+    let t8 = chess.MoveTree.startpos()
+    for san in ["e4", "e5", "Nf3", "Nc6", "Bc4", "Nd4"] {
+        let m = chess.parse_san_move(t8.current_position(), san)?
+        let _ = t8.play_move(m)?
+    }
+    let arr8 = Vec.new<BoardArrow>()
+    arr8.push(BoardArrow {
+        from: chess.Square { file: 5u8, rank: 2u8 },
+        to: chess.Square { file: 3u8, rank: 3u8 },
+        rgb: 0x38BDF8u32, // Stockfish objective best Nxd4 (Teal/Blue)
+        alpha: 225u8,
+    })
+    arr8.push(BoardArrow {
+        from: chess.Square { file: 5u8, rank: 2u8 },
+        to: chess.Square { file: 4u8, rank: 4u8 },
+        rgb: 0xEF4444u32, // Maia-2 high-probability Human Trap Nxe5? (Blackburne Shilling Gambit!)
+        alpha: 230u8,
+    })
+    render_state_png(
+        t8,
+        SnapshotSpec {
+            theme: Theme.WarmGray,
+            piece_theme: assets_svg.PieceTheme.Vertex,
+            white_eval_pct: 68u64,
+            arrows: arr8,
+        },
+        "$out_dir/08_system12_human_trap_maia2.png",
     )?
 }
 

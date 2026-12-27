@@ -1,0 +1,124 @@
+namespace analysis
+
+test "winning_chance_symmetry_and_endpoints" {
+    let eq = engine.Score.Cp { white_cp: 0i32 }
+    assert winning_chance(eq, chess.Side.White) > 49.9 && winning_chance(eq, chess.Side.White) < 50.1
+    assert winning_chance(eq, chess.Side.Black) > 49.9 && winning_chance(eq, chess.Side.Black) < 50.1
+
+    let white_win = engine.Score.Mate { white_mate: 3i32 }
+    assert winning_chance(white_win, chess.Side.White) == 100.0
+    assert winning_chance(white_win, chess.Side.Black) == 0.0
+
+    let black_win = engine.Score.Mate { white_mate: -2i32 }
+    assert winning_chance(black_win, chess.Side.White) == 0.0
+    assert winning_chance(black_win, chess.Side.Black) == 100.0
+}
+
+test "move_quality_classification_thresholds" {
+    let best_sc = engine.Score.Cp { white_cp: 200i32 }
+    assert classify_played_move("e2e4", "e2e4", best_sc, best_sc, chess.Side.White) == MoveQuality.Best
+
+    // Slight drop (<5 pp) -> Good
+    let good_sc = engine.Score.Cp { white_cp: 170i32 }
+    assert classify_played_move("e2e4", "d2d4", best_sc, good_sc, chess.Side.White) == MoveQuality.Good
+
+    // Moderate drop (~12 pp) -> Mistake
+    let mistake_sc = engine.Score.Cp { white_cp: 50i32 }
+    assert classify_played_move("e2e4", "a2a3", best_sc, mistake_sc, chess.Side.White) == MoveQuality.Mistake
+
+    // Severe drop (>=20 pp) -> Blunder
+    let blunder_sc = engine.Score.Cp { white_cp: -150i32 }
+    assert classify_played_move("e2e4", "f2f3", best_sc, blunder_sc, chess.Side.White) == MoveQuality.Blunder
+}
+
+test "only_move_and_threat_null_position" {
+    let start = chess.Position.startpos()
+    let pv1 = engine.PvLine {
+        rank: 1u32,
+        depth: 16u32,
+        score: engine.Score.Cp { white_cp: 300i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["e2e4"],
+    }
+    let pv2 = engine.PvLine {
+        rank: 2u32,
+        depth: 16u32,
+        score: engine.Score.Cp { white_cp: 0i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["d2d4"],
+    }
+    let pvs = Vec.new<engine.PvLine>()
+    pvs.push(move pv1)
+    pvs.push(move pv2)
+    assert detect_only_move(start, pvs.view_of()) == .Some("e2e4")
+
+    // Threat null-position flips side, clears EP, resets halfmove
+    let after_e4 = chess.make_move_unchecked(start, chess.parse_uci_move(start, "e2e4")?)
+    let null_p = build_threat_null_position(after_e4)
+    assert null_p is .Some(_)
+    if null_p is .Some(np) {
+        assert np.side == chess.Side.White
+        assert np.ep_square == .None
+        assert np.halfmove == 0u32
+    }
+
+    // Suppressed in check
+    let check_pos = chess.Position.from_fen("rnb1kbnr/pppp1ppp/8/4p3/5PPq/8/PPPPP2P/RNBQKBNR w KQkq - 1 3")?
+    assert build_threat_null_position(check_pos).is_none()
+}
+
+test "system12_human_trap_and_only_computer_move" {
+    let pos = chess.Position.startpos()
+    let pvs = Vec.new<engine.PvLine>()
+    pvs.push(engine.PvLine {
+        rank: 1u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: 350i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["g1f3"],
+    })
+    pvs.push(engine.PvLine {
+        rank: 2u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: -100i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["e2e4"],
+    })
+
+    // Maia-2 at 1500 Elo predicts humans play e2e4 (62%) and almost never g1f3 (2%)
+    let hm = Vec.new<HumanMoveProb>()
+    hm.push(HumanMoveProb { uci_move: "e2e4", prob: 0.62 })
+    hm.push(HumanMoveProb { uci_move: "g1f3", prob: 0.02 })
+    let maia = Maia2Prediction {
+        elo_self: 1500u32,
+        elo_oppo: 1500u32,
+        win_prob: 0.52,
+        top_moves: hm,
+    }
+
+    let badges = analyze_practicality(pos, pvs.view_of(), maia)
+    assert badges.len() == 2u64
+    assert badges[0u64] is PracticalityBadge.OnlyComputerMove { .. }
+    assert badges[1u64] is PracticalityBadge.HumanTrap { .. }
+}
+
+test "verify_winning_chance_monotonic_and_bounded_property" {
+    verify.property(seed: 202604u64, trials: 100u64) { mut t =>
+        let cp1 = t.uint_span(0u64, 2000u64).to_i64() - 1000i64
+        let cp2 = t.uint_span(0u64, 2000u64).to_i64() - 1000i64
+        let lo = std.num.min(cp1, cp2).to_i32()
+        let hi = std.num.max(cp1, cp2).to_i32()
+
+        let w_lo = winning_chance(engine.Score.Cp { white_cp: lo }, chess.Side.White)
+        let w_hi = winning_chance(engine.Score.Cp { white_cp: hi }, chess.Side.White)
+        let b_lo = winning_chance(engine.Score.Cp { white_cp: lo }, chess.Side.Black)
+        if w_lo < 0.0 || w_lo > 100.0 || w_hi < 0.0 || w_hi > 100.0 {
+            return false
+        }
+        if w_hi < w_lo {
+            return false
+        }
+        let sum = w_lo + b_lo
+        sum > 99.99 && sum < 100.01
+    }
+}

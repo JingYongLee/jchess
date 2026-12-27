@@ -284,3 +284,31 @@ test "verify_uci_protocol_bfs_exhaustive_safety" {
     assert explored.is_exhausted()
     assert explored.states_len() > 10u64
 }
+
+test "toby2_desktop_remote_uci_adapter" {
+    let s = EngineSession.new(EngineConfig { mobile_profile: false })
+    let _ = s.start()
+    let _ = s.on_line("id name Toby 2")
+    let _ = s.on_line("option name White Rating type spin default 1500 min 600 max 2800")
+    let _ = s.on_line("option name Black Rating type spin default 1500 min 600 max 2800")
+    let _ = s.on_line("option name Rating Source type combo default Lichess var FIDE var Lichess var Chess.com")
+    let _ = s.on_line("option name Time Control type string default 600+0")
+    let _ = s.on_line("option name UCI_ShowWDL type check default true")
+    let _ = s.on_line("uciok")
+
+    assert s.engine_kind == EngineKind.Toby2
+    assert s.caps.rating_conditioned_wdl
+    assert s.caps.wdl
+
+    let tcfg = Toby2Config {
+        white_rating: 1650u32,
+        black_rating: 1700u32,
+        rating_source: Toby2RatingSource.Fide,
+        time_control: "900+10",
+    }
+    let cmds = build_toby2_options(tcfg, s.options.view_of())
+    assert cmds.contains("setoption name White Rating value 1650")
+    assert cmds.contains("setoption name Black Rating value 1700")
+    assert cmds.contains("setoption name Rating Source value FIDE")
+    assert cmds.contains("setoption name Time Control value 900+10")
+}
