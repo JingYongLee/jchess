@@ -130,6 +130,25 @@ test "promotion_picker_opens_and_resolves_choice" {
     assert app.current_position().piece_at(a8) == .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight })
 }
 
+test "snapshot_roundtrip_preserves_movetree_cursor_and_themes" {
+    let app = BoardApp.new()
+    app.update(Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
+    app.update(Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
+    app.update(Msg.FlipBoard)
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+
+    let bytes = app.encode_snapshot()
+    assert bytes.len() > 20u64
+
+    let restored = BoardApp.restore_snapshot(bytes.view_of())
+    assert restored.board_theme == BoardTheme.BloodDark
+    assert restored.piece_theme == assets_svg.PieceTheme.Vertex
+    assert restored.flipped
+    assert restored.tree.cursor == 1u64
+    assert restored.tree.nodes[restored.tree.cursor].san == "e4"
+}
+
 test "verify_board_app_ui_state_invariants_property" {
     verify.property(seed: 202602u64, trials: 80u64) { mut t =>
         let app = BoardApp.new()

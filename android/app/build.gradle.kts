@@ -1,16 +1,17 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "io.github.jingyonglee.jchess"
-    compileSdk = 36
+    compileSdk = 37
+    buildToolsVersion = "36.0.0"
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "io.github.jingyonglee.jchess"
         minSdk = 28
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
 
@@ -34,10 +35,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     // Legacy packaging extracts libjchess.so + PIE engine binaries (libstockfish.so, liblc0.so)
     // into read-only nativeLibraryDir with exec permission (Android 10+ W^X compliant).
     packaging {
@@ -48,8 +45,8 @@ android {
 
     sourceSets {
         getByName("main") {
-            jniLibs.srcDirs("src/main/jniLibs", "../build/android")
-            assets.srcDirs("src/main/assets", "../assets")
+            jniLibs.directories += "../../build/android"
+            assets.directories += "../../assets"
         }
     }
 }

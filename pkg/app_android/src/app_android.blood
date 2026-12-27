@@ -1,21 +1,36 @@
 namespace app_android
 
+extern service Bridge {
+    fn register(vm: u64) -> i32 = "blood_android_register_view";
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
+    let _ = reserved
+    Bridge.register(vm)
+}
+
 pub struct Session {
-    pub handle: u64
     pub surface: ui.android.Surface<ui_chess.Msg>
     pub app: ui_chess.BoardApp
+    pub dirty: bool = false
+    pub fonts_bound: bool = false
 }
 
 @export("blood_android_open")
-pub fn blood_android_open(snapshot: Option<std.ffi.Ptr<u8>>, snapshot_len: std.ffi.CSize) -> u64 {
-    let _ = snapshot
-    let _ = snapshot_len
-    1u64
+pub fn blood_android_open(snapshot: [u8]) -> u64 {
+    let app = ui_chess.BoardApp.restore_snapshot(snapshot)
+    let surface = ui.android.Surface.new<ui_chess.Msg>(1024u64, .Dark)
+    let session = Session { surface, app }
+    std.hot.box_new<Session>(move session)
 }
 
 @export("blood_android_close")
 pub fn blood_android_close(handle: u64) -> bool {
-    handle != 0u64
+    if handle == 0u64 {
+        return false
+    }
+    std.hot.try_box_drop<Session>(handle)
 }
 
 @export("blood_android_event")
@@ -27,42 +42,82 @@ pub fn blood_android_event(
     b: i32,
     now_ns: u64,
     reduce_motion: bool,
-    text: Option<std.ffi.Ptr<u8>>,
-    text_len: std.ffi.CSize,
+    text: [u8],
 ) -> u32 {
-    let _ = text
-    let _ = text_len
     if handle == 0u64 {
         return 0u32
     }
-    let app = ui_chess.BoardApp.new()
-    app.reduced_motion = reduce_motion
-    let session = Session {
-        handle,
-        surface: ui.android.Surface.new<ui_chess.Msg>(512u64, .Dark),
-        app,
-    }
-    let ev = ui.engine.HostEvent {
-        kind,
-        mods,
-        a,
-        b,
-        t_ns: now_ns,
-    }
-    if kind == 1u32 {
-        provide { ui.WindowHost } {
-            session.surface.frame(session.app, handle)
+    let reply = std.hot.try_with_box_mut<Session, u32>(handle) { mut s =>
+        s.app.reduced_motion = reduce_motion
+
+        // Bind bundled Outfit + IBM Plex Mono fonts once per host
+        if !s.fonts_bound {
+            provide { ui.WindowHost } {
+                let _ = ui.android.font(handle, ui.FACE_REGULAR, "fonts/outfit_regular.ttf", 400u16, false)
+                let _ = ui.android.font(handle, ui.FACE_BOLD, "fonts/outfit_semibold.ttf", 600u16, false)
+                let _ = ui.android.font(handle, ui.FACE_MONO, "fonts/ibm_plex_mono_bold.ttf", 700u16, false)
+            }
+            s.fonts_bound = true
         }
-    } else {
-        ui.android.route(mut session.surface.inner.window, mut session.app, ev)
+
+        // Edge-to-edge system bar insets
+        if kind == ui.android.EV_EDGES {
+            if ui.android.Edges.decode(text) is .Some(edges) {
+                let _ = s.surface.set_insets(edges.combined())
+            }
+        } else if kind == 1u32 {
+            // EV_TICK: render frame
+            provide { ui.WindowHost } {
+                s.surface.frame(s.app, handle)
+            }
+        } else {
+            let prev_cursor = s.app.tree.cursor
+            let prev_theme = s.app.board_theme
+            let prev_flip = s.app.flipped
+            let ev = ui.engine.HostEvent {
+                kind,
+                mods,
+                a,
+                b,
+                t_ns: now_ns,
+            }
+            ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+            if s.app.tree.cursor != prev_cursor || s.app.board_theme != prev_theme || s.app.flipped != prev_flip {
+                s.dirty = true
+            }
+        }
+
+        let req = s.surface.requests(0u32, s.dirty)
+        s.dirty = false
+        // Request predictive Back when a modal sheet or promotion picker is open
+        if s.app.sheet is ui_chess.SheetState.Open { .. } || s.app.pending_promo.is_some() {
+            req = req | ui.android.REQ_BACK
+        }
+        // Capture both touch axes during active chess piece drag
+        if s.app.drag is ui_chess.DragState.Dragging { .. } {
+            req = req | ui.android.REQ_CAPTURE
+        }
+        req
     }
-    session.surface.requests(0u32, false)
+    reply ?? 0u32
 }
 
 @export("blood_android_snapshot")
-pub fn blood_android_snapshot(handle: u64, out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize) -> u64 {
-    let _ = handle
-    let _ = out
-    let _ = cap
-    0u64
+pub fn blood_android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box<Session, u64>(handle) { s =>
+        let bytes = s.app.encode_snapshot()
+        let needed = bytes.len()
+        if out.len() >= needed {
+            let i = 0u64
+            while i < needed {
+                out[i] = bytes[i]
+                i = i + 1u64
+            }
+        }
+        needed
+    }
+    res ?? 0u64
 }

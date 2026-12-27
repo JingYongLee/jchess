@@ -23,6 +23,11 @@ pub fn local_engines_for_flavor(flavor: BuildFlavor) -> Vec<engine.EngineProfile
     out
 }
 
+pub struct IosSession {
+    pub surface: ui.ios.Surface<ui_chess.Msg>
+    pub app: ui_chess.BoardApp
+}
+
 @export("jchess_ios_abi_version")
 pub fn jchess_ios_abi_version() -> u32 {
     1u32
@@ -39,13 +44,18 @@ pub fn jchess_ios_local_engine_count(sideload_flag: u8) -> u64 {
 }
 
 @export("jchess_ios_open")
-pub fn jchess_ios_open() -> u64 {
-    1u64
+pub fn jchess_ios_open(snapshot: [u8]) -> u64 {
+    let app = ui_chess.BoardApp.restore_snapshot(snapshot)
+    let surface = ui.ios.Surface.new<ui_chess.Msg>(1024u64, .Dark)
+    std.hot.box_new<IosSession>(IosSession { surface, app })
 }
 
 @export("jchess_ios_close")
 pub fn jchess_ios_close(handle: u64) -> bool {
-    handle != 0u64
+    if handle == 0u64 {
+        return false
+    }
+    std.hot.try_box_drop<IosSession>(handle)
 }
 
 @export("jchess_ios_event")
@@ -61,22 +71,23 @@ pub fn jchess_ios_event(
     if handle == 0u64 {
         return 0u32
     }
-    let app = ui_chess.BoardApp.new()
-    app.reduced_motion = reduce_motion
-    let surface = ui.ios.Surface.new<ui_chess.Msg>(512u64, .Dark)
-    let ev = ui.engine.HostEvent {
-        kind,
-        mods,
-        a,
-        b,
-        t_ns,
-    }
-    if kind == 1u32 {
-        provide { ui.WindowHost } {
-            surface.frame(app, handle)
+    let reply = std.hot.try_with_box_mut<IosSession, u32>(handle) { mut s =>
+        s.app.reduced_motion = reduce_motion
+        let ev = ui.engine.HostEvent {
+            kind,
+            mods,
+            a,
+            b,
+            t_ns,
         }
-    } else {
-        ui.ios.route(mut surface.window, mut app, ev)
+        if kind == 1u32 {
+            provide { ui.WindowHost } {
+                s.surface.frame(s.app, handle)
+            }
+        } else {
+            ui.ios.route(mut s.surface.window, mut s.app, ev)
+        }
+        s.surface.requests(0u32, false)
     }
-    surface.requests(0u32, false)
+    reply ?? 0u32
 }

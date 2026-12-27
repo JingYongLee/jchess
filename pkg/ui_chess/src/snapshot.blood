@@ -1,0 +1,143 @@
+namespace ui_chess
+
+/// 12-slot GPU/framebuffer texture atlas for the active `PieceTheme`
+/// (indices 0..5 = White K/Q/R/B/N/P, 6..11 = Black K/Q/R/B/N/P).
+pub struct PieceAtlas {
+    pub theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
+    pub size_px: u64 = 0u64
+    pub ids: Vec<Option<ui.ImageId>> = Vec.filled<Option<ui.ImageId>>(12u64, .None)
+}
+
+pub fn PieceAtlas.empty() -> PieceAtlas {
+    PieceAtlas {}
+}
+
+pub fn piece_atlas_slot(p: chess.Piece) -> u64 {
+    let base: u64 = match p.side {
+        chess.Side.White => 0u64,
+        chess.Side.Black => 6u64,
+    }
+    let off: u64 = match p.kind {
+        chess.PieceKind.King => 0u64,
+        chess.PieceKind.Queen => 1u64,
+        chess.PieceKind.Rook => 2u64,
+        chess.PieceKind.Bishop => 3u64,
+        chess.PieceKind.Knight => 4u64,
+        chess.PieceKind.Pawn => 5u64,
+    }
+    base + off
+}
+
+pub fn PieceAtlas.get(atlas: PieceAtlas, p: chess.Piece) -> Option<ui.ImageId> {
+    let idx = piece_atlas_slot(p)
+    if idx >= atlas.ids.len() {
+        return .None
+    }
+    atlas.ids[idx]
+}
+
+/// Rasterizes all 12 SVGs for `s.piece_theme` via `assets_svg` and uploads them into `win`.
+/// Safe to call when switching piece theme or DPI; releases previous image handles first.
+pub fn BoardApp.upload_piece_atlas(
+    mut s: BoardApp,
+    mut win: ui.Window,
+    size_px: u64,
+) needs { std.sys.Fs, ui.WindowHost } fails { std.sys.IoError, svg.Error } {
+    if s.piece_atlas.size_px == size_px && s.piece_atlas.theme == s.piece_theme {
+        if s.piece_atlas.ids[0u64].is_some() {
+            return
+        }
+    }
+    // Release any previously uploaded piece textures
+    let ri = 0u64
+    while ri < s.piece_atlas.ids.len() {
+        if s.piece_atlas.ids[ri] is .Some(old_id) {
+            win.release_image(old_id)
+            s.piece_atlas.ids[ri] = .None
+        }
+        ri = ri + 1u64
+    }
+
+    let sides: [chess.Side; 2] = [chess.Side.White, chess.Side.Black]
+    let kinds: [chess.PieceKind; 6] = [
+        chess.PieceKind.King,
+        chess.PieceKind.Queen,
+        chess.PieceKind.Rook,
+        chess.PieceKind.Bishop,
+        chess.PieceKind.Knight,
+        chess.PieceKind.Pawn,
+    ]
+    let si = 0u64
+    while si < 2u64 {
+        let ki = 0u64
+        while ki < 6u64 {
+            let pc = chess.Piece { side: sides[si], kind: kinds[ki] }
+            let path = assets_svg.piece_svg_path(s.piece_theme, pc)
+            let bytes = std.sys.Fs.read(path)?
+            let surf = assets_svg.rasterize_svg_piece(bytes.view_of(), size_px)?
+            let id = win.upload_image(surf.pixels.view_of(), surf.width, surf.height)
+            s.piece_atlas.ids[piece_atlas_slot(pc)] = .Some(id)
+            ki = ki + 1u64
+        }
+        si = si + 1u64
+    }
+    s.piece_atlas.theme = s.piece_theme
+    s.piece_atlas.size_px = size_px
+}
+
+// --- Activity / View State Snapshot Round-Trip (Android rotation & iOS state restoration) ---
+
+@derive(std.Json)
+pub struct AppSnapshot {
+    pub pgn: str
+    pub cursor_node: u64 = 0u64
+    pub board_theme_id: str = "green"
+    pub piece_theme_id: str = "regent"
+    pub flipped: bool = false
+    pub reduced_motion: bool = false
+}
+
+pub fn board_theme_from_id(id: str) -> BoardTheme {
+    if id == "walnut" { return BoardTheme.Walnut }
+    if id == "slate_blue" { return BoardTheme.SlateBlue }
+    if id == "warm_gray" { return BoardTheme.WarmGray }
+    if id == "plum" { return BoardTheme.Plum }
+    if id == "blood_dark" { return BoardTheme.BloodDark }
+    if id == "blood_light" { return BoardTheme.BloodLight }
+    BoardTheme.Green
+}
+
+pub fn BoardApp.encode_snapshot(s: BoardApp) -> Vec<u8> {
+    let snap = AppSnapshot {
+        pgn: chess.export_pgn(s.tree, "*"),
+        cursor_node: s.tree.cursor,
+        board_theme_id: s.board_theme.id(),
+        piece_theme_id: s.piece_theme.id(),
+        flipped: s.flipped,
+        reduced_motion: s.reduced_motion,
+    }
+    std.bytes.of_str(std.json.encode<AppSnapshot>(snap))
+}
+
+pub fn BoardApp.restore_snapshot(bytes: [u8]) -> BoardApp {
+    if bytes.is_empty() {
+        return BoardApp.new()
+    }
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return BoardApp.new() }
+    let snap = try { std.json.decode<AppSnapshot>(text)? } catch { std.json.Bad { .. } => return BoardApp.new() }
+    let app = BoardApp.new()
+    let parsed_ok = try {
+        let game = chess.parse_pgn(snap.pgn)?
+        app.tree = game.tree
+        let _ = app.tree.go_to(snap.cursor_node)
+        true
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => false
+    }
+    let _ = parsed_ok
+    app.board_theme = board_theme_from_id(snap.board_theme_id)
+    app.piece_theme = assets_svg.piece_theme_from_id(snap.piece_theme_id)
+    app.flipped = snap.flipped
+    app.reduced_motion = snap.reduced_motion
+    app
+}
