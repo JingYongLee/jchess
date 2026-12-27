@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Locate Android NDK (respects ANDROID_NDK_HOME or ANDROID_HOME/ndk/*)
+# Locate Android NDK (respects ANDROID_NDK_HOME, ANDROID_NDK_LATEST_HOME, or ANDROID_HOME/ndk/*)
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
-    if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+    if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+        export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+    elif [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
         ANDROID_NDK_HOME="$(ls -1d "$ANDROID_HOME/ndk"/* | sort -V | tail -n 1)"
         export ANDROID_NDK_HOME
     elif [ -d "/nix/store/ip3lqwcm1jmpqslvncxd0jbj46aa7baw-androidsdk/libexec/android-sdk/ndk/28.2.13676358" ]; then

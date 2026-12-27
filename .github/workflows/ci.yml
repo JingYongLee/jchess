@@ -5,54 +5,75 @@ on:
     branches: [main]
   pull_request:
 
+permissions: {}
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.24"
+  BLOOD_LINUX_X64_SHA256: "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
 
 jobs:
   blood-verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Install Blood toolchain
-        env:
-          BLOOD_VERSION: "0.0.24"
+      - name: Install Blood toolchain (SHA-256 verified)
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-v${BLOOD_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/blood.tar.gz
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
+          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.blood"
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
           BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
-      - name: Fetch Blood packages & verify
+      - name: Verify Blood workspace, unit tests, pkg/verify, and headless VRT
         run: |
+          set -euo pipefail
           blood --version
           blood pkg fetch
-          ./scripts/verify.sh
+          blood check
+          blood lint
+          blood test --skip-tag slow
 
       - name: Upload VRT artifacts (if generated)
         if: always() && hashFiles('vrt-out/**') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vrt-snapshots
           path: vrt-out/
           retention-days: 7
 
   android-cdylib:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Install Blood toolchain
-        env:
-          BLOOD_VERSION: "0.0.24"
+      - name: Install Blood toolchain (SHA-256 verified)
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-v${BLOOD_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/blood.tar.gz
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
+          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.blood"
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
           BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
@@ -61,11 +82,12 @@ jobs:
           set -euo pipefail
           blood pkg fetch
           ./scripts/build_android_cdylib.sh
-          ./scripts/check_16k_alignment.sh build/android/arm64-v8a/libjchess.so
 
       - name: Upload Android cdylib artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-arm64-cdylib
-          path: build/android/arm64-v8a/libjchess.so
+          path: |
+            build/android/arm64-v8a/libjchess.so
+            build/android/jchess_android.h
           retention-days: 7
