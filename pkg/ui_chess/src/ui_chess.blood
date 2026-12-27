@@ -101,6 +101,9 @@ pub enum Msg {
     CancelGameReview
     ConfirmProceed
     ConfirmDismiss
+    ToggleEngineStrip
+    ToggleMoveActions
+    ResizeBoardDrag { ev: ui.DragEvent }
     ToggleEnginePause
     PlayPvLine { index: u64 }
     RequestMastersQuery
@@ -185,6 +188,10 @@ pub struct BoardApp {
     pub flipped: bool = false
     pub layout_mode: LayoutMode = LayoutMode.Portrait
     pub active_tab: PanelTab = PanelTab.Moves
+    pub engine_strip_expanded: bool = false
+    pub show_move_actions: bool = false
+    pub portrait_board_scale: f32 = 1.0
+    pub landscape_board_scale: f32 = 1.0
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
@@ -1115,6 +1122,28 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         Msg.ToggleEnginePause => {
             s.engine_paused = !s.engine_paused
         },
+        Msg.ToggleEngineStrip => {
+            s.engine_strip_expanded = !s.engine_strip_expanded
+        },
+        Msg.ToggleMoveActions => {
+            s.show_move_actions = !s.show_move_actions
+        },
+        Msg.ResizeBoardDrag { ev } => {
+            if ev.kind == ui.DragKind.Move {
+                let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
+                if is_land {
+                    let delta = ev.dx / 240.0
+                    let next = s.landscape_board_scale + delta
+                    s.landscape_board_scale = if next < 0.60 { 0.60 } else if next > 1.0 { 1.0 } else { next }
+                } else {
+                    let delta = ev.dy / 220.0
+                    let next = s.portrait_board_scale + delta
+                    s.portrait_board_scale = if next < 0.60 { 0.60 } else if next > 1.0 { 1.0 } else { next }
+                }
+            } else if ev.kind == ui.DragKind.End {
+                s.storage_dirty = true
+            }
+        },
         Msg.PlayPvLine { index } => {
             if index < s.live_analysis.pvs.len() {
                 let pv = s.live_analysis.pvs[index]
@@ -1874,16 +1903,20 @@ priv fn draw_two_tab_workspace(
     pos: chess.Position,
     is_compact: bool,
     total_pieces: u32,
+    maia_strip: str,
 ) {
     let is_masters = s.active_tab == PanelTab.Masters
     v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: kit.card }) { mut v =>
-        // Serene 2-tab segmented bar (Moves | Masters)
-        v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+        // Serene 2-tab segmented bar (Moves | Masters) + compact contextual actions trigger
+        v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
             v.button_styled("tab_moves", "Moves", if !is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Moves })
             v.button_styled("tab_masters", "Masters", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
             if total_pieces <= 7u32 && !is_compact {
                 v.text("tb_chip", "TB ${total_pieces}p", kit.text_side_muted)
+            }
+            if !is_masters && s.tree.cursor != 0u64 {
+                v.button_styled("btn_mv_act", if s.show_move_actions { "Hide" } else { "Actions" }, if s.show_move_actions { kit.tab_active } else { kit.tab_idle }, Msg.ToggleMoveActions)
             }
         }
 
@@ -1896,7 +1929,7 @@ priv fn draw_two_tab_workspace(
                 StatusBanner.ImportError => "Invalid FEN or PGN",
                 StatusBanner.None => "",
             }
-            v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+            v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
                 v.row("b_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("banner_text", banner_msg, kit.text_muted)
                 }
@@ -1905,7 +1938,7 @@ priv fn draw_two_tab_workspace(
         }
 
         if s.play.is_active() && s.play.result != GameResult.Ongoing {
-            v.row("pg_banner", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
+            v.row("pg_banner", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
                 v.row("pg_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("pg_t", s.play.result.label(), kit.text_primary)
                 }
@@ -1913,7 +1946,7 @@ priv fn draw_two_tab_workspace(
                 v.button_styled("pg_rm", "Rematch", kit.tape_chip, Msg.PlayRematch)
             }
         } else if s.play.draw_offered_by_peer {
-            v.row("dr_banner", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
+            v.row("dr_banner", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
                 v.row("dr_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("dr_t", "Opponent offered a draw", kit.text_primary)
                 }
@@ -1925,17 +1958,26 @@ priv fn draw_two_tab_workspace(
         if is_masters {
             draw_masters_content(mut v, kit, pal, s)
         } else {
+            if s.show_move_actions && s.tree.cursor != 0u64 {
+                v.row("mv_act", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("btn_prom", "Promote", kit.tape_chip, Msg.PromoteVariation { node_id: s.tree.cursor })
+                    v.button_styled("btn_del", "Delete", kit.tape_chip, Msg.DeleteVariation { node_id: s.tree.cursor })
+                    v.button_styled("btn_cp", "Copy FEN", kit.tape_chip, Msg.RequestClipboardCopyFen)
+                    v.row("mv_sp2", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                    v.button_styled("btn_rpt", "Report", kit.tab_idle, Msg.RunGameReview)
+                }
+            }
             // Chessable-style inline fork-choice bar when current node has multiple branches
             let cur_kids = s.tree.nodes[s.tree.cursor].children
             if cur_kids.len() > 1u64 {
-                v.row("fork_bar", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 5.0, align: .Center }) { mut v =>
+                v.row("fork_bar", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 5.0, align: .Center }) { mut v =>
                     v.text("fork_lbl", "Branches:", kit.text_side_muted)
                     let fi = 0u64
                     let max_f = std.num.min(cur_kids.len(), 4u64)
                     while fi < max_f {
                         let kid_id = cur_kids[fi]
                         let ksan = s.tree.nodes[kid_id].san
-                        v.button_styled("fk_${fi}", ksan, if fi == 0u64 { kit.btn_active } else { kit.tape_chip }, Msg.SelectNode { node_id: kid_id })
+                        v.button_styled("fk_${kid_id}", ksan, if fi == 0u64 { kit.btn_active } else { kit.tape_chip }, Msg.SelectNode { node_id: kid_id })
                         fi = fi + 1u64
                     }
                 }
@@ -1961,7 +2003,8 @@ priv fn draw_two_tab_workspace(
                                 let nid = tr.node_ids[c]
                                 let lbl = tr.labels[c]
                                 let st = if nid == s.tree.cursor { kit.tape_active } else { kit.tape_chip }
-                                v.button_styled("mv", lbl, st, Msg.SelectNode { node_id: nid })
+                                // Unique per-node key `"mv_${nid}"` so every move in a row is directly clickable!
+                                v.button_styled("mv_${nid}", lbl, st, Msg.SelectNode { node_id: nid })
                                 c = c + 1u64
                             }
                         }
@@ -1969,16 +2012,10 @@ priv fn draw_two_tab_workspace(
                     }
                 }
             }
-            if s.tree.cursor != 0u64 {
-                v.row("mv_act", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
-                    v.button_styled("btn_prom", "Promote", kit.tape_chip, Msg.PromoteVariation { node_id: s.tree.cursor })
-                    v.button_styled("btn_del", "Delete", kit.tape_chip, Msg.DeleteVariation { node_id: s.tree.cursor })
-                    v.button_styled("btn_cp", "Copy FEN", kit.tape_chip, Msg.RequestClipboardCopyFen)
-                    v.row("mv_sp2", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
-                    v.button_styled("btn_rpt", "Report", kit.tab_idle, Msg.RunGameReview)
-                }
-            }
         }
+
+        // Unified collapsible Engine Strip inside the same sculpted panel (zero double-card padding!)
+        draw_engine_strip(mut v, kit, s, pos, is_compact, maia_strip)
     }
 }
 
@@ -2149,18 +2186,25 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let pad_b: f32 = s.inset_bottom + 10.0
     let root_pad = ui.Insets { top: pad_t, right: pad_r, bottom: pad_b, left: pad_l }
 
-    // Dynamic board sizing for both Portrait (full width) and Landscape (full height minus slim side rows)
+    // Dynamic resizable board sizing with guaranteed paneMinimum floor (DroidChess-inspired)
     let eval_w: f32 = 8.0
     let eval_gap: f32 = 6.0
     let side_row_h: f32 = 20.0
-    let raw_sq: f32 = if is_landscape {
+    let max_sq: f32 = if is_landscape {
         let avail_h = s.viewport_h - pad_t - pad_b - (side_row_h * 2.0) - 8.0
-        avail_h / 8.0
+        let avail_w_cap = s.viewport_w - pad_l - pad_r - eval_w - eval_gap - 240.0
+        let cap = if avail_w_cap < avail_h { avail_w_cap } else { avail_h }
+        cap / 8.0
     } else {
         let avail_w = s.viewport_w - pad_l - pad_r - eval_w - eval_gap
-        avail_w / 8.0
+        // Guarantee at least ~185dp for the unified Moves/Masters + Engine Strip panel on short screens
+        let max_board_h = s.viewport_h - pad_t - pad_b - 48.0 - (side_row_h * 2.0) - 14.0 - 44.0 - 185.0
+        let cap = if max_board_h > 220.0 && max_board_h < avail_w { max_board_h } else { avail_w }
+        cap / 8.0
     }
-    let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), 32i64, 80i64).to_f32()
+    let scale = if is_landscape { s.landscape_board_scale } else { s.portrait_board_scale }
+    let raw_sq: f32 = max_sq * scale
+    let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), 28i64, 80i64).to_f32()
     let board_px: f32 = sq_px * 8.0
     let piece_px: f32 = (sq_px * 0.86).to_i64().to_f32()
     let top_side = if s.flipped { chess.Side.White } else { chess.Side.Black }
@@ -2335,7 +2379,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // Right column: Header -> Quick Action Bar -> Clean 2-Tab Workspace (Moves | Masters) -> Persistent Engine Strip
+                draw_board_resize_handle(mut v, kit, true)
+
+                // Right column: Header -> Quick Action Bar -> Unified 2-Tab Workspace + Collapsible Engine Strip
                 let maia_strip = match s.maia2 {
                     Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
                     _ => "",
@@ -2343,8 +2389,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                     draw_header_bar(mut v, kit, s, pos)
                     draw_floating_dock(mut v, kit, s)
-                    draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces)
-                    draw_engine_strip(mut v, kit, s, pos, is_compact, maia_strip)
+                    draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
                 }
             }
         } else {
@@ -2485,18 +2530,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // 5. Board-Adjacent Quick Action Bar (DroidChess / Lichess v2 thumb zone)
+                // 5. Sleek Draggable Board Resize Pill (14dp) + Board-Adjacent Quick Action Bar
+                draw_board_resize_handle(mut v, kit, false)
                 draw_floating_dock(mut v, kit, s)
 
-                // 6. Serene 2-Tab Workspace (Moves | Masters) with un-capped scrollable variation tree
-                draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces)
-
-                // 7. Persistent Cinematic Bottom Engine Strip (always visible alongside Moves & Masters)
+                // 6. Unified 2-Tab Workspace (Moves | Masters) + Inline Collapsible Engine Strip
                 let maia_strip_p = match s.maia2 {
                     Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
                     _ => "",
                 }
-                draw_engine_strip(mut v, kit, s, pos, is_compact, maia_strip_p)
+                draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip_p)
             }
         }
 
