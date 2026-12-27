@@ -9,21 +9,22 @@ pub struct PortraitSpec {
     pub engine_pill: str = "Stockfish 19"
     pub white_eval_pct: u64 = 52u64
     pub pv1_score: str = "+0.3"
-    pub pv1_line: str = "1. e4 e5 2. Nf3 Nc6 3. Bb5"
+    pub pv1_line: str = "1. e4 e5 2. Nf3"
     pub pv2_score: str = "+0.2"
-    pub pv2_line: str = "1. d4 Nf6 2. c4 e6 3. Nf3"
+    pub pv2_line: str = "1. d4 Nf6 2. c4"
     pub pv3_score: str = "+0.2"
-    pub pv3_line: str = "1. Nf3 d5 2. g3 Nf6 3. Bg2"
-    pub depth_note: str = "Depth 22 - 1.4M n/s"
+    pub pv3_line: str = "1. Nf3 d5 2. g3"
+    pub depth_note: str = "d22   34 / 54 / 12%"
     pub move_tape: Vec<str> = Vec.new<str>()
     pub active_move_idx: u64 = 0u64
     pub status_banner: str = ""
-    pub status_banner_rgb: u32 = 0xB45309u32
+    pub status_chip: str = ""
+    pub status_banner_rgb: u32 = 0xD97706u32
     pub selected: Option<chess.Square> = .None
     pub arrows: Vec<BoardArrow> = Vec.new<BoardArrow>()
     pub badges: Vec<MoveBadge> = Vec.new<MoveBadge>()
     pub promo_overlay: bool = false
-    pub scrubber: bool = false
+    pub review_scrubber_label: str = ""
 }
 
 priv fn portrait_chrome(theme: Theme, light_mode: bool) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
@@ -36,6 +37,19 @@ priv fn portrait_chrome(theme: Theme, light_mode: bool) -> (u32, u32, u32, u32, 
         Theme.BloodLight => (0xFAF5F4u32, 0xFFFFFFu32, 0xF3E8E6u32, 0xE6D4D2u32, 0x261B1Cu32, 0x7A6366u32, 0xB91C1Cu32, 0xC78A8Eu32),
         _ => (0x141518u32, 0x1D1E22u32, 0x26282Du32, 0x34363Du32, 0xF3F2EEu32, 0x9E9B95u32, 0x2F7E79u32, 0x3D4048u32),
     }
+}
+
+priv fn draw_toggle_switch(
+    mut fb: FrameBuf,
+    x: u64,
+    y: u64,
+    on: bool,
+    accent_rgb: u32,
+) fails { svg.Error } {
+    let track_rgb = if on { accent_rgb } else { 0x3A252Au32 }
+    fb.fill_rounded_rect(x, y, 42u64, 24u64, 12u64, track_rgb, .None)?
+    let thumb_x = if on { x + 21u64 } else { x + 3u64 }
+    fb.fill_rounded_rect(thumb_x, y + 3u64, 18u64, 18u64, 9u64, 0xFFFFFFu32, .None)?
 }
 
 priv fn draw_board_block(
@@ -74,7 +88,6 @@ priv fn draw_board_block(
         }
     }
 
-    // Hairline board frame + slim vertical edge eval bar with luminous meniscus
     fb.fill_rect(bx - 1u64, by - 1u64, board_px + 2u64, board_px + 2u64, frame_rgb, 255u8)
     let ex = bx + board_px + eval_gap
     let clamped = std.num.clamp(white_eval_pct.to_i64(), 5i64, 95i64).to_u64()
@@ -160,10 +173,10 @@ priv fn draw_board_block(
     }
 }
 
-/// Renders the realistic `390x844` portrait base frame (top bar, 3-line MultiPV card,
-/// 8x8 board + slim eval bar, horizontal Move & Variation Tape, optional status banner,
-/// and unified 1-row 6-icon bottom dock). Returns the framebuffer so sheet renderers
-/// can layer modal bottom sheets cleanly on top.
+/// Renders the ultra-decluttered `390x844` portrait mobile chrome:
+/// Top bar (Opening + Engine pill + Gear icon) -> 3-line MultiPV -> Board + Eval Bar
+/// -> compact depth/WDL -> Move Tape -> optional 1-line status or labeled Review Scrubber
+/// -> unified 6-icon Bottom Dock.
 priv fn build_portrait_390x844(
     tree: chess.MoveTree,
     spec: PortraitSpec,
@@ -176,19 +189,19 @@ priv fn build_portrait_390x844(
     let pad = 12u64
 
     if !spec.light_mode {
-        fb.fill_radial_glow(355.0, 810.0, 175.0, accent, 28u8)
+        fb.fill_radial_glow(355.0, 810.0, 175.0, accent, 24u8)
     }
 
-    // 1. Compact Top Bar (Opening name + tappable Engine pill + Settings icon)
+    // 1. Compact Top Bar: Opening (no ECO clutter) + Engine pill + Gear icon
     let top_y = 48u64
     fb.draw_card(pad, top_y, w - pad * 2u64, 42u64, card, border)
     fb.draw_ttf(fonts.semibold, (pad + 12u64).to_f64(), (top_y + 26u64).to_f64(), 14.0, spec.opening_title, ink)?
     fb.fill_rounded_rect(w - pad - 134u64, top_y + 9u64, 92u64, 24u64, 12u64, card_elev, .Some(border))?
     fb.draw_ttf_centered(fonts.semibold, w - pad - 134u64, top_y + 9u64, 92u64, 24u64, 11.0, spec.engine_pill, ink)?
     fb.draw_card(w - pad - 36u64, top_y + 7u64, 28u64, 28u64, card_elev, border)
-    fb.draw_nav_icon(w - pad - 36u64, top_y + 7u64, 28u64, 28u64, NavIcon.Palette, ink, 15u64)?
+    fb.draw_nav_icon(w - pad - 36u64, top_y + 7u64, 28u64, 28u64, NavIcon.Settings, ink, 15u64)?
 
-    // 2. 3-Line MultiPV Strip (IBM Plex Mono strictly on eval pills, Outfit on SAN)
+    // 2. Clean 3-Line MultiPV Strip (3-4 plies for generous breathing room)
     let pv_y = top_y + 50u64
     fb.draw_card(pad, pv_y, w - pad * 2u64, 92u64, card, border)
     let scores: [str; 3] = [spec.pv1_score.clone(), spec.pv2_score.clone(), spec.pv3_score.clone()]
@@ -234,14 +247,16 @@ priv fn build_portrait_390x844(
         spec.light_mode,
     )?
 
-    // 4. Depth / Telemetry micro-bar + Horizontal Move & Variation Tape
+    // 4. Minimal depth / WDL micro-line + Horizontal Move & Variation Tape
     let tape_y = by + board_px + 12u64
-    fb.draw_ttf(fonts.regular, (pad + 4u64).to_f64(), (tape_y + 11u64).to_f64(), 11.0, spec.depth_note, muted)?
+    if !spec.depth_note.is_empty() {
+        fb.draw_ttf(fonts.mono_bold, (pad + 4u64).to_f64(), (tape_y + 11u64).to_f64(), 10.5, spec.depth_note, muted)?
+    }
 
     let mv_y = tape_y + 20u64
     fb.draw_card(pad, mv_y, w - pad * 2u64, 42u64, card, border)
     if spec.move_tape.is_empty() {
-        fb.draw_ttf(fonts.regular, (pad + 12u64).to_f64(), (mv_y + 25u64).to_f64(), 12.0, "Play a move or import PGN / FEN to start analysis", muted)?
+        fb.draw_ttf(fonts.regular, (pad + 12u64).to_f64(), (mv_y + 25u64).to_f64(), 12.0, "Play a move or import PGN / FEN", muted)?
     } else {
         let mx = pad + 8u64
         let mi = 0u64
@@ -255,39 +270,36 @@ priv fn build_portrait_390x844(
         }
     }
 
-    // 5. Optional status/error banner or Key-Moment scrubber
+    // 5. Optional crisp 1-line status pill OR explicitly labeled Key Moments bar (Review mode only)
     let extra_y = mv_y + 52u64
     if !spec.status_banner.is_empty() {
-        fb.draw_card(pad, extra_y, w - pad * 2u64, 46u64, 0x2B1914u32, spec.status_banner_rgb)
-        fb.draw_ttf(fonts.semibold, (pad + 12u64).to_f64(), (extra_y + 20u64).to_f64(), 12.0, spec.status_banner, 0xFDE68Au32)?
-        fb.draw_ttf(fonts.regular, (pad + 12u64).to_f64(), (extra_y + 37u64).to_f64(), 11.0, "Local board and bundled Stockfish remain available offline", 0xD6C2BEu32)?
-    } else if spec.scrubber {
-        fb.draw_card(pad, extra_y, w - pad * 2u64, 30u64, card, border)
-        fb.fill_rect(pad + 26u64, extra_y + 14u64, w - pad * 2u64 - 52u64, 2u64, border, 255u8)
-        let dxs: [u64; 5] = [78u64, 136u64, 194u64, 254u64, 312u64]
-        let dcs: [u32; 5] = [0x34D399u32, 0x06B6D4u32, 0xF59E0Bu32, 0xFB7185u32, 0xE11D48u32]
-        let di = 0u64
-        while di < 5u64 {
-            let r = if di == 1u64 { 6u64 } else { 4u64 }
-            fb.fill_rounded_rect(dxs[di] - r, extra_y + 15u64 - r, r * 2u64, r * 2u64, r, dcs[di], .None)?
-            di = di + 1u64
+        fb.draw_card(pad, extra_y, w - pad * 2u64, 38u64, 0x261814u32, spec.status_banner_rgb)
+        fb.draw_ttf(fonts.semibold, (pad + 12u64).to_f64(), (extra_y + 23u64).to_f64(), 12.0, spec.status_banner, 0xFDE68Au32)?
+        if !spec.status_chip.is_empty() {
+            fb.fill_rounded_rect(w - pad - 82u64, extra_y + 8u64, 72u64, 22u64, 11u64, 0x1F362Eu32, .Some(0x34D399u32))?
+            fb.draw_ttf_centered(fonts.semibold, w - pad - 82u64, extra_y + 8u64, 72u64, 22u64, 10.5, spec.status_chip, 0xA7F3D0u32)?
         }
+    } else if !spec.review_scrubber_label.is_empty() {
+        fb.draw_card(pad, extra_y, w - pad * 2u64, 34u64, card, border)
+        fb.draw_ttf(fonts.semibold, (pad + 12u64).to_f64(), (extra_y + 21u64).to_f64(), 11.5, spec.review_scrubber_label, ink)?
+        fb.draw_nav_icon(w - pad - 60u64, extra_y + 5u64, 24u64, 24u64, NavIcon.Prev, muted, 14u64)?
+        fb.draw_nav_icon(w - pad - 32u64, extra_y + 5u64, 24u64, 24u64, NavIcon.Next, ink, 14u64)?
     }
 
     // 6. Promotion Picker Overlay (if active)
     if spec.promo_overlay {
         fb.fill_rect(0u64, 0u64, w, h, 0x000000u32, 130u8)
         let cw = 256u64
-        let ch = 122u64
+        let ch = 116u64
         let cx = (w - cw) / 2u64
         let cy = by + (board_px - ch) / 2u64
         fb.draw_card(cx, cy, cw, ch, card, border)
-        fb.draw_ttf(fonts.semibold, (cx + 14u64).to_f64(), (cy + 26u64).to_f64(), 14.0, "Promote pawn", ink)?
+        fb.draw_ttf(fonts.semibold, (cx + 14u64).to_f64(), (cy + 26u64).to_f64(), 14.0, "Promote", ink)?
         let kinds: [chess.PieceKind; 4] = [chess.PieceKind.Queen, chess.PieceKind.Rook, chess.PieceKind.Bishop, chess.PieceKind.Knight]
         let ki = 0u64
         while ki < 4u64 {
             let px = cx + 14u64 + ki * 58u64
-            let py = cy + 44u64
+            let py = cy + 42u64
             fb.draw_card(px, py, 52u64, 52u64, card_elev, border)
             let p_path = assets_svg.piece_svg_path(spec.piece_theme, chess.Piece { side: chess.Side.White, kind: kinds[ki] })
             let p_bytes = std.sys.Fs.read(p_path)?
@@ -297,7 +309,7 @@ priv fn build_portrait_390x844(
         }
     }
 
-    // 7. Unified 1-Row 6-Icon Bottom Action Dock (pinned cleanly above gesture zone)
+    // 7. Unified 1-Row 6-Icon Bottom Action Dock
     let dock_y = h - 76u64
     let nav_icons: [NavIcon; 6] = [NavIcon.First, NavIcon.Prev, NavIcon.Next, NavIcon.Last, NavIcon.Flip, NavIcon.Lines]
     let gap = 6u64
@@ -313,28 +325,24 @@ priv fn build_portrait_390x844(
     fb
 }
 
-/// Draws a unified modal bottom sheet panel over a dimmed `390x844` portrait background.
+/// Clean modal bottom sheet header — no redundant subtitle prose.
 priv fn open_portrait_sheet(
     mut fb: FrameBuf,
     fonts: FontSet,
     sheet_h: u64,
     title: str,
-    subtitle: str,
 ) -> u64 fails { svg.Error } {
     let w = fb.w
     let h = fb.h
     let sy = h - sheet_h
     fb.fill_rect(0u64, 0u64, w, h, 0x000000u32, 135u8)
     fb.draw_card(8u64, sy, w - 16u64, sheet_h - 8u64, 0x1C1215u32, 0x4A2B32u32)
-    // Drag handle pill
     fb.fill_rounded_rect(w / 2u64 - 20u64, sy + 10u64, 40u64, 4u64, 2u64, 0x5E3E45u32, .None)?
-    fb.draw_ttf(fonts.semibold, 22.0, (sy + 38u64).to_f64(), 16.0, title, 0xF7EFEFu32)?
-    fb.draw_ttf(fonts.regular, 22.0, (sy + 56u64).to_f64(), 12.0, subtitle, 0xB5A1A4u32)?
+    fb.draw_ttf(fonts.semibold, 22.0, (sy + 40u64).to_f64(), 16.0, title, 0xF7EFEFu32)?
     sy
 }
 
-/// Snapshot 13: Realistic Mobile Landscape (`844x390`) — board + eval bar pinned left,
-/// tabbed analysis panel (`Lines`, `Moves`, `Masters`, `Report`, `Engines`) pinned right.
+/// Snapshot 13: Decluttered Mobile Landscape (`844x390`).
 pub fn render_landscape_844x390_png(
     tree: chess.MoveTree,
     out_path: str,
@@ -343,7 +351,7 @@ pub fn render_landscape_844x390_png(
     let h = 390u64
     let fonts = FontSet.load()?
     let fb = FrameBuf.new(w, h, 0x140B0Du32)
-    fb.fill_radial_glow(810.0, 360.0, 180.0, 0xE11D48u32, 28u8)
+    fb.fill_radial_glow(810.0, 360.0, 180.0, 0xE11D48u32, 24u8)
 
     let sq_px = 45u64
     let board_px = sq_px * 8u64
@@ -377,7 +385,6 @@ pub fn render_landscape_844x390_png(
         false,
     )?
 
-    // Right tabbed panel
     let px = bx + board_px + 26u64
     let pw = w - px - 16u64
     let tabs: [str; 5] = ["Lines", "Moves", "Masters", "Report", "Engines"]
@@ -392,11 +399,12 @@ pub fn render_landscape_844x390_png(
         ti = ti + 1u64
     }
 
-    // Active Lines panel
+    // Active Lines panel (concise 3-4 ply lines)
     fb.draw_card(px, 56u64, pw, 152u64, 0x1E1215u32, 0x46282Eu32)
-    fb.draw_ttf(fonts.semibold, (px + 12u64).to_f64(), 78.0, 13.5, "Stockfish 19 - Depth 24", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.semibold, (px + 12u64).to_f64(), 78.0, 13.5, "Stockfish 19", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.mono_bold, (px + pw - 50u64).to_f64(), 78.0, 11.5, "d24", 0xB5A1A4u32)?
     let scs: [str; 3] = ["+1.9", "+0.8", "+0.4"]
-    let pvs: [str; 3] = ["4. Nxd4 exd4 5. O-O d6 6. c3", "4. c3 Nxf3+ 5. Qxf3 Nf6 6. d4", "4. O-O Nxf3+ 5. Qxf3 Qf6 6. Qg3"]
+    let pvs: [str; 3] = ["4. Nxd4 exd4 5. O-O", "4. c3 Nxf3+ 5. Qxf3", "4. O-O Nxf3+ 5. Qxf3"]
     let li = 0u64
     while li < 3u64 {
         let ry = 92u64 + li * 36u64
@@ -406,13 +414,13 @@ pub fn render_landscape_844x390_png(
         li = li + 1u64
     }
 
-    // Move tape + Maia-2 practicality card
+    // Compact Maia-2 Practicality card
     fb.draw_card(px, 218u64, pw, 98u64, 0x1E1215u32, 0x46282Eu32)
-    fb.draw_ttf(fonts.semibold, (px + 12u64).to_f64(), 240.0, 13.0, "Move history & Maia-2 (1500)", 0xF7EFEFu32)?
-    fb.draw_ttf(fonts.regular, (px + 12u64).to_f64(), 264.0, 12.0, "1. e4 e5  2. Nf3 Nc6  3. Bc4 Nd4", 0xD8C6C9u32)?
-    fb.draw_ttf(fonts.regular, (px + 12u64).to_f64(), 292.0, 12.0, "Human trap: 62% play Nxe5? (-2.1) - Best is Nxd4", 0xFB7185u32)?
+    fb.draw_ttf(fonts.semibold, (px + 12u64).to_f64(), 240.0, 13.0, "Maia-2", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.mono_bold, (px + pw - 56u64).to_f64(), 240.0, 11.5, "1500", 0xB5A1A4u32)?
+    fb.draw_ttf(fonts.regular, (px + 12u64).to_f64(), 266.0, 12.0, "Trap: 4. Nxe5? (62%)", 0xFB7185u32)?
+    fb.draw_ttf(fonts.regular, (px + 12u64).to_f64(), 292.0, 12.0, "Best: 4. Nxd4! (14%)", 0x34D399u32)?
 
-    // Bottom navigation dock inside right panel
     let nav_icons: [NavIcon; 6] = [NavIcon.First, NavIcon.Prev, NavIcon.Next, NavIcon.Last, NavIcon.Flip, NavIcon.Lines]
     let bw = (pw - 30u64) / 6u64
     let bi = 0u64
@@ -426,8 +434,7 @@ pub fn render_landscape_844x390_png(
     fb.write_png(out_path)?
 }
 
-/// Snapshot 15: Realistic Desktop (`1280x800`) — large crisp board + eval bar left,
-/// concurrent multi-engine cards + full variation tree + Masters/Report right.
+/// Snapshot 15: Decluttered Desktop (`1280x800`).
 pub fn render_desktop_1280x800_png(
     tree: chess.MoveTree,
     out_path: str,
@@ -436,14 +443,12 @@ pub fn render_desktop_1280x800_png(
     let h = 800u64
     let fonts = FontSet.load()?
     let fb = FrameBuf.new(w, h, 0x140B0Du32)
-    fb.fill_radial_glow(1220.0, 760.0, 280.0, 0xE11D48u32, 26u8)
+    fb.fill_radial_glow(1220.0, 760.0, 280.0, 0xE11D48u32, 22u8)
 
-    // Top desktop workspace bar
     fb.draw_card(20u64, 16u64, w - 40u64, 48u64, 0x1E1215u32, 0x46282Eu32)
-    fb.draw_ttf(fonts.semibold, 36.0, 46.0, 16.0, "jchess  -  Italian Game (C50)", 0xF7EFEFu32)?
-    fb.draw_ttf(fonts.regular, 960.0, 45.0, 12.5, "Concurrent mode: 4 local engines active", 0xB5A1A4u32)?
+    fb.draw_ttf(fonts.semibold, 36.0, 46.0, 16.0, "Italian Game", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.regular, 1110.0, 45.0, 12.5, "4 engines active", 0xB5A1A4u32)?
 
-    // Left: 640x640 Board + Eval bar + Bottom controls
     let sq_px = 80u64
     let board_px = sq_px * 8u64
     let bx = 24u64
@@ -486,7 +491,6 @@ pub fn render_desktop_1280x800_png(
         false,
     )?
 
-    // Desktop nav dock beneath board
     let nav_icons: [NavIcon; 6] = [NavIcon.First, NavIcon.Prev, NavIcon.Next, NavIcon.Last, NavIcon.Flip, NavIcon.Lines]
     let bw = (board_px - 30u64) / 6u64
     let bi = 0u64
@@ -497,14 +501,13 @@ pub fn render_desktop_1280x800_png(
         bi = bi + 1u64
     }
 
-    // Right column: Concurrent Engine Cards + Variation Tree + Masters
     let rx = bx + board_px + 42u64
     let rw = w - rx - 24u64
 
-    let eng_names: [str; 4] = ["Stockfish 19", "Leela (Lc0)", "Patricia 4", "Toby 2 (1800 FIDE)"]
+    let eng_names: [str; 4] = ["Stockfish 19", "Leela (Lc0)", "Patricia 4", "Toby 2"]
     let eng_evals: [str; 4] = ["+1.9", "+1.7", "+2.3", "+1.5"]
-    let eng_sub: [str; 4] = ["Depth 28 - 4.2M n/s - WDL 610/340/50", "42k nodes - Nxd4 (48%) - O-O (21%)", "Aggressive profile - Depth 24", "Rating-calibrated WDL 580/310/110"]
-    let eng_pv: [str; 4] = ["4. Nxd4 exd4 5. O-O d6 6. c3 dxc3 7. Nxc3", "4. Nxd4 exd4 5. O-O Nf6 6. Re1 d6", "4. Nxd4 exd4 5. c3 Bc5 6. O-O", "4. Nxd4 exd4 5. O-O Bc5 6. d3"]
+    let eng_sub: [str; 4] = ["d28   61 / 34 / 5%", "42k nodes   Nxd4 48%", "d24   Aggressive", "1800 FIDE   58 / 31 / 11%"]
+    let eng_pv: [str; 4] = ["4. Nxd4 exd4 5. O-O d6", "4. Nxd4 exd4 5. O-O Nf6", "4. Nxd4 exd4 5. c3 Bc5", "4. Nxd4 exd4 5. O-O Bc5"]
     let eng_cols: [u32; 4] = [0x3B82F6u32, 0x10B981u32, 0xF59E0Bu32, 0xE11D48u32]
 
     let ei = 0u64
@@ -515,39 +518,32 @@ pub fn render_desktop_1280x800_png(
         fb.draw_ttf(fonts.semibold, (rx + 18u64).to_f64(), (cy + 28u64).to_f64(), 15.0, eng_names[ei], 0xF7EFEFu32)?
         fb.fill_rounded_rect(rx + rw - 72u64, cy + 12u64, 58u64, 24u64, 12u64, 0xF5ECE9u32, .None)?
         fb.draw_ttf_centered(fonts.mono_bold, rx + rw - 72u64, cy + 12u64, 58u64, 24u64, 12.5, eng_evals[ei], 0x140B0Du32)?
-        fb.draw_ttf(fonts.regular, (rx + 18u64).to_f64(), (cy + 52u64).to_f64(), 12.0, eng_sub[ei], 0xB5A1A4u32)?
+        fb.draw_ttf(fonts.mono_bold, (rx + 18u64).to_f64(), (cy + 52u64).to_f64(), 11.5, eng_sub[ei], 0xB5A1A4u32)?
         fb.draw_ttf(fonts.regular, (rx + 18u64).to_f64(), (cy + 78u64).to_f64(), 13.0, eng_pv[ei], 0xECE2E4u32)?
         ei = ei + 1u64
     }
 
-    // Variation Tree + Maia-2 Human Trap Panel
     let ty = by + 440u64
     fb.draw_card(rx, ty, rw, 260u64, 0x1E1215u32, 0x46282Eu32)
-    fb.draw_ttf(fonts.semibold, (rx + 16u64).to_f64(), (ty + 28u64).to_f64(), 14.5, "Variation Tree & Maia-2 Practicality", 0xF7EFEFu32)?
-    fb.draw_ttf(fonts.regular, (rx + 16u64).to_f64(), (ty + 58u64).to_f64(), 13.0, "Main:  1. e4 e5  2. Nf3 Nc6  3. Bc4 Nd4  4. Nxd4 exd4", 0xF7EFEFu32)?
-    fb.draw_ttf(fonts.regular, (rx + 16u64).to_f64(), (ty + 86u64).to_f64(), 12.5, "  Var A: 4. Nxe5? Qg5 5. Bxf7+ Ke7 6. O-O Qxe5 (-2.1)", 0xFB7185u32)?
-    fb.draw_ttf(fonts.regular, (rx + 16u64).to_f64(), (ty + 114u64).to_f64(), 12.5, "  Var B: 4. c3 Nxf3+ 5. Qxf3 Nf6 6. d4 d6 (+0.8)", 0xB5A1A4u32)?
+    fb.draw_ttf(fonts.semibold, (rx + 16u64).to_f64(), (ty + 28u64).to_f64(), 14.5, "Variations", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.regular, (rx + 16u64).to_f64(), (ty + 58u64).to_f64(), 13.0, "1. e4 e5  2. Nf3 Nc6  3. Bc4 Nd4  4. Nxd4 exd4", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.regular, (rx + 28u64).to_f64(), (ty + 86u64).to_f64(), 12.5, "4. Nxe5? Qg5 5. Bxf7+ Ke7 (-2.1)", 0xFB7185u32)?
+    fb.draw_ttf(fonts.regular, (rx + 28u64).to_f64(), (ty + 114u64).to_f64(), 12.5, "4. c3 Nxf3+ 5. Qxf3 Nf6 (+0.8)", 0xB5A1A4u32)?
     fb.fill_rounded_rect(rx + 16u64, ty + 144u64, rw - 32u64, 96u64, 12u64, 0x29181Cu32, .Some(0x523138u32))?
-    fb.draw_ttf(fonts.semibold, (rx + 30u64).to_f64(), (ty + 170u64).to_f64(), 13.5, "System 1 + System 2 Divergence (Maia-2 @ 1500)", 0xF7EFEFu32)?
-    fb.draw_ttf(fonts.regular, (rx + 30u64).to_f64(), (ty + 196u64).to_f64(), 12.5, "Human Trap: 4. Nxe5? played by 62% of humans (-2.1 loss)", 0xFB7185u32)?
-    fb.draw_ttf(fonts.regular, (rx + 30u64).to_f64(), (ty + 220u64).to_f64(), 12.5, "Best Move:  4. Nxd4! found by only 14% (+1.9 advantage)", 0x34D399u32)?
+    fb.draw_ttf(fonts.semibold, (rx + 30u64).to_f64(), (ty + 170u64).to_f64(), 13.5, "Maia-2  1500", 0xF7EFEFu32)?
+    fb.draw_ttf(fonts.regular, (rx + 30u64).to_f64(), (ty + 196u64).to_f64(), 12.5, "Human trap: 4. Nxe5? (62%)", 0xFB7185u32)?
+    fb.draw_ttf(fonts.regular, (rx + 30u64).to_f64(), (ty + 220u64).to_f64(), 12.5, "Best move:  4. Nxd4! (14%)", 0x34D399u32)?
 
     fb.write_png(out_path)?
 }
 
-/// Renders the complete 16-screen realistic-dimension narrative VRT matrix:
-/// - `01`..`12`: `390x844` portrait user journey (cold launch -> import -> analysis -> sheets -> error)
-/// - `13`: `844x390` mobile landscape
-/// - `14`: `390x844` iOS Light (Patricia + Maia-2)
-/// - `15`: `1280x800` desktop concurrent multi-engine
-/// - `16`: `320x568` compact Break-UI stress test
+/// Renders the ultra-decluttered 16-screen realistic-dimension narrative VRT matrix.
 pub fn render_narrative_vrt_matrix(
     out_dir: str,
 ) needs { std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error, chess.FenError, chess.NotationError } {
     let fonts = FontSet.load()?
     let start_tree = chess.MoveTree.startpos()
 
-    // Reusable midgame trees
     let sicilian = chess.MoveTree.startpos()
     for san in ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6", "Nc3", "a6"] {
         let m = chess.parse_san_move(sicilian.current_position(), san)?
@@ -566,28 +562,27 @@ pub fn render_narrative_vrt_matrix(
             opening_title: "Starting position",
             engine_pill: "Stockfish 19",
             white_eval_pct: 52u64,
-            depth_note: "Stockfish 19 - 2 threads - 32 MB hash - warming up",
+            depth_note: "d14   34 / 54 / 12%",
         },
     )?
     fb01.write_png("$out_dir/01_portrait_cold_launch_390x844.png")?
 
-    // 02: Import / Export PGN & FEN Sheet (390x844)
+    // 02: Import & Export Sheet (390x844, no subtitle)
     let fb02 = build_portrait_390x844(start_tree, PortraitSpec { opening_title: "Starting position" })?
-    let sy02 = open_portrait_sheet(mut fb02, fonts, 400u64, "Import & Export", "Paste a PGN game, FEN string, or configure board setup")?
-    fb02.draw_card(20u64, sy02 + 76u64, 350u64, 118u64, 0x140B0Du32, 0x46282Eu32)
-    fb02.draw_ttf(fonts.regular, 32.0, (sy02 + 100u64).to_f64(), 11.5, "[Event \"Candidates 2026\"]", 0xB5A1A4u32)?
-    fb02.draw_ttf(fonts.regular, 32.0, (sy02 + 122u64).to_f64(), 12.0, "1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6", 0xF7EFEFu32)?
-    fb02.draw_ttf(fonts.regular, 32.0, (sy02 + 144u64).to_f64(), 12.0, "5. Nc3 a6 6. Be3 e5 7. Nb3 Be6", 0xF7EFEFu32)?
-    fb02.draw_ttf(fonts.regular, 32.0, (sy02 + 174u64).to_f64(), 11.0, "FEN: rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R", 0x9A8689u32)?
-    fb02.draw_card(20u64, sy02 + 208u64, 170u64, 42u64, 0x29181Cu32, 0x46282Eu32)
-    fb02.draw_ttf_centered(fonts.semibold, 20u64, sy02 + 208u64, 170u64, 42u64, 12.5, "Paste clipboard", 0xF7EFEFu32)?
-    fb02.draw_card(200u64, sy02 + 208u64, 170u64, 42u64, 0x29181Cu32, 0x46282Eu32)
-    fb02.draw_ttf_centered(fonts.semibold, 200u64, sy02 + 208u64, 170u64, 42u64, 12.5, "Chess960: Off", 0xF7EFEFu32)?
-    fb02.draw_card(20u64, sy02 + 262u64, 350u64, 44u64, 0xE11D48u32, 0xFB7185u32)
-    fb02.draw_ttf_centered(fonts.semibold, 20u64, sy02 + 262u64, 350u64, 44u64, 13.5, "Load into Analysis Board", 0xFFFFFFu32)?
+    let sy02 = open_portrait_sheet(mut fb02, fonts, 380u64, "Import")?
+    fb02.draw_card(20u64, sy02 + 58u64, 350u64, 112u64, 0x140B0Du32, 0x46282Eu32)
+    fb02.draw_ttf(fonts.regular, 32.0, (sy02 + 84u64).to_f64(), 12.0, "1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6", 0xF7EFEFu32)?
+    fb02.draw_ttf(fonts.regular, 32.0, (sy02 + 106u64).to_f64(), 12.0, "5. Nc3 a6 6. Be3 e5 7. Nb3 Be6", 0xF7EFEFu32)?
+    fb02.draw_ttf(fonts.mono_bold, 32.0, (sy02 + 144u64).to_f64(), 10.5, "rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5", 0x9A8689u32)?
+    fb02.draw_card(20u64, sy02 + 184u64, 170u64, 42u64, 0x29181Cu32, 0x46282Eu32)
+    fb02.draw_ttf_centered(fonts.semibold, 20u64, sy02 + 184u64, 170u64, 42u64, 12.5, "Paste", 0xF7EFEFu32)?
+    fb02.draw_card(200u64, sy02 + 184u64, 170u64, 42u64, 0x29181Cu32, 0x46282Eu32)
+    fb02.draw_ttf_centered(fonts.semibold, 200u64, sy02 + 184u64, 170u64, 42u64, 12.5, "Chess960", 0xF7EFEFu32)?
+    fb02.draw_card(20u64, sy02 + 238u64, 350u64, 44u64, 0xE11D48u32, 0xFB7185u32)
+    fb02.draw_ttf_centered(fonts.semibold, 20u64, sy02 + 238u64, 350u64, 44u64, 13.5, "Load game", 0xFFFFFFu32)?
     fb02.write_png("$out_dir/02_portrait_import_fen_pgn_sheet_390x844.png")?
 
-    // 03: Midgame MultiPV + Scrollable Move Tape (390x844)
+    // 03: Midgame MultiPV + Scrollable Move Tape (390x844 — NO unlabeled dots on live board!)
     let tape03: Vec<str> = ["3.d4", "cxd4", "4.Nxd4", "Nf6", "5.Nc3", "a6"]
     let arr03 = Vec.new<BoardArrow>()
     arr03.push(BoardArrow { from: chess.Square { file: 2u8, rank: 0u8 }, to: chess.Square { file: 4u8, rank: 2u8 }, rgb: 0x1F8A70u32, alpha: 210u8 })
@@ -595,37 +590,36 @@ pub fn render_narrative_vrt_matrix(
     let fb03 = build_portrait_390x844(
         sicilian,
         PortraitSpec {
-            opening_title: "Sicilian Najdorf (B90)",
+            opening_title: "Sicilian Najdorf",
             white_eval_pct: 56u64,
             pv1_score: "+0.5",
-            pv1_line: "6. Be3 e5 7. Nb3 Be6 8. f3 Be7",
+            pv1_line: "6. Be3 e5 7. Nb3",
             pv2_score: "+0.4",
-            pv2_line: "6. Bg5 e6 7. f4 Qb6 8. Qd2",
+            pv2_line: "6. Bg5 e6 7. f4",
             pv3_score: "+0.3",
-            pv3_line: "6. Be2 e5 7. Nb3 Be7 8. O-O",
-            depth_note: "Stockfish 19 - Depth 24 - 1.8M n/s - WDL 380/510/110",
+            pv3_line: "6. Be2 e5 7. Nb3",
+            depth_note: "d24   38 / 51 / 11%",
             move_tape: tape03,
             active_move_idx: 5u64,
             arrows: arr03,
-            scrubber: true,
         },
     )?
     fb03.write_png("$out_dir/03_portrait_midgame_multipv_movetape_390x844.png")?
 
-    // 04: Drag / Selected Square Legal Targets + Variation Branching (390x844)
+    // 04: Drag / Selected Square Legal Targets (390x844)
     let tape04: Vec<str> = ["3.d4", "cxd4", "4.Nxd4", "Nf6", "5.Nc3", "a6"]
     let fb04 = build_portrait_390x844(
         sicilian,
         PortraitSpec {
-            opening_title: "Sicilian Najdorf (B90)",
+            opening_title: "Sicilian Najdorf",
             white_eval_pct: 56u64,
             pv1_score: "+0.5",
-            pv1_line: "6. Be3 e5 7. Nb3 Be6 8. f3",
+            pv1_line: "6. Be3 e5 7. Nb3",
             pv2_score: "+0.4",
-            pv2_line: "6. Bg5 e6 7. f4 Qb6 8. Qd2",
+            pv2_line: "6. Bg5 e6 7. f4",
             pv3_score: "+0.3",
-            pv3_line: "6. f3 e5 7. Nb3 Be6 8. Be3",
-            depth_note: "Branching new variation from move 6 - 5 legal targets",
+            pv3_line: "6. f3 e5 7. Nb3",
+            depth_note: "d24   38 / 51 / 11%",
             move_tape: tape04,
             active_move_idx: 5u64,
             selected: .Some(chess.Square { file: 2u8, rank: 0u8 }),
@@ -639,21 +633,21 @@ pub fn render_narrative_vrt_matrix(
     let fb05 = build_portrait_390x844(
         promo_tree,
         PortraitSpec {
-            opening_title: "Endgame Study",
+            opening_title: "Endgame",
             white_eval_pct: 92u64,
             pv1_score: "+8.4",
-            pv1_line: "1. a8=Q+ Kg7 2. Qa7+ Kf6",
+            pv1_line: "1. a8=Q+ Kg7 2. Qa7+",
             pv2_score: "+5.1",
-            pv2_line: "1. a8=R+ Kg7 2. Ra7+ Kf6",
-            pv3_score: "+0.0",
-            pv3_line: "1. a8=B Kg7 2. Kg2 Kf6",
-            depth_note: "Choose promotion piece (Queen / Rook / Bishop / Knight)",
+            pv2_line: "1. a8=R+ Kg7 2. Ra7+",
+            pv3_score: "0.0",
+            pv3_line: "1. a8=B Kg7 2. Kg2",
+            depth_note: "d20   96 / 4 / 0%",
             promo_overlay: true,
         },
     )?
     fb05.write_png("$out_dir/05_portrait_promotion_picker_390x844.png")?
 
-    // 06: Analysis Aids + System 1+2 Human Trap (390x844)
+    // 06: Analysis Aids + System 1+2 Human Trap (390x844 — labeled Key moments bar for Review mode)
     let tape06: Vec<str> = ["1.e4", "e5", "2.Nf3", "Nc6", "3.Bc4", "Nd4"]
     let arr06 = Vec.new<BoardArrow>()
     arr06.push(BoardArrow { from: chess.Square { file: 5u8, rank: 2u8 }, to: chess.Square { file: 3u8, rank: 3u8 }, rgb: 0x1F8A70u32, alpha: 215u8 })
@@ -664,54 +658,55 @@ pub fn render_narrative_vrt_matrix(
     let fb06 = build_portrait_390x844(
         italian_trap,
         PortraitSpec {
-            opening_title: "Italian Game - Trap",
+            opening_title: "Italian Game",
             engine_pill: "SF19 + Maia-2",
             white_eval_pct: 68u64,
             pv1_score: "+1.9",
-            pv1_line: "4. Nxd4! exd4 5. O-O d6 (Only move)",
+            pv1_line: "4. Nxd4! exd4 5. O-O",
             pv2_score: "+0.8",
-            pv2_line: "4. c3 Nxf3+ 5. Qxf3 Nf6",
+            pv2_line: "4. c3 Nxf3+ 5. Qxf3",
             pv3_score: "-2.1",
-            pv3_line: "4. Nxe5? Qg5! (62% human trap)",
-            depth_note: "System 1+2: Maia-2 1500 predicts Nxe5? (62%) - Stockfish: Nxd4!",
+            pv3_line: "4. Nxe5? (62% trap)",
+            depth_note: "d24   61 / 34 / 5%",
             move_tape: tape06,
             active_move_idx: 5u64,
             arrows: arr06,
             badges: b06,
-            scrubber: true,
+            review_scrubber_label: "Key moments   2 / 5",
         },
     )?
     fb06.write_png("$out_dir/06_portrait_analysis_aids_system12_390x844.png")?
 
-    // 07: Engine Settings & Selector Sheet (390x844)
-    let fb07 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf (B90)" })?
-    let sy07 = open_portrait_sheet(mut fb07, fonts, 480u64, "Engines & UCI Options", "1 active search engine + optional Maia-2 companion")?
-    let e_names: [str; 5] = ["Stockfish 19 (Bundled)", "Leela Chess Zero (Lc0)", "Patricia 4 (Aggressive)", "Maia-2 (Human Prior)", "Toby 2 (Remote / Desktop)"]
-    let e_stats: [str; 5] = ["Ready - NNUE embedded", "Download weights (42 MB)", "Ready - MIT local", "Ready - FP16 ONNX 42 MB", "Remote UCI endpoint"]
+    // 07: Decluttered Engines Sheet (390x844 — no subtitle, scannable left title + right status badge)
+    let fb07 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf" })?
+    let sy07 = open_portrait_sheet(mut fb07, fonts, 450u64, "Engines")?
+    let e_names: [str; 5] = ["Stockfish 19", "Leela (Lc0)", "Patricia 4", "Maia-2", "Toby 2"]
+    let e_stats: [str; 5] = ["Ready", "42 MB", "Ready", "Ready", "Remote"]
+    let e_cols: [u32; 5] = [0x34D399u32, 0xFBBF24u32, 0x34D399u32, 0x34D399u32, 0x9CA3AFu32]
     let ei = 0u64
     while ei < 5u64 {
-        let ry = sy07 + 72u64 + ei * 52u64
+        let ry = sy07 + 58u64 + ei * 50u64
         let sel_bd = if ei == 0u64 { 0xE11D48u32 } else { 0x3E252Bu32 }
-        fb07.draw_card(20u64, ry, 350u64, 44u64, 0x26171Bu32, sel_bd)
-        fb07.draw_ttf(fonts.semibold, 32.0, (ry + 18u64).to_f64(), 12.5, e_names[ei], 0xF7EFEFu32)?
-        fb07.draw_ttf(fonts.regular, 32.0, (ry + 35u64).to_f64(), 11.0, e_stats[ei], 0xB5A1A4u32)?
+        fb07.draw_card(20u64, ry, 350u64, 42u64, 0x26171Bu32, sel_bd)
+        fb07.draw_ttf(fonts.semibold, 32.0, (ry + 25u64).to_f64(), 13.0, e_names[ei], 0xF7EFEFu32)?
+        fb07.fill_rounded_rect(294u64, ry + 10u64, 64u64, 22u64, 11u64, 0x140B0Du32, .None)?
+        fb07.draw_ttf_centered(fonts.semibold, 294u64, ry + 10u64, 64u64, 22u64, 10.5, e_stats[ei], e_cols[ei])?
         ei = ei + 1u64
     }
-    fb07.draw_card(20u64, sy07 + 340u64, 350u64, 62u64, 0x140B0Du32, 0x46282Eu32)
-    fb07.draw_ttf(fonts.semibold, 32.0, (sy07 + 362u64).to_f64(), 12.0, "Mobile thermal caps:  Threads 2   Hash 32 MB   MultiPV 3", 0xF7EFEFu32)?
-    fb07.draw_ttf(fonts.regular, 32.0, (sy07 + 384u64).to_f64(), 11.0, "UCI_ShowWDL: On   EvalFile: nn-1a298aa575a0.nnue", 0xB5A1A4u32)?
+    fb07.draw_card(20u64, sy07 + 318u64, 350u64, 48u64, 0x140B0Du32, 0x46282Eu32)
+    fb07.draw_ttf(fonts.mono_bold, 32.0, (sy07 + 346u64).to_f64(), 11.5, "2 Threads   32 MB Hash   MultiPV 3", 0xD8C6C9u32)?
     fb07.write_png("$out_dir/07_portrait_engine_settings_sheet_390x844.png")?
 
-    // 08: Opt-In Lichess Masters Explorer Sheet (390x844)
-    let fb08 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf (B90)" })?
-    let sy08 = open_portrait_sheet(mut fb08, fonts, 460u64, "Masters Explorer", "Lichess OTB database (opt-in) - 18,420 master games")?
+    // 08: Decluttered Masters Explorer Sheet (390x844)
+    let fb08 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf" })?
+    let sy08 = open_portrait_sheet(mut fb08, fonts, 430u64, "Masters")?
     let m_sans: [str; 4] = ["6. Be3", "6. Bg5", "6. Be2", "6. f3"]
     let m_cnts: [str; 4] = ["7,412", "5,108", "3,290", "1,840"]
     let m_ws: [u64; 4] = [39u64, 41u64, 35u64, 40u64]
     let m_ds: [u64; 4] = [34u64, 32u64, 38u64, 33u64]
     let mi = 0u64
     while mi < 4u64 {
-        let ry = sy08 + 74u64 + mi * 46u64
+        let ry = sy08 + 58u64 + mi * 46u64
         fb08.draw_card(20u64, ry, 350u64, 38u64, 0x26171Bu32, 0x3E252Bu32)
         fb08.draw_ttf(fonts.semibold, 32.0, (ry + 24u64).to_f64(), 13.0, m_sans[mi], 0xF7EFEFu32)?
         fb08.draw_ttf(fonts.mono_bold, 100.0, (ry + 24u64).to_f64(), 11.5, m_cnts[mi], 0xB5A1A4u32)?
@@ -724,30 +719,28 @@ pub fn render_narrative_vrt_matrix(
         fb08.fill_rect(bx0 + ww + dw, ry + 13u64, bw0 - ww - dw, 12u64, 0x2D1B1Fu32, 255u8)
         mi = mi + 1u64
     }
-    fb08.draw_ttf(fonts.semibold, 22.0, (sy08 + 278u64).to_f64(), 12.5, "Top Master Games (tap to import PGN)", 0xF7EFEFu32)?
-    fb08.draw_card(20u64, sy08 + 290u64, 350u64, 44u64, 0x26171Bu32, 0x3E252Bu32)
-    fb08.draw_ttf(fonts.semibold, 32.0, (sy08 + 308u64).to_f64(), 12.0, "Carlsen (2832) - Caruana (2805)  1-0", 0xF7EFEFu32)?
-    fb08.draw_ttf(fonts.regular, 32.0, (sy08 + 325u64).to_f64(), 11.0, "Norway Chess 2024 - 41 moves", 0xB5A1A4u32)?
+    fb08.draw_card(20u64, sy08 + 252u64, 350u64, 44u64, 0x26171Bu32, 0x3E252Bu32)
+    fb08.draw_ttf(fonts.semibold, 32.0, (sy08 + 270u64).to_f64(), 12.0, "Carlsen - Caruana   1-0", 0xF7EFEFu32)?
+    fb08.draw_ttf(fonts.regular, 32.0, (sy08 + 287u64).to_f64(), 11.0, "Norway Chess 2024", 0xB5A1A4u32)?
     fb08.write_png("$out_dir/08_portrait_masters_explorer_sheet_390x844.png")?
 
-    // 09: White vs. Black Game Report Sheet (390x844)
-    let fb09 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf (B90)" })?
-    let sy09 = open_portrait_sheet(mut fb09, fonts, 560u64, "Game Report", "White vs. Black - Stockfish 19 depth 24")?
-    fb09.draw_card(20u64, sy09 + 72u64, 170u64, 70u64, 0x26171Bu32, 0x46282Eu32)
-    fb09.draw_ttf(fonts.semibold, 34.0, (sy09 + 94u64).to_f64(), 12.5, "White", 0xF7EFEFu32)?
-    fb09.draw_ttf(fonts.mono_bold, 34.0, (sy09 + 126u64).to_f64(), 21.0, "94%", 0xFFFFFFu32)?
-    fb09.draw_card(200u64, sy09 + 72u64, 170u64, 70u64, 0x26171Bu32, 0x46282Eu32)
-    fb09.draw_ttf(fonts.semibold, 214.0, (sy09 + 94u64).to_f64(), 12.5, "Black", 0xF7EFEFu32)?
-    fb09.draw_ttf(fonts.mono_bold, 214.0, (sy09 + 126u64).to_f64(), 21.0, "87%", 0xE2C8CCu32)?
-    // Dual phase bars
-    fb09.draw_card(20u64, sy09 + 154u64, 350u64, 122u64, 0x26171Bu32, 0x46282Eu32)
+    // 09: Decluttered White vs. Black Game Report Sheet (390x844)
+    let fb09 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf" })?
+    let sy09 = open_portrait_sheet(mut fb09, fonts, 540u64, "Game Report")?
+    fb09.draw_card(20u64, sy09 + 58u64, 170u64, 68u64, 0x26171Bu32, 0x46282Eu32)
+    fb09.draw_ttf(fonts.semibold, 34.0, (sy09 + 80u64).to_f64(), 12.5, "White", 0xF7EFEFu32)?
+    fb09.draw_ttf(fonts.mono_bold, 34.0, (sy09 + 112u64).to_f64(), 21.0, "94%", 0xFFFFFFu32)?
+    fb09.draw_card(200u64, sy09 + 58u64, 170u64, 68u64, 0x26171Bu32, 0x46282Eu32)
+    fb09.draw_ttf(fonts.semibold, 214.0, (sy09 + 80u64).to_f64(), 12.5, "Black", 0xF7EFEFu32)?
+    fb09.draw_ttf(fonts.mono_bold, 214.0, (sy09 + 112u64).to_f64(), 21.0, "87%", 0xE2C8CCu32)?
+    fb09.draw_card(20u64, sy09 + 138u64, 350u64, 122u64, 0x26171Bu32, 0x46282Eu32)
     let phases: [str; 3] = ["Opening", "Middlegame", "Endgame"]
     let wp: [u64; 3] = [92u64, 95u64, 96u64]
     let bp: [u64; 3] = [90u64, 82u64, 89u64]
     let wl: [str; 3] = ["92/90", "95/82", "96/89"]
     let pi9 = 0u64
     while pi9 < 3u64 {
-        let ry = sy09 + 172u64 + pi9 * 32u64
+        let ry = sy09 + 156u64 + pi9 * 32u64
         fb09.draw_ttf(fonts.regular, 32.0, (ry + 12u64).to_f64(), 12.0, phases[pi9], 0xD8C6C9u32)?
         fb09.fill_rounded_rect(122u64, ry + 2u64, 170u64, 6u64, 3u64, 0x140B0Du32, .None)?
         fb09.fill_rounded_rect(122u64, ry + 2u64, (170u64 * wp[pi9]) / 100u64, 6u64, 3u64, 0x34D399u32, .None)?
@@ -756,14 +749,13 @@ pub fn render_narrative_vrt_matrix(
         fb09.draw_ttf(fonts.mono_bold, 302.0, (ry + 13u64).to_f64(), 11.0, wl[pi9], 0xE8D8DBu32)?
         pi9 = pi9 + 1u64
     }
-    // Turning points
-    fb09.draw_card(20u64, sy09 + 288u64, 350u64, 134u64, 0x26171Bu32, 0x46282Eu32)
-    fb09.draw_ttf(fonts.semibold, 32.0, (sy09 + 310u64).to_f64(), 12.5, "Key turning points", 0xF7EFEFu32)?
-    let kms: [str; 3] = ["14. Bxh7+   Brilliant sacrifice", "22... Re8?  Missed Bc6 defense", "31. Nf7#    Forced checkmate"]
+    fb09.draw_card(20u64, sy09 + 272u64, 350u64, 134u64, 0x26171Bu32, 0x46282Eu32)
+    fb09.draw_ttf(fonts.semibold, 32.0, (sy09 + 294u64).to_f64(), 12.5, "Key moments", 0xF7EFEFu32)?
+    let kms: [str; 3] = ["14. Bxh7+   Brilliant", "22... Re8?  Mistake", "31. Nf7#    Checkmate"]
     let kme: [str; 3] = ["+3.8", "+5.4", "M1"]
     let ki9 = 0u64
     while ki9 < 3u64 {
-        let ry = sy09 + 324u64 + ki9 * 30u64
+        let ry = sy09 + 308u64 + ki9 * 30u64
         fb09.draw_ttf(fonts.regular, 32.0, (ry + 15u64).to_f64(), 12.0, kms[ki9], 0xE8D8DBu32)?
         fb09.fill_rounded_rect(314u64, ry + 2u64, 44u64, 20u64, 10u64, 0x140B0Du32, .Some(0x523138u32))?
         fb09.draw_ttf_centered(fonts.mono_bold, 314u64, ry + 2u64, 44u64, 20u64, 11.0, kme[ki9], 0xF7EFEFu32)?
@@ -771,10 +763,10 @@ pub fn render_narrative_vrt_matrix(
     }
     fb09.write_png("$out_dir/09_portrait_game_report_white_black_390x844.png")?
 
-    // 10: Appearance Sheet (Blood Dark / Blood Light / Radiant Indigo + Piece Sets) (390x844)
-    let fb10 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf (B90)" })?
-    let sy10 = open_portrait_sheet(mut fb10, fonts, 430u64, "Appearance", "Board themes & traced vector piece sets")?
-    let sw_names: [str; 4] = ["Blood Dark", "Blood Light", "Radiant Indigo", "Classic Green"]
+    // 10: Decluttered Appearance Sheet (390x844)
+    let fb10 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf" })?
+    let sy10 = open_portrait_sheet(mut fb10, fonts, 410u64, "Appearance")?
+    let sw_names: [str; 4] = ["Blood Dark", "Blood Light", "Radiant Indigo", "Green"]
     let sw_l: [u32; 4] = [0xEFE4DFu32, 0xF5ECE9u32, 0xE2E4FAu32, 0xE9E5D4u32]
     let sw_d: [u32; 4] = [0x8C3B43u32, 0x9E474Eu32, 0x6F6CE8u32, 0x6A994Fu32]
     let si = 0u64
@@ -782,9 +774,8 @@ pub fn render_narrative_vrt_matrix(
         let col = si % 2u64
         let row = si / 2u64
         let cx = 20u64 + col * 180u64
-        let cy = sy10 + 74u64 + row * 72u64
+        let cy = sy10 + 58u64 + row * 72u64
         fb10.draw_card(cx, cy, 170u64, 62u64, 0x26171Bu32, if si == 0u64 { 0xE11D48u32 } else { 0x3E252Bu32 })
-        // 2x2 mini swatch
         fb10.fill_rect(cx + 12u64, cy + 15u64, 16u64, 16u64, sw_l[si], 255u8)
         fb10.fill_rect(cx + 28u64, cy + 15u64, 16u64, 16u64, sw_d[si], 255u8)
         fb10.fill_rect(cx + 12u64, cy + 31u64, 16u64, 16u64, sw_d[si], 255u8)
@@ -792,13 +783,13 @@ pub fn render_narrative_vrt_matrix(
         fb10.draw_ttf(fonts.semibold, (cx + 54u64).to_f64(), (cy + 36u64).to_f64(), 12.0, sw_names[si], 0xF7EFEFu32)?
         si = si + 1u64
     }
-    fb10.draw_ttf(fonts.semibold, 22.0, (sy10 + 240u64).to_f64(), 12.5, "Piece set", 0xF7EFEFu32)?
+    fb10.draw_ttf(fonts.semibold, 22.0, (sy10 + 224u64).to_f64(), 12.5, "Pieces", 0xF7EFEFu32)?
     let p_names: [str; 3] = ["Regent", "Pebble", "Vertex"]
     let p_themes: [assets_svg.PieceTheme; 3] = [assets_svg.PieceTheme.Regent, assets_svg.PieceTheme.Pebble, assets_svg.PieceTheme.Vertex]
     let pti = 0u64
     while pti < 3u64 {
         let px = 20u64 + pti * 120u64
-        let py = sy10 + 252u64
+        let py = sy10 + 236u64
         fb10.draw_card(px, py, 110u64, 86u64, 0x26171Bu32, if pti == 0u64 { 0xE11D48u32 } else { 0x3E252Bu32 })
         let k_path = assets_svg.piece_svg_path(p_themes[pti], chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight })
         let k_bytes = std.sys.Fs.read(k_path)?
@@ -809,44 +800,54 @@ pub fn render_narrative_vrt_matrix(
     }
     fb10.write_png("$out_dir/10_portrait_appearance_blood_themes_390x844.png")?
 
-    // 11: App Settings Sheet (390x844)
-    let fb11 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf (B90)" })?
-    let sy11 = open_portrait_sheet(mut fb11, fonts, 460u64, "App Settings", "Analysis aids, Maia-2 calibration, storage & license")?
-    let s_rows: [str; 6] = [
-        "Best-move & threat arrows              On",
-        "Maia-2 human target rating           1500",
-        "Reduced motion                         Off",
-        "Lichess Masters OAuth          Disconnected",
-        "Local SQLite & weights cache       44.2 MB",
-        "License              GPL-3.0-or-later (OSS)",
-    ]
+    // 11: Crisp App Settings Sheet (390x844 — REAL right-aligned pill toggle switches & value chips!)
+    let fb11 = build_portrait_390x844(sicilian, PortraitSpec { opening_title: "Sicilian Najdorf" })?
+    let sy11 = open_portrait_sheet(mut fb11, fonts, 430u64, "Settings")?
+    let s_labels: [str; 6] = ["Arrows", "Maia-2 rating", "Reduced motion", "Lichess Masters", "Storage", "License"]
     let sri = 0u64
     while sri < 6u64 {
-        let ry = sy11 + 74u64 + sri * 50u64
+        let ry = sy11 + 58u64 + sri * 50u64
         fb11.draw_card(20u64, ry, 350u64, 42u64, 0x26171Bu32, 0x3E252Bu32)
-        fb11.draw_ttf(fonts.regular, 32.0, (ry + 25u64).to_f64(), 12.0, s_rows[sri], 0xF7EFEFu32)?
+        fb11.draw_ttf(fonts.semibold, 34.0, (ry + 25u64).to_f64(), 12.5, s_labels[sri], 0xF7EFEFu32)?
+        if sri == 0u64 {
+            draw_toggle_switch(mut fb11, 314u64, ry + 9u64, true, 0xE11D48u32)?
+        } else if sri == 1u64 {
+            fb11.fill_rounded_rect(300u64, ry + 9u64, 56u64, 24u64, 12u64, 0x140B0Du32, .Some(0x46282Eu32))?
+            fb11.draw_ttf_centered(fonts.mono_bold, 300u64, ry + 9u64, 56u64, 24u64, 11.5, "1500", 0xF7EFEFu32)?
+        } else if sri == 2u64 {
+            draw_toggle_switch(mut fb11, 314u64, ry + 9u64, false, 0xE11D48u32)?
+        } else if sri == 3u64 {
+            draw_toggle_switch(mut fb11, 314u64, ry + 9u64, false, 0xE11D48u32)?
+        } else if sri == 4u64 {
+            fb11.fill_rounded_rect(294u64, ry + 9u64, 62u64, 24u64, 12u64, 0x140B0Du32, .Some(0x46282Eu32))?
+            fb11.draw_ttf_centered(fonts.mono_bold, 294u64, ry + 9u64, 62u64, 24u64, 11.0, "44 MB", 0xB5A1A4u32)?
+        } else {
+            fb11.fill_rounded_rect(296u64, ry + 9u64, 60u64, 24u64, 12u64, 0x140B0Du32, .Some(0x46282Eu32))?
+            fb11.draw_ttf_centered(fonts.semibold, 296u64, ry + 9u64, 60u64, 24u64, 11.0, "GPLv3", 0xB5A1A4u32)?
+        }
         sri = sri + 1u64
     }
     fb11.write_png("$out_dir/11_portrait_app_settings_sheet_390x844.png")?
 
-    // 12: Honest Offline / Rate-Limit Error State (390x844)
+    // 12: Crisp 1-Line Offline / HTTP 429 Banner (390x844)
     let tape12: Vec<str> = ["3.d4", "cxd4", "4.Nxd4", "Nf6", "5.Nc3", "a6"]
     let fb12 = build_portrait_390x844(
         sicilian,
         PortraitSpec {
-            opening_title: "Sicilian Najdorf (B90)",
+            opening_title: "Sicilian Najdorf",
             engine_pill: "Stockfish 19",
             white_eval_pct: 56u64,
             pv1_score: "+0.5",
-            pv1_line: "6. Be3 e5 7. Nb3 Be6",
+            pv1_line: "6. Be3 e5 7. Nb3",
             pv2_score: "+0.4",
-            pv2_line: "6. Bg5 e6 7. f4 Qb6",
+            pv2_line: "6. Bg5 e6 7. f4",
             pv3_score: "+0.3",
-            pv3_line: "6. Be2 e5 7. Nb3 Be7",
-            depth_note: "Offline mode - Lc0 weights not downloaded",
+            pv3_line: "6. Be2 e5 7. Nb3",
+            depth_note: "d24   38 / 51 / 11%",
             move_tape: tape12,
             active_move_idx: 5u64,
-            status_banner: "Lichess Masters HTTP 429 - pausing requests for 60s",
+            status_banner: "Masters paused (60s)",
+            status_chip: "Offline OK",
             status_banner_rgb: 0xD97706u32,
         },
     )?
@@ -855,7 +856,7 @@ pub fn render_narrative_vrt_matrix(
     // 13: Mobile Landscape (844x390)
     render_landscape_844x390_png(italian_trap, "$out_dir/13_landscape_mobile_analysis_844x390.png")?
 
-    // 14: iOS Light App Store MIT View (390x844)
+    // 14: iOS Light (390x844)
     let tape14: Vec<str> = ["3.d4", "cxd4", "4.Nxd4", "Nf6", "5.Nc3", "a6"]
     let fb14 = build_portrait_390x844(
         sicilian,
@@ -863,16 +864,16 @@ pub fn render_narrative_vrt_matrix(
             theme: Theme.Walnut,
             piece_theme: assets_svg.PieceTheme.Pebble,
             light_mode: true,
-            opening_title: "Sicilian Najdorf (B90)",
-            engine_pill: "Patricia + Maia",
+            opening_title: "Sicilian Najdorf",
+            engine_pill: "Patricia",
             white_eval_pct: 56u64,
             pv1_score: "+0.5",
-            pv1_line: "6. Be3 e5 7. Nb3 Be6 8. f3",
+            pv1_line: "6. Be3 e5 7. Nb3",
             pv2_score: "+0.4",
-            pv2_line: "6. Bg5 e6 7. f4 Qb6 8. Qd2",
+            pv2_line: "6. Bg5 e6 7. f4",
             pv3_score: "+0.3",
-            pv3_line: "6. Be2 e5 7. Nb3 Be7 8. O-O",
-            depth_note: "Patricia 4 (local MIT) + Maia-2 CoreML companion",
+            pv3_line: "6. Be2 e5 7. Nb3",
+            depth_note: "d21   37 / 51 / 12%",
             move_tape: tape14,
             active_move_idx: 5u64,
         },
@@ -893,7 +894,6 @@ pub fn render_narrative_vrt_matrix(
             flipped: true,
             white_eval_pct: 56u64,
             header_text: "Sicilian Najdorf",
-            header_tag: "B90",
             eval_badge: "+0.5",
             pv_text: "6. Be3 e5 7. Nb3",
         },
