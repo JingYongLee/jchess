@@ -39,6 +39,9 @@ class MainActivity : ComponentActivity() {
     private var activePkce: LichessOAuthHelper.PkceSession? = null
     private var pendingIconKey: String? = null
     @Volatile private var lichessToken: String? = null
+    private val mastersCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
+    }
 
     private val openPgnLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -145,8 +148,12 @@ class MainActivity : ComponentActivity() {
         if (wm.isInstalled()) {
             EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
-        lichessToken = getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
-            .getString("access_token", null)
+        val lPrefs = getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
+        lichessToken = lPrefs.getString("access_token", null)
+        if (!lichessToken.isNullOrEmpty()) {
+            val uname = lPrefs.getString("username", "Connected") ?: "Connected"
+            EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$uname".toByteArray(StandardCharsets.UTF_8))
+        }
         bleTransport = BleChessTransport(this) { ev ->
             EngineProcessHost.nativeFeedClipText(ev.toByteArray(StandardCharsets.UTF_8))
         }
@@ -178,6 +185,12 @@ class MainActivity : ComponentActivity() {
         } else if (req.startsWith("MASTERS:")) {
             val fen = req.removePrefix("MASTERS:")
             fetchMastersAsync(fen)
+        } else if (req == "LICHESS_DISCONNECT") {
+            lichessToken = null
+            synchronized(mastersCache) { mastersCache.clear() }
+            getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE).edit().clear().apply()
+            EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
+            Toast.makeText(this, "Disconnected from Lichess", Toast.LENGTH_SHORT).show()
         } else if (req.startsWith("THEME:")) {
             val key = req.removePrefix("THEME:")
             if (launcherAliases.containsKey(key)) {
@@ -332,13 +345,19 @@ class MainActivity : ComponentActivity() {
             val res = LichessOAuthHelper.exchangeCodeForToken(code, pkce.verifier)
             if (res.isSuccess) {
                 val token = res.getOrThrow()
+                val username = LichessOAuthHelper.fetchUsername(token)
                 lichessToken = token
                 getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
-                    .edit().putString("access_token", token).apply()
+                    .edit()
+                    .putString("access_token", token)
+                    .putString("username", username)
+                    .apply()
+                EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$username".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
-                    Toast.makeText(this, "Connected to Lichess", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Connected as $username", Toast.LENGTH_SHORT).show()
                 }
             } else {
+                EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Lichess sign-in failed", Toast.LENGTH_SHORT).show()
                 }
@@ -350,6 +369,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun fetchMastersAsync(fen: String) {
+        val cached = synchronized(mastersCache) { mastersCache[fen] }
+        if (cached != null) {
+            EngineProcessHost.nativeFeedClipText(cached.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
         Thread({
             try {
                 val encoded = URLEncoder.encode(fen, "UTF-8")
@@ -383,15 +407,22 @@ class MainActivity : ComponentActivity() {
                             val bp = maxOf(0L, 100L - wp - dp)
                             sb.append(m.optString("san")).append('|')
                                 .append(m.optString("uci")).append('|')
-                                .append("${tot} games").append('|')
-                                .append("$wp/$dp/$bp%\n")
+                                .append("$tot").append('|')
+                                .append("$wp/$dp/$bp%").append('|')
+                                .append(wp).append('|')
+                                .append(dp).append('|')
+                                .append(bp).append('\n')
                         }
                     }
-                    EngineProcessHost.nativeFeedClipText(sb.toString().toByteArray(StandardCharsets.UTF_8))
+                    val payload = sb.toString()
+                    synchronized(mastersCache) { mastersCache[fen] = payload }
+                    EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                } else {
+                    EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }, "jchess-masters-http").apply {
             isDaemon = true

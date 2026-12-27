@@ -37,6 +37,7 @@ pub struct Session {
     pub synced_icon_key: str = ""
     pub synced_keep_screen: bool = false
     pub last_maia2_key: str = ""
+    pub last_masters_fen: str = ""
     pub dirty: bool = false
     pub fonts_bound: bool = false
 }
@@ -282,11 +283,28 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
     }
     if s.app.pending_masters_action == 1u8 {
         s.app.pending_masters_action = 0u8
-        let m_req = "MASTERS:${s.app.current_position().to_fen()}"
+        let fen = s.app.current_position().to_fen()
+        s.last_masters_fen = fen.clone()
+        let m_req = "MASTERS:${fen}"
         let _ = Bridge.clip_push_req(std.bytes.of_str(m_req).view_of())
     } else if s.app.pending_masters_action == 2u8 {
         s.app.pending_masters_action = 0u8
         let _ = Bridge.clip_push_req(std.bytes.of_str("OAUTH").view_of())
+    } else if s.app.pending_masters_action == 3u8 {
+        s.app.pending_masters_action = 0u8
+        s.last_masters_fen = ""
+        let _ = Bridge.clip_push_req(std.bytes.of_str("LICHESS_DISCONNECT").view_of())
+    }
+    // Auto-fetch Lichess Masters when connected and viewing the Masters tab
+    if s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { .. } {
+        let cur_fen = s.app.current_position().to_fen()
+        if cur_fen != s.last_masters_fen {
+            s.last_masters_fen = cur_fen.clone()
+            s.app.masters_fetch = ui_chess.MastersFetchState.Loading { fen: cur_fen.clone() }
+            let m_req = "MASTERS:${cur_fen}"
+            let _ = Bridge.clip_push_req(std.bytes.of_str(m_req).view_of())
+            s.dirty = true
+        }
     }
     if !s.app.pending_sfx.is_empty() {
         let sfx = s.app.pending_sfx.clone()
@@ -357,8 +375,11 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
             }
         }
         if !clip_text.is_empty() {
-            if clip_text.starts_with("MASTERS_") {
+            if clip_text.starts_with("MASTERS_") || clip_text.starts_with("LICHESS_") {
                 s.app.apply_masters_payload(clip_text)
+                if clip_text.starts_with("LICHESS_AUTH|") {
+                    s.last_masters_fen = ""
+                }
             } else if clip_text.starts_with("MAIA2_") {
                 s.app.apply_maia2_payload(clip_text)
             } else if clip_text.starts_with("BLE_") {

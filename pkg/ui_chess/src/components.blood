@@ -648,3 +648,94 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
         }
     }
 }
+
+/// Shared Masters Opening Explorer tab content (droidchess-inspired single-state OAuth + auto-fetch + W/D/L bars).
+pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp) {
+    let eco_lbl = if !s.opening_eco.is_empty() {
+        "${s.opening_eco} · ${s.opening_name}"
+    } else if !s.opening_name.is_empty() {
+        s.opening_name
+    } else {
+        "Starting Position"
+    }
+    let bar_w_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.chart_white_rgb, 1.0)) })
+    let bar_d_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.70)) })
+    let bar_b_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.chart_black_rgb, 1.0)) })
+
+    v.col("ms_body", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.text("ms_eco", eco_lbl, kit.text_primary)
+        match s.lichess_auth {
+            LichessAuthState.SignedOut => {
+                v.text("ms_state", "Sign in with Lichess to browse real Masters games.", kit.text_muted)
+                v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+                v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("ms_auth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
+                }
+            },
+            LichessAuthState.Authorizing => {
+                v.text("ms_state", "Opening Lichess in browser...", kit.text_muted)
+                v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+            },
+            LichessAuthState.Connected { username } => {
+                match s.masters_fetch {
+                    MastersFetchState.Idle | MastersFetchState.Loading { .. } => {
+                        v.text("ms_loading", "Loading Masters games...", kit.text_muted)
+                    },
+                    MastersFetchState.RateLimited => {
+                        v.text("ms_err", "Lichess rate limit reached — wait a moment.", kit.text_muted)
+                        v.row("ms_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                            v.button_styled("ms_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                        }
+                    },
+                    MastersFetchState.Failed => {
+                        v.text("ms_err", "Could not load Masters games.", kit.text_muted)
+                        v.row("ms_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                            v.button_styled("ms_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                        }
+                    },
+                    MastersFetchState.Loaded { .. } => {
+                        if s.masters_moves.is_empty() {
+                            v.text("ms_nov", "No master games reached this position.", kit.text_muted)
+                        } else {
+                            let mi = 0u64
+                            let max_r = std.num.min(s.masters_moves.len(), 4u64)
+                            while mi < max_r {
+                                let row = s.masters_moves[mi]
+                                let bar_total: f32 = 88.0
+                                let ww = (row.white_pct.to_f32() / 100.0) * bar_total
+                                let dw = (row.draw_pct.to_f32() / 100.0) * bar_total
+                                v.row_at("ms_r", mi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+                                    v.on_click(Msg.PlayMastersMove { index: mi })
+                                    v.row("ms_sn", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
+                                        v.text("ms_san", row.san, kit.text_primary)
+                                    }
+                                    v.row("ms_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("ms_cnt", row.games, kit.text_side_muted)
+                                    }
+                                    v.row("ms_bar", ui.Box { w: .Fixed(bar_total), h: .Fixed(8.0), gap: 0.0, style: kit.bar_track }) { mut v =>
+                                        if ww > 0.5 {
+                                            v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st })
+                                        }
+                                        if dw > 0.5 {
+                                            v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st })
+                                        }
+                                        v.rect("bb", ui.Box { w: .Fill, h: .Fixed(8.0), style: bar_b_st })
+                                    }
+                                }
+                                mi = mi + 1u64
+                            }
+                        }
+                    },
+                }
+                v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+                v.row("ms_foot", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.rect("ms_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: kit.eng_dot_live })
+                    v.row("ms_ug", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("ms_usr", "Lichess · ${username}", kit.text_side_muted)
+                    }
+                    v.button_styled("ms_disc", "Disconnect", kit.tape_chip, Msg.RequestLichessDisconnect)
+                }
+            },
+        }
+    }
+}

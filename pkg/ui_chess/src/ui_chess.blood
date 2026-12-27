@@ -109,6 +109,7 @@ pub enum Msg {
     PlayPvLine { index: u64 }
     RequestMastersQuery
     RequestLichessAuth
+    RequestLichessDisconnect
     PlayMastersMove { index: u64 }
     RequestMaia2Download
     ScrubSparkline { bucket: u64, total_buckets: u64 }
@@ -150,11 +151,28 @@ pub enum Msg {
     BleDeclineDraw
 }
 
+pub enum LichessAuthState {
+    SignedOut
+    Authorizing
+    Connected { username: str }
+}
+
+pub enum MastersFetchState {
+    Idle
+    Loading { fen: str }
+    Loaded { fen: str }
+    RateLimited
+    Failed
+}
+
 pub struct MastersMoveRow {
     pub san: str
     pub uci: str
     pub games: str
     pub wdb: str
+    pub white_pct: u32 = 34u32
+    pub draw_pct: u32 = 33u32
+    pub black_pct: u32 = 33u32
 }
 
 pub struct BoardApp {
@@ -199,6 +217,8 @@ pub struct BoardApp {
     pub chess960: bool = false
     pub maia_elo: u32 = 1500u32
     pub masters_opt_in: bool = false
+    pub lichess_auth: LichessAuthState = LichessAuthState.SignedOut
+    pub masters_fetch: MastersFetchState = MastersFetchState.Idle
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
     pub pending_masters_action: u8 = 0u8
     pub storage_db_path: Option<str> = .None
@@ -276,12 +296,37 @@ pub fn BoardApp.refresh_opening(mut s: BoardApp) {
 /// Advances the generational analysis inbox and clears stale live eval/PVs
 /// whenever the board position or cursor changes (CLS = 0).
 pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
+    if payload.starts_with("LICHESS_AUTH|") {
+        let user = payload.replace("LICHESS_AUTH|", "")
+        let name = if user.is_empty() { "Connected" } else { user }
+        s.lichess_auth = LichessAuthState.Connected { username: name }
+        s.masters_opt_in = true
+        s.masters_fetch = MastersFetchState.Idle
+        if s.banner == StatusBanner.MastersSignedOut {
+            s.banner = StatusBanner.None
+        }
+        return
+    }
+    if payload == "LICHESS_SIGNED_OUT" {
+        s.lichess_auth = LichessAuthState.SignedOut
+        s.masters_opt_in = false
+        s.masters_fetch = MastersFetchState.Idle
+        s.masters_moves.clear()
+        return
+    }
     if payload.starts_with("MASTERS_429") {
+        s.masters_fetch = MastersFetchState.RateLimited
         s.banner = StatusBanner.MastersRateLimited
         return
     }
     if payload.starts_with("MASTERS_401") {
+        s.lichess_auth = LichessAuthState.SignedOut
+        s.masters_fetch = MastersFetchState.Failed
         s.banner = StatusBanner.MastersSignedOut
+        return
+    }
+    if payload.starts_with("MASTERS_ERR") {
+        s.masters_fetch = MastersFetchState.Failed
         return
     }
     s.masters_moves.clear()
@@ -297,14 +342,21 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         }
         let parts = line.split("|")
         if parts.len() >= 4u64 {
+            let wp = if parts.len() >= 7u64 { std.num.parse_u32(parts[4u64]) ?? 34u32 } else { 34u32 }
+            let dp = if parts.len() >= 7u64 { std.num.parse_u32(parts[5u64]) ?? 33u32 } else { 33u32 }
+            let bp = if parts.len() >= 7u64 { std.num.parse_u32(parts[6u64]) ?? 33u32 } else { 33u32 }
             s.masters_moves.push(MastersMoveRow {
                 san: parts[0u64].clone(),
                 uci: parts[1u64].clone(),
                 games: parts[2u64].clone(),
                 wdb: parts[3u64].clone(),
+                white_pct: wp,
+                draw_pct: dp,
+                black_pct: bp,
             })
         }
     }
+    s.masters_fetch = MastersFetchState.Loaded { fen: s.current_position().to_fen() }
 }
 
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
@@ -914,11 +966,20 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.RequestMastersQuery => {
             s.masters_opt_in = true
+            s.masters_fetch = MastersFetchState.Loading { fen: s.current_position().to_fen() }
             s.pending_masters_action = 1u8
         },
         Msg.RequestLichessAuth => {
             s.masters_opt_in = true
+            s.lichess_auth = LichessAuthState.Authorizing
             s.pending_masters_action = 2u8
+        },
+        Msg.RequestLichessDisconnect => {
+            s.lichess_auth = LichessAuthState.SignedOut
+            s.masters_opt_in = false
+            s.masters_fetch = MastersFetchState.Idle
+            s.masters_moves.clear()
+            s.pending_masters_action = 3u8
         },
         Msg.PlayMastersMove { index } => {
             if index < s.masters_moves.len() {
@@ -1695,7 +1756,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
 
     let bg_style = kit.bg
     let bar_style = kit.card
-    let btn_active_style = kit.btn_active
     let text_san = kit.text_muted
     let eval_pill_white_box = kit.eval_white_box
     let eval_pill_black_box = kit.eval_black_box
@@ -2032,30 +2092,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                         } else if s.active_tab == PanelTab.Masters {
-                            let eco_lbl = if !s.opening_eco.is_empty() { "${s.opening_eco} - ${s.opening_name}" } else if !s.opening_name.is_empty() { s.opening_name } else { "Starting Position" }
-                            v.text("ms_eco", eco_lbl, text_pv_primary)
-                            if s.masters_moves.is_empty() {
-                                v.text("ms_state", if s.masters_opt_in { "Tap Query to fetch Lichess Masters moves" } else { "Offline by default - opt in to query Masters" }, text_san)
-                            } else {
-                                let mi = 0u64
-                                while mi < s.masters_moves.len() && mi < 4u64 {
-                                    let row = s.masters_moves[mi]
-                                    v.row_at("ms_r", mi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
-                                        v.on_click(Msg.PlayMastersMove { index: mi })
-                                        v.text("ms_san", row.san, text_pv_primary)
-                                        v.row("ms_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                            v.text("ms_cnt", row.games, text_side_muted)
-                                        }
-                                        v.text("ms_wdb", row.wdb, text_san)
-                                    }
-                                    mi = mi + 1u64
-                                }
-                            }
-                            v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-                            v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("ms_qry", "Query Masters", btn_active_style, Msg.RequestMastersQuery)
-                                v.button_styled("ms_auth", "Connect Lichess", tape_chip_style, Msg.RequestLichessAuth)
-                            }
+                            draw_masters_content(mut v, kit, pal, s)
                         } else {
                             draw_report_content(mut v, kit, pal, s, ws_avail_w)
                         }
@@ -2352,30 +2389,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                     } else if s.active_tab == PanelTab.Masters {
-                        let eco_lbl = if !s.opening_eco.is_empty() { "${s.opening_eco} - ${s.opening_name}" } else if !s.opening_name.is_empty() { s.opening_name } else { "Starting Position" }
-                        v.text("ms_eco", eco_lbl, text_pv_primary)
-                        if s.masters_moves.is_empty() {
-                            v.text("ms_state", if s.masters_opt_in { "Tap Query to fetch Lichess Masters moves" } else { "Offline by default - opt in to query Masters" }, text_san)
-                        } else {
-                            let mi = 0u64
-                            while mi < s.masters_moves.len() && mi < 4u64 {
-                                let row = s.masters_moves[mi]
-                                v.row_at("ms_r", mi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
-                                    v.on_click(Msg.PlayMastersMove { index: mi })
-                                    v.text("ms_san", row.san, text_pv_primary)
-                                    v.row("ms_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                        v.text("ms_cnt", row.games, text_side_muted)
-                                    }
-                                    v.text("ms_wdb", row.wdb, text_san)
-                                }
-                                mi = mi + 1u64
-                            }
-                        }
-                        v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-                        v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
-                            v.button_styled("ms_qry", "Query Masters", btn_active_style, Msg.RequestMastersQuery)
-                            v.button_styled("ms_auth", "Connect Lichess", tape_chip_style, Msg.RequestLichessAuth)
-                        }
+                        draw_masters_content(mut v, kit, pal, s)
                     } else {
                         draw_report_content(mut v, kit, pal, s, ws_avail_w)
                     }

@@ -95,6 +95,32 @@ object LichessOAuthHelper {
         }
     }
 
+    /** Fetches the authenticated user's Lichess username (`GET /api/account`, call off UI thread). */
+    fun fetchUsername(accessToken: String): String {
+        return try {
+            val conn = (URL("https://lichess.org/api/account").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer $accessToken")
+                setRequestProperty("User-Agent", "jchess-android/0.1.0")
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                    JSONObject(body).optString("username", "").ifEmpty { "Connected" }
+                } else {
+                    "Connected"
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            "Connected"
+        }
+    }
+
     private fun base64Url(bytes: ByteArray): String =
         Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
 }
