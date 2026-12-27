@@ -392,3 +392,29 @@ test "board_app_parity_sheets_import_fen_pgn_and_engine_knobs" {
     assert app.masters_opt_in
     assert app.banner == StatusBanner.MastersSignedOut
 }
+
+test "report_review_and_sheet_dismiss_state" {
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 *")
+    app.update(Msg.RunGameReview)
+    assert app.review.is_some()
+    assert app.active_tab == PanelTab.Report
+
+    app.update(Msg.OpenSheet { kind: SheetKind.Settings })
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    app.update(Msg.CloseSheet)
+    assert app.sheet == SheetState.Closed
+}
+
+@tag("native_ui")
+test "vrt_tier1_sheet_scrim_dismiss_and_report_render" {
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 c5 2. Nf3 d6 *")
+    app.update(Msg.RunGameReview)
+    app.update(Msg.OpenSheet { kind: SheetKind.Settings })
+    let scene = ui.Scene.open<Msg>(1024u64, 390.0, 844.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline(app, mut shell, ui.OutlineText {})
+    assert shell.presented >= 1u64
+    assert shell.hits >= 68u64
+}

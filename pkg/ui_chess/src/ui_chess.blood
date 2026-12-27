@@ -960,8 +960,27 @@ priv fn side_row_labels(pos: chess.Position, side: chess.Side) -> (str, str) {
     (left, cast)
 }
 
+priv fn split_pv_two_lines(full_san: str) -> (str, str) {
+    let line1 = ""
+    let line2 = ""
+    let idx = 0u64
+    for tok in full_san.split(" ") {
+        if tok.is_empty() {
+            continue
+        }
+        if idx < 6u64 {
+            line1 = if line1.is_empty() { tok.clone() } else { "${line1} ${tok}" }
+        } else {
+            line2 = if line2.is_empty() { tok.clone() } else { "${line2} ${tok}" }
+        }
+        idx = idx + 1u64
+    }
+    (line1, line2)
+}
+
 pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let pal = palette_for(s.board_theme, s.surface_mode)
+    let kit = UiKit.build(mut v, pal)
     let pos = s.current_position()
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
         pos.king_square(pos.side)
@@ -976,50 +995,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let bg_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(pal.bg, 1.0)),
     })
-    let bar_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        corners: ui.CornerShape.Squircle,
-        radius: 10.0,
-        pad: ui.Insets.xy(12.0, 6.0),
-    })
-    let btn_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-        hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
-        pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-        font: font_body(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Squircle,
-        radius: 10.0,
-        pad: ui.Insets.xy(12.0, 10.0),
-    })
-    let btn_active_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
-        pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-        font: font_body(),
-        text_trim: ui.TextTrim.Cap,
-        corners: ui.CornerShape.Squircle,
-        radius: 10.0,
-        pad: ui.Insets.xy(12.0, 10.0),
-    })
-    let text_heading = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-        font: font_heading(),
-        text_trim: ui.TextTrim.Cap,
-    })
-    let text_san = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(pal.ink_muted, 1.0)),
-        font: font_san(),
-        text_trim: ui.TextTrim.Cap,
-    })
+    let bar_style = kit.card
+    let btn_active_style = kit.btn_active
+    let text_heading = kit.text_heading
+    let text_san = kit.text_muted
     let eval_pill_white_box = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
         corners: ui.CornerShape.Capsule,
@@ -1442,23 +1421,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("ms_imp", "Import PGN/FEN", tape_chip_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
                             }
                         } else {
-                            if s.review is .Some(rev) {
-                                v.text("rp_acc", "White ${rev.white.overall_accuracy_pct}%  -  Black ${rev.black.overall_accuracy_pct}%", text_heading)
-                                v.text("rp_ph", "Opening ${rev.white.opening_accuracy_pct}%/${rev.black.opening_accuracy_pct}%  Mid ${rev.white.middlegame_accuracy_pct}%/${rev.black.middlegame_accuracy_pct}%  End ${rev.white.endgame_accuracy_pct}%/${rev.black.endgame_accuracy_pct}%", text_san)
-                                v.text("rp_cnt", "W: !! ${rev.white.brilliant_count} ? ${rev.white.mistake_count} ?? ${rev.white.blunder_count}  |  B: !! ${rev.black.brilliant_count} ? ${rev.black.mistake_count} ?? ${rev.black.blunder_count}", text_san)
-                            } else {
-                                v.text("rp_empty", "Analyze your game for White vs. Black accuracy and key moments.", text_san)
-                            }
-                            v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-                            v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("rp_run", "Analyze Game", btn_active_style, Msg.RunGameReview)
-                                if s.review is .Some(rev) {
-                                    if !rev.key_moments.is_empty() {
-                                        v.button_styled("km_p", "< Key", tape_chip_style, Msg.PrevKeyMoment)
-                                        v.button_styled("km_n", "Key >", tape_chip_style, Msg.NextKeyMoment)
-                                    }
-                                }
-                            }
+                            draw_report_content(mut v, kit, s)
                         }
                     }
 
@@ -1737,23 +1700,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.button_styled("ms_imp", "Import PGN/FEN", tape_chip_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
                         }
                     } else {
-                        if s.review is .Some(rev) {
-                            v.text("rp_acc", "White ${rev.white.overall_accuracy_pct}%  -  Black ${rev.black.overall_accuracy_pct}%", text_heading)
-                            v.text("rp_ph", "Opening ${rev.white.opening_accuracy_pct}%/${rev.black.opening_accuracy_pct}%  Mid ${rev.white.middlegame_accuracy_pct}%/${rev.black.middlegame_accuracy_pct}%  End ${rev.white.endgame_accuracy_pct}%/${rev.black.endgame_accuracy_pct}%", text_san)
-                            v.text("rp_cnt", "W: !! ${rev.white.brilliant_count} ? ${rev.white.mistake_count} ?? ${rev.white.blunder_count}  |  B: !! ${rev.black.brilliant_count} ? ${rev.black.mistake_count} ?? ${rev.black.blunder_count}", text_san)
-                        } else {
-                            v.text("rp_empty", "Analyze your game for White vs. Black accuracy and key moments.", text_san)
-                        }
-                        v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-                        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
-                            v.button_styled("rp_run", "Analyze Game", btn_active_style, Msg.RunGameReview)
-                            if s.review is .Some(rev) {
-                                if !rev.key_moments.is_empty() {
-                                    v.button_styled("km_p", "< Key", tape_chip_style, Msg.PrevKeyMoment)
-                                    v.button_styled("km_n", "Key >", tape_chip_style, Msg.NextKeyMoment)
-                                }
-                            }
-                        }
+                        draw_report_content(mut v, kit, s)
                     }
                 }
 
@@ -1795,24 +1742,25 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 pad: ui.Insets.all(14.0),
             })
             v.col("promo_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_style }) { mut v =>
+                v.on_click(Msg.CancelPromotion)
                 v.on_key(.Escape, ui.Mods {}, Msg.CancelPromotion)
                 v.col("promo_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: picker_style }) { mut v =>
-                    v.text("promo_title", "Promote to", text_heading)
+                    v.text("promo_title", "Promote to", kit.text_heading)
                     v.row("promo_row", ui.Box { w: .Hug, h: .Fixed(52.0), gap: 8.0 }) { mut v =>
-                        v.button_box("promo_q", "Q", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Queen })
-                        v.button_box("promo_r", "R", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Rook })
-                        v.button_box("promo_b", "B", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
-                        v.button_box("promo_n", "N", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
+                        v.button_box("promo_q", "Q", .Fixed(48.0), .Fixed(48.0), kit.btn_default, Msg.ChoosePromotion { kind: chess.PieceKind.Queen })
+                        v.button_box("promo_r", "R", .Fixed(48.0), .Fixed(48.0), kit.btn_default, Msg.ChoosePromotion { kind: chess.PieceKind.Rook })
+                        v.button_box("promo_b", "B", .Fixed(48.0), .Fixed(48.0), kit.btn_default, Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
+                        v.button_box("promo_n", "N", .Fixed(48.0), .Fixed(48.0), kit.btn_default, Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
                     }
-                    v.button_styled("promo_cancel", "Cancel", btn_style, Msg.CancelPromotion)
+                    v.button_styled("promo_cancel", "Cancel", kit.btn_default, Msg.CancelPromotion)
                 }
             }
         }
 
-        // Bottom Sheet overlay (Appearance / Variations) with Squircle + ambient shadow
+        // Bottom Sheet overlay with tap-outside backdrop dismissal + grab handle + zero-truncation vertical rows
         if s.sheet is SheetState.Open { kind } {
             let scrim_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x000000u32, 0.45)),
+                bg: .Some(ui.Color.from_rgb(0x000000u32, 0.48)),
                 overlay: true,
             })
             let sheet_style = v.style(ui.Style {
@@ -1824,187 +1772,132 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 shadow_blur: 20.0,
                 shadow_dy: -4.0,
                 shadow_alpha: 0.25,
-                pad: ui.Insets { top: 16.0, right: 16.0 + s.inset_right, bottom: 16.0 + s.inset_bottom, left: 16.0 + s.inset_left },
+                pad: ui.Insets { top: 10.0, right: 16.0 + s.inset_right, bottom: 16.0 + s.inset_bottom, left: 16.0 + s.inset_left },
             })
-            v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, justify: .End, style: scrim_style }) { mut v =>
+            v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_style }) { mut v =>
                 v.on_key(.Escape, ui.Mods {}, Msg.CloseSheet)
-                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: sheet_style }) { mut v =>
+                v.col("scrim_dismiss", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.on_click(Msg.CloseSheet)
+                }
+                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: sheet_style }) { mut v =>
                     match kind {
                         SheetKind.Appearance => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Appearance", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            draw_sheet_header(mut v, kit, "Appearance")
+                            v.text("th_lbl", "Board theme", kit.text_side_muted)
+                            v.row("board_themes_1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("th_bdark", "Blood Dark", if s.board_theme == BoardTheme.BloodDark { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
+                                v.button_styled("th_blight", "Blood Light", if s.board_theme == BoardTheme.BloodLight { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
                             }
-                            v.row("board_themes", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("th_bdark", "Blood Dark", if s.board_theme == BoardTheme.BloodDark { btn_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
-                                v.button_styled("th_blight", "Blood Light", if s.board_theme == BoardTheme.BloodLight { btn_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
-                                v.button_styled("th_indigo", "Indigo", if s.board_theme == BoardTheme.RadiantIndigo { btn_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
-                                v.button_styled("th_walnut", "Walnut", if s.board_theme == BoardTheme.Walnut { btn_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
+                            v.row("board_themes_2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("th_indigo", "Indigo", if s.board_theme == BoardTheme.RadiantIndigo { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
+                                v.button_styled("th_walnut", "Walnut", if s.board_theme == BoardTheme.Walnut { kit.btn_active } else { kit.btn_default }, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
                             }
-                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("pt_regent", "Regent", if s.piece_theme == assets_svg.PieceTheme.Regent { btn_active_style } else { btn_style }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
-                                v.button_styled("pt_pebble", "Pebble", if s.piece_theme == assets_svg.PieceTheme.Pebble { btn_active_style } else { btn_style }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
-                                v.button_styled("pt_vertex", "Vertex", if s.piece_theme == assets_svg.PieceTheme.Vertex { btn_active_style } else { btn_style }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
-                            }
-                            v.row("sheet_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("btn_motion", if s.reduced_motion { "Motion: Reduced" } else { "Reduce motion" }, btn_style, Msg.ToggleReducedMotion)
-                                v.button_styled("btn_reset", "New board", btn_style, Msg.ResetBoard)
+                            v.text("pt_lbl", "Piece set", kit.text_side_muted)
+                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("pt_regent", "Regent", if s.piece_theme == assets_svg.PieceTheme.Regent { kit.btn_active } else { kit.btn_default }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
+                                v.button_styled("pt_pebble", "Pebble", if s.piece_theme == assets_svg.PieceTheme.Pebble { kit.btn_active } else { kit.btn_default }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
+                                v.button_styled("pt_vertex", "Vertex", if s.piece_theme == assets_svg.PieceTheme.Vertex { kit.btn_active } else { kit.btn_default }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
                             }
                         },
                         SheetKind.Variations => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Lines", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
-                            }
+                            draw_sheet_header(mut v, kit, "Lines")
                             let path = s.tree.branch_path()
-                            v.text("branch_len", "${path.len() - 1u64} half-moves", text_san)
-                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
+                            v.text("branch_len", "${path.len() - 1u64} half-moves", kit.text_muted)
+                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 if s.tree.cursor != 0u64 {
-                                    v.button_styled("btn_promote", "Make main line", btn_style, Msg.PromoteVariation { node_id: s.tree.cursor })
-                                    v.button_styled("btn_delete", "Delete line", btn_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_promote", "Make main line", kit.btn_default, Msg.PromoteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_delete", "Delete line", kit.btn_default, Msg.DeleteVariation { node_id: s.tree.cursor })
                                 }
                             }
                         },
                         SheetKind.GameReview => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Game Report", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
-                            }
-                            if s.review is .Some(rev) {
-                                v.text("rev_acc", "White ${rev.white.overall_accuracy_pct}%  -  Black ${rev.black.overall_accuracy_pct}%", text_heading)
-                                v.text("rev_phases", "Opening ${rev.white.opening_accuracy_pct}%/${rev.black.opening_accuracy_pct}%  Mid ${rev.white.middlegame_accuracy_pct}%/${rev.black.middlegame_accuracy_pct}%  End ${rev.white.endgame_accuracy_pct}%/${rev.black.endgame_accuracy_pct}%", text_san)
-                                v.text("rev_counts", "W: !! ${rev.white.brilliant_count} ? ${rev.white.mistake_count} ?? ${rev.white.blunder_count}  |  B: !! ${rev.black.brilliant_count} ? ${rev.black.mistake_count} ?? ${rev.black.blunder_count}", text_san)
-                            } else {
-                                v.text("rev_empty", "Run a review to compute White vs. Black accuracy.", text_san)
-                            }
-                            v.row("rev_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("rev_run", "Analyze Game", btn_active_style, Msg.RunGameReview)
-                            }
+                            draw_sheet_header(mut v, kit, "Game Report")
+                            draw_report_content(mut v, kit, s)
                         },
                         SheetKind.Engines => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Engines", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            draw_sheet_header(mut v, kit, "Engines")
+                            v.row("eng_pick_1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("e_sf", "Stockfish 19", if s.active_engine_id == "stockfish" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 0u64 })
+                                v.button_styled("e_pat", "Patricia 5.1", if s.active_engine_id == "patricia" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 2u64 })
+                                v.button_styled("e_lc0", "Leela", if s.active_engine_id == "lc0" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 1u64 })
                             }
-                            v.text("eng_active", "${s.engine_threads} threads  -  ${s.engine_hash_mb} MB hash  -  MultiPV ${s.multipv}", text_san)
-                            v.row("eng_pick", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("e_sf", "Stockfish", if s.active_engine_id == "stockfish" { btn_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 0u64 })
-                                v.button_styled("e_lc0", "Leela", if s.active_engine_id == "lc0" { btn_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 1u64 })
-                                v.button_styled("e_pat", "Patricia", if s.active_engine_id == "patricia" { btn_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 2u64 })
-                                v.button_styled("e_maia", "Maia-2", if s.active_engine_id == "maia2" { btn_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 3u64 })
-                                v.button_styled("e_toby", "Toby 2", if s.active_engine_id == "toby2" { btn_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 4u64 })
+                            v.row("eng_pick_2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("e_maia", "Maia-2", if s.active_engine_id == "maia2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 3u64 })
+                                v.button_styled("e_toby", "Toby 2", if s.active_engine_id == "toby2" { kit.btn_active } else { kit.btn_default }, Msg.SelectEngineIndex { idx: 4u64 })
                             }
-                            v.row("eng_knobs", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("t_dec", "-T", btn_style, Msg.StepThreads { delta: -1i32 })
-                                v.button_styled("t_inc", "+T", btn_style, Msg.StepThreads { delta: 1i32 })
-                                v.button_styled("h_dec", "-Hash", btn_style, Msg.StepHashMb { delta: -32i32 })
-                                v.button_styled("h_inc", "+Hash", btn_style, Msg.StepHashMb { delta: 32i32 })
-                                v.button_styled("p_inc", "PV+", btn_style, Msg.StepMultiPv { delta: 1i32 })
-                            }
+                            draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
+                            draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
+                            draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
                         },
                         SheetKind.ImportExport => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Import & Export", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            draw_sheet_header(mut v, kit, "Import & Export")
+                            v.row("ie_row1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("ie_paste", "Paste PGN / FEN", kit.btn_active, Msg.RequestClipboardImport)
+                                v.button_styled("ie_copy", "Copy FEN", kit.btn_default, Msg.RequestClipboardCopyFen)
                             }
-                            v.text("fen_cur", pos.to_fen(), text_san)
-                            v.row("ie_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("ie_paste", "Paste PGN/FEN", btn_active_style, Msg.RequestClipboardImport)
-                                v.button_styled("ie_copy", "Copy FEN", btn_style, Msg.RequestClipboardCopyFen)
-                                v.button_styled("ie_960", if s.chess960 { "960: On" } else { "960: Off" }, btn_style, Msg.ToggleChess960)
-                                v.button_styled("ie_reset", "Reset", btn_style, Msg.ResetBoard)
+                            draw_toggle_row(mut v, kit, "ie_960", "Chess960 (Fischer Random)", s.chess960, Msg.ToggleChess960)
+                            v.row("ie_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("ie_reset", "Reset board", kit.btn_default, Msg.ResetBoard)
                             }
                         },
                         SheetKind.Masters => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Masters Explorer", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
-                            }
+                            draw_sheet_header(mut v, kit, "Masters Explorer")
                             let m_status = if s.masters_opt_in { "Opt-in enabled (Lichess OAuth)" } else { "Offline by default" }
-                            v.text("masters_state", m_status, text_san)
-                            v.row("m_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
-                                v.button_styled("m_opt", if s.masters_opt_in { "Disable" } else { "Enable opt-in" }, btn_style, Msg.ToggleMastersOptIn)
-                            }
+                            v.text("masters_state", m_status, kit.text_muted)
+                            draw_toggle_row(mut v, kit, "m_opt", "Lichess Masters opt-in", s.masters_opt_in, Msg.ToggleMastersOptIn)
                         },
                         SheetKind.Settings => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Settings", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
-                            }
-                            v.text("set_maia", "Maia-2 rating ${s.maia_elo}  -  GPLv3", text_san)
-                            v.row("set_row", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("s_arr", if s.show_arrows { "Arrows: On" } else { "Arrows: Off" }, if s.show_arrows { btn_active_style } else { btn_style }, Msg.ToggleArrows)
-                                v.button_styled("s_thr", if s.show_threat { "Threat: On" } else { "Threat: Off" }, if s.show_threat { btn_active_style } else { btn_style }, Msg.ToggleThreat)
-                                v.button_styled("s_rep", "Report", btn_style, Msg.RunGameReview)
-                                v.button_styled("s_imp", "Import", btn_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
-                                v.button_styled("s_mst", "Masters", btn_style, Msg.OpenSheet { kind: SheetKind.Masters })
+                            draw_sheet_header(mut v, kit, "Settings")
+                            draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
+                            draw_toggle_row(mut v, kit, "s_thr", "Threat arrow", s.show_threat, Msg.ToggleThreat)
+                            draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
+                            draw_stepper_row(mut v, kit, "s_elo", "Maia-2 rating", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                            v.row("set_links", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("s_imp", "Import & Export", kit.btn_default, Msg.OpenSheet { kind: SheetKind.ImportExport })
+                                v.button_styled("s_mst", "Masters", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Masters })
                             }
                         },
                         SheetKind.CommandMenu => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("sheet_title", "Menu", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            draw_sheet_header(mut v, kit, "Menu")
+                            v.row("cmd_row1", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("cm_new", "New line", kit.btn_active, Msg.ResetBoard)
+                                v.button_styled("cm_paste", "Paste PGN / FEN", kit.btn_default, Msg.RequestClipboardImport)
                             }
-                            v.row("cmd_row1", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("cm_new", "New line", btn_active_style, Msg.ResetBoard)
-                                v.button_styled("cm_paste", "Paste PGN/FEN", btn_style, Msg.RequestClipboardImport)
-                                v.button_styled("cm_copy", "Copy FEN", btn_style, Msg.RequestClipboardCopyFen)
+                            v.row("cmd_row2", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("cm_copy", "Copy FEN", kit.btn_default, Msg.RequestClipboardCopyFen)
+                                v.button_styled("cm_app", "Appearance", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Appearance })
                             }
-                            v.row("cmd_row2", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
-                                v.button_styled("cm_app", "Appearance", btn_style, Msg.OpenSheet { kind: SheetKind.Appearance })
-                                v.button_styled("cm_eng", "Engines", btn_style, Msg.OpenSheet { kind: SheetKind.Engines })
-                                v.button_styled("cm_set", "Settings", btn_style, Msg.OpenSheet { kind: SheetKind.Settings })
+                            v.row("cmd_row3", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.button_styled("cm_eng", "Engines", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Engines })
+                                v.button_styled("cm_set", "Settings", kit.btn_default, Msg.OpenSheet { kind: SheetKind.Settings })
                             }
                         },
                         SheetKind.FullVariations => {
-                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    let eng_t = engine_display_name(s.active_engine_id)
-                                    v.text("sheet_title", "${eng_t} - Full Lines", text_heading)
-                                }
-                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
-                            }
+                            let eng_t = engine_display_name(s.active_engine_id)
+                            draw_sheet_header(mut v, kit, "${eng_t} - Full Lines")
                             if pv_count == 0u64 {
-                                v.text("fpv_empty", "Waiting for engine analysis...", text_san)
+                                v.text("fpv_empty", "Waiting for engine analysis...", kit.text_muted)
                             } else {
                                 let pi = 0u64
                                 while pi < pv_count {
                                     let pv = s.live_analysis.pvs[pi]
-                                    let sc = format_eval_label(pv.score)
-                                    let white_adv = score_favors_white(pv.score)
-                                    let pill_bg = if white_adv { eval_pill_white_box } else { eval_pill_black_box }
-                                    let pill_tx = if white_adv { eval_pill_white_text } else { eval_pill_black_text }
                                     let full_san = format_pv_preview(pos, pv.pv_uci.view_of(), 12u64)
-                                    v.col_at("fpv_item", pi, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                    let (ln1, ln2) = split_pv_two_lines(full_san)
+                                    v.col_at("fpv_item", pi, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.metric_tile }) { mut v =>
                                         v.on_click(Msg.PlayPvLine { index: pi })
-                                        v.row("fpv_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
-                                            v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
-                                                v.text("ev_t", sc, pill_tx)
-                                            }
-                                            v.text("fpv_d", "Line ${pi + 1u64} - Depth ${pv.depth}", text_side_muted)
+                                        v.row("fpv_hdr", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+                                            draw_eval_pill(mut v, kit, "ev_p", pv.score)
+                                            v.text("fpv_d", "Line ${pi + 1u64} - Depth ${pv.depth}", kit.text_side_muted)
                                         }
-                                        v.text("fpv_ln", full_san, if pi == 0u64 { text_pv_primary } else { text_san })
+                                        v.text("fpv_l1", ln1, if pi == 0u64 { kit.text_primary } else { kit.text_muted })
+                                        if !ln2.is_empty() {
+                                            v.text("fpv_l2", ln2, kit.text_side_muted)
+                                        }
                                     }
                                     pi = pi + 1u64
                                 }
                             }
-                            v.text("fpv_note", "Scores from White's perspective - tap any line to play", text_side_muted)
+                            v.text("fpv_note", "Scores from White's perspective - tap any line to play", kit.text_side_muted)
                         },
                     }
                 }
