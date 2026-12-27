@@ -94,6 +94,8 @@ pub enum Msg {
     StepMaiaElo { delta: i32 }
     ToggleMastersOptIn
     DismissBanner
+    RequestClipboardImport
+    RequestClipboardCopyFen
 }
 
 pub struct BoardApp {
@@ -121,6 +123,9 @@ pub struct BoardApp {
     pub opening_book: Option<openings.OpeningBook> = .None
     pub piece_atlas: PieceAtlas = PieceAtlas.empty()
     pub icon_atlas: IconAtlas = IconAtlas.empty()
+    pub arrow_overlay_id: Option<ui.ImageId> = .None
+    pub arrow_overlay_key: str = ""
+    pub pending_clipboard_action: u8 = 0u8
     pub analysis_inbox: AnalysisInbox = AnalysisInbox.new()
     pub live_analysis: LiveAnalysisState = LiveAnalysisState.empty()
     pub show_arrows: bool = true
@@ -431,6 +436,12 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.DismissBanner => {
             s.banner = StatusBanner.None
+        },
+        Msg.RequestClipboardImport => {
+            s.pending_clipboard_action = 1u8
+        },
+        Msg.RequestClipboardCopyFen => {
+            s.pending_clipboard_action = 2u8
         },
         Msg.StepStart => {
             let _ = s.tree.go_to(0u64)
@@ -815,6 +826,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let threat_tint_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xE11D48u32, 0.28)),
     })
+    let sq_light_rgb = s.board_theme.light_rgb()
+    let sq_dark_rgb = s.board_theme.dark_rgb()
+    let coord_on_light = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(sq_dark_rgb, 0.85)),
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 9.5, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    let coord_on_dark = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(sq_light_rgb, 0.85)),
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 9.5, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    let file_chars: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    let rank_chars: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
 
     let is_landscape = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
     let pad_l: f32 = s.inset_left + 12.0
@@ -872,48 +897,67 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         if is_landscape {
             // LANDSCAPE: Full-height Board + Eval Bar LEFT, Decluttered Panel + Pinned Dock RIGHT
             v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: root_pad }) { mut v =>
-                // Left: Board + Eval Bar on right edge
+                // Left: Board + Straight Vector Arrow Overlay + Eval Bar on right edge
                 v.row("board_row", ui.Box { w: .Hug, h: .Fixed(board_px), gap: eval_gap }) { mut v =>
-                    v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                        v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
-                        let row_i = 0u64
-                        while row_i < 8u64 {
-                            v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
-                                let col_i = 0u64
-                                while col_i < 8u64 {
-                                    let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
-                                    let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
-                                    let sq = chess.Square { file, rank }
-                                    let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
-                                    v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
-                                        v.on_click(Msg.TapSquare { sq })
-                                        if best_dest == .Some(sq) {
-                                            v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
-                                        }
-                                        if threat_dest == .Some(sq) {
-                                            v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
-                                        }
-                                        v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                            if pos.piece_at(sq) is .Some(p) {
-                                                if s.piece_atlas.get(p) is .Some(img_id) {
-                                                    v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
-                                                } else {
-                                                    let ink = match p.side {
-                                                        chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
-                                                        chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
-                                                    }
-                                                    let p_style = v.style(ui.Style { color: .Some(ink) })
-                                                    v.text("p", piece_glyph(p), p_style)
+                    v.stack("board_stack", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px) }) { mut v =>
+                        v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
+                            v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                            let row_i = 0u64
+                            while row_i < 8u64 {
+                                v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
+                                    let col_i = 0u64
+                                    while col_i < 8u64 {
+                                        let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
+                                        let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
+                                        let sq = chess.Square { file, rank }
+                                        let is_light = (file + rank) % 2u8 == 1u8
+                                        let coord_st = if is_light { coord_on_light } else { coord_on_dark }
+                                        let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
+                                        v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
+                                            v.on_click(Msg.TapSquare { sq })
+                                            if s.arrow_overlay_id.is_none() {
+                                                if best_dest == .Some(sq) {
+                                                    v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
                                                 }
-                                            } else if legal_targets.contains(sq) {
-                                                v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
+                                                if threat_dest == .Some(sq) {
+                                                    v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
+                                                }
+                                            }
+                                            if col_i == 0u64 {
+                                                v.row("rk_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
+                                                    v.text("rk_t", rank_chars[rank.to_u64()], coord_st)
+                                                }
+                                            }
+                                            if row_i == 7u64 {
+                                                v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
+                                                    v.text("fl_t", file_chars[file.to_u64()], coord_st)
+                                                }
+                                            }
+                                            v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                                if pos.piece_at(sq) is .Some(p) {
+                                                    if s.piece_atlas.get(p) is .Some(img_id) {
+                                                        v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
+                                                    } else {
+                                                        let ink = match p.side {
+                                                            chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+                                                            chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                                        }
+                                                        let p_style = v.style(ui.Style { color: .Some(ink) })
+                                                        v.text("p", piece_glyph(p), p_style)
+                                                    }
+                                                } else if legal_targets.contains(sq) {
+                                                    v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
+                                                }
                                             }
                                         }
+                                        col_i = col_i + 1u64
                                     }
-                                    col_i = col_i + 1u64
                                 }
+                                row_i = row_i + 1u64
                             }
-                            row_i = row_i + 1u64
+                        }
+                        if s.arrow_overlay_id is .Some(aid) {
+                            v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                         }
                     }
                     v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
@@ -1082,48 +1126,67 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // 3. Full-Width 8x8 Chessboard (LEFT) + Slim 8dp Vertical Eval Bar (RIGHT)
+                // 3. Full-Width 8x8 Chessboard + Straight Vector Arrow Overlay (LEFT) + Slim 8dp Vertical Eval Bar (RIGHT)
                 v.row("board_row", ui.Box { w: .Fill, h: .Fixed(board_px), gap: eval_gap, justify: .Center }) { mut v =>
-                    v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                        v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
-                        let row_i = 0u64
-                        while row_i < 8u64 {
-                            v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
-                                let col_i = 0u64
-                                while col_i < 8u64 {
-                                    let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
-                                    let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
-                                    let sq = chess.Square { file, rank }
-                                    let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
-                                    v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
-                                        v.on_click(Msg.TapSquare { sq })
-                                        if best_dest == .Some(sq) {
-                                            v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
-                                        }
-                                        if threat_dest == .Some(sq) {
-                                            v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
-                                        }
-                                        v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                            if pos.piece_at(sq) is .Some(p) {
-                                                if s.piece_atlas.get(p) is .Some(img_id) {
-                                                    v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
-                                                } else {
-                                                    let ink = match p.side {
-                                                        chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
-                                                        chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
-                                                    }
-                                                    let p_style = v.style(ui.Style { color: .Some(ink) })
-                                                    v.text("p", piece_glyph(p), p_style)
+                    v.stack("board_stack", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px) }) { mut v =>
+                        v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
+                            v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                            let row_i = 0u64
+                            while row_i < 8u64 {
+                                v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
+                                    let col_i = 0u64
+                                    while col_i < 8u64 {
+                                        let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
+                                        let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
+                                        let sq = chess.Square { file, rank }
+                                        let is_light = (file + rank) % 2u8 == 1u8
+                                        let coord_st = if is_light { coord_on_light } else { coord_on_dark }
+                                        let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
+                                        v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
+                                            v.on_click(Msg.TapSquare { sq })
+                                            if s.arrow_overlay_id.is_none() {
+                                                if best_dest == .Some(sq) {
+                                                    v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
                                                 }
-                                            } else if legal_targets.contains(sq) {
-                                                v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
+                                                if threat_dest == .Some(sq) {
+                                                    v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
+                                                }
+                                            }
+                                            if col_i == 0u64 {
+                                                v.row("rk_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
+                                                    v.text("rk_t", rank_chars[rank.to_u64()], coord_st)
+                                                }
+                                            }
+                                            if row_i == 7u64 {
+                                                v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
+                                                    v.text("fl_t", file_chars[file.to_u64()], coord_st)
+                                                }
+                                            }
+                                            v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                                if pos.piece_at(sq) is .Some(p) {
+                                                    if s.piece_atlas.get(p) is .Some(img_id) {
+                                                        v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
+                                                    } else {
+                                                        let ink = match p.side {
+                                                            chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+                                                            chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                                        }
+                                                        let p_style = v.style(ui.Style { color: .Some(ink) })
+                                                        v.text("p", piece_glyph(p), p_style)
+                                                    }
+                                                } else if legal_targets.contains(sq) {
+                                                    v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
+                                                }
                                             }
                                         }
+                                        col_i = col_i + 1u64
                                     }
-                                    col_i = col_i + 1u64
                                 }
+                                row_i = row_i + 1u64
                             }
-                            row_i = row_i + 1u64
+                        }
+                        if s.arrow_overlay_id is .Some(aid) {
+                            v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                         }
                     }
 
@@ -1349,9 +1412,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
                             }
                             v.text("fen_cur", pos.to_fen(), text_san)
-                            v.row("ie_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
-                                v.button_styled("ie_960", if s.chess960 { "Chess960: On" } else { "Chess960: Off" }, btn_style, Msg.ToggleChess960)
-                                v.button_styled("ie_reset", "Reset board", btn_style, Msg.ResetBoard)
+                            v.row("ie_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.button_styled("ie_paste", "Paste PGN/FEN", btn_active_style, Msg.RequestClipboardImport)
+                                v.button_styled("ie_copy", "Copy FEN", btn_style, Msg.RequestClipboardCopyFen)
+                                v.button_styled("ie_960", if s.chess960 { "960: On" } else { "960: Off" }, btn_style, Msg.ToggleChess960)
+                                v.button_styled("ie_reset", "Reset", btn_style, Msg.ResetBoard)
                             }
                         },
                         SheetKind.Masters => {

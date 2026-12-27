@@ -5,6 +5,8 @@ extern service Bridge {
     fn register_engine_jni(vm: u64) = "jchess_register_engine_jni";
     fn push_cmd(cmd: [u8]) -> bool = "jchess_engine_push_cmd";
     fn pop_line(mut out: [u8]) -> u64 = "jchess_engine_pop_line";
+    fn clip_push_req(req: [u8]) -> bool = "jchess_clip_push_req";
+    fn clip_pop_in(mut out: [u8]) -> u64 = "jchess_clip_pop_in";
 }
 
 @export("JNI_OnLoad")
@@ -23,6 +25,9 @@ pub struct Session {
     pub pending_uci_cmds: Vec<str> = Vec.new<str>()
     pub pending_uci_head: u64 = 0u64
     pub last_engine_gen: u64 = 999_999_999u64
+    pub synced_threads: u32 = 2u32
+    pub synced_hash_mb: u32 = 32u32
+    pub synced_multipv: u32 = 3u32
     pub dirty: bool = false
     pub fonts_bound: bool = false
 }
@@ -34,6 +39,22 @@ priv fn enqueue_uci_cmds(mut s: Session, move cmds: Vec<str>) {
 }
 
 priv fn sync_android_engine_focus(mut s: Session) {
+    // 1. Live engine option sync (Threads / Hash / MultiPV)
+    let opts_changed = s.app.engine_threads != s.synced_threads
+        || s.app.engine_hash_mb != s.synced_hash_mb
+        || s.app.multipv != s.synced_multipv
+    if opts_changed {
+        s.synced_threads = s.app.engine_threads
+        s.synced_hash_mb = s.app.engine_hash_mb
+        s.synced_multipv = s.app.multipv
+        s.pending_uci_cmds.push("stop")
+        s.pending_uci_cmds.push("setoption name Threads value ${s.synced_threads}")
+        s.pending_uci_cmds.push("setoption name Hash value ${s.synced_hash_mb}")
+        s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+        s.last_engine_gen = 999_999_999u64
+    }
+
+    // 2. Active board focus generation -> position + go infinite
     let want_gen = s.app.analysis_inbox.focus_gen
     if want_gen != s.last_engine_gen {
         let req = s.app.current_search_request()
@@ -77,6 +98,35 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge } {
     }
     s.pending_uci_cmds.clear()
     s.pending_uci_head = 0u64
+
+    // 3. Clipboard bridge: flush outgoing PASTE/COPY requests and drain incoming pasted PGN/FEN
+    if s.app.pending_clipboard_action == 1u8 {
+        s.app.pending_clipboard_action = 0u8
+        let _ = Bridge.clip_push_req(std.bytes.of_str("PASTE").view_of())
+    } else if s.app.pending_clipboard_action == 2u8 {
+        s.app.pending_clipboard_action = 0u8
+        let fen_req = "COPY:${s.app.current_position().to_fen()}"
+        let _ = Bridge.clip_push_req(std.bytes.of_str(fen_req).view_of())
+    }
+    let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
+    if clip_n > 0u64 {
+        let clip_text = try {
+            std.text.from_utf8_slice(scratch.slice(0u64, clip_n))?
+        } catch {
+            std.Malformed { .. } => {
+                s.app.banner = ui_chess.StatusBanner.ImportError
+                s.dirty = true
+                return
+            }
+        }
+        if !clip_text.is_empty() {
+            if !s.app.import_fen(clip_text) {
+                let _ = s.app.import_pgn(clip_text)
+            }
+            s.app.sheet = ui_chess.SheetState.Closed
+            s.dirty = true
+        }
+    }
 }
 
 @export("blood_android_open")
@@ -297,6 +347,14 @@ pub fn blood_android_event(
                     }
                 }
                 flush_engine_bridge(mut s)
+                let arrow_updated = try {
+                    s.app.sync_arrow_overlay_to_host(handle, 512u64)?
+                } catch {
+                    svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+                }
+                if arrow_updated {
+                    s.dirty = true
+                }
                 if s.dirty {
                     s.surface.inner.window.pending = s.surface.inner.window.pending.join(
                         ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -307,6 +365,7 @@ pub fn blood_android_event(
         } else {
             let prev_cursor = s.app.tree.cursor
             let prev_theme = s.app.board_theme
+            let prev_piece = s.app.piece_theme
             let prev_flip = s.app.flipped
             let ev = ui.engine.HostEvent {
                 kind,
@@ -321,7 +380,7 @@ pub fn blood_android_event(
                     let _ = s.app.flush_auto_save()
                 }
             }
-            if s.app.tree.cursor != prev_cursor || s.app.board_theme != prev_theme || s.app.flipped != prev_flip {
+            if s.app.tree.cursor != prev_cursor || s.app.board_theme != prev_theme || s.app.piece_theme != prev_piece || s.app.flipped != prev_flip {
                 s.dirty = true
             }
         }

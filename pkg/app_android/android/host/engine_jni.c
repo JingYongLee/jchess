@@ -19,6 +19,8 @@ typedef struct {
 
 static LineQueue g_stdout_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_stdin_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static LineQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static LineQueue g_clip_in_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static bool queue_push(LineQueue *q, const uint8_t *ptr, size_t len) {
     if (!ptr || len == 0) return false;
@@ -62,6 +64,47 @@ bool jchess_engine_push_cmd(const uint8_t *ptr, size_t len) {
 // Called by Blood render thread (app_android.blood) to pop one UCI stdout line from Stockfish.
 uint64_t jchess_engine_pop_line(uint8_t *out, size_t cap) {
     return (uint64_t)queue_pop(&g_stdout_q, out, cap);
+}
+
+// Clipboard bridge: Blood pushes "PASTE" or "COPY:<fen>" requests; Kotlin feeds pasted PGN/FEN.
+bool jchess_clip_push_req(const uint8_t *ptr, size_t len) {
+    return queue_push(&g_clip_req_q, ptr, len);
+}
+
+uint64_t jchess_clip_pop_in(uint8_t *out, size_t cap) {
+    return (uint64_t)queue_pop(&g_clip_in_q, out, cap);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq(
+    JNIEnv *env,
+    jclass cls
+) {
+    (void)cls;
+    uint8_t buf[JCHESS_LINE_MAX];
+    size_t n = queue_pop(&g_clip_req_q, buf, sizeof(buf));
+    if (n == 0) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
+    if (!arr) return NULL;
+    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)buf);
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedClipText(
+    JNIEnv *env,
+    jclass cls,
+    jbyteArray text
+) {
+    (void)cls;
+    if (!text) return JNI_FALSE;
+    jsize len = (*env)->GetArrayLength(env, text);
+    if (len <= 0) return JNI_FALSE;
+    jbyte *bytes = (*env)->GetByteArrayElements(env, text, NULL);
+    if (!bytes) return JNI_FALSE;
+    bool ok = queue_push(&g_clip_in_q, (const uint8_t *)bytes, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, text, bytes, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 // Called by Kotlin EngineProcessHost reader thread when Stockfish emits a stdout line.
@@ -115,8 +158,10 @@ void jchess_register_engine_jni(uint64_t vm_raw) {
     static const JNINativeMethod methods[] = {
         { "nativeFeedLine", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedLine },
         { "nativePopCmd", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmd },
+        { "nativePopClipReq", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq },
+        { "nativeFeedClipText", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedClipText },
     };
-    if ((*env)->RegisterNatives(env, cls, methods, 2) != 0) {
+    if ((*env)->RegisterNatives(env, cls, methods, 4) != 0) {
         (*env)->ExceptionClear(env);
     }
     (*env)->DeleteLocalRef(env, cls);

@@ -17,7 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * `libjchess.so` via mutex-guarded C ring buffers (`engine_jni.c`), never blocking
  * Android's UI/Choreographer render thread.
  */
-class EngineProcessHost(private val executablePath: String) {
+class EngineProcessHost(
+    private val executablePath: String,
+    private val onClipboardRequest: ((String) -> Unit)? = null,
+) {
     private val running = AtomicBoolean(false)
     @Volatile private var process: Process? = null
     private var readerThread: Thread? = null
@@ -64,7 +67,12 @@ class EngineProcessHost(private val executablePath: String) {
                                 bw.newLine()
                                 bw.flush()
                             } else {
-                                Thread.sleep(10L)
+                                val clipBytes = nativePopClipReq()
+                                if (clipBytes != null && clipBytes.isNotEmpty()) {
+                                    onClipboardRequest?.invoke(String(clipBytes, StandardCharsets.UTF_8))
+                                } else {
+                                    Thread.sleep(10L)
+                                }
                             }
                         }
                     }
@@ -107,5 +115,11 @@ class EngineProcessHost(private val executablePath: String) {
 
         @JvmStatic
         external fun nativePopCmd(): ByteArray?
+
+        @JvmStatic
+        external fun nativePopClipReq(): ByteArray?
+
+        @JvmStatic
+        external fun nativeFeedClipText(text: ByteArray): Boolean
     }
 }

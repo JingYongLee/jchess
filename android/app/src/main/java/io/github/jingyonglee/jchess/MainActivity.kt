@@ -1,10 +1,15 @@
 package io.github.jingyonglee.jchess
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import android.system.Os
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import java.io.File
+import java.nio.charset.StandardCharsets
 import org.bloodlang.ui.BloodView
 
 class MainActivity : ComponentActivity() {
@@ -35,7 +40,31 @@ class MainActivity : ComponentActivity() {
         setContentView(view)
 
         if (File(stockfishPath).exists()) {
-            engineHost = EngineProcessHost(stockfishPath).also { it.start() }
+            engineHost = EngineProcessHost(stockfishPath) { req ->
+                runOnUiThread { handleClipboardRequest(req) }
+            }.also { it.start() }
+        }
+    }
+
+    private fun handleClipboardRequest(req: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        if (req == "PASTE") {
+            val clip = cm.primaryClip
+            val text = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
+            } else {
+                ""
+            }
+            if (text.isNotEmpty()) {
+                EngineProcessHost.nativeFeedClipText(text.toByteArray(StandardCharsets.UTF_8))
+                Toast.makeText(this, "Imported from clipboard", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            }
+        } else if (req.startsWith("COPY:")) {
+            val fen = req.removePrefix("COPY:")
+            cm.setPrimaryClip(ClipData.newPlainText("jchess FEN", fen))
+            Toast.makeText(this, "FEN copied", Toast.LENGTH_SHORT).show()
         }
     }
 

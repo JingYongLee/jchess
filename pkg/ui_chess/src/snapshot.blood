@@ -214,6 +214,97 @@ pub fn BoardApp.upload_piece_atlas_to_host(
     s.piece_atlas.size_px = size_px
 }
 
+priv fn arrow_sq_center(sq: chess.Square, flipped: bool) -> (f64, f64) {
+    let col = if flipped { (7u8 - sq.file).to_f64() } else { sq.file.to_f64() }
+    let row = if flipped { sq.rank.to_f64() } else { (7u8 - sq.rank).to_f64() }
+    (col * 64.0 + 32.0, row * 64.0 + 32.0)
+}
+
+priv fn straight_arrow_polygon(from: chess.Square, to: chess.Square, flipped: bool, fill_hex: str, opacity: str) -> str {
+    let (fx, fy) = arrow_sq_center(from, flipped)
+    let (tx, ty) = arrow_sq_center(to, flipped)
+    let dx = tx - fx
+    let dy = ty - fy
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 4.0 {
+        return ""
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    // Lichess-style 26% origin inset, crisp shaft + triangular head
+    let sx = fx + ux * 16.5
+    let sy = fy + uy * 16.5
+    let ex = tx - ux * 6.0
+    let ey = ty - uy * 6.0
+    let head_len = 22.0
+    let bx = ex - ux * head_len
+    let by = ey - uy * head_len
+    let sw = 6.2
+    let hw = 15.5
+    let p1x = (sx + px * sw).to_i64()
+    let p1y = (sy + py * sw).to_i64()
+    let p2x = (bx + px * sw).to_i64()
+    let p2y = (by + py * sw).to_i64()
+    let p3x = (bx + px * hw).to_i64()
+    let p3y = (by + py * hw).to_i64()
+    let p4x = ex.to_i64()
+    let p4y = ey.to_i64()
+    let p5x = (bx - px * hw).to_i64()
+    let p5y = (by - py * hw).to_i64()
+    let p6x = (bx - px * sw).to_i64()
+    let p6y = (by - py * sw).to_i64()
+    let p7x = (sx - px * sw).to_i64()
+    let p7y = (sy - py * sw).to_i64()
+    "<polygon points=\"${p1x},${p1y} ${p2x},${p2y} ${p3x},${p3y} ${p4x},${p4y} ${p5x},${p5y} ${p6x},${p6y} ${p7x},${p7y}\" fill=\"${fill_hex}\" fill-opacity=\"${opacity}\"/>"
+}
+
+/// Rasterizes and uploads a transparent straight Lichess-style vector arrow overlay
+/// directly to the `ui.WindowHost` handle whenever the active best/threat arrow or flip changes.
+pub fn BoardApp.sync_arrow_overlay_to_host(
+    mut s: BoardApp,
+    host_handle: u64,
+    size_px: u64,
+) -> bool needs { ui.WindowHost } fails { svg.Error } {
+    if host_handle == 0u64 {
+        return false
+    }
+    let best_s = if s.show_arrows { s.live_analysis.best_uci ?? "" } else { "" }
+    let threat_s = if s.show_threat { s.live_analysis.threat_uci ?? "" } else { "" }
+    let flip_s = if s.flipped { "1" } else { "0" }
+    let key = "${best_s}|${threat_s}|${flip_s}"
+    if key == s.arrow_overlay_key && s.arrow_overlay_id.is_some() {
+        return false
+    }
+    let body = ""
+    if !threat_s.is_empty() {
+        if parse_uci_squares(threat_s) is .Some((fr, to)) {
+            let p = straight_arrow_polygon(fr, to, s.flipped, "#E11D48", "0.82")
+            body = "${body}${p}"
+        }
+    }
+    if !best_s.is_empty() {
+        if parse_uci_squares(best_s) is .Some((fr, to)) {
+            let p = straight_arrow_polygon(fr, to, s.flipped, "#1F8A70", "0.88")
+            body = "${body}${p}"
+        }
+    }
+    let markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 512\">${body}</svg>"
+    let surf = svg.render(std.bytes.of_str(markup).view_of(), size_px, size_px)?
+    let prev_raw: u64 = match s.arrow_overlay_id {
+        .Some(id) => id.raw.to_u64(),
+        .None => 0u64,
+    }
+    let raw_id = ui.WindowHost.image(host_handle, prev_raw, surf.pixels.view_of(), surf.width, surf.height).to_u32()
+    if raw_id != 0u32 {
+        s.arrow_overlay_id = .Some(ui.ImageId { raw: raw_id })
+        s.arrow_overlay_key = key
+        return true
+    }
+    false
+}
+
 // --- Activity / View State Snapshot Round-Trip (Android rotation & iOS state restoration) ---
 
 @derive(std.Json)
