@@ -1,0 +1,121 @@
+namespace storage
+
+pub struct SessionSnapshot {
+    pub pgn: str
+    pub cursor_node: u64 = 0u64
+    pub board_theme: str = "green"
+    pub piece_theme: str = "regent"
+    pub flipped: bool = false
+    pub engine_id: str = "stockfish"
+    pub multipv: u32 = 3u32
+    pub aids_enabled: bool = true
+}
+
+pub struct NetManifestRow {
+    pub id: str
+    pub engine_id: str
+    pub sha256: str
+    pub local_path: str
+    pub size_bytes: u64
+}
+
+priv fn text_param(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn cell_text(r: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if r.cell(row, col) is .Some(v) {
+        match v {
+            bsqlite.OwnedVal.Text(bytes) => {
+                return try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+            },
+            _ => {},
+        }
+    }
+    ""
+}
+
+priv fn cell_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if r.cell(row, col) is .Some(v) {
+        match v {
+            bsqlite.OwnedVal.Int(n) => return n,
+            _ => {},
+        }
+    }
+    0i64
+}
+
+/// Initializes the SQLite schema for jchess local persistence (idempotent).
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_state (id INTEGER PRIMARY KEY CHECK (id = 1), pgn TEXT NOT NULL, cursor_node INTEGER NOT NULL, board_theme TEXT NOT NULL, piece_theme TEXT NOT NULL, flipped INTEGER NOT NULL, engine_id TEXT NOT NULL, multipv INTEGER NOT NULL, aids_enabled INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS net_manifest (id TEXT PRIMARY KEY, engine_id TEXT NOT NULL, sha256 TEXT NOT NULL, local_path TEXT NOT NULL, size_bytes INTEGER NOT NULL)")?
+}
+
+pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(8u64)
+    params.push(text_param(snap.pgn))
+    params.push(bsqlite.OwnedVal.Int(snap.cursor_node.to_i64()))
+    params.push(text_param(snap.board_theme))
+    params.push(text_param(snap.piece_theme))
+    params.push(bsqlite.OwnedVal.Int(if snap.flipped { 1i64 } else { 0i64 }))
+    params.push(text_param(snap.engine_id))
+    params.push(bsqlite.OwnedVal.Int(snap.multipv.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(if snap.aids_enabled { 1i64 } else { 0i64 }))
+    let _ = db.exec_params("INSERT OR REPLACE INTO session_state (id, pgn, cursor_node, board_theme, piece_theme, flipped, engine_id, multipv, aids_enabled) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
+}
+
+pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let rows = db.query("SELECT pgn, cursor_node, board_theme, piece_theme, flipped, engine_id, multipv, aids_enabled FROM session_state WHERE id = 1")?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(SessionSnapshot {
+        pgn: cell_text(rows, 0u64, 0u64),
+        cursor_node: std.num.max(cell_i64(rows, 0u64, 1u64), 0i64).to_u64(),
+        board_theme: cell_text(rows, 0u64, 2u64),
+        piece_theme: cell_text(rows, 0u64, 3u64),
+        flipped: cell_i64(rows, 0u64, 4u64) != 0i64,
+        engine_id: cell_text(rows, 0u64, 5u64),
+        multipv: std.num.clamp(cell_i64(rows, 0u64, 6u64), 1i64, 5i64).to_u32(),
+        aids_enabled: cell_i64(rows, 0u64, 7u64) != 0i64,
+    })
+}
+
+pub fn upsert_net_manifest(path: str, row: NetManifestRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(5u64)
+    params.push(text_param(row.id))
+    params.push(text_param(row.engine_id))
+    params.push(text_param(row.sha256))
+    params.push(text_param(row.local_path))
+    params.push(bsqlite.OwnedVal.Int(row.size_bytes.to_i64()))
+    let _ = db.exec_params("INSERT OR REPLACE INTO net_manifest (id, engine_id, sha256, local_path, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)", params.view_of())?
+}
+
+pub fn list_net_manifests(path: str) -> Vec<NetManifestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let rows = db.query("SELECT id, engine_id, sha256, local_path, size_bytes FROM net_manifest ORDER BY id")?
+    let out = Vec.with_capacity<NetManifestRow>(rows.len())
+    let i = 0u64
+    while i < rows.len() {
+        out.push(NetManifestRow {
+            id: cell_text(rows, i, 0u64),
+            engine_id: cell_text(rows, i, 1u64),
+            sha256: cell_text(rows, i, 2u64),
+            local_path: cell_text(rows, i, 3u64),
+            size_bytes: std.num.max(cell_i64(rows, i, 4u64), 0i64).to_u64(),
+        })
+        i = i + 1u64
+    }
+    out
+}

@@ -1,0 +1,68 @@
+namespace storage
+
+test "sqlite_session_and_net_manifest_roundtrip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-store-")?
+        defer {
+            let cleaned = try {
+                dir.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert cleaned
+        }
+        let db_path = dir.join("jchess.sqlite")?
+
+        // Empty DB returns .None
+        assert load_session(db_path)?.is_none()
+
+        // Build a real chess MoveTree with variation and persist its PGN + cursor
+        let game = chess.parse_pgn("1. e4 e5 (1... c5 2. Nf3) 2. Nf3 Nc6 *")?
+        assert game.tree.step_forward()
+        assert game.tree.step_forward()
+        let exported = chess.export_pgn(game.tree, game.result)
+
+        let snap = SessionSnapshot {
+            pgn: exported.clone(),
+            cursor_node: game.tree.cursor,
+            board_theme: "walnut",
+            piece_theme: "vertex",
+            flipped: true,
+            engine_id: "lc0",
+            multipv: 4u32,
+            aids_enabled: true,
+        }
+        save_session(db_path, snap)?
+
+        let restored = load_session(db_path)?
+        assert restored is .Some(_)
+        if restored is .Some(r) {
+            assert r.pgn == exported
+            assert r.cursor_node == game.tree.cursor
+            assert r.board_theme == "walnut"
+            assert r.piece_theme == "vertex"
+            assert r.flipped
+            assert r.engine_id == "lc0"
+            assert r.multipv == 4u32
+            assert r.aids_enabled
+
+            let reparsed = chess.parse_pgn(r.pgn)?
+            assert reparsed.tree.go_to(r.cursor_node)
+            assert reparsed.tree.nodes[reparsed.tree.cursor].san == "e5"
+        }
+
+        // Persist & list downloaded neural network manifest
+        upsert_net_manifest(db_path, NetManifestRow {
+            id: "maia2-rapid-fp16",
+            engine_id: "maia2",
+            sha256: "deadbeef",
+            local_path: "nets/maia2_rapid_fp16.onnx",
+            size_bytes: 44040192u64,
+        })?
+        let nets = list_net_manifests(db_path)?
+        assert nets.len() == 1u64
+        assert nets[0u64].id == "maia2-rapid-fp16"
+        assert nets[0u64].size_bytes == 44040192u64
+    }
+}

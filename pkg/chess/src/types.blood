@@ -1,0 +1,237 @@
+namespace chess
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    White
+    Black
+}
+
+pub fn Side.other(s: Side) -> Side {
+    match s {
+        Side.White => Side.Black,
+        Side.Black => Side.White,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PieceKind {
+    Pawn
+    Knight
+    Bishop
+    Rook
+    Queen
+    King
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Piece {
+    pub side: Side
+    pub kind: PieceKind
+}
+
+pub fn Piece.fen_char(p: Piece) -> u8 {
+    match p.side {
+        Side.White => match p.kind {
+            PieceKind.Pawn => 80u8,   // 'P'
+            PieceKind.Knight => 78u8, // 'N'
+            PieceKind.Bishop => 66u8, // 'B'
+            PieceKind.Rook => 82u8,   // 'R'
+            PieceKind.Queen => 81u8,  // 'Q'
+            PieceKind.King => 75u8,   // 'K'
+        },
+        Side.Black => match p.kind {
+            PieceKind.Pawn => 112u8,   // 'p'
+            PieceKind.Knight => 110u8, // 'n'
+            PieceKind.Bishop => 98u8,  // 'b'
+            PieceKind.Rook => 114u8,   // 'r'
+            PieceKind.Queen => 113u8,  // 'q'
+            PieceKind.King => 107u8,   // 'k'
+        },
+    }
+}
+
+pub fn piece_from_fen_char(b: u8) -> Option<Piece> {
+    if b == 80u8 { return .Some(Piece { side: Side.White, kind: PieceKind.Pawn }) }
+    if b == 78u8 { return .Some(Piece { side: Side.White, kind: PieceKind.Knight }) }
+    if b == 66u8 { return .Some(Piece { side: Side.White, kind: PieceKind.Bishop }) }
+    if b == 82u8 { return .Some(Piece { side: Side.White, kind: PieceKind.Rook }) }
+    if b == 81u8 { return .Some(Piece { side: Side.White, kind: PieceKind.Queen }) }
+    if b == 75u8 { return .Some(Piece { side: Side.White, kind: PieceKind.King }) }
+    if b == 112u8 { return .Some(Piece { side: Side.Black, kind: PieceKind.Pawn }) }
+    if b == 110u8 { return .Some(Piece { side: Side.Black, kind: PieceKind.Knight }) }
+    if b == 98u8 { return .Some(Piece { side: Side.Black, kind: PieceKind.Bishop }) }
+    if b == 114u8 { return .Some(Piece { side: Side.Black, kind: PieceKind.Rook }) }
+    if b == 113u8 { return .Some(Piece { side: Side.Black, kind: PieceKind.Queen }) }
+    if b == 107u8 { return .Some(Piece { side: Side.Black, kind: PieceKind.King }) }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Square {
+    pub file: u8
+    pub rank: u8
+}
+
+pub fn Square.from_coords(file: i64, rank: i64) -> Option<Square> {
+    if file < 0i64 || file > 7i64 || rank < 0i64 || rank > 7i64 {
+        return .None
+    }
+    .Some(Square { file: file.to_u8(), rank: rank.to_u8() })
+}
+
+pub fn Square.from_index(idx: u64) -> Option<Square> {
+    if idx >= 64u64 {
+        return .None
+    }
+    .Some(Square { file: (idx % 8u64).to_u8(), rank: (idx / 8u64).to_u8() })
+}
+
+pub fn Square.index(sq: Square) -> u64 {
+    sq.rank.to_u64() * 8u64 + sq.file.to_u64()
+}
+
+pub fn Square.to_str(sq: Square) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(97u8 + sq.file)
+    b.push_byte(49u8 + sq.rank)
+    try { b.to_str()? } catch { std.Malformed { .. } => "a1" }
+}
+
+pub fn square_from_str(s: str) -> Option<Square> {
+    if s.len() != 2u64 {
+        return .None
+    }
+    let fb = s.byte(0u64)
+    let rb = s.byte(1u64)
+    if fb < 97u8 || fb > 104u8 || rb < 49u8 || rb > 56u8 {
+        return .None
+    }
+    .Some(Square { file: fb - 97u8, rank: rb - 49u8 })
+}
+
+/// Castling rights storing exact rook file (0..7) per side & wing so both
+/// standard chess (files 7/0) and Chess960 / Shredder-FEN work uniformly.
+@derive(Copy, Eq, Hash, Show)
+pub struct CastlingRights {
+    pub white_king_side: Option<u8> = .Some(7u8)
+    pub white_queen_side: Option<u8> = .Some(0u8)
+    pub black_king_side: Option<u8> = .Some(7u8)
+    pub black_queen_side: Option<u8> = .Some(0u8)
+}
+
+pub fn CastlingRights.none() -> CastlingRights {
+    CastlingRights {
+        white_king_side: .None,
+        white_queen_side: .None,
+        black_king_side: .None,
+        black_queen_side: .None,
+    }
+}
+
+pub fn CastlingRights.is_empty(c: CastlingRights) -> bool {
+    c.white_king_side.is_none()
+        && c.white_queen_side.is_none()
+        && c.black_king_side.is_none()
+        && c.black_queen_side.is_none()
+}
+
+/// Canonical chess move. For castling:
+/// - `from` is the king's starting square.
+/// - `to` is the king's destination square (g1/c1/g8/c8) in standard notation,
+///   while `castle_rook_from` stores the exact rook square (supporting Chess960).
+@derive(Copy, Eq, Hash, Show)
+pub struct Move {
+    pub from: Square
+    pub to: Square
+    pub promo: Option<PieceKind> = .None
+    pub is_ep: bool = false
+    pub castle_rook_from: Option<Square> = .None
+}
+
+pub fn Move.is_castle(m: Move) -> bool {
+    m.castle_rook_from.is_some()
+}
+
+@derive(Copy, Eq, Show)
+pub enum GameOutcome {
+    Ongoing
+    Checkmate { winner: Side }
+    Stalemate
+    FiftyMoveRule
+    InsufficientMaterial
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepetitionLevel {
+    None
+    Threefold
+    Fivefold
+}
+
+pub struct Position {
+    pub board: Vec<Option<Piece>>
+    pub side: Side = Side.White
+    pub castling: CastlingRights = CastlingRights {}
+    pub ep_square: Option<Square> = .None
+    pub halfmove: u32 = 0u32
+    pub fullmove: u32 = 1u32
+    pub chess960: bool = false
+}
+
+pub fn Position.duplicate(p: Position) -> Position {
+    let b = Vec.with_capacity<Option<Piece>>(64u64)
+    let i = 0u64
+    while i < 64u64 {
+        b.push(p.board[i])
+        i = i + 1u64
+    }
+    Position {
+        board: b,
+        side: p.side,
+        castling: p.castling,
+        ep_square: p.ep_square,
+        halfmove: p.halfmove,
+        fullmove: p.fullmove,
+        chess960: p.chess960,
+    }
+}
+
+pub fn Position.piece_at(p: Position, sq: Square) -> Option<Piece> {
+    p.board[sq.index()]
+}
+
+pub fn Position.king_square(p: Position, side: Side) -> Option<Square> {
+    let i = 0u64
+    while i < 64u64 {
+        if p.board[i] is .Some(pc) {
+            if pc.side == side && pc.kind == PieceKind.King {
+                return Square.from_index(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Position.startpos() -> Position {
+    let board = Vec.filled<Option<Piece>>(64u64, .None)
+    let back: [PieceKind; 8] = [
+        PieceKind.Rook,
+        PieceKind.Knight,
+        PieceKind.Bishop,
+        PieceKind.Queen,
+        PieceKind.King,
+        PieceKind.Bishop,
+        PieceKind.Knight,
+        PieceKind.Rook,
+    ]
+    let f = 0u64
+    while f < 8u64 {
+        board[f] = .Some(Piece { side: Side.White, kind: back[f] })
+        board[8u64 + f] = .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
+        board[48u64 + f] = .Some(Piece { side: Side.Black, kind: PieceKind.Pawn })
+        board[56u64 + f] = .Some(Piece { side: Side.Black, kind: back[f] })
+        f = f + 1u64
+    }
+    Position { board }
+}

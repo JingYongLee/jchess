@@ -1,0 +1,438 @@
+namespace chess
+
+pub struct MoveNode {
+    pub id: u64
+    pub parent: Option<u64>
+    pub mv: Option<Move>
+    pub san: str
+    pub pos: Position
+    pub comment: str = ""
+    pub children: Vec<u64>
+}
+
+pub struct MoveTree {
+    pub nodes: Vec<MoveNode>
+    pub cursor: u64 = 0u64
+}
+
+pub fn MoveTree.new(root_pos: Position) -> MoveTree {
+    let root = MoveNode {
+        id: 0u64,
+        parent: .None,
+        mv: .None,
+        san: "",
+        pos: root_pos.duplicate(),
+        children: Vec.new<u64>(),
+    }
+    let nodes = Vec.with_capacity<MoveNode>(64u64)
+    nodes.push(move root)
+    MoveTree { nodes, cursor: 0u64 }
+}
+
+pub fn MoveTree.startpos() -> MoveTree {
+    MoveTree.new(Position.startpos())
+}
+
+pub fn MoveTree.current_position(t: MoveTree) -> Position {
+    t.nodes[t.cursor].pos.duplicate()
+}
+
+pub fn MoveTree.play_move(mut t: MoveTree, m: Move) -> u64 fails { NotationError } {
+    let cur_pos = t.nodes[t.cursor].pos.duplicate()
+    let next_pos = match make_legal_move(cur_pos, m) {
+        .Some(np) => np,
+        .None => fail NotationError { msg: "illegal move for MoveTree" },
+    }
+    // Deduplicate existing child with identical move
+    let ci = 0u64
+    let ch_len = t.nodes[t.cursor].children.len()
+    while ci < ch_len {
+        let cid = t.nodes[t.cursor].children[ci]
+        if t.nodes[cid].mv == .Some(m) {
+            t.cursor = cid
+            return cid
+        }
+        ci = ci + 1u64
+    }
+
+    let san = move_to_san(cur_pos, m)
+    let new_id = t.nodes.len()
+    let parent_id = t.cursor
+    let node = MoveNode {
+        id: new_id,
+        parent: .Some(parent_id),
+        mv: .Some(m),
+        san,
+        pos: next_pos,
+        children: Vec.new<u64>(),
+    }
+    t.nodes.push(move node)
+    t.nodes[parent_id].children.push(new_id)
+    t.cursor = new_id
+    new_id
+}
+
+pub fn MoveTree.step_back(mut t: MoveTree) -> bool {
+    if t.nodes[t.cursor].parent is .Some(pid) {
+        t.cursor = pid
+        return true
+    }
+    false
+}
+
+pub fn MoveTree.step_forward(mut t: MoveTree) -> bool {
+    if !t.nodes[t.cursor].children.is_empty() {
+        t.cursor = t.nodes[t.cursor].children[0u64]
+        return true
+    }
+    false
+}
+
+pub fn MoveTree.go_to(mut t: MoveTree, node_id: u64) -> bool {
+    if node_id >= t.nodes.len() {
+        return false
+    }
+    // Check node is reachable from root (not deleted)
+    if node_id != 0u64 && t.nodes[node_id].parent.is_none() {
+        return false
+    }
+    t.cursor = node_id
+    true
+}
+
+/// Promotes `node_id` to be the main line (index 0) among its parent's children.
+pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
+    if node_id == 0u64 || node_id >= t.nodes.len() {
+        return false
+    }
+    let pid = match t.nodes[node_id].parent {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let ch = t.nodes[pid].children
+    let idx = 0u64
+    let found = false
+    while idx < ch.len() {
+        if ch[idx] == node_id {
+            found = true
+            break
+        }
+        idx = idx + 1u64
+    }
+    if !found || idx == 0u64 {
+        return found
+    }
+    let new_ch = Vec.with_capacity<u64>(ch.len())
+    new_ch.push(node_id)
+    let i = 0u64
+    while i < ch.len() {
+        if i != idx {
+            new_ch.push(ch[i])
+        }
+        i = i + 1u64
+    }
+    t.nodes[pid].children = new_ch
+    true
+}
+
+priv fn detach_subtree(mut t: MoveTree, node_id: u64) {
+    let ch_len = t.nodes[node_id].children.len()
+    let i = 0u64
+    while i < ch_len {
+        let cid = t.nodes[node_id].children[i]
+        detach_subtree(mut t, cid)
+        i = i + 1u64
+    }
+    t.nodes[node_id].children.clear()
+    t.nodes[node_id].parent = .None
+}
+
+/// Deletes `node_id` and its subtree (refuses to delete root 0). Moves cursor to parent if cursor was inside subtree.
+pub fn MoveTree.delete_variation(mut t: MoveTree, node_id: u64) -> bool {
+    if node_id == 0u64 || node_id >= t.nodes.len() {
+        return false
+    }
+    let pid = match t.nodes[node_id].parent {
+        .Some(p) => p,
+        .None => return false,
+    }
+    // Check if cursor is in deleted subtree
+    let cur = t.cursor
+    let cursor_affected = false
+    while true {
+        if cur == node_id {
+            cursor_affected = true
+            break
+        }
+        match t.nodes[cur].parent {
+            .Some(p) => { cur = p },
+            .None => break,
+        }
+    }
+    // Remove from parent's children
+    let new_ch = Vec.new<u64>()
+    let ci = 0u64
+    let clen = t.nodes[pid].children.len()
+    while ci < clen {
+        let cid = t.nodes[pid].children[ci]
+        if cid != node_id {
+            new_ch.push(cid)
+        }
+        ci = ci + 1u64
+    }
+    t.nodes[pid].children = new_ch
+    detach_subtree(mut t, node_id)
+    if cursor_affected {
+        t.cursor = pid
+    }
+    true
+}
+
+/// Returns node IDs along the active branch from root (0) to `cursor`.
+pub fn MoveTree.branch_path(t: MoveTree) -> Vec<u64> {
+    let rev = Vec.new<u64>()
+    let cur = t.cursor
+    while true {
+        rev.push(cur)
+        match t.nodes[cur].parent {
+            .Some(p) => { cur = p },
+            .None => break,
+        }
+    }
+    let path = Vec.with_capacity<u64>(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        path.push(rev[i])
+    }
+    path
+}
+
+/// Normalized EPD strings from root to `cursor` (used for offline opening lookup and repetition detection).
+pub fn MoveTree.branch_epds(t: MoveTree) -> Vec<str> {
+    let path = t.branch_path()
+    let out = Vec.with_capacity<str>(path.len())
+    for nid in path {
+        out.push(t.nodes[nid].pos.to_epd())
+    }
+    out
+}
+
+/// FIDE Articles 9.2 / 9.6 repetition count for the current cursor position along the selected branch.
+pub fn MoveTree.repetition_count(t: MoveTree) -> u64 {
+    let target = t.nodes[t.cursor].pos.repetition_key()
+    let epds = t.branch_epds()
+    let count = 0u64
+    for e in epds {
+        if e == target {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn MoveTree.repetition_level(t: MoveTree) -> RepetitionLevel {
+    let c = t.repetition_count()
+    if c >= 5u64 {
+        return RepetitionLevel.Fivefold
+    }
+    if c >= 3u64 {
+        return RepetitionLevel.Threefold
+    }
+    RepetitionLevel.None
+}
+
+// --- PGN Import & Export (supports headers, mainline, nested variations, comments, NAGs) ---
+
+pub struct PgnGame {
+    pub headers: Map<str, str>
+    pub tree: MoveTree
+    pub result: str = "*"
+}
+
+priv fn export_node_pgn(t: MoveTree, node_id: u64, force_move_num: bool, mut out: std.bytes.Bytes) {
+    let children = t.nodes[node_id].children
+    if children.is_empty() {
+        return
+    }
+    let main_id = children[0u64]
+    let parent_pos = t.nodes[node_id].pos
+    let move_num = parent_pos.fullmove.to_u64()
+
+    if !out.is_empty() {
+        out.push_byte(32u8)
+    }
+    match parent_pos.side {
+        Side.White => {
+            out.push_u64(move_num)
+            out.push_str(". ")
+        },
+        Side.Black => {
+            if force_move_num {
+                out.push_u64(move_num)
+                out.push_str("... ")
+            }
+        },
+    }
+    out.push_str(t.nodes[main_id].san)
+    if !t.nodes[main_id].comment.is_empty() {
+        out.push_str(" {")
+        out.push_str(t.nodes[main_id].comment)
+        out.push_str("}")
+    }
+
+    // Export sidelines (variations) right after main move
+    let vi = 1u64
+    while vi < children.len() {
+        let vid = children[vi]
+        out.push_str(" (")
+        match parent_pos.side {
+            Side.White => {
+                out.push_u64(move_num)
+                out.push_str(". ")
+            },
+            Side.Black => {
+                out.push_u64(move_num)
+                out.push_str("... ")
+            },
+        }
+        out.push_str(t.nodes[vid].san)
+        if !t.nodes[vid].comment.is_empty() {
+            out.push_str(" {")
+            out.push_str(t.nodes[vid].comment)
+            out.push_str("}")
+        }
+        export_node_pgn(t, vid, false, mut out)
+        out.push_str(")")
+        vi = vi + 1u64
+    }
+
+    let next_force = children.len() > 1u64 || !t.nodes[main_id].comment.is_empty()
+    export_node_pgn(t, main_id, next_force, mut out)
+}
+
+pub fn export_pgn(tree: MoveTree, result: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let root_fen = tree.nodes[0u64].pos.to_fen()
+    let std_fen = Position.startpos().to_fen()
+    if root_fen != std_fen {
+        out.push_str("[SetUp \"1\"]\n[FEN \"")
+        out.push_str(root_fen)
+        out.push_str("\"]\n\n")
+    }
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    export_node_pgn(tree, 0u64, true, mut body)
+    if !body.is_empty() {
+        out.push_bytes(body.view_of())
+        out.push_byte(32u8)
+    }
+    out.push_str(result)
+    try { out.to_str()? } catch { std.Malformed { .. } => "*" }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_result_token(tok: str) -> bool {
+    tok == "1-0" || tok == "0-1" || tok == "1/2-1/2" || tok == "*"
+}
+
+pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
+    let headers = Map.new<str, str>()
+    let len = pgn.len()
+    let i = 0u64
+
+    // Parse header tags `[Key "Value"]`
+    while i < len {
+        while i < len && is_space(pgn.byte(i)) { i = i + 1u64 }
+        if i >= len || pgn.byte(i) != 91u8 { break } // '['
+        i = i + 1u64
+        while i < len && is_space(pgn.byte(i)) { i = i + 1u64 }
+        let kstart = i
+        while i < len && !is_space(pgn.byte(i)) && pgn.byte(i) != 34u8 && pgn.byte(i) != 93u8 {
+            i = i + 1u64
+        }
+        let key = pgn[kstart..i].clone()
+        while i < len && pgn.byte(i) != 34u8 && pgn.byte(i) != 93u8 { i = i + 1u64 }
+        let val = ""
+        if i < len && pgn.byte(i) == 34u8 {
+            i = i + 1u64
+            let vstart = i
+            while i < len && pgn.byte(i) != 34u8 { i = i + 1u64 }
+            val = pgn[vstart..i].clone()
+            if i < len && pgn.byte(i) == 34u8 { i = i + 1u64 }
+        }
+        while i < len && pgn.byte(i) != 93u8 { i = i + 1u64 }
+        if i < len && pgn.byte(i) == 93u8 { i = i + 1u64 }
+        headers.insert(move key, move val)
+    }
+
+    let root_pos = match headers.get_view("FEN") {
+        .Some(fen_v) => Position.from_fen(fen_v.clone())?,
+        .None => Position.startpos(),
+    }
+    let tree = MoveTree.new(root_pos)
+    let stack = Vec.new<u64>()
+    let last_parent = 0u64
+    let result = "*"
+
+    while i < len {
+        while i < len && is_space(pgn.byte(i)) { i = i + 1u64 }
+        if i >= len { break }
+        let b = pgn.byte(i)
+        if b == 123u8 { // '{' comment
+            i = i + 1u64
+            let cstart = i
+            while i < len && pgn.byte(i) != 125u8 { i = i + 1u64 }
+            let comment = pgn[cstart..i].trim()
+            if !comment.is_empty() {
+                tree.nodes[tree.cursor].comment = comment
+            }
+            if i < len && pgn.byte(i) == 125u8 { i = i + 1u64 }
+        } else if b == 59u8 { // ';' line comment
+            while i < len && pgn.byte(i) != 10u8 { i = i + 1u64 }
+        } else if b == 40u8 { // '(' start variation
+            i = i + 1u64
+            stack.push(tree.cursor)
+            tree.cursor = last_parent
+        } else if b == 41u8 { // ')' end variation
+            i = i + 1u64
+            if !stack.is_empty() {
+                let prev = try { stack.pop()? } catch { std.NotFound => 0u64 }
+                tree.cursor = prev
+                last_parent = match tree.nodes[prev].parent {
+                    .Some(p) => p,
+                    .None => 0u64,
+                }
+            }
+        } else {
+            let tstart = i
+            while i < len && !is_space(pgn.byte(i)) && pgn.byte(i) != 40u8 && pgn.byte(i) != 41u8 && pgn.byte(i) != 123u8 {
+                i = i + 1u64
+            }
+            let tok = pgn[tstart..i].clone()
+            if tok.is_empty() || tok.starts_with("$") {
+                // Skip NAGs for Slice 1
+            } else if is_result_token(tok) {
+                result = tok
+            } else {
+                // Strip leading move number like `1.` or `12...`
+                let san_tok = tok
+                if san_tok.contains(".") {
+                    let dot_parts = san_tok.split(".")
+                    san_tok = dot_parts[dot_parts.len() - 1u64].clone()
+                }
+                if !san_tok.is_empty() {
+                    let cur_pos = tree.current_position()
+                    let mv = parse_san_move(cur_pos, san_tok)?
+                    last_parent = tree.cursor
+                    let _ = tree.play_move(mv)?
+                }
+            }
+        }
+    }
+
+    tree.cursor = 0u64
+    PgnGame { headers, tree, result }
+}

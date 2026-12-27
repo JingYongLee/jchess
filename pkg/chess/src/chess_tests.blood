@@ -1,0 +1,162 @@
+namespace chess
+
+test "perft_startpos_depths_1_to_3" {
+    let p = Position.startpos()
+    assert perft(p, 1u32) == 20u64
+    assert perft(p, 2u32) == 400u64
+    assert perft(p, 3u32) == 8902u64
+}
+
+@tag("slow")
+test "perft_startpos_depth_4" {
+    let p = Position.startpos()
+    assert perft(p, 4u32) == 197281u64
+}
+
+test "perft_kiwipete_depths_1_and_2" {
+    let p = Position.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")?
+    assert perft(p, 1u32) == 48u64
+    assert perft(p, 2u32) == 2039u64
+}
+
+test "perft_ep_discovered_check_and_promotions" {
+    // Classic Position 3: en-passant horizontal discovered check pin
+    let p3 = Position.from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1")?
+    assert perft(p3, 1u32) == 14u64
+    assert perft(p3, 2u32) == 191u64
+    assert perft(p3, 3u32) == 2812u64
+
+    // Classic Position 5: promotions + castling
+    let p5 = Position.from_fen("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8")?
+    assert perft(p5, 1u32) == 44u64
+    assert perft(p5, 2u32) == 1486u64
+}
+
+test "chess960_shredder_fen_castling" {
+    // Chess960 position with White king on c1 and rooks on a1, f1
+    let p = Position.from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R1K2R2 w FA - 0 1")?
+    assert p.chess960
+    assert p.castling.white_king_side == .Some(5u8)
+    assert p.castling.white_queen_side == .Some(0u8)
+
+    let legals = legal_moves(p)
+    let castle_count = 0u64
+    for m in legals {
+        if m.is_castle() {
+            castle_count = castle_count + 1u64
+        }
+    }
+    assert castle_count == 2u64
+
+    // UCI Chess960 castling uses king-captures-rook (c1f1 for O-O)
+    let oo = parse_uci_move(p, "c1f1")?
+    assert oo.is_castle()
+    assert oo.to_uci(true) == "c1f1"
+    assert move_to_san(p, oo) == "O-O"
+    let after = make_move_unchecked(p, oo)
+    assert after.piece_at(Square { file: 6u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.King })
+    assert after.piece_at(Square { file: 5u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.Rook })
+}
+
+test "fen_and_epd_legal_ep_normalization" {
+    let start = Position.startpos()
+    assert start.to_fen() == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+    // After 1. e4, raw FEN has `e3` but NO black pawn can legally capture en-passant, so EPD has `-`
+    let e4 = parse_uci_move(start, "e2e4")?
+    let after_e4 = make_move_unchecked(start, e4)
+    assert after_e4.to_fen() == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+    assert after_e4.to_epd() == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -"
+}
+
+test "pgn_nested_variations_and_comments_roundtrip" {
+    let sample = "[Event \"Test\"]\n[White \"A\"]\n[Black \"B\"]\n\n1. e4 {Best by test} e5 (1... c5 {Sicilian} 2. Nf3 d6) 2. Nf3 Nc6 3. Bb5 a6 1-0"
+    let game = parse_pgn(sample)?
+    assert game.result == "1-0"
+    assert game.tree.nodes.len() == 10u64
+
+    // Root -> e4 -> e5 (main) and c5 (sideline)
+    assert game.tree.step_forward()
+    assert game.tree.nodes[game.tree.cursor].san == "e4"
+    assert game.tree.nodes[game.tree.cursor].comment == "Best by test"
+    assert game.tree.nodes[game.tree.cursor].children.len() == 2u64
+
+    let c5_id = game.tree.nodes[game.tree.cursor].children[1u64]
+    assert game.tree.nodes[c5_id].san == "c5"
+    assert game.tree.nodes[c5_id].comment == "Sicilian"
+
+    // Promote Sicilian to main line and verify export + re-parse
+    assert game.tree.promote_variation(c5_id)
+    assert game.tree.nodes[game.tree.cursor].children[0u64] == c5_id
+
+    let exported = export_pgn(game.tree, game.result)
+    let reparsed = parse_pgn(exported)?
+    assert reparsed.tree.nodes.len() == game.tree.nodes.len()
+}
+
+test "fide_threefold_and_fivefold_repetition" {
+    let t = MoveTree.startpos()
+    assert t.repetition_level() == RepetitionLevel.None
+
+    let cycle: [str; 4] = ["g1f3", "g8f6", "f3g1", "f6g8"]
+    let rep = 0u64
+    while rep < 4u64 {
+        let ci = 0u64
+        while ci < 4u64 {
+            let m = parse_uci_move(t.current_position(), cycle[ci])?
+            let _ = t.play_move(m)?
+            ci = ci + 1u64
+        }
+        rep = rep + 1u64
+        if rep == 1u64 {
+            assert t.repetition_count() == 2u64
+            assert t.repetition_level() == RepetitionLevel.None
+        } else if rep == 2u64 {
+            assert t.repetition_count() == 3u64
+            assert t.repetition_level() == RepetitionLevel.Threefold
+        } else if rep == 4u64 {
+            assert t.repetition_count() == 5u64
+            assert t.repetition_level() == RepetitionLevel.Fivefold
+        }
+    }
+}
+
+test "verify_movetree_invariants_property" {
+    verify.property(seed: 1337u64, trials: 80u64) { mut tape =>
+        let t = MoveTree.startpos()
+        let steps = tape.uint_span(1u64, 14u64)
+        let i = 0u64
+        while i < steps {
+            let op = tape.pick(5u64)
+            if op == 0u64 || op == 1u64 {
+                let legals = legal_moves(t.current_position())
+                if !legals.is_empty() {
+                    let pick_i = tape.pick(legals.len())
+                    let _ = try { t.play_move(legals[pick_i])? } catch { NotationError { .. } => 0u64 }
+                }
+            } else if op == 2u64 {
+                let _ = t.step_back()
+            } else if op == 3u64 {
+                let _ = t.step_forward()
+            } else {
+                // Promote or delete a non-root node when present
+                if t.cursor != 0u64 {
+                    if tape.pick(2u64) == 0u64 {
+                        let _ = t.promote_variation(t.cursor)
+                    } else {
+                        let _ = t.delete_variation(t.cursor)
+                    }
+                }
+            }
+            // Invariants: cursor always valid, root never detached, branch_path always starts at 0 and ends at cursor
+            if t.cursor >= t.nodes.len() { return false }
+            if t.nodes[0u64].parent.is_some() { return false }
+            let path = t.branch_path()
+            if path.is_empty() || path[0u64] != 0u64 || path[path.len() - 1u64] != t.cursor {
+                return false
+            }
+            i = i + 1u64
+        }
+        true
+    }
+}

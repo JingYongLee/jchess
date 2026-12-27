@@ -1,0 +1,65 @@
+namespace openings
+
+pub struct OpeningEntry {
+    pub eco: str
+    pub name: str
+}
+
+pub struct OpeningBook {
+    pub by_epd: Map<str, OpeningEntry>
+}
+
+pub fn OpeningBook.new() -> OpeningBook {
+    OpeningBook { by_epd: Map.new<str, OpeningEntry>() }
+}
+
+pub fn OpeningBook.len(book: OpeningBook) -> u64 {
+    book.by_epd.len()
+}
+
+/// Parses a Lichess `names.tsv` snapshot (`epd\teco\tname`, optional header line).
+pub fn OpeningBook.from_tsv(tsv: str) -> OpeningBook {
+    let by_epd = Map.new<str, OpeningEntry>()
+    let lines = tsv.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("epd\t") {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        if cols.len() >= 3u64 {
+            let epd = cols[0u64].clone()
+            let eco = cols[1u64].clone()
+            let name = cols[2u64].clone()
+            by_epd.insert(move epd, OpeningEntry { eco, name })
+        }
+    }
+    OpeningBook { by_epd }
+}
+
+/// Loads an `OpeningBook` from a TSV file on disk.
+pub fn OpeningBook.load_file(path: str) -> OpeningBook needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    OpeningBook.from_tsv(text)
+}
+
+/// Walks backward from the current position along the selected branch's EPDs
+/// to the nearest named opening (supports transpositions and retains the last
+/// named opening after leaving book; Chess960 positions return `.None`).
+pub fn OpeningBook.find_for_tree(book: OpeningBook, tree: chess.MoveTree) -> Option<OpeningEntry> {
+    if tree.nodes[0u64].pos.chess960 {
+        return .None
+    }
+    let epds = tree.branch_epds()
+    let i = epds.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if book.by_epd.get_view(epds[i]) is .Some(entry) {
+            return .Some(OpeningEntry {
+                eco: entry.eco.clone(),
+                name: entry.name.clone(),
+            })
+        }
+    }
+    .None
+}

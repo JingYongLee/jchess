@@ -1,0 +1,190 @@
+namespace chess
+
+pub struct NotationError {
+    pub msg: str
+}
+
+/// Formats a move in UCI notation (e.g. `e2e4`, `e7e8q`; Chess960 castling uses king-captures-rook).
+pub fn Move.to_uci(m: Move, chess960: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    out.push_str(m.from.to_str())
+    let dest = if chess960 {
+        match m.castle_rook_from {
+            .Some(rfrom) => rfrom,
+            .None => m.to,
+        }
+    } else {
+        m.to
+    }
+    out.push_str(dest.to_str())
+    if m.promo is .Some(pk) {
+        let pb = match pk {
+            PieceKind.Queen => 113u8,
+            PieceKind.Rook => 114u8,
+            PieceKind.Bishop => 98u8,
+            PieceKind.Knight => 110u8,
+            _ => 113u8,
+        }
+        out.push_byte(pb)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+pub fn parse_uci_move(p: Position, uci: str) -> Move fails { NotationError } {
+    let s = uci.trim()
+    if s.len() < 4u64 || s.len() > 5u64 {
+        fail NotationError { msg: "invalid UCI move length" }
+    }
+    let from = match square_from_str(s[0u64..2u64].clone()) {
+        .Some(sq) => sq,
+        .None => fail NotationError { msg: "invalid UCI from square" },
+    }
+    let to = match square_from_str(s[2u64..4u64].clone()) {
+        .Some(sq) => sq,
+        .None => fail NotationError { msg: "invalid UCI to square" },
+    }
+    let promo: Option<PieceKind> = if s.len() == 5u64 {
+        let b = s.byte(4u64)
+        if b == 113u8 || b == 81u8 { .Some(PieceKind.Queen) }
+        else if b == 114u8 || b == 82u8 { .Some(PieceKind.Rook) }
+        else if b == 98u8 || b == 66u8 { .Some(PieceKind.Bishop) }
+        else if b == 110u8 || b == 78u8 { .Some(PieceKind.Knight) }
+        else { fail NotationError { msg: "invalid UCI promotion piece" } }
+    } else {
+        .None
+    }
+
+    let legals = legal_moves(p)
+    for lm in legals {
+        if lm.from == from && lm.promo == promo {
+            if lm.to == to {
+                return lm
+            }
+            if lm.castle_rook_from is .Some(rf) {
+                if rf == to {
+                    return lm
+                }
+            }
+        }
+    }
+    fail NotationError { msg: "illegal UCI move" }
+}
+
+priv fn piece_san_char(k: PieceKind) -> u8 {
+    match k {
+        PieceKind.King => 75u8,
+        PieceKind.Queen => 81u8,
+        PieceKind.Rook => 82u8,
+        PieceKind.Bishop => 66u8,
+        PieceKind.Knight => 78u8,
+        PieceKind.Pawn => 0u8,
+    }
+}
+
+/// Formats a legal move in Standard Algebraic Notation (SAN) with disambiguation and `+`/`#`.
+pub fn move_to_san(p: Position, m: Move) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    if m.is_castle() {
+        if m.to.file == 6u8 {
+            out.push_str("O-O")
+        } else {
+            out.push_str("O-O-O")
+        }
+    } else {
+        let moving = match p.piece_at(m.from) {
+            .Some(pc) => pc,
+            .None => return m.to_uci(p.chess960),
+        }
+        let is_capture = p.piece_at(m.to).is_some() || m.is_ep
+        if moving.kind == PieceKind.Pawn {
+            if is_capture {
+                out.push_byte(97u8 + m.from.file)
+                out.push_byte(120u8) // 'x'
+            }
+            out.push_str(m.to.to_str())
+            if m.promo is .Some(pk) {
+                out.push_byte(61u8) // '='
+                out.push_byte(piece_san_char(pk))
+            }
+        } else {
+            out.push_byte(piece_san_char(moving.kind))
+            // Disambiguation against other legal moves of the same piece kind to the same target
+            let legals = legal_moves(p)
+            let any_ambig = false
+            let same_file = false
+            let same_rank = false
+            for other in legals {
+                if other.from != m.from && other.to == m.to && !other.is_castle() {
+                    if p.piece_at(other.from) is .Some(opc) {
+                        if opc.kind == moving.kind {
+                            any_ambig = true
+                            if other.from.file == m.from.file { same_file = true }
+                            if other.from.rank == m.from.rank { same_rank = true }
+                        }
+                    }
+                }
+            }
+            if any_ambig {
+                if !same_file {
+                    out.push_byte(97u8 + m.from.file)
+                } else if !same_rank {
+                    out.push_byte(49u8 + m.from.rank)
+                } else {
+                    out.push_byte(97u8 + m.from.file)
+                    out.push_byte(49u8 + m.from.rank)
+                }
+            }
+            if is_capture {
+                out.push_byte(120u8) // 'x'
+            }
+            out.push_str(m.to.to_str())
+        }
+    }
+
+    let next = make_move_unchecked(p, m)
+    if is_in_check(next, next.side) {
+        if legal_moves(next).is_empty() {
+            out.push_byte(35u8) // '#'
+        } else {
+            out.push_byte(43u8) // '+'
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+priv fn strip_san_suffix(raw: str) -> str {
+    let end = raw.len()
+    while end > 0u64 {
+        let b = raw.byte(end - 1u64)
+        if b == 43u8 || b == 35u8 || b == 33u8 || b == 63u8 { // + # ! ?
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    raw[0u64..end].clone()
+}
+
+pub fn parse_san_move(p: Position, san: str) -> Move fails { NotationError } {
+    let clean = strip_san_suffix(san.trim())
+    if clean.is_empty() {
+        fail NotationError { msg: "empty SAN move" }
+    }
+    let legals = legal_moves(p)
+    // Exact SAN match (handles O-O, O-O-O, 0-0, 0-0-0, promotions, disambiguation)
+    let norm = clean.replace("0-0-0", "O-O-O").replace("0-0", "O-O")
+    for lm in legals {
+        let rendered = strip_san_suffix(move_to_san(p, lm))
+        if rendered == norm {
+            return lm
+        }
+    }
+    // Fallback: match without optional '=' on promotions (e.g. e8Q) or extra disambiguation
+    for lm in legals {
+        let rendered = strip_san_suffix(move_to_san(p, lm)).replace("=", "")
+        if rendered == norm.replace("=", "") {
+            return lm
+        }
+    }
+    fail NotationError { msg: "illegal or unrecognized SAN move" }
+}

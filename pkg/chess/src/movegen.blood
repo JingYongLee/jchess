@@ -1,0 +1,488 @@
+namespace chess
+
+pub fn is_square_attacked(p: Position, sq: Square, by_side: Side) -> bool {
+    let f = sq.file.to_i64()
+    let r = sq.rank.to_i64()
+
+    // Pawn attacks
+    let pawn_rank = match by_side {
+        Side.White => r - 1i64,
+        Side.Black => r + 1i64,
+    }
+    if pawn_rank >= 0i64 && pawn_rank <= 7i64 {
+        if f > 0i64 {
+            if p.piece_at(Square { file: (f - 1i64).to_u8(), rank: pawn_rank.to_u8() }) is .Some(pc) {
+                if pc.side == by_side && pc.kind == PieceKind.Pawn { return true }
+            }
+        }
+        if f < 7i64 {
+            if p.piece_at(Square { file: (f + 1i64).to_u8(), rank: pawn_rank.to_u8() }) is .Some(pc) {
+                if pc.side == by_side && pc.kind == PieceKind.Pawn { return true }
+            }
+        }
+    }
+
+    // Knight attacks
+    let kn_df: [i64; 8] = [-2i64, -2i64, -1i64, -1i64, 1i64, 1i64, 2i64, 2i64]
+    let kn_dr: [i64; 8] = [-1i64, 1i64, -2i64, 2i64, -2i64, 2i64, -1i64, 1i64]
+    let ki = 0u64
+    while ki < 8u64 {
+        if Square.from_coords(f + kn_df[ki], r + kn_dr[ki]) is .Some(nsq) {
+            if p.piece_at(nsq) is .Some(pc) {
+                if pc.side == by_side && pc.kind == PieceKind.Knight { return true }
+            }
+        }
+        ki = ki + 1u64
+    }
+
+    // King attacks
+    let kd_f: [i64; 8] = [-1i64, -1i64, -1i64, 0i64, 0i64, 1i64, 1i64, 1i64]
+    let kd_r: [i64; 8] = [-1i64, 0i64, 1i64, -1i64, 1i64, -1i64, 0i64, 1i64]
+    let kdi = 0u64
+    while kdi < 8u64 {
+        if Square.from_coords(f + kd_f[kdi], r + kd_r[kdi]) is .Some(ksq) {
+            if p.piece_at(ksq) is .Some(pc) {
+                if pc.side == by_side && pc.kind == PieceKind.King { return true }
+            }
+        }
+        kdi = kdi + 1u64
+    }
+
+    // Orthogonal sliders (Rook / Queen)
+    let o_df: [i64; 4] = [1i64, -1i64, 0i64, 0i64]
+    let o_dr: [i64; 4] = [0i64, 0i64, 1i64, -1i64]
+    let oi = 0u64
+    while oi < 4u64 {
+        let cf = f + o_df[oi]
+        let cr = r + o_dr[oi]
+        while cf >= 0i64 && cf <= 7i64 && cr >= 0i64 && cr <= 7i64 {
+            let csq = Square { file: cf.to_u8(), rank: cr.to_u8() }
+            if p.piece_at(csq) is .Some(pc) {
+                if pc.side == by_side && (pc.kind == PieceKind.Rook || pc.kind == PieceKind.Queen) {
+                    return true
+                }
+                break
+            }
+            cf = cf + o_df[oi]
+            cr = cr + o_dr[oi]
+        }
+        oi = oi + 1u64
+    }
+
+    // Diagonal sliders (Bishop / Queen)
+    let d_df: [i64; 4] = [1i64, 1i64, -1i64, -1i64]
+    let d_dr: [i64; 4] = [1i64, -1i64, 1i64, -1i64]
+    let di = 0u64
+    while di < 4u64 {
+        let cf = f + d_df[di]
+        let cr = r + d_dr[di]
+        while cf >= 0i64 && cf <= 7i64 && cr >= 0i64 && cr <= 7i64 {
+            let csq = Square { file: cf.to_u8(), rank: cr.to_u8() }
+            if p.piece_at(csq) is .Some(pc) {
+                if pc.side == by_side && (pc.kind == PieceKind.Bishop || pc.kind == PieceKind.Queen) {
+                    return true
+                }
+                break
+            }
+            cf = cf + d_df[di]
+            cr = cr + d_dr[di]
+        }
+        di = di + 1u64
+    }
+
+    false
+}
+
+pub fn is_in_check(p: Position, side: Side) -> bool {
+    if p.king_square(side) is .Some(ksq) {
+        return is_square_attacked(p, ksq, side.other())
+    }
+    false
+}
+
+pub fn make_move_unchecked(p: Position, m: Move) -> Position {
+    let next = p.duplicate()
+    let moving = match p.piece_at(m.from) {
+        .Some(pc) => pc,
+        .None => return next,
+    }
+    let captured = p.piece_at(m.to)
+
+    next.ep_square = .None
+
+    if m.castle_rook_from is .Some(rfrom) {
+        let rank: u8 = match moving.side {
+            Side.White => 0u8,
+            Side.Black => 7u8,
+        }
+        let king_side = m.to.file == 6u8
+        let rto = Square { file: if king_side { 5u8 } else { 3u8 }, rank }
+        next.board[m.from.index()] = .None
+        next.board[rfrom.index()] = .None
+        next.board[m.to.index()] = .Some(moving)
+        next.board[rto.index()] = .Some(Piece { side: moving.side, kind: PieceKind.Rook })
+    } else {
+        next.board[m.from.index()] = .None
+        if m.is_ep {
+            let cap_sq = Square { file: m.to.file, rank: m.from.rank }
+            next.board[cap_sq.index()] = .None
+        }
+        let placed = match m.promo {
+            .Some(pk) => Piece { side: moving.side, kind: pk },
+            .None => moving,
+        }
+        next.board[m.to.index()] = .Some(placed)
+
+        if moving.kind == PieceKind.Pawn {
+            let dr = m.to.rank.to_i64() - m.from.rank.to_i64()
+            if dr == 2i64 || dr == -2i64 {
+                let mid_rank = ((m.from.rank.to_i64() + m.to.rank.to_i64()) / 2i64).to_u8()
+                next.ep_square = .Some(Square { file: m.from.file, rank: mid_rank })
+            }
+        }
+    }
+
+    // Update castling rights
+    if moving.kind == PieceKind.King {
+        match moving.side {
+            Side.White => {
+                next.castling.white_king_side = .None
+                next.castling.white_queen_side = .None
+            },
+            Side.Black => {
+                next.castling.black_king_side = .None
+                next.castling.black_queen_side = .None
+            },
+        }
+    }
+    // Moving or capturing a castling rook strips that right
+    if next.castling.white_king_side is .Some(rf) {
+        let rsq = Square { file: rf, rank: 0u8 }
+        if m.from == rsq || m.to == rsq { next.castling.white_king_side = .None }
+    }
+    if next.castling.white_queen_side is .Some(rf) {
+        let rsq = Square { file: rf, rank: 0u8 }
+        if m.from == rsq || m.to == rsq { next.castling.white_queen_side = .None }
+    }
+    if next.castling.black_king_side is .Some(rf) {
+        let rsq = Square { file: rf, rank: 7u8 }
+        if m.from == rsq || m.to == rsq { next.castling.black_king_side = .None }
+    }
+    if next.castling.black_queen_side is .Some(rf) {
+        let rsq = Square { file: rf, rank: 7u8 }
+        if m.from == rsq || m.to == rsq { next.castling.black_queen_side = .None }
+    }
+
+    if moving.kind == PieceKind.Pawn || captured.is_some() || m.is_ep {
+        next.halfmove = 0u32
+    } else {
+        next.halfmove = next.halfmove + 1u32
+    }
+    if p.side == Side.Black {
+        next.fullmove = next.fullmove + 1u32
+    }
+    next.side = p.side.other()
+    next
+}
+
+priv fn push_pawn_or_promos(from: Square, to: Square, promo_rank: u8, mut out: Vec<Move>) {
+    if to.rank == promo_rank {
+        out.push(Move { from, to, promo: .Some(PieceKind.Queen) })
+        out.push(Move { from, to, promo: .Some(PieceKind.Rook) })
+        out.push(Move { from, to, promo: .Some(PieceKind.Bishop) })
+        out.push(Move { from, to, promo: .Some(PieceKind.Knight) })
+    } else {
+        out.push(Move { from, to })
+    }
+}
+
+priv fn can_castle(p: Position, kfrom: Square, rfrom: Square, kto: Square, rto: Square) -> bool {
+    let side = p.side
+    let enemy = side.other()
+    let rank = kfrom.rank
+
+    // 1. All squares between kfrom..kto and rfrom..rto (inclusive of destinations) must be empty except kfrom and rfrom
+    let min_k = std.num.min(kfrom.file.to_i64(), kto.file.to_i64())
+    let max_k = std.num.max(kfrom.file.to_i64(), kto.file.to_i64())
+    let min_r = std.num.min(rfrom.file.to_i64(), rto.file.to_i64())
+    let max_r = std.num.max(rfrom.file.to_i64(), rto.file.to_i64())
+    let lo = std.num.min(min_k, min_r)
+    let hi = std.num.max(max_k, max_r)
+    let f = lo
+    while f <= hi {
+        let sq = Square { file: f.to_u8(), rank }
+        if sq != kfrom && sq != rfrom {
+            if p.piece_at(sq).is_some() {
+                return false
+            }
+        }
+        f = f + 1i64
+    }
+
+    // 2. King may not start in check, pass through check, or land in check
+    let kf = min_k
+    while kf <= max_k {
+        let sq = Square { file: kf.to_u8(), rank }
+        if is_square_attacked(p, sq, enemy) {
+            return false
+        }
+        kf = kf + 1i64
+    }
+
+    // 3. In Chess960, removing the rook could expose king to a horizontal slider on back rank
+    if p.chess960 {
+        let test_pos = make_move_unchecked(p, Move { from: kfrom, to: kto, castle_rook_from: .Some(rfrom) })
+        if is_in_check(test_pos, side) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn generate_pseudo_legal(p: Position) -> Vec<Move> {
+    let moves = Vec.with_capacity<Move>(48u64)
+    let us = p.side
+    let them = us.other()
+    let idx = 0u64
+    while idx < 64u64 {
+        if p.board[idx] is .Some(pc) {
+            if pc.side == us {
+                let from = Square { file: (idx % 8u64).to_u8(), rank: (idx / 8u64).to_u8() }
+                let f = from.file.to_i64()
+                let r = from.rank.to_i64()
+                match pc.kind {
+                    PieceKind.Pawn => {
+                        let dir: i64 = match us { Side.White => 1i64, Side.Black => -1i64 }
+                        let start_rank: u8 = match us { Side.White => 1u8, Side.Black => 6u8 }
+                        let promo_rank: u8 = match us { Side.White => 7u8, Side.Black => 0u8 }
+
+                        if Square.from_coords(f, r + dir) is .Some(one) {
+                            if p.piece_at(one).is_none() {
+                                push_pawn_or_promos(from, one, promo_rank, mut moves)
+                                if from.rank == start_rank {
+                                    if Square.from_coords(f, r + dir * 2i64) is .Some(two) {
+                                        if p.piece_at(two).is_none() {
+                                            moves.push(Move { from, to: two })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let cap_df: [i64; 2] = [-1i64, 1i64]
+                        let ci = 0u64
+                        while ci < 2u64 {
+                            if Square.from_coords(f + cap_df[ci], r + dir) is .Some(to) {
+                                if p.piece_at(to) is .Some(target) {
+                                    if target.side == them {
+                                        push_pawn_or_promos(from, to, promo_rank, mut moves)
+                                    }
+                                } else if p.ep_square is .Some(ep) {
+                                    if ep == to {
+                                        moves.push(Move { from, to, is_ep: true })
+                                    }
+                                }
+                            }
+                            ci = ci + 1u64
+                        }
+                    },
+                    PieceKind.Knight => {
+                        let kn_df: [i64; 8] = [-2i64, -2i64, -1i64, -1i64, 1i64, 1i64, 2i64, 2i64]
+                        let kn_dr: [i64; 8] = [-1i64, 1i64, -2i64, 2i64, -2i64, 2i64, -1i64, 1i64]
+                        let i = 0u64
+                        while i < 8u64 {
+                            if Square.from_coords(f + kn_df[i], r + kn_dr[i]) is .Some(to) {
+                                let ok = match p.piece_at(to) {
+                                    .Some(target) => target.side == them,
+                                    .None => true,
+                                }
+                                if ok { moves.push(Move { from, to }) }
+                            }
+                            i = i + 1u64
+                        }
+                    },
+                    PieceKind.Bishop | PieceKind.Rook | PieceKind.Queen => {
+                        let dirs_f: [i64; 8] = [1i64, -1i64, 0i64, 0i64, 1i64, 1i64, -1i64, -1i64]
+                        let dirs_r: [i64; 8] = [0i64, 0i64, 1i64, -1i64, 1i64, -1i64, 1i64, -1i64]
+                        let start_d: u64 = match pc.kind {
+                            PieceKind.Bishop => 4u64,
+                            _ => 0u64,
+                        }
+                        let end_d: u64 = match pc.kind {
+                            PieceKind.Rook => 4u64,
+                            _ => 8u64,
+                        }
+                        let d = start_d
+                        while d < end_d {
+                            let cf = f + dirs_f[d]
+                            let cr = r + dirs_r[d]
+                            while cf >= 0i64 && cf <= 7i64 && cr >= 0i64 && cr <= 7i64 {
+                                let to = Square { file: cf.to_u8(), rank: cr.to_u8() }
+                                if p.piece_at(to) is .Some(target) {
+                                    if target.side == them {
+                                        moves.push(Move { from, to })
+                                    }
+                                    break
+                                }
+                                moves.push(Move { from, to })
+                                cf = cf + dirs_f[d]
+                                cr = cr + dirs_r[d]
+                            }
+                            d = d + 1u64
+                        }
+                    },
+                    PieceKind.King => {
+                        let kd_f: [i64; 8] = [-1i64, -1i64, -1i64, 0i64, 0i64, 1i64, 1i64, 1i64]
+                        let kd_r: [i64; 8] = [-1i64, 0i64, 1i64, -1i64, 1i64, -1i64, 0i64, 1i64]
+                        let i = 0u64
+                        while i < 8u64 {
+                            if Square.from_coords(f + kd_f[i], r + kd_r[i]) is .Some(to) {
+                                let ok = match p.piece_at(to) {
+                                    .Some(target) => target.side == them,
+                                    .None => true,
+                                }
+                                if ok { moves.push(Move { from, to }) }
+                            }
+                            i = i + 1u64
+                        }
+
+                        // Castling (standard & Chess960)
+                        let home_rank: u8 = match us { Side.White => 0u8, Side.Black => 7u8 }
+                        if from.rank == home_rank {
+                            let ks = match us { Side.White => p.castling.white_king_side, Side.Black => p.castling.black_king_side }
+                            if ks is .Some(rf) {
+                                let rfrom = Square { file: rf, rank: home_rank }
+                                let kto = Square { file: 6u8, rank: home_rank }
+                                let rto = Square { file: 5u8, rank: home_rank }
+                                if can_castle(p, from, rfrom, kto, rto) {
+                                    moves.push(Move { from, to: kto, castle_rook_from: .Some(rfrom) })
+                                }
+                            }
+                            let qs = match us { Side.White => p.castling.white_queen_side, Side.Black => p.castling.black_queen_side }
+                            if qs is .Some(rf) {
+                                let rfrom = Square { file: rf, rank: home_rank }
+                                let kto = Square { file: 2u8, rank: home_rank }
+                                let rto = Square { file: 3u8, rank: home_rank }
+                                if can_castle(p, from, rfrom, kto, rto) {
+                                    moves.push(Move { from, to: kto, castle_rook_from: .Some(rfrom) })
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        idx = idx + 1u64
+    }
+    moves
+}
+
+pub fn legal_moves(p: Position) -> Vec<Move> {
+    let pseudo = generate_pseudo_legal(p)
+    let legal = Vec.with_capacity<Move>(pseudo.len())
+    let us = p.side
+    for m in pseudo {
+        if m.is_castle() {
+            // Already fully checked in can_castle
+            legal.push(m)
+        } else {
+            let next = make_move_unchecked(p, m)
+            if !is_in_check(next, us) {
+                legal.push(m)
+            }
+        }
+    }
+    legal
+}
+
+pub fn make_legal_move(p: Position, m: Move) -> Option<Position> {
+    let legals = legal_moves(p)
+    for lm in legals {
+        if lm == m {
+            return .Some(make_move_unchecked(p, lm))
+        }
+    }
+    .None
+}
+
+pub fn has_legal_ep_capture(p: Position) -> bool {
+    if p.ep_square.is_none() {
+        return false
+    }
+    let legals = legal_moves(p)
+    for m in legals {
+        if m.is_ep {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_insufficient_material(p: Position) -> bool {
+    let minors = 0u64
+    let bishop_colors: u8 = 0u8
+    let i = 0u64
+    while i < 64u64 {
+        if p.board[i] is .Some(pc) {
+            match pc.kind {
+                PieceKind.King => {},
+                PieceKind.Pawn | PieceKind.Rook | PieceKind.Queen => return false,
+                PieceKind.Knight => {
+                    minors = minors + 1u64
+                },
+                PieceKind.Bishop => {
+                    minors = minors + 1u64
+                    let f = i % 8u64
+                    let r = i / 8u64
+                    if (f + r) % 2u64 == 0u64 {
+                        bishop_colors = bishop_colors | 1u8
+                    } else {
+                        bishop_colors = bishop_colors | 2u8
+                    }
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    if minors <= 1u64 {
+        return true
+    }
+    // K+B vs K+B on same-colored squares
+    if minors == 2u64 && (bishop_colors == 1u8 || bishop_colors == 2u8) {
+        return true
+    }
+    false
+}
+
+pub fn outcome(p: Position) -> GameOutcome {
+    let legals = legal_moves(p)
+    if legals.is_empty() {
+        if is_in_check(p, p.side) {
+            return GameOutcome.Checkmate { winner: p.side.other() }
+        }
+        return GameOutcome.Stalemate
+    }
+    if p.halfmove >= 100u32 {
+        return GameOutcome.FiftyMoveRule
+    }
+    if is_insufficient_material(p) {
+        return GameOutcome.InsufficientMaterial
+    }
+    GameOutcome.Ongoing
+}
+
+pub fn perft(p: Position, depth: u32) -> u64 {
+    if depth == 0u32 {
+        return 1u64
+    }
+    let legals = legal_moves(p)
+    if depth == 1u32 {
+        return legals.len()
+    }
+    let total = 0u64
+    for m in legals {
+        let next = make_move_unchecked(p, m)
+        total = total + perft(next, depth - 1u32)
+    }
+    total
+}

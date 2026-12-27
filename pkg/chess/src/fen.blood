@@ -1,0 +1,285 @@
+namespace chess
+
+pub struct FenError {
+    pub msg: str
+}
+
+priv fn find_rook_file(board: Vec<Option<Piece>>, side: Side, from_king_right: bool) -> Option<u8> {
+    let rank: u64 = match side {
+        Side.White => 0u64,
+        Side.Black => 7u64,
+    }
+    let king_file: i64 = -1i64
+    let f = 0u64
+    while f < 8u64 {
+        if board[rank * 8u64 + f] is .Some(pc) {
+            if pc.side == side && pc.kind == PieceKind.King {
+                king_file = f.to_i64()
+            }
+        }
+        f = f + 1u64
+    }
+    if king_file < 0i64 {
+        return .None
+    }
+    if from_king_right {
+        let cf = 7i64
+        while cf > king_file {
+            if board[rank * 8u64 + cf.to_u64()] is .Some(pc) {
+                if pc.side == side && pc.kind == PieceKind.Rook {
+                    return .Some(cf.to_u8())
+                }
+            }
+            cf = cf - 1i64
+        }
+    } else {
+        let cf = 0i64
+        while cf < king_file {
+            if board[rank * 8u64 + cf.to_u64()] is .Some(pc) {
+                if pc.side == side && pc.kind == PieceKind.Rook {
+                    return .Some(cf.to_u8())
+                }
+            }
+            cf = cf + 1i64
+        }
+    }
+    .None
+}
+
+/// Parses a standard FEN or Shredder-FEN (Chess960) string (4 or 6 fields).
+pub fn Position.from_fen(fen: str) -> Position fails { FenError } {
+    let trimmed = fen.trim()
+    let parts = trimmed.split(" ")
+    let tokens = Vec.new<str>()
+    for p in parts {
+        if !p.is_empty() {
+            tokens.push(p.clone())
+        }
+    }
+    if tokens.len() < 4u64 || tokens.len() > 6u64 {
+        fail FenError { msg: "FEN must have 4 to 6 fields" }
+    }
+
+    let board = Vec.filled<Option<Piece>>(64u64, .None)
+    let ranks = tokens[0u64].split("/")
+    if ranks.len() != 8u64 {
+        fail FenError { msg: "FEN board must have 8 ranks" }
+    }
+
+    let ri = 0u64
+    while ri < 8u64 {
+        let rank_str = ranks[ri]
+        let rank = (7u64 - ri)
+        let file = 0u64
+        let ci = 0u64
+        while ci < rank_str.len() {
+            let b = rank_str.byte(ci)
+            if b >= 49u8 && b <= 56u8 {
+                file = file + (b - 48u8).to_u64()
+            } else if piece_from_fen_char(b) is .Some(pc) {
+                if file >= 8u64 {
+                    fail FenError { msg: "FEN rank overflow" }
+                }
+                board[rank * 8u64 + file] = .Some(pc)
+                file = file + 1u64
+            } else {
+                fail FenError { msg: "invalid piece char in FEN" }
+            }
+            ci = ci + 1u64
+        }
+        if file != 8u64 {
+            fail FenError { msg: "FEN rank does not sum to 8 files" }
+        }
+        ri = ri + 1u64
+    }
+
+    let side = if tokens[1u64] == "w" {
+        Side.White
+    } else if tokens[1u64] == "b" {
+        Side.Black
+    } else {
+        fail FenError { msg: "invalid side to move" }
+    }
+
+    let castling = CastlingRights.none()
+    let chess960 = false
+    let cstr = tokens[2u64]
+    if cstr != "-" {
+        let wk_file: i64 = -1i64
+        let bk_file: i64 = -1i64
+        let f = 0u64
+        while f < 8u64 {
+            if board[f] is .Some(pc) {
+                if pc.side == Side.White && pc.kind == PieceKind.King { wk_file = f.to_i64() }
+            }
+            if board[56u64 + f] is .Some(pc) {
+                if pc.side == Side.Black && pc.kind == PieceKind.King { bk_file = f.to_i64() }
+            }
+            f = f + 1u64
+        }
+
+        let i = 0u64
+        while i < cstr.len() {
+            let b = cstr.byte(i)
+            if b == 75u8 { // 'K'
+                castling.white_king_side = find_rook_file(board, Side.White, true)
+            } else if b == 81u8 { // 'Q'
+                castling.white_queen_side = find_rook_file(board, Side.White, false)
+            } else if b == 107u8 { // 'k'
+                castling.black_king_side = find_rook_file(board, Side.Black, true)
+            } else if b == 113u8 { // 'q'
+                castling.black_queen_side = find_rook_file(board, Side.Black, false)
+            } else if b >= 65u8 && b <= 72u8 { // 'A'..'H' Shredder-FEN White
+                let rf = b - 65u8
+                chess960 = true
+                if wk_file >= 0i64 && rf.to_i64() > wk_file {
+                    castling.white_king_side = .Some(rf)
+                } else {
+                    castling.white_queen_side = .Some(rf)
+                }
+            } else if b >= 97u8 && b <= 104u8 { // 'a'..'h' Shredder-FEN Black
+                let rf = b - 97u8
+                chess960 = true
+                if bk_file >= 0i64 && rf.to_i64() > bk_file {
+                    castling.black_king_side = .Some(rf)
+                } else {
+                    castling.black_queen_side = .Some(rf)
+                }
+            } else {
+                fail FenError { msg: "invalid castling char" }
+            }
+            i = i + 1u64
+        }
+    }
+
+    let ep_square: Option<Square> = if tokens[3u64] == "-" {
+        .None
+    } else {
+        match square_from_str(tokens[3u64]) {
+            .Some(sq) => .Some(sq),
+            .None => fail FenError { msg: "invalid en-passant square" },
+        }
+    }
+
+    let halfmove: u32 = if tokens.len() >= 5u64 {
+        try { std.num.parse_u64(tokens[4u64])?.to_u32() } catch { _ => fail FenError { msg: "invalid halfmove" } }
+    } else {
+        0u32
+    }
+    let fullmove: u32 = if tokens.len() >= 6u64 {
+        let fm = try { std.num.parse_u64(tokens[5u64])?.to_u32() } catch { _ => fail FenError { msg: "invalid fullmove" } }
+        if fm == 0u32 { 1u32 } else { fm }
+    } else {
+        1u32
+    }
+
+    Position {
+        board,
+        side,
+        castling,
+        ep_square,
+        halfmove,
+        fullmove,
+        chess960,
+    }
+}
+
+priv fn push_board_fen(p: Position, mut out: std.bytes.Bytes) {
+    let r = 7i64
+    while r >= 0i64 {
+        let empty = 0u8
+        let f = 0u64
+        while f < 8u64 {
+            let sq = Square { file: f.to_u8(), rank: r.to_u8() }
+            if p.piece_at(sq) is .Some(pc) {
+                if empty > 0u8 {
+                    out.push_byte(48u8 + empty)
+                    empty = 0u8
+                }
+                out.push_byte(pc.fen_char())
+            } else {
+                empty = empty + 1u8
+            }
+            f = f + 1u64
+        }
+        if empty > 0u8 {
+            out.push_byte(48u8 + empty)
+        }
+        if r > 0i64 {
+            out.push_byte(47u8) // '/'
+        }
+        r = r - 1i64
+    }
+}
+
+priv fn push_castling_fen(p: Position, mut out: std.bytes.Bytes) {
+    if p.castling.is_empty() {
+        out.push_byte(45u8) // '-'
+        return
+    }
+    if p.chess960 {
+        if p.castling.white_king_side is .Some(rf) { out.push_byte(65u8 + rf) }
+        if p.castling.white_queen_side is .Some(rf) { out.push_byte(65u8 + rf) }
+        if p.castling.black_king_side is .Some(rf) { out.push_byte(97u8 + rf) }
+        if p.castling.black_queen_side is .Some(rf) { out.push_byte(97u8 + rf) }
+    } else {
+        if p.castling.white_king_side.is_some() { out.push_byte(75u8) }
+        if p.castling.white_queen_side.is_some() { out.push_byte(81u8) }
+        if p.castling.black_king_side.is_some() { out.push_byte(107u8) }
+        if p.castling.black_queen_side.is_some() { out.push_byte(113u8) }
+    }
+}
+
+/// Canonical 4-field EPD string where en-passant target is included ONLY if a legal
+/// en-passant capture actually exists (matches FIDE Articles 9.2/9.6 and Lichess `names.tsv`).
+pub fn Position.to_epd(p: Position) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    push_board_fen(p, mut out)
+    out.push_byte(32u8)
+    match p.side {
+        Side.White => out.push_byte(119u8),
+        Side.Black => out.push_byte(98u8),
+    }
+    out.push_byte(32u8)
+    push_castling_fen(p, mut out)
+    out.push_byte(32u8)
+    if has_legal_ep_capture(p) {
+        if p.ep_square is .Some(ep) {
+            out.push_str(ep.to_str())
+        } else {
+            out.push_byte(45u8)
+        }
+    } else {
+        out.push_byte(45u8)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+/// Full 6-field FEN string (preserving raw `ep_square`, `halfmove`, and `fullmove`).
+pub fn Position.to_fen(p: Position) -> str {
+    let out = std.bytes.Bytes.with_capacity(104u64)
+    push_board_fen(p, mut out)
+    out.push_byte(32u8)
+    match p.side {
+        Side.White => out.push_byte(119u8),
+        Side.Black => out.push_byte(98u8),
+    }
+    out.push_byte(32u8)
+    push_castling_fen(p, mut out)
+    out.push_byte(32u8)
+    if p.ep_square is .Some(ep) {
+        out.push_str(ep.to_str())
+    } else {
+        out.push_byte(45u8)
+    }
+    out.push_byte(32u8)
+    out.push_u64(p.halfmove.to_u64())
+    out.push_byte(32u8)
+    out.push_u64(p.fullmove.to_u64())
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+/// FIDE repetition equality key (pieces + side + castling + legally available EP capture).
+pub fn Position.repetition_key(p: Position) -> str {
+    p.to_epd()
+}

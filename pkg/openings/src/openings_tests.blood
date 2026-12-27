@@ -1,0 +1,54 @@
+namespace openings
+
+test "load_lichess_names_tsv_and_lookup_openings" {
+    provide { std.sys.Host } {
+        let book = OpeningBook.load_file("assets/openings/names.tsv")?
+        assert book.len() == 3865u64
+
+        // 1. e4 c5 -> B20 Sicilian Defense
+        let t = chess.MoveTree.startpos()
+        let m1 = chess.parse_san_move(t.current_position(), "e4")?
+        let _ = t.play_move(m1)?
+        let m2 = chess.parse_san_move(t.current_position(), "c5")?
+        let _ = t.play_move(m2)?
+        let found = book.find_for_tree(t)
+        assert found is .Some(_)
+        if found is .Some(o) {
+            assert o.eco == "B20"
+            assert o.name.contains("Sicilian")
+        }
+
+        // Play an off-book move (2. a3? -> still walks back to nearest named opening)
+        let m3 = chess.parse_san_move(t.current_position(), "a3")?
+        let _ = t.play_move(m3)?
+        let m4 = chess.parse_san_move(t.current_position(), "h5")?
+        let _ = t.play_move(m4)?
+        let retained = book.find_for_tree(t)
+        assert retained is .Some(_)
+        if retained is .Some(o) {
+            assert o.name.contains("Sicilian")
+        }
+
+        // Transposition test: 1. d4 d5 2. c4 e6 vs 1. c4 e6 2. d4 d5 -> same QGD EPD
+        let t1 = chess.MoveTree.startpos()
+        for san in ["d4", "d5", "c4", "e6"] {
+            let mv = chess.parse_san_move(t1.current_position(), san)?
+            let _ = t1.play_move(mv)?
+        }
+        let t2 = chess.MoveTree.startpos()
+        for san in ["c4", "e6", "d4", "d5"] {
+            let mv = chess.parse_san_move(t2.current_position(), san)?
+            let _ = t2.play_move(mv)?
+        }
+        let o1 = book.find_for_tree(t1)
+        let o2 = book.find_for_tree(t2)
+        assert o1 is .Some(_)
+        assert o2 is .Some(_)
+        if o1 is .Some(a) {
+            if o2 is .Some(b) {
+                assert a.eco == b.eco
+                assert a.name == b.name
+            }
+        }
+    }
+}
