@@ -13,18 +13,67 @@ pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
 pub struct Session {
     pub surface: ui.android.Surface<ui_chess.Msg>
     pub app: ui_chess.BoardApp
+    pub engine_session: engine.Session
+    pub pending_uci_cmds: Vec<str> = Vec.new<str>()
+    pub pending_uci_head: u64 = 0u64
+    pub last_engine_gen: u64 = 999_999_999u64
     pub dirty: bool = false
     pub fonts_bound: bool = false
 }
 
+priv fn enqueue_uci_cmds(mut s: Session, move cmds: Vec<str>) {
+    for c in move cmds {
+        s.pending_uci_cmds.push(c)
+    }
+}
+
+priv fn sync_android_engine_focus(mut s: Session) {
+    let want_gen = s.app.analysis_inbox.focus_gen
+    if want_gen != s.last_engine_gen {
+        let req = s.app.current_search_request()
+        let cmds = s.engine_session.request_search(move req)
+        enqueue_uci_cmds(mut s, move cmds)
+        s.last_engine_gen = want_gen
+    }
+}
+
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let app = ui_chess.BoardApp.restore_snapshot(snapshot)
-    provide { std.sys.SystemFs } {
-        let _ = app.load_openings_from_path("assets/openings/names.tsv")
+    let (db_path, openings_path) = provide { std.sys.SystemEnv } {
+        (
+            std.sys.Env.var("JCHESS_DB_PATH") ?? "",
+            std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
+        )
     }
+    let app = if !snapshot.is_empty() {
+        let restored = ui_chess.BoardApp.restore_snapshot(snapshot)
+        provide { std.sys.SystemFs } {
+            let _ = restored.load_openings_from_path(openings_path)
+            if !db_path.is_empty() {
+                restored.storage_db_path = .Some(db_path)
+            }
+        }
+        restored
+    } else {
+        provide { std.sys.SystemFs } {
+            ui_chess.BoardApp.bootstrap(db_path, openings_path)
+        }
+    }
+    let cfg = engine.Config {
+        hash_mb: 32u32,
+        threads: 2u32,
+        multipv: app.multipv,
+        mobile_profile: true,
+    }
+    let engine_session = engine.Session.new(move cfg)
+    let start_cmds = engine_session.start()
     let surface = ui.android.Surface.new<ui_chess.Msg>(1024u64, .Dark)
-    let session = Session { surface, app }
+    let session = Session {
+        surface,
+        app,
+        engine_session,
+        pending_uci_cmds: start_cmds,
+    }
     std.hot.box_new<Session>(move session)
 }
 
@@ -45,10 +94,73 @@ pub fn blood_android_configure_paths(handle: u64, db_path: [u8], openings_path: 
     ok ?? false
 }
 
+/// Feeds one raw UCI stdout line from Android's `libstockfish.so` process into the
+/// pure `engine.Session` state machine and publishes live snapshots into `AnalysisInbox`.
+@export("blood_android_engine_line")
+pub fn blood_android_engine_line(handle: u64, line_bytes: [u8]) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let line = try { std.text.from_utf8_slice(line_bytes)? } catch { std.Malformed { .. } => return false }
+    let ok = std.hot.try_with_box_mut<Session, bool>(handle) { mut s =>
+        let follow_up = s.engine_session.on_line(line)
+        enqueue_uci_cmds(mut s, move follow_up)
+        if !s.engine_session.snapshot.pvs.is_empty() {
+            let snap = s.engine_session.snapshot.duplicate()
+            let _ = s.app.analysis_inbox.post_snapshot(move snap)
+            if s.app.pump_analysis() {
+                s.dirty = true
+            }
+        }
+        true
+    }
+    ok ?? false
+}
+
+/// Pops the next queued UCI stdin command (`uci`, `setoption`, `position`, `go`, `stop`)
+/// for Android's `libstockfish.so` process. Returns 0 when the queue is empty.
+@export("blood_android_pop_engine_cmd")
+pub fn blood_android_pop_engine_cmd(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box_mut<Session, u64>(handle) { mut s =>
+        sync_android_engine_focus(mut s)
+        if s.pending_uci_head >= s.pending_uci_cmds.len() {
+            s.pending_uci_cmds.clear()
+            s.pending_uci_head = 0u64
+            return 0u64
+        }
+        let cmd = s.pending_uci_cmds[s.pending_uci_head]
+        let bytes = std.bytes.of_str(cmd)
+        let needed = bytes.len()
+        if out.len() >= needed {
+            let i = 0u64
+            while i < needed {
+                out[i] = bytes[i]
+                i = i + 1u64
+            }
+            s.pending_uci_head = s.pending_uci_head + 1u64
+            if s.pending_uci_head >= s.pending_uci_cmds.len() {
+                s.pending_uci_cmds.clear()
+                s.pending_uci_head = 0u64
+            }
+        }
+        needed
+    }
+    res ?? 0u64
+}
+
 @export("blood_android_close")
 pub fn blood_android_close(handle: u64) -> bool {
     if handle == 0u64 {
         return false
+    }
+    let _ = std.hot.try_with_box_mut<Session, bool>(handle) { mut s =>
+        provide { std.sys.SystemFs } {
+            let _ = s.app.flush_auto_save()
+        }
+        true
     }
     std.hot.try_box_drop<Session>(handle)
 }
@@ -86,7 +198,8 @@ pub fn blood_android_event(
                 let _ = s.surface.set_insets(edges.combined())
             }
         } else if kind == 1u32 {
-            // EV_TICK: render frame
+            // EV_TICK: sync engine focus & render frame
+            sync_android_engine_focus(mut s)
             provide { ui.WindowHost } {
                 s.surface.frame(s.app, handle)
             }

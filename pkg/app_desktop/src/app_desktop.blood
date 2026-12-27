@@ -1,17 +1,161 @@
 namespace app_desktop
 
-pub fn main() -> u8 {
-    let app = provide { std.sys.SystemFs } {
-        ui_chess.BoardApp.bootstrap("jchess_state.db", "assets/openings/names.tsv")
+priv fn env_or_default(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { fallback } else { v },
+        .None => fallback,
     }
-    provide { ui.WindowHost } {
-        ui.app.run(
-            "jchess",
-            420.0,
-            560.0,
-            move app,
-            ui_chess.draw,
-            ui_chess.on,
+}
+
+priv fn step_live_engine(
+    mut eng: engine.SubprocessEngine,
+    mut app: ui_chess.BoardApp,
+    mut last_gen: u64,
+) {
+    let want_gen = app.analysis_inbox.focus_gen
+    if want_gen != last_gen {
+        let req = app.current_search_request()
+        let ok = try {
+            eng.request_search(move req)?
+            true
+        } catch {
+            engine.TransportError { .. } => false
+        }
+        if ok {
+            last_gen = want_gen
+        }
+    }
+
+    let lines = try {
+        eng.pump(0u64, 32u64)?
+    } catch {
+        engine.TransportError { .. } => 0u64
+    }
+    if lines > 0u64 && !eng.session.snapshot.pvs.is_empty() {
+        let snap = eng.session.snapshot.duplicate()
+        let _ = app.analysis_inbox.post_snapshot(move snap)
+        let _ = app.pump_analysis()
+    }
+}
+
+priv fn run_desktop_with_engine(
+    move state: ui_chess.BoardApp,
+    move engine_proc: engine.SubprocessEngine,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
+    defer r.close()
+    let s = move state
+    let eng = move engine_proc
+    let opened = false
+    let clean = true
+    let last_engine_gen = 999_999_999u64
+    defer { if !clean { r.abort_turn() } }
+
+    let exit_code = 0u8
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "jchess", 420.0, 590.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                exit_code = 2u8
+                break
+            }
+            opened = true
+        }
+
+        step_live_engine(mut eng, mut s, mut last_engine_gen)
+
+        let pump = r.begin_pre_shell()
+        let want_quit = false
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() {
+                        want_quit = true
+                        break
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        ui_chess.draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    ui_chess.on(mut s, move msg, mut sink)
+                    let _ = s.flush_auto_save()
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+        if want_quit {
+            break
+        }
+    }
+
+    let _ = s.flush_auto_save()
+    eng.shutdown()
+    exit_code
+}
+
+pub fn main() -> u8 {
+    let (db_path, openings_path, engine_bin) = provide { std.sys.SystemEnv } {
+        (
+            env_or_default("JCHESS_DB_PATH", "jchess_state.db"),
+            env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv"),
+            env_or_default("JCHESS_ENGINE_PATH", "stockfish"),
         )
+    }
+    let app = provide { std.sys.SystemFs } {
+        ui_chess.BoardApp.bootstrap(db_path, openings_path)
+    }
+    let cfg = engine.Config {
+        hash_mb: 128u32,
+        threads: 4u32,
+        multipv: app.multipv,
+        mobile_profile: false,
+    }
+    let no_args = Vec.new<str>()
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess } {
+        let spawned: Option<engine.SubprocessEngine> = try {
+            let eng = engine.SubprocessEngine.spawn(engine_bin, no_args.view_of(), "", move cfg)?
+            let started = try {
+                eng.start()?
+                true
+            } catch {
+                engine.TransportError { .. } => false
+            }
+            if started {
+                .Some(move eng)
+            } else {
+                eng.shutdown()
+                .None
+            }
+        } catch {
+            engine.TransportError { .. } => .None
+        }
+        match move spawned {
+            .Some(eng) => run_desktop_with_engine(move app, move eng),
+            .None => ui.app.run("jchess", 420.0, 590.0, move app, ui_chess.draw, ui_chess.on),
+        }
     }
 }
