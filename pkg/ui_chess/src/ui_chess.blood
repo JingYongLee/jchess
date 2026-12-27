@@ -111,8 +111,17 @@ pub enum Msg {
     LoadSavedGame { index: u64 }
     DeleteSavedGame { id: i64 }
     StepSkillLevel { delta: i32 }
+    SetSkillPreset { level: u32 }
+    ToggleUciElo
+    StepUciElo { delta: i32 }
     StepContempt { delta: i32 }
+    ToggleEngineNormalize
+    ToggleEngineMinimal
     ToggleLc0Verbose
+    RequestStaticEval
+    RequestLc0WeightDownload
+    StepMaiaEloOppo { delta: i32 }
+    ToggleMaiaTimeControl
     EditorSelectBrush { piece: Option<chess.Piece> }
     EditorTapSquare { sq: chess.Square }
     EditorToggleSide
@@ -206,6 +215,15 @@ pub struct BoardApp {
     pub multipv: u32 = 3u32
     pub chess960: bool = false
     pub maia_elo: u32 = 1500u32
+    pub maia_elo_oppo: u32 = 1500u32
+    pub maia_blitz: bool = false
+    pub uci_elo_enabled: bool = false
+    pub uci_elo: u32 = 2000u32
+    pub engine_normalize: bool = true
+    pub engine_minimal: bool = false
+    pub static_eval_summary: str = ""
+    pub lc0_weight_path: str = ""
+    pub lc0_downloading: bool = false
     pub masters_opt_in: bool = false
     pub lichess_auth: LichessAuthState = LichessAuthState.SignedOut
     pub masters_fetch: MastersFetchState = MastersFetchState.Idle
@@ -371,6 +389,7 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     }
     s.practicality_badges.clear()
     s.human_trap_uci = .None
+    s.static_eval_summary = ""
     s.storage_dirty = true
     s.refresh_opening()
 }
@@ -1139,13 +1158,53 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.engine_skill_level = std.num.clamp(next, 0i64, 21i64).to_u32()
             s.storage_dirty = true
         },
+        Msg.SetSkillPreset { level } => {
+            s.engine_skill_level = std.num.clamp(level.to_i64(), 0i64, 21i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.ToggleUciElo => {
+            s.uci_elo_enabled = !s.uci_elo_enabled
+            s.storage_dirty = true
+        },
+        Msg.StepUciElo { delta } => {
+            let next = s.uci_elo.to_i64() + delta.to_i64()
+            s.uci_elo = std.num.clamp(next, 1320i64, 3190i64).to_u32()
+            s.storage_dirty = true
+        },
         Msg.StepContempt { delta } => {
             let next = s.engine_contempt.to_i64() + delta.to_i64()
             s.engine_contempt = std.num.clamp(next, -100i64, 100i64).to_i32()
             s.storage_dirty = true
         },
+        Msg.ToggleEngineNormalize => {
+            s.engine_normalize = !s.engine_normalize
+            s.storage_dirty = true
+        },
+        Msg.ToggleEngineMinimal => {
+            s.engine_minimal = !s.engine_minimal
+            s.storage_dirty = true
+        },
         Msg.ToggleLc0Verbose => {
             s.lc0_verbose_move_stats = !s.lc0_verbose_move_stats
+            s.storage_dirty = true
+        },
+        Msg.RequestStaticEval => {
+            s.static_eval_summary = "Evaluating..."
+            s.push_effect(HostEffect.RequestStaticEval)
+        },
+        Msg.RequestLc0WeightDownload => {
+            if s.lc0_weight_path.is_empty() && !s.lc0_downloading {
+                s.lc0_downloading = true
+                s.push_effect(HostEffect.Lc0WeightDownload)
+            }
+        },
+        Msg.StepMaiaEloOppo { delta } => {
+            let next = s.maia_elo_oppo.to_i64() + delta.to_i64()
+            s.maia_elo_oppo = std.num.clamp(next, 1100i64, 1900i64).to_u32()
+            s.storage_dirty = true
+        },
+        Msg.ToggleMaiaTimeControl => {
+            s.maia_blitz = !s.maia_blitz
             s.storage_dirty = true
         },
         Msg.EditorSelectBrush { piece } => {
@@ -2619,13 +2678,70 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     draw_hairline(mut v, kit, "hl_e_skl")
                                     draw_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
                                 }
+                                if caps.aggressive_style {
+                                    draw_hairline(mut v, kit, "hl_e_agg")
+                                    v.row("agg_row", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
+                                        v.row("agg_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                            v.text("agg_t", "High-EAS presets", kit.text_side_muted)
+                                        }
+                                        v.button_styled("ap_10", "Club", if s.engine_skill_level == 10u32 { kit.btn_active } else { kit.tape_chip }, Msg.SetSkillPreset { level: 10u32 })
+                                        v.button_styled("ap_16", "Master", if s.engine_skill_level == 16u32 { kit.btn_active } else { kit.tape_chip }, Msg.SetSkillPreset { level: 16u32 })
+                                        v.button_styled("ap_21", "Max", if s.engine_skill_level == 21u32 { kit.btn_active } else { kit.tape_chip }, Msg.SetSkillPreset { level: 21u32 })
+                                    }
+                                }
+                                if caps.uci_elo {
+                                    draw_hairline(mut v, kit, "hl_e_lim")
+                                    draw_toggle_row(mut v, kit, "st_lim", "Limit strength (UCI_Elo)", s.uci_elo_enabled, Msg.ToggleUciElo)
+                                    if s.uci_elo_enabled {
+                                        draw_hairline(mut v, kit, "hl_e_elo")
+                                        draw_stepper_row(mut v, kit, "st_uelo", "Target Elo", "${s.uci_elo}", Msg.StepUciElo { delta: -100i32 }, Msg.StepUciElo { delta: 100i32 })
+                                    }
+                                }
                                 if caps.contempt {
                                     draw_hairline(mut v, kit, "hl_e_cnt")
                                     draw_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
                                 }
+                                if caps.normalize {
+                                    draw_hairline(mut v, kit, "hl_e_nrm")
+                                    draw_toggle_row(mut v, kit, "st_nrm", "Normalize eval", s.engine_normalize, Msg.ToggleEngineNormalize)
+                                }
+                                if caps.minimal {
+                                    draw_hairline(mut v, kit, "hl_e_min")
+                                    draw_toggle_row(mut v, kit, "st_min", "Minimal UCI output", s.engine_minimal, Msg.ToggleEngineMinimal)
+                                }
                                 if caps.verbose_move_stats {
                                     draw_hairline(mut v, kit, "hl_e_vms")
                                     draw_toggle_row(mut v, kit, "st_vms", "Lc0 policy/visit arrows", s.lc0_verbose_move_stats, Msg.ToggleLc0Verbose)
+                                }
+                                if caps.rating_conditioned_wdl {
+                                    draw_hairline(mut v, kit, "hl_e_ms")
+                                    draw_stepper_row(mut v, kit, "st_ms", "Maia-2 self Elo", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                                    draw_hairline(mut v, kit, "hl_e_mo")
+                                    draw_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
+                                    draw_hairline(mut v, kit, "hl_e_mtc")
+                                    draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
+                                }
+                                if caps.static_eval {
+                                    draw_hairline(mut v, kit, "hl_e_sev")
+                                    v.row("sev_row", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                                        let sev_txt = if s.static_eval_summary.is_empty() { "Static NNUE eval" } else { s.static_eval_summary }
+                                        v.row("sev_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                            v.text("sev_t", sev_txt, kit.text_primary)
+                                        }
+                                        v.button_styled("sev_btn", "Inspect", kit.tape_chip, Msg.RequestStaticEval)
+                                    }
+                                }
+                            }
+                            if caps.verbose_move_stats && caps.weights_file {
+                                let lc0_lbl = if !s.lc0_weight_path.is_empty() {
+                                    "Lc0 Network Ready (t1-256x10)"
+                                } else if s.lc0_downloading {
+                                    "Downloading Lc0 Network..."
+                                } else {
+                                    "Download Lc0 Network (~35 MB)"
+                                }
+                                v.row("lc0_dl_row", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
+                                    v.button_styled("btn_lc0_dl", lc0_lbl, if s.lc0_weight_path.is_empty() { kit.btn_active } else { kit.btn_default }, Msg.RequestLc0WeightDownload)
                                 }
                             }
                             let tb_status = if s.syzygy_tables_count > 0u32 {
@@ -2699,7 +2815,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
                             }
                             v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_stepper_row(mut v, kit, "s_elo", "Maia-2 rating", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                                draw_stepper_row(mut v, kit, "s_elo", "Maia-2 self rating", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                                draw_hairline(mut v, kit, "hl_s_mo")
+                                draw_stepper_row(mut v, kit, "s_oelo", "Maia-2 opponent rating", "${s.maia_elo_oppo}", Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
+                                draw_hairline(mut v, kit, "hl_s_mtc")
+                                draw_toggle_row(mut v, kit, "s_mtc", "Maia-2 Blitz mode", s.maia_blitz, Msg.ToggleMaiaTimeControl)
                             }
                             v.row("set_links", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                 v.button_styled("s_imp", "Import & Export", kit.btn_default, Msg.OpenSheet { kind: SheetKind.ImportExport })
@@ -2758,6 +2878,28 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         }
                                     }
                                     pi = pi + 1u64
+                                }
+                            }
+                            if !s.live_analysis.lc0_stats.is_empty() {
+                                v.text("lc0_hdr", "Lc0 MCTS Policy / Visits / MovesLeft", kit.text_side_muted)
+                                v.col("lc0_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    let li = 0u64
+                                    let max_l = std.num.min(s.live_analysis.lc0_stats.len(), 5u64)
+                                    while li < max_l {
+                                        let st = s.live_analysis.lc0_stats[li]
+                                        let san = uci_to_san_single(pos, st.uci_move)
+                                        let p_i = st.policy_pct.to_i64()
+                                        let q_i = (st.q_val * 100.0).to_i64()
+                                        let d_i = (st.d_val * 100.0).to_i64()
+                                        let m_i = st.moves_left.to_i64()
+                                        if li > 0u64 {
+                                            draw_hairline(mut v, kit, "lc0_hl_${li}")
+                                        }
+                                        v.row_at("lc0_r", li, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("lc0_m", "${san} · N:${st.visits} · P:${p_i}% · Q:${q_i} · D:${d_i}% · M:${m_i}", kit.text_primary)
+                                        }
+                                        li = li + 1u64
+                                    }
                                 }
                             }
                             v.text("fpv_note", "Scores from White's perspective - tap any line to play", kit.text_side_muted)

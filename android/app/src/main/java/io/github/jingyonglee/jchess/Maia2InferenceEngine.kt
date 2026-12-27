@@ -52,7 +52,7 @@ class Maia2InferenceEngine(private val modelFile: File) {
     }
 
     @Synchronized
-    fun predict(fen: String, elo: Int, legalMovesUci: List<String>): Prediction? {
+    fun predict(fen: String, eloSelf: Int, eloOppo: Int, legalMovesUci: List<String>): Prediction? {
         if (!ensureLoaded()) return null
         val e = env ?: return null
         val s = session ?: return null
@@ -63,11 +63,12 @@ class Maia2InferenceEngine(private val modelFile: File) {
         val isBlackTurn = parts[1] == "b"
 
         val boardData = encodeBoard18x8x8(parts[0], isBlackTurn, parts[2], parts[3])
-        val eloBin = mapEloToCategory(elo)
+        val eloSelfBin = mapEloToCategory(eloSelf)
+        val eloOppoBin = mapEloToCategory(eloOppo)
 
         val boardTensor = OnnxTensor.createTensor(e, FloatBuffer.wrap(boardData), longArrayOf(1, 18, 8, 8))
-        val eloSelfTensor = OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(eloBin)), longArrayOf(1))
-        val eloOppoTensor = OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(eloBin)), longArrayOf(1))
+        val eloSelfTensor = OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(eloSelfBin)), longArrayOf(1))
+        val eloOppoTensor = OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(eloOppoBin)), longArrayOf(1))
 
         return try {
             val inputs = mapOf(
@@ -111,7 +112,7 @@ class Maia2InferenceEngine(private val modelFile: File) {
                     MoveProb(scored[i].first, if (sumExp > 0.0) exps[i] / sumExp else 0.0)
                 }.sortedByDescending { it.prob }.take(5)
 
-                Prediction(elo = elo, winProb = winProb, topMoves = probs)
+                Prediction(elo = eloSelf, winProb = winProb, topMoves = probs)
             }
         } catch (_: Exception) {
             null

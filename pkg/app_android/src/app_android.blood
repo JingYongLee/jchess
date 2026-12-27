@@ -31,8 +31,13 @@ pub struct Session {
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
     pub synced_skill_level: u32 = 20u32
+    pub synced_uci_elo_enabled: bool = false
+    pub synced_uci_elo: u32 = 2000u32
     pub synced_contempt: i32 = 0i32
+    pub synced_normalize: bool = true
+    pub synced_minimal: bool = false
     pub synced_lc0_vms: bool = true
+    pub synced_lc0_weights: str = ""
     pub synced_icon_key: str = ""
     pub synced_keep_screen: bool = false
     pub last_tick_ns: u64 = 0u64
@@ -98,20 +103,30 @@ priv fn sync_android_engine_focus(mut s: Session) {
         return
     }
 
-    // 1. Live engine option sync (Threads / Hash / MultiPV / Skill Level / Contempt / Lc0 VerboseMoveStats)
+    // 1. Live engine option sync (Threads / Hash / MultiPV / Skill Level / UCI_Elo / Contempt / Normalize / Minimal / Lc0)
     let opts_changed = s.app.engine_threads != s.synced_threads
         || s.app.engine_hash_mb != s.synced_hash_mb
         || s.app.multipv != s.synced_multipv
         || s.app.engine_skill_level != s.synced_skill_level
+        || s.app.uci_elo_enabled != s.synced_uci_elo_enabled
+        || s.app.uci_elo != s.synced_uci_elo
         || s.app.engine_contempt != s.synced_contempt
+        || s.app.engine_normalize != s.synced_normalize
+        || s.app.engine_minimal != s.synced_minimal
         || s.app.lc0_verbose_move_stats != s.synced_lc0_vms
+        || s.app.lc0_weight_path != s.synced_lc0_weights
     if opts_changed {
         s.synced_threads = s.app.engine_threads
         s.synced_hash_mb = s.app.engine_hash_mb
         s.synced_multipv = s.app.multipv
         s.synced_skill_level = s.app.engine_skill_level
+        s.synced_uci_elo_enabled = s.app.uci_elo_enabled
+        s.synced_uci_elo = s.app.uci_elo
         s.synced_contempt = s.app.engine_contempt
+        s.synced_normalize = s.app.engine_normalize
+        s.synced_minimal = s.app.engine_minimal
         s.synced_lc0_vms = s.app.lc0_verbose_move_stats
+        s.synced_lc0_weights = s.app.lc0_weight_path.clone()
         s.pending_uci_cmds.push("stop")
         s.pending_uci_cmds.push("setoption name Threads value ${s.synced_threads}")
         s.pending_uci_cmds.push("setoption name Hash value ${s.synced_hash_mb}")
@@ -119,14 +134,27 @@ priv fn sync_android_engine_focus(mut s: Session) {
         if s.synced_engine_id == "stockfish" {
             let sf_skill = std.num.min(s.synced_skill_level, 20u32)
             s.pending_uci_cmds.push("setoption name Skill Level value ${sf_skill}")
+            let lim = if s.synced_uci_elo_enabled { "true" } else { "false" }
+            s.pending_uci_cmds.push("setoption name UCI_LimitStrength value ${lim}")
+            if s.synced_uci_elo_enabled {
+                s.pending_uci_cmds.push("setoption name UCI_Elo value ${s.synced_uci_elo}")
+            }
         } else if s.synced_engine_id == "patricia" {
             let pat_skill = std.num.clamp(s.synced_skill_level.to_i64(), 1i64, 21i64).to_u32()
             s.pending_uci_cmds.push("setoption name Skill_Level value ${pat_skill}")
         } else if s.synced_engine_id == "berserk" {
             s.pending_uci_cmds.push("setoption name Contempt value ${s.synced_contempt}")
+            let nrm = if s.synced_normalize { "true" } else { "false" }
+            s.pending_uci_cmds.push("setoption name Normalize value ${nrm}")
+        } else if s.synced_engine_id == "plentychess" {
+            let min_s = if s.synced_minimal { "true" } else { "false" }
+            s.pending_uci_cmds.push("setoption name Minimal value ${min_s}")
         } else if s.synced_engine_id == "lc0" {
             let vms = if s.synced_lc0_vms { "true" } else { "false" }
             s.pending_uci_cmds.push("setoption name VerboseMoveStats value ${vms}")
+            if !s.synced_lc0_weights.is_empty() {
+                s.pending_uci_cmds.push("setoption name WeightsFile value ${s.synced_lc0_weights}")
+            }
         }
         if !s.app.syzygy_path.is_empty() {
             s.pending_uci_cmds.push("setoption name SyzygyPath value ${s.app.syzygy_path}")
@@ -208,6 +236,10 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         }
         let line = try { std.text.from_utf8_slice(scratch.slice(0u64, n))? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
         if !line.is_empty() {
+            if line.contains("Final evaluation") || line.contains("Static evaluation") || line.contains("NNUE evaluation") {
+                s.app.static_eval_summary = line.trim()
+                s.dirty = true
+            }
             let follow_up = s.engine_session.on_line(line)
             enqueue_uci_cmds(mut s, move follow_up)
             if s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
@@ -315,6 +347,16 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.Maia2Download => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("MAIA2_DL").view_of())
             },
+            ui_chess.HostEffect.Lc0WeightDownload => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("LC0_DL").view_of())
+            },
+            ui_chess.HostEffect.RequestStaticEval => {
+                let fen = s.app.current_position().to_fen()
+                s.pending_uci_cmds.push("stop")
+                s.pending_uci_cmds.push("position fen ${fen}")
+                s.pending_uci_cmds.push("eval")
+                s.last_engine_gen = .None
+            },
             ui_chess.HostEffect.PlaySfx { name } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("SFX:${name}").view_of())
             },
@@ -353,7 +395,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         }
     }
     if s.app.maia2.is_ready() {
-        let m_key = "${s.app.tree.cursor}|${s.app.maia_elo}"
+        let tc_s = if s.app.maia_blitz { "blitz" } else { "rapid" }
+        let m_key = "${s.app.tree.cursor}|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}"
         if m_key != s.last_maia2_key {
             s.last_maia2_key = m_key
             let pos = s.app.current_position()
@@ -363,7 +406,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 ucis.push(lm.to_uci(pos.chess960))
             }
             let csv = std.text.join(ucis, ",")
-            let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${pos.to_fen()}|${csv}"
+            let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${pos.to_fen()}|${csv}"
             let _ = Bridge.clip_push_req(std.bytes.of_str(pred_req).view_of())
         }
     }
@@ -386,6 +429,15 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 }
             } else if clip_text.starts_with("MAIA2_") {
                 s.app.apply_maia2_payload(clip_text)
+            } else if clip_text.starts_with("LC0_READY|") {
+                s.app.lc0_weight_path = clip_text.replace("LC0_READY|", "")
+                s.app.lc0_downloading = false
+                if s.app.banner == ui_chess.StatusBanner.WeightMissing {
+                    s.app.banner = ui_chess.StatusBanner.None
+                }
+            } else if clip_text == "LC0_ERR" {
+                s.app.lc0_downloading = false
+                s.app.banner = ui_chess.StatusBanner.WeightMissing
             } else if clip_text.starts_with("BLE_") {
                 s.app.apply_ble_payload(clip_text)
             } else {

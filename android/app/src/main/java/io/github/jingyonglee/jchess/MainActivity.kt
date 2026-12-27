@@ -148,6 +148,10 @@ class MainActivity : ComponentActivity() {
         if (wm.isInstalled()) {
             EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
+        val lc0Net = File(File(filesDir, "lc0"), "t1-256x10-distilled-swa-2432500.pb.gz")
+        if (lc0Net.exists() && lc0Net.length() > 100_000L) {
+            EngineProcessHost.nativeFeedClipText("LC0_READY|${lc0Net.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+        }
         val lPrefs = getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
         lichessToken = lPrefs.getString("access_token", null)
         if (!lichessToken.isNullOrEmpty()) {
@@ -199,13 +203,21 @@ class MainActivity : ComponentActivity() {
             }
         } else if (req == "MAIA2_DL") {
             downloadMaia2Async()
+        } else if (req == "LC0_DL") {
+            downloadLc0NetworkAsync()
         } else if (req.startsWith("MAIA2_PRED|")) {
             val parts = req.split("|")
-            if (parts.size >= 4) {
+            if (parts.size >= 6) {
+                val eloSelf = parts[1].toIntOrNull() ?: 1500
+                val eloOppo = parts[2].toIntOrNull() ?: eloSelf
+                val fen = parts[4]
+                val legals = parts[5].split(",").filter { it.isNotEmpty() }
+                runMaia2PredictAsync(eloSelf, eloOppo, fen, legals)
+            } else if (parts.size >= 4) {
                 val elo = parts[1].toIntOrNull() ?: 1500
                 val fen = parts[2]
                 val legals = parts[3].split(",").filter { it.isNotEmpty() }
-                runMaia2PredictAsync(elo, fen, legals)
+                runMaia2PredictAsync(elo, elo, fen, legals)
             }
         } else if (req.startsWith("SFX:")) {
             SoundPlayer.play(req.removePrefix("SFX:"))
@@ -291,10 +303,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runMaia2PredictAsync(elo: Int, fen: String, legals: List<String>) {
+    private fun downloadLc0NetworkAsync() {
+        val dir = File(filesDir, "lc0").apply { mkdirs() }
+        val dst = File(dir, "t1-256x10-distilled-swa-2432500.pb.gz")
+        if (dst.exists() && dst.length() > 100_000L) {
+            EngineProcessHost.nativeFeedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+        Toast.makeText(this, "Downloading Lc0 network (~35 MB)...", Toast.LENGTH_SHORT).show()
+        maia2Executor.execute {
+            val tmp = File(dir, "lc0_net.tmp")
+            try {
+                val conn = java.net.URL(
+                    "https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz"
+                ).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 20_000
+                conn.readTimeout = 60_000
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                conn.inputStream.use { input ->
+                    tmp.outputStream().use { output ->
+                        val buf = ByteArray(16_384)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            md.update(buf, 0, n)
+                            output.write(buf, 0, n)
+                        }
+                    }
+                }
+                val digest = md.digest().joinToString("") { "%02x".format(it) }
+                if (digest == "bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406") {
+                    tmp.renameTo(dst)
+                    EngineProcessHost.nativeFeedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+                    runOnUiThread { Toast.makeText(this, "Lc0 network ready", Toast.LENGTH_SHORT).show() }
+                } else {
+                    tmp.delete()
+                    EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                    runOnUiThread { Toast.makeText(this, "Lc0 network SHA-256 mismatch", Toast.LENGTH_SHORT).show() }
+                }
+            } catch (_: Exception) {
+                tmp.delete()
+                EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                runOnUiThread { Toast.makeText(this, "Lc0 network download failed", Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun runMaia2PredictAsync(eloSelf: Int, eloOppo: Int, fen: String, legals: List<String>) {
         val eng = maia2Engine ?: return
         maia2Executor.execute {
-            val pred = eng.predict(fen, elo, legals) ?: return@execute
+            val pred = eng.predict(fen, eloSelf, eloOppo, legals) ?: return@execute
             val winPct = (pred.winProb * 100.0).toInt().coerceIn(0, 100)
             val movesCsv = pred.topMoves.joinToString(",") { m ->
                 val pctX10 = (m.prob * 1000.0).toInt().coerceIn(0, 1000)
