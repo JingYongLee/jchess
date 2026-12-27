@@ -1,79 +1,32 @@
 namespace ui_chess
 
-@derive(Copy, Eq, Show)
-pub enum Side {
-    White
-    Black
-}
-
-@derive(Copy, Eq, Show)
-pub enum PieceKind {
-    Pawn
-    Knight
-    Bishop
-    Rook
-    Queen
-    King
-}
-
-@derive(Copy, Eq, Show)
-pub struct Piece {
-    pub side: Side
-    pub kind: PieceKind
-}
-
-@derive(Copy, Eq, Show)
-pub struct Square {
-    pub file: u8
-    pub rank: u8
-}
-
-pub fn Square.from_index(idx: u64) -> Option<Square> {
-    if idx >= 64u64 {
-        return .None
-    }
-    .Some(Square {
-        file: (idx % 8u64).to_u8(),
-        rank: (idx / 8u64).to_u8(),
-    })
-}
-
-pub fn Square.index(sq: Square) -> u64 {
-    sq.rank.to_u64() * 8u64 + sq.file.to_u64()
-}
-
-pub fn Square.is_light(sq: Square) -> bool {
-    ((sq.file.to_u64() + sq.rank.to_u64()) % 2u64) == 1u64
-}
-
-pub fn Piece.glyph(p: Piece) -> str {
-    match p.side {
-        Side.White => match p.kind {
-            PieceKind.King => "K",
-            PieceKind.Queen => "Q",
-            PieceKind.Rook => "R",
-            PieceKind.Bishop => "B",
-            PieceKind.Knight => "N",
-            PieceKind.Pawn => "P",
-        },
-        Side.Black => match p.kind {
-            PieceKind.King => "k",
-            PieceKind.Queen => "q",
-            PieceKind.Rook => "r",
-            PieceKind.Bishop => "b",
-            PieceKind.Knight => "n",
-            PieceKind.Pawn => "p",
-        },
-    }
-}
-
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum BoardTheme {
     Green
     Walnut
     SlateBlue
     WarmGray
     Plum
+}
+
+pub fn BoardTheme.id(t: BoardTheme) -> str {
+    match t {
+        BoardTheme.Green => "green",
+        BoardTheme.Walnut => "walnut",
+        BoardTheme.SlateBlue => "slate_blue",
+        BoardTheme.WarmGray => "warm_gray",
+        BoardTheme.Plum => "plum",
+    }
+}
+
+pub fn BoardTheme.label(t: BoardTheme) -> str {
+    match t {
+        BoardTheme.Green => "Green",
+        BoardTheme.Walnut => "Walnut",
+        BoardTheme.SlateBlue => "Slate Blue",
+        BoardTheme.WarmGray => "Warm Gray",
+        BoardTheme.Plum => "Plum",
+    }
 }
 
 pub fn BoardTheme.light_rgb(t: BoardTheme) -> u32 {
@@ -126,78 +79,123 @@ pub fn BoardTheme.next(t: BoardTheme) -> BoardTheme {
     }
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum DragState {
     Idle
-    Pending { from: Square, start_x: f32, start_y: f32 }
-    Dragging { from: Square, x: f32, y: f32 }
+    Pending { from: chess.Square, start_x: f32, start_y: f32 }
+    Dragging { from: chess.Square, x: f32, y: f32 }
 }
 
-@derive(Copy, Eq)
-pub struct MovePair {
-    pub from: Square
-    pub to: Square
+@derive(Copy, Eq, Show)
+pub struct PendingPromotion {
+    pub from: chess.Square
+    pub to: chess.Square
+}
+
+@derive(Copy, Eq, Show)
+pub enum SheetKind {
+    Appearance
+    Variations
+}
+
+@derive(Copy, Eq, Show)
+pub enum SheetState {
+    Closed
+    Open { kind: SheetKind }
 }
 
 @derive(Copy, Eq)
 pub enum Msg {
-    TapSquare { sq: Square }
+    TapSquare { sq: chess.Square }
     BoardDrag { ev: ui.DragEvent }
+    ChoosePromotion { kind: chess.PieceKind }
+    CancelPromotion
+    StepStart
+    StepBack
+    StepForward
+    StepEnd
+    SelectNode { node_id: u64 }
+    PromoteVariation { node_id: u64 }
+    DeleteVariation { node_id: u64 }
     FlipBoard
-    CycleTheme
+    SetBoardTheme { theme: BoardTheme }
+    CycleBoardTheme
+    SetPieceTheme { theme: assets_svg.PieceTheme }
+    CyclePieceTheme
+    ToggleReducedMotion
+    OpenSheet { kind: SheetKind }
+    CloseSheet
     ResetBoard
 }
 
-pub struct BoardState {
-    pub squares: Vec<Option<Piece>>
+pub struct BoardApp {
+    pub tree: chess.MoveTree
     pub flipped: bool = false
-    pub theme: BoardTheme = BoardTheme.Green
-    pub selected: Option<Square> = .None
-    pub last_move: Option<MovePair> = .None
+    pub board_theme: BoardTheme = BoardTheme.Green
+    pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
+    pub reduced_motion: bool = false
+    pub selected: Option<chess.Square> = .None
+    pub pending_promo: Option<PendingPromotion> = .None
     pub drag: DragState = DragState.Idle
-    pub move_count: u64 = 0u64
+    pub sheet: SheetState = SheetState.Closed
+    pub opening_eco: str = ""
+    pub opening_name: str = ""
+    pub opening_book: Option<openings.OpeningBook> = .None
 }
 
 pub const DRAG_SLOP_PX: f32 = 5.0
 
-pub fn initial_squares() -> Vec<Option<Piece>> {
-    let squares = Vec.filled<Option<Piece>>(64u64, .None)
-    let back_rank: [PieceKind; 8] = [
-        PieceKind.Rook,
-        PieceKind.Knight,
-        PieceKind.Bishop,
-        PieceKind.Queen,
-        PieceKind.King,
-        PieceKind.Bishop,
-        PieceKind.Knight,
-        PieceKind.Rook,
-    ]
-    let f = 0u64
-    while f < 8u64 {
-        squares[f] = .Some(Piece { side: Side.White, kind: back_rank[f] })
-        squares[8u64 + f] = .Some(Piece { side: Side.White, kind: PieceKind.Pawn })
-        squares[48u64 + f] = .Some(Piece { side: Side.Black, kind: PieceKind.Pawn })
-        squares[56u64 + f] = .Some(Piece { side: Side.Black, kind: back_rank[f] })
-        f = f + 1u64
-    }
-    squares
-}
-
-pub fn BoardState.new() -> BoardState {
-    BoardState {
-        squares: initial_squares(),
+pub fn BoardApp.new() -> BoardApp {
+    BoardApp {
+        tree: chess.MoveTree.startpos(),
     }
 }
 
-pub fn BoardState.piece_at(s: BoardState, sq: Square) -> Option<Piece> {
-    let idx = sq.index()
-    if idx >= s.squares.len() {
-        return .None
+pub fn BoardApp.with_position(pos: chess.Position) -> BoardApp {
+    BoardApp {
+        tree: chess.MoveTree.new(pos),
     }
-    s.squares[idx]
 }
 
-pub fn screen_to_square(x: f32, y: f32, rect: ui.Rect, flipped: bool) -> Option<Square> {
+pub fn BoardApp.set_opening_book(mut s: BoardApp, move book: openings.OpeningBook) {
+    s.opening_book = .Some(book)
+    s.refresh_opening()
+}
+
+pub fn BoardApp.refresh_opening(mut s: BoardApp) {
+    if s.opening_book is .Some(book) {
+        match book.find_for_tree(s.tree) {
+            .Some(entry) => {
+                s.opening_eco = entry.eco
+                s.opening_name = entry.name
+            },
+            .None => {
+                s.opening_eco = ""
+                s.opening_name = ""
+            },
+        }
+    }
+}
+
+pub fn BoardApp.current_position(s: BoardApp) -> chess.Position {
+    s.tree.current_position()
+}
+
+pub fn BoardApp.legal_targets_for(s: BoardApp, from: chess.Square) -> Vec<chess.Square> {
+    let pos = s.current_position()
+    let legals = chess.legal_moves(pos)
+    let out = Vec.new<chess.Square>()
+    for m in legals {
+        if m.from == from {
+            if !out.contains(m.to) {
+                out.push(m.to)
+            }
+        }
+    }
+    out
+}
+
+pub fn screen_to_square(x: f32, y: f32, rect: ui.Rect, flipped: bool) -> Option<chess.Square> {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return .None
     }
@@ -212,63 +210,200 @@ pub fn screen_to_square(x: f32, y: f32, rect: ui.Rect, flipped: bool) -> Option<
     let r = std.num.clamp(row, 0i64, 7i64).to_u8()
     let file = if flipped { 7u8 - c } else { c }
     let rank = if flipped { r } else { 7u8 - r }
-    .Some(Square { file, rank })
+    .Some(chess.Square { file, rank })
 }
 
-priv fn apply_move(mut s: BoardState, from: Square, to: Square) {
-    if from == to {
-        return
+/// Attempts to play a move from `from` to `to`.
+/// - If it is a legal pawn promotion, opens `pending_promo` instead of guessing Queen.
+/// - If it is a unique legal move (including castling & en-passant), plays it on `MoveTree`.
+priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) -> bool {
+    let pos = s.current_position()
+    let legals = chess.legal_moves(pos)
+    let matches = Vec.new<chess.Move>()
+    for lm in legals {
+        if lm.from == from && (lm.to == to || lm.castle_rook_from == .Some(to)) {
+            matches.push(lm)
+        }
     }
-    let piece = s.piece_at(from)
-    if piece is .Some(p) {
-        s.squares[from.index()] = .None
-        s.squares[to.index()] = .Some(p)
-        s.last_move = .Some(MovePair { from, to })
+    if matches.is_empty() {
+        return false
+    }
+    if matches.len() > 1u64 {
+        // Pawn promotion (Q/R/B/N) — surface edge-aware promotion picker
+        s.pending_promo = .Some(PendingPromotion { from, to: matches[0u64].to })
+        s.selected = .Some(from)
+        return true
+    }
+    let played = try {
+        let _ = s.tree.play_move(matches[0u64])?
+        true
+    } catch {
+        chess.NotationError { .. } => false
+    }
+    if played {
         s.selected = .None
-        s.move_count = s.move_count + 1u64
+        s.pending_promo = .None
+        s.refresh_opening()
     }
+    played
 }
 
-pub fn BoardState.update(mut s: BoardState, move msg: Msg) {
+pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
     match move msg {
         Msg.FlipBoard => {
             s.flipped = !s.flipped
             s.drag = DragState.Idle
         },
-        Msg.CycleTheme => {
-            s.theme = s.theme.next()
+        Msg.SetBoardTheme { theme } => {
+            s.board_theme = theme
+        },
+        Msg.CycleBoardTheme => {
+            s.board_theme = s.board_theme.next()
+        },
+        Msg.SetPieceTheme { theme } => {
+            s.piece_theme = theme
+        },
+        Msg.CyclePieceTheme => {
+            s.piece_theme = s.piece_theme.next()
+        },
+        Msg.ToggleReducedMotion => {
+            s.reduced_motion = !s.reduced_motion
+        },
+        Msg.OpenSheet { kind } => {
+            s.sheet = SheetState.Open { kind }
+            s.drag = DragState.Idle
+        },
+        Msg.CloseSheet => {
+            s.sheet = SheetState.Closed
         },
         Msg.ResetBoard => {
-            s.squares = initial_squares()
+            s.tree = chess.MoveTree.startpos()
             s.selected = .None
-            s.last_move = .None
+            s.pending_promo = .None
             s.drag = DragState.Idle
-            s.move_count = 0u64
+            s.refresh_opening()
+        },
+        Msg.StepStart => {
+            let _ = s.tree.go_to(0u64)
+            s.selected = .None
+            s.pending_promo = .None
+            s.drag = DragState.Idle
+            s.refresh_opening()
+        },
+        Msg.StepBack => {
+            if s.tree.step_back() {
+                s.selected = .None
+                s.pending_promo = .None
+                s.drag = DragState.Idle
+                s.refresh_opening()
+            }
+        },
+        Msg.StepForward => {
+            if s.tree.step_forward() {
+                s.selected = .None
+                s.pending_promo = .None
+                s.drag = DragState.Idle
+                s.refresh_opening()
+            }
+        },
+        Msg.StepEnd => {
+            while s.tree.step_forward() {}
+            s.selected = .None
+            s.pending_promo = .None
+            s.drag = DragState.Idle
+            s.refresh_opening()
+        },
+        Msg.SelectNode { node_id } => {
+            if s.tree.go_to(node_id) {
+                s.selected = .None
+                s.pending_promo = .None
+                s.drag = DragState.Idle
+                s.refresh_opening()
+            }
+        },
+        Msg.PromoteVariation { node_id } => {
+            let _ = s.tree.promote_variation(node_id)
+        },
+        Msg.DeleteVariation { node_id } => {
+            if s.tree.delete_variation(node_id) {
+                s.selected = .None
+                s.pending_promo = .None
+                s.refresh_opening()
+            }
+        },
+        Msg.CancelPromotion => {
+            s.pending_promo = .None
+            s.selected = .None
+        },
+        Msg.ChoosePromotion { kind } => {
+            if s.pending_promo is .Some(pp) {
+                let pos = s.current_position()
+                let legals = chess.legal_moves(pos)
+                for lm in legals {
+                    if lm.from == pp.from && lm.to == pp.to && lm.promo == .Some(kind) {
+                        let _ = try {
+                            let _ = s.tree.play_move(lm)?
+                            true
+                        } catch {
+                            chess.NotationError { .. } => false
+                        }
+                        break
+                    }
+                }
+                s.pending_promo = .None
+                s.selected = .None
+                s.drag = DragState.Idle
+                s.refresh_opening()
+            }
         },
         Msg.TapSquare { sq } => {
             s.drag = DragState.Idle
+            if s.pending_promo.is_some() {
+                s.pending_promo = .None
+                s.selected = .None
+                return
+            }
+            let pos = s.current_position()
             match s.selected {
                 .Some(from) => {
                     if from == sq {
                         s.selected = .None
+                    } else if try_move_squares(mut s, from, sq) {
+                        // Played or opened promotion picker
+                    } else if pos.piece_at(sq) is .Some(pc) {
+                        if pc.side == pos.side {
+                            s.selected = .Some(sq)
+                        } else {
+                            s.selected = .None
+                        }
                     } else {
-                        apply_move(mut s, from, sq)
+                        s.selected = .None
                     }
                 },
                 .None => {
-                    if s.piece_at(sq).is_some() {
-                        s.selected = .Some(sq)
+                    if pos.piece_at(sq) is .Some(pc) {
+                        if pc.side == pos.side {
+                            s.selected = .Some(sq)
+                        }
                     }
                 },
             }
         },
         Msg.BoardDrag { ev } => {
+            if s.pending_promo.is_some() {
+                return
+            }
+            let pos = s.current_position()
             match ev.kind {
                 ui.DragKind.Start => {
                     if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(sq) {
-                        if s.piece_at(sq).is_some() {
-                            s.drag = DragState.Pending { from: sq, start_x: ev.x, start_y: ev.y }
-                            s.selected = .Some(sq)
+                        if pos.piece_at(sq) is .Some(pc) {
+                            if pc.side == pos.side {
+                                s.drag = DragState.Pending { from: sq, start_x: ev.x, start_y: ev.y }
+                                s.selected = .Some(sq)
+                            } else {
+                                s.drag = DragState.Idle
+                            }
                         } else {
                             s.drag = DragState.Idle
                         }
@@ -295,7 +430,7 @@ pub fn BoardState.update(mut s: BoardState, move msg: Msg) {
                     match s.drag {
                         DragState.Dragging { from, x: _, y: _ } => {
                             if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(to) {
-                                apply_move(mut s, from, to)
+                                let _ = try_move_squares(mut s, from, to)
                             }
                             s.drag = DragState.Idle
                         },
@@ -313,33 +448,103 @@ pub fn BoardState.update(mut s: BoardState, move msg: Msg) {
     }
 }
 
-priv fn square_color(s: BoardState, sq: Square) -> ui.Color {
+priv fn piece_glyph(p: chess.Piece) -> str {
+    match p.side {
+        chess.Side.White => match p.kind {
+            chess.PieceKind.King => "K",
+            chess.PieceKind.Queen => "Q",
+            chess.PieceKind.Rook => "R",
+            chess.PieceKind.Bishop => "B",
+            chess.PieceKind.Knight => "N",
+            chess.PieceKind.Pawn => "P",
+        },
+        chess.Side.Black => match p.kind {
+            chess.PieceKind.King => "k",
+            chess.PieceKind.Queen => "q",
+            chess.PieceKind.Rook => "r",
+            chess.PieceKind.Bishop => "b",
+            chess.PieceKind.Knight => "n",
+            chess.PieceKind.Pawn => "p",
+        },
+    }
+}
+
+priv fn square_is_light(sq: chess.Square) -> bool {
+    ((sq.file.to_u64() + sq.rank.to_u64()) % 2u64) == 1u64
+}
+
+priv fn square_color(s: BoardApp, pos: chess.Position, sq: chess.Square, in_check_king: Option<chess.Square>) -> ui.Color {
+    if in_check_king is .Some(ksq) {
+        if ksq == sq {
+            return ui.Color.from_rgb(0xC94A4Au32, 1.0)
+        }
+    }
     if s.selected is .Some(sel) {
         if sel == sq {
             return ui.Color.from_rgb(0xB9ADA0u32, 1.0)
         }
     }
-    if s.last_move is .Some(lm) {
+    if s.tree.nodes[s.tree.cursor].mv is .Some(lm) {
         if lm.from == sq || lm.to == sq {
-            let rgb = if sq.is_light() {
-                s.theme.last_move_light_rgb()
+            let rgb = if square_is_light(sq) {
+                s.board_theme.last_move_light_rgb()
             } else {
-                s.theme.last_move_dark_rgb()
+                s.board_theme.last_move_dark_rgb()
             }
             return ui.Color.from_rgb(rgb, 1.0)
         }
     }
-    let rgb = if sq.is_light() {
-        s.theme.light_rgb()
+    let rgb = if square_is_light(sq) {
+        s.board_theme.light_rgb()
     } else {
-        s.theme.dark_rgb()
+        s.board_theme.dark_rgb()
     }
     ui.Color.from_rgb(rgb, 1.0)
 }
 
-pub fn draw(s: BoardState, mut v: ui.View<Msg>) {
+priv fn status_text(s: BoardApp, pos: chess.Position) -> str {
+    let out = chess.outcome(pos)
+    match out {
+        chess.GameOutcome.Checkmate { winner } => match winner {
+            chess.Side.White => "Checkmate · White wins",
+            chess.Side.Black => "Checkmate · Black wins",
+        },
+        chess.GameOutcome.Stalemate => "Stalemate",
+        chess.GameOutcome.FiftyMoveRule => "Draw · 50-move rule",
+        chess.GameOutcome.InsufficientMaterial => "Draw · Insufficient material",
+        chess.GameOutcome.Ongoing => {
+            let rep = s.tree.repetition_level()
+            match rep {
+                chess.RepetitionLevel.Fivefold => "5-fold repetition",
+                chess.RepetitionLevel.Threefold => "3-fold claimable",
+                chess.RepetitionLevel.None => match pos.side {
+                    chess.Side.White => "White to move",
+                    chess.Side.Black => "Black to move",
+                },
+            }
+        },
+    }
+}
+
+pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
+    let pos = s.current_position()
+    let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
+        pos.king_square(pos.side)
+    } else {
+        .None
+    }
+    let legal_targets: Vec<chess.Square> = match s.selected {
+        .Some(sel) => s.legal_targets_for(sel),
+        .None => Vec.new<chess.Square>(),
+    }
+
     let bg_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x171819u32, 1.0)),
+    })
+    let bar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x212224u32, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
     })
     let btn_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x2A2B2Du32, 1.0)),
@@ -349,71 +554,179 @@ pub fn draw(s: BoardState, mut v: ui.View<Msg>) {
         radius: 8.0,
         pad: ui.Insets.xy(12.0, 10.0),
     })
-    let title_style = v.style(ui.Style {
+    let text_primary = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xF1EFEBu32, 1.0)),
     })
+    let text_muted = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xA49E96u32, 1.0)),
+    })
+    let dot_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x352A23u32, 0.45)),
+        radius: 6.0,
+    })
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(12.0), style: bg_style }) { mut v =>
-        // Top control strip (>=44px touch targets)
-        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0, align: .Center }) { mut v =>
-            v.text("title", "jchess · Slice 0", title_style)
-            v.button_styled("btn_flip", "Flip", btn_style, Msg.FlipBoard)
-            v.button_styled("btn_theme", "Theme", btn_style, Msg.CycleTheme)
-            v.button_styled("btn_reset", "Reset", btn_style, Msg.ResetBoard)
+    v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: bg_style }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            // Reserved fixed-height opening & status banner (CLS = 0)
+            v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                let label = if !s.opening_name.is_empty() {
+                    "${s.opening_eco} · ${s.opening_name}"
+                } else {
+                    status_text(s, pos)
+                }
+                v.text("opening_label", label, text_primary)
+            }
+
+            // Reserved fixed-height eval/MultiPV strip (CLS = 0, ready for Slice 3 engines)
+            v.row("engine_strip", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                v.text("eval_badge", "0.00", text_primary)
+                v.text("pv_placeholder", status_text(s, pos), text_muted)
+            }
+
+            // 8x8 Chessboard (supports 1:1 drag and tap-to-move)
+            let sq_px: f32 = 44.0
+            let board_px: f32 = sq_px * 8.0
+            v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
+                v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                let row_i = 0u64
+                while row_i < 8u64 {
+                    v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
+                        let col_i = 0u64
+                        while col_i < 8u64 {
+                            let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
+                            let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
+                            let sq = chess.Square { file, rank }
+                            let sq_style = v.style(ui.Style {
+                                bg: .Some(square_color(s, pos, sq, in_check_king)),
+                            })
+                            v.stack_at("sq", sq.index(), ui.Box {
+                                w: .Fixed(sq_px),
+                                h: .Fixed(sq_px),
+                                align: .Center,
+                                justify: .Center,
+                                style: sq_style,
+                            }) { mut v =>
+                                v.on_click(Msg.TapSquare { sq })
+                                if pos.piece_at(sq) is .Some(p) {
+                                    let ink = match p.side {
+                                        chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+                                        chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                    }
+                                    let p_style = v.style(ui.Style { color: .Some(ink) })
+                                    v.text("p", piece_glyph(p), p_style)
+                                } else if legal_targets.contains(sq) {
+                                    v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
+                                }
+                            }
+                            col_i = col_i + 1u64
+                        }
+                    }
+                    row_i = row_i + 1u64
+                }
+            }
+
+            // Navigation & sheet action bar (>=44px touch targets)
+            v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("btn_start", "|<", btn_style, Msg.StepStart)
+                v.button_styled("btn_back", "<", btn_style, Msg.StepBack)
+                v.button_styled("btn_fwd", ">", btn_style, Msg.StepForward)
+                v.button_styled("btn_end", ">|", btn_style, Msg.StepEnd)
+                v.button_styled("btn_flip", "Flip", btn_style, Msg.FlipBoard)
+                v.button_styled("btn_appear", "Themes", btn_style, Msg.OpenSheet { kind: SheetKind.Appearance })
+                v.button_styled("btn_vars", "Lines", btn_style, Msg.OpenSheet { kind: SheetKind.Variations })
+            }
         }
 
-        // 8x8 Chessboard (supports both 1:1 drag and tap-to-move)
-        let sq_px: f32 = 44.0
-        let board_px: f32 = sq_px * 8.0
-        v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
-            v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
-            let row_i = 0u64
-            while row_i < 8u64 {
-                v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
-                    let col_i = 0u64
-                    while col_i < 8u64 {
-                        let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
-                        let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
-                        let sq = Square { file, rank }
-                        let sq_style = v.style(ui.Style {
-                            bg: .Some(square_color(s, sq)),
-                        })
-                        v.stack_at("sq", sq.index(), ui.Box {
-                            w: .Fixed(sq_px),
-                            h: .Fixed(sq_px),
-                            align: .Center,
-                            justify: .Center,
-                            style: sq_style,
-                        }) { mut v =>
-                            v.on_click(Msg.TapSquare { sq })
-                            if s.piece_at(sq) is .Some(p) {
-                                let ink = match p.side {
-                                    Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
-                                    Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
-                                }
-                                let p_style = v.style(ui.Style { color: .Some(ink) })
-                                v.text("p", p.glyph(), p_style)
+        // Edge-aware Promotion Picker overlay (>=48x48px targets)
+        if s.pending_promo.is_some() {
+            let scrim_style = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55)),
+                overlay: true,
+            })
+            let picker_style = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x212224u32, 1.0)),
+                radius: 12.0,
+                pad: ui.Insets.all(12.0),
+            })
+            v.col("promo_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_style }) { mut v =>
+                v.on_key(.Escape, ui.Mods {}, Msg.CancelPromotion)
+                v.col("promo_card", ui.Box { w: .Hug, h: .Hug, gap: 8.0, style: picker_style }) { mut v =>
+                    v.text("promo_title", "Promote pawn", text_primary)
+                    v.row("promo_row", ui.Box { w: .Hug, h: .Fixed(52.0), gap: 8.0 }) { mut v =>
+                        v.button_box("promo_q", "Q", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Queen })
+                        v.button_box("promo_r", "R", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Rook })
+                        v.button_box("promo_b", "B", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
+                        v.button_box("promo_n", "N", .Fixed(48.0), .Fixed(48.0), btn_style, Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
+                    }
+                    v.button_styled("promo_cancel", "Cancel", btn_style, Msg.CancelPromotion)
+                }
+            }
+        }
+
+        // Bottom Sheet overlay (Appearance / Variations)
+        if s.sheet is SheetState.Open { kind } {
+            let scrim_style = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x000000u32, 0.45)),
+                overlay: true,
+            })
+            let sheet_style = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x1E1F21u32, 1.0)),
+                radius: 16.0,
+                pad: ui.Insets.all(16.0),
+            })
+            v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, justify: .End, style: scrim_style }) { mut v =>
+                v.on_key(.Escape, ui.Mods {}, Msg.CloseSheet)
+                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: sheet_style }) { mut v =>
+                    match kind {
+                        SheetKind.Appearance => {
+                            v.text("sheet_title", "Appearance", text_primary)
+                            v.row("board_themes", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("th_green", "Green", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Green })
+                                v.button_styled("th_walnut", "Walnut", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
+                                v.button_styled("th_slate", "Slate", btn_style, Msg.SetBoardTheme { theme: BoardTheme.SlateBlue })
+                                v.button_styled("th_warm", "Warm", btn_style, Msg.SetBoardTheme { theme: BoardTheme.WarmGray })
+                                v.button_styled("th_plum", "Plum", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Plum })
                             }
-                        }
-                        col_i = col_i + 1u64
+                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("pt_regent", "Regent", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
+                                v.button_styled("pt_pebble", "Pebble", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
+                                v.button_styled("pt_vertex", "Vertex", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
+                            }
+                            v.row("sheet_actions", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0 }) { mut v =>
+                                v.button_styled("btn_motion", "Toggle Motion", btn_style, Msg.ToggleReducedMotion)
+                                v.button_styled("btn_reset", "Reset Board", btn_style, Msg.ResetBoard)
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
+                        SheetKind.Variations => {
+                            v.text("sheet_title", "Move Tree & Variations", text_primary)
+                            let path = s.tree.branch_path()
+                            v.text("branch_len", "Plies in branch: ${path.len() - 1u64}", text_muted)
+                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0 }) { mut v =>
+                                if s.tree.cursor != 0u64 {
+                                    v.button_styled("btn_promote", "Promote", btn_style, Msg.PromoteVariation { node_id: s.tree.cursor })
+                                    v.button_styled("btn_delete", "Delete", btn_style, Msg.DeleteVariation { node_id: s.tree.cursor })
+                                }
+                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
+                            }
+                        },
                     }
                 }
-                row_i = row_i + 1u64
             }
         }
     }
 }
 
-pub fn on(mut s: BoardState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+pub fn on(mut s: BoardApp, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     s.update(move msg)
 }
 
-impl ui.App<Msg> for BoardState {
-    fn draw(s: BoardState, mut v: ui.View<Msg>) {
+impl ui.App<Msg> for BoardApp {
+    fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         ui_chess.draw(s, mut v)
     }
 
-    fn on(mut s: BoardState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    fn on(mut s: BoardApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         ui_chess.on(mut s, move msg, mut cmds)
     }
 }
