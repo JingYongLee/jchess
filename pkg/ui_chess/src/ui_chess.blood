@@ -104,8 +104,12 @@ pub struct BoardApp {
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.BloodDark
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
+    pub viewport_w: f32 = 412.0
+    pub viewport_h: f32 = 915.0
     pub inset_top: f32 = 40.0
+    pub inset_right: f32 = 0.0
     pub inset_bottom: f32 = 20.0
+    pub inset_left: f32 = 0.0
     pub reduced_motion: bool = false
     pub selected: Option<chess.Square> = .None
     pub pending_promo: Option<PendingPromotion> = .None
@@ -116,6 +120,7 @@ pub struct BoardApp {
     pub opening_name: str = ""
     pub opening_book: Option<openings.OpeningBook> = .None
     pub piece_atlas: PieceAtlas = PieceAtlas.empty()
+    pub icon_atlas: IconAtlas = IconAtlas.empty()
     pub analysis_inbox: AnalysisInbox = AnalysisInbox.new()
     pub live_analysis: LiveAnalysisState = LiveAnalysisState.empty()
     pub show_arrows: bool = true
@@ -726,11 +731,24 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let eval_pill_box = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xF5ECE9u32, 1.0)),
         corners: ui.CornerShape.Capsule,
-        pad: ui.Insets.xy(9.0, 4.0),
+    })
+    let eval_pill_muted_box = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+        corners: ui.CornerShape.Capsule,
     })
     let eval_pill_text = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0x140B0Du32, 1.0)),
         font: font_eval_mono(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let eval_pill_muted_text = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+        font: font_eval_mono(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let text_pv_primary = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+        font: font_san(),
         text_trim: ui.TextTrim.Cap,
     })
     let engine_chip_style = v.style(ui.Style {
@@ -743,272 +761,438 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         corners: ui.CornerShape.Capsule,
         pad: ui.Insets.xy(10.0, 5.0),
     })
+    let icon_btn_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(pal.accent_hover, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        corners: ui.CornerShape.Squircle,
+        radius: 10.0,
+    })
+    let tape_chip_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+        font: font_san(),
+        text_trim: ui.TextTrim.Cap,
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
+    let tape_active_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+        font: font_san(),
+        text_trim: ui.TextTrim.Cap,
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+    })
     let dot_style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x352A23u32, 0.42)),
+        bg: .Some(ui.Color.from_rgb(0x2A1F1Du32, 0.48)),
         corners: ui.CornerShape.Circle,
     })
+    let best_tint_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1F8A70u32, 0.28)),
+    })
+    let threat_tint_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xE11D48u32, 0.28)),
+    })
 
-    let root_pad = ui.Insets {
-        top: s.inset_top + 8.0,
-        right: 11.0,
-        bottom: s.inset_bottom + 8.0,
-        left: 11.0,
+    let is_landscape = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
+    let pad_l: f32 = s.inset_left + 12.0
+    let pad_r: f32 = s.inset_right + 12.0
+    let pad_t: f32 = s.inset_top + 8.0
+    let pad_b: f32 = s.inset_bottom + 10.0
+    let root_pad = ui.Insets { top: pad_t, right: pad_r, bottom: pad_b, left: pad_l }
+
+    // Dynamic board sizing for both Portrait (full width) and Landscape (full height)
+    let eval_w: f32 = 8.0
+    let eval_gap: f32 = 6.0
+    let raw_sq: f32 = if is_landscape {
+        let avail_h = s.viewport_h - pad_t - pad_b
+        avail_h / 8.0
+    } else {
+        let avail_w = s.viewport_w - pad_l - pad_r - eval_w - eval_gap
+        avail_w / 8.0
+    }
+    let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), 32i64, 80i64).to_f32()
+    let board_px: f32 = sq_px * 8.0
+    let piece_px: f32 = (sq_px * 0.86).to_i64().to_f32()
+
+    let white_frac: f32 = std.num.clamp(s.live_analysis.white_win_pct / 100.0, 0.04, 0.96).to_f32()
+    let white_h: f32 = board_px * white_frac
+    let black_h: f32 = board_px - white_h
+    let eval_white_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_white_rgb, 1.0)) })
+    let eval_black_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_black_rgb, 1.0)) })
+    let eval_seam_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_meniscus_rgb, 1.0)) })
+    let seam_h: f32 = if s.board_theme.is_radiant_variant() { 2.0 } else { 1.0 }
+    let board_frame_style = v.style(ui.Style {
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.board_frame_rgb, 0.90)),
+    })
+    let best_dest: Option<chess.Square> = if s.show_arrows {
+        match s.live_analysis.best_uci {
+            .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let threat_dest: Option<chess.Square> = if s.show_threat {
+        match s.live_analysis.threat_uci {
+            .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
+            .None => .None,
+        }
+    } else {
+        .None
     }
 
+    // Prepare up to 3 MultiPV lines for the eval card
+    let pv_count = std.num.min(s.live_analysis.pvs.len(), 3u64)
+
     v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: bg_style }) { mut v =>
-        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: root_pad }) { mut v =>
-            // Top bar: Opening title + tappable Engine pill + Settings button
-            v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
-                let label = if !s.opening_name.is_empty() {
-                    s.opening_name
-                } else {
-                    status_text(s, pos)
-                }
-                v.row("opening_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("opening_label", label, text_heading)
-                }
-                let eng_lbl = if !s.live_analysis.engine_name.is_empty() {
-                    s.live_analysis.engine_name
-                } else {
-                    "Stockfish 19"
-                }
-                v.button_styled("btn_eng_pill", eng_lbl, engine_chip_style, Msg.OpenSheet { kind: SheetKind.Engines })
-                v.button_styled("btn_gear", "⚙", engine_chip_style, Msg.OpenSheet { kind: SheetKind.Settings })
-            }
-
-            // Reserved eval strip: crisp high-contrast pill + proportional SAN PV line (CLS = 0)
-            v.row("engine_strip", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 10.0, align: .Center, style: bar_style }) { mut v =>
-                let score_text = if s.live_analysis.has_eval { s.live_analysis.eval_label } else { "0.0" }
-                v.row("eval_pill_bg", ui.Box { w: .Fixed(54.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
-                    v.text("eval_badge", score_text, eval_pill_text)
-                }
-
-                let pv_text = if !s.live_analysis.top_pv_san.is_empty() {
-                    s.live_analysis.top_pv_san
-                } else {
-                    status_text(s, pos)
-                }
-                v.row("pv_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("pv_line", pv_text, text_san)
-                }
-                if s.live_analysis.has_eval && s.live_analysis.depth > 0u32 {
-                    v.text("depth_pill", "d${s.live_analysis.depth}", text_san)
-                }
-
-                // Calm objective/practicality indicators (never mixing human % into objective eval)
-                if s.live_analysis.only_move_uci.is_some() {
-                    let only_style = v.style(ui.Style {
-                        bg: .Some(ui.Color.from_rgb(0x2F7E79u32, 1.0)),
-                        color: .Some(ui.Color.from_rgb(0xF5F4F1u32, 1.0)),
-                        font: font_body(),
-                        text_trim: ui.TextTrim.Cap,
-                        corners: ui.CornerShape.Capsule,
-                        pad: ui.Insets.xy(6.0, 2.0),
-                    })
-                    v.text("only_move_pill", "Only move", only_style)
-                }
-                if !s.live_analysis.practicality.is_empty() {
-                    let badge_label = match s.live_analysis.practicality[0u64] {
-                        analysis.PracticalityBadge.HumanTrap { .. } => "Human trap",
-                        analysis.PracticalityBadge.OnlyComputerMove { .. } => "Computer only",
-                    }
-                    let trap_style = v.style(ui.Style {
-                        bg: .Some(ui.Color.from_rgb(0xB85C28u32, 1.0)),
-                        color: .Some(ui.Color.from_rgb(0xFAF6F2u32, 1.0)),
-                        font: font_body(),
-                        text_trim: ui.TextTrim.Cap,
-                        corners: ui.CornerShape.Capsule,
-                        pad: ui.Insets.xy(6.0, 2.0),
-                    })
-                    v.text("practicality_pill", badge_label, trap_style)
-                }
-            }
-
-            // Slim vertical edge eval strip + 8x8 Chessboard (full-width 47dp squares on mobile)
-            let sq_px: f32 = 47.0
-            let board_px: f32 = sq_px * 8.0
-            let white_frac: f32 = std.num.clamp(s.live_analysis.white_win_pct / 100.0, 0.04, 0.96).to_f32()
-            let white_h: f32 = board_px * white_frac
-            let black_h: f32 = board_px - white_h
-            let eval_white_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_white_rgb, 1.0)) })
-            let eval_black_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_black_rgb, 1.0)) })
-            let eval_seam_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_meniscus_rgb, 1.0)) })
-            let seam_h: f32 = if s.board_theme.is_radiant_variant() { 2.0 } else { 1.0 }
-            let board_frame_style = v.style(ui.Style {
-                border_w: 1.0,
-                border: .Some(ui.Color.from_rgb(pal.board_frame_rgb, 0.85)),
-            })
-            let best_dest: Option<chess.Square> = if s.show_arrows {
-                match s.live_analysis.best_uci {
-                    .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
-                    .None => .None,
-                }
-            } else {
-                .None
-            }
-            let threat_dest: Option<chess.Square> = if s.show_threat {
-                match s.live_analysis.threat_uci {
-                    .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
-                    .None => .None,
-                }
-            } else {
-                .None
-            }
-            let last_dest: Option<chess.Square> = match s.tree.nodes[s.tree.cursor].mv {
-                .Some(lm) => .Some(lm.to),
-                .None => .None,
-            }
-            let best_ring_style = v.style(ui.Style {
-                border_w: 2.0,
-                border: .Some(ui.Color.from_rgb(0x2F7E79u32, 0.85)),
-                corners: ui.CornerShape.Circle,
-            })
-            let threat_ring_style = v.style(ui.Style {
-                border_w: 2.0,
-                border: .Some(ui.Color.from_rgb(0xC94A4Au32, 0.85)),
-                corners: ui.CornerShape.Circle,
-            })
-
-            v.row("board_row", ui.Box { w: .Hug, h: .Fixed(board_px), gap: 6.0 }) { mut v =>
-                // Vertical White-relative eval strip (bottom = White unless flipped)
-                v.col("eval_bar", ui.Box { w: .Fixed(8.0), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
-                    if s.flipped {
-                        v.rect("eval_white", ui.Box { w: .Fixed(8.0), h: .Fixed(white_h), style: eval_white_style })
-                        v.rect("eval_seam", ui.Box { w: .Fixed(8.0), h: .Fixed(seam_h), style: eval_seam_style })
-                        v.rect("eval_black", ui.Box { w: .Fixed(8.0), h: .Fill, style: eval_black_style })
-                    } else {
-                        v.rect("eval_black", ui.Box { w: .Fixed(8.0), h: .Fixed(black_h), style: eval_black_style })
-                        v.rect("eval_seam", ui.Box { w: .Fixed(8.0), h: .Fixed(seam_h), style: eval_seam_style })
-                        v.rect("eval_white", ui.Box { w: .Fixed(8.0), h: .Fill, style: eval_white_style })
-                    }
-                }
-
-                v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                    v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
-                    let row_i = 0u64
-                    while row_i < 8u64 {
-                        v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
-                            let col_i = 0u64
-                            while col_i < 8u64 {
-                                let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
-                                let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
-                                let sq = chess.Square { file, rank }
-                                let sq_style = v.style(ui.Style {
-                                    bg: .Some(square_color(s, pos, sq, in_check_king)),
-                                })
-                                v.stack_at("sq", sq.index(), ui.Box {
-                                    w: .Fixed(sq_px),
-                                    h: .Fixed(sq_px),
-                                    align: .Center,
-                                    justify: .Center,
-                                    style: sq_style,
-                                }) { mut v =>
-                                    v.on_click(Msg.TapSquare { sq })
-                                    if pos.piece_at(sq) is .Some(p) {
-                                        if s.piece_atlas.get(p) is .Some(img_id) {
-                                            v.image("p_img", ui.Size { w: 42.0, h: 42.0 }, img_id)
-                                        } else {
-                                            let ink = match p.side {
-                                                chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
-                                                chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+        if is_landscape {
+            // LANDSCAPE: Full-height Board + Eval Bar LEFT, Decluttered Panel + Pinned Dock RIGHT
+            v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: root_pad }) { mut v =>
+                // Left: Board + Eval Bar on right edge
+                v.row("board_row", ui.Box { w: .Hug, h: .Fixed(board_px), gap: eval_gap }) { mut v =>
+                    v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
+                        v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                        let row_i = 0u64
+                        while row_i < 8u64 {
+                            v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
+                                let col_i = 0u64
+                                while col_i < 8u64 {
+                                    let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
+                                    let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
+                                    let sq = chess.Square { file, rank }
+                                    let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
+                                    v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
+                                        v.on_click(Msg.TapSquare { sq })
+                                        if best_dest == .Some(sq) {
+                                            v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
+                                        }
+                                        if threat_dest == .Some(sq) {
+                                            v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
+                                        }
+                                        v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                            if pos.piece_at(sq) is .Some(p) {
+                                                if s.piece_atlas.get(p) is .Some(img_id) {
+                                                    v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
+                                                } else {
+                                                    let ink = match p.side {
+                                                        chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+                                                        chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                                    }
+                                                    let p_style = v.style(ui.Style { color: .Some(ink) })
+                                                    v.text("p", piece_glyph(p), p_style)
+                                                }
+                                            } else if legal_targets.contains(sq) {
+                                                v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
                                             }
-                                            let p_style = v.style(ui.Style { color: .Some(ink) })
-                                            v.text("p", piece_glyph(p), p_style)
-                                        }
-                                    } else if legal_targets.contains(sq) {
-                                        v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
-                                    }
-                                    if best_dest == .Some(sq) {
-                                        v.rect("best_hint", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), style: best_ring_style })
-                                    }
-                                    if threat_dest == .Some(sq) {
-                                        v.rect("threat_hint", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), style: threat_ring_style })
-                                    }
-                                    if last_dest == .Some(sq) {
-                                        if s.live_analysis.last_move_quality is .Some(q) {
-                                            let q_style = v.style(ui.Style {
-                                                bg: .Some(ui.Color.from_rgb(0x2F7E79u32, 0.92)),
-                                                color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-                                                font: font_body(),
-                                                corners: ui.CornerShape.Circle,
-                                                pad: ui.Insets.xy(4.0, 1.0),
-                                            })
-                                            v.text("q_badge", q.symbol(), q_style)
                                         }
                                     }
+                                    col_i = col_i + 1u64
                                 }
-                                col_i = col_i + 1u64
+                            }
+                            row_i = row_i + 1u64
+                        }
+                    }
+                    v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
+                        if s.flipped {
+                            v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fixed(white_h), style: eval_white_style })
+                            v.rect("eval_seam", ui.Box { w: .Fixed(eval_w), h: .Fixed(seam_h), style: eval_seam_style })
+                            v.rect("eval_black", ui.Box { w: .Fixed(eval_w), h: .Fill, style: eval_black_style })
+                        } else {
+                            v.rect("eval_black", ui.Box { w: .Fixed(eval_w), h: .Fixed(black_h), style: eval_black_style })
+                            v.rect("eval_seam", ui.Box { w: .Fixed(eval_w), h: .Fixed(seam_h), style: eval_seam_style })
+                            v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fill, style: eval_white_style })
+                        }
+                    }
+                }
+
+                // Right column: Top bar + 3-line MultiPV + Move Tape + Spacer + Full-width 6-Icon Dock
+                v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                        let label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
+                        v.row("opening_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("opening_label", label, text_heading)
+                        }
+                        let eng_lbl = if !s.live_analysis.engine_name.is_empty() { s.live_analysis.engine_name } else { "Stockfish 19" }
+                        v.button_styled("btn_eng_pill", eng_lbl, engine_chip_style, Msg.OpenSheet { kind: SheetKind.Engines })
+                        v.row("btn_gear", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
+                            v.on_click(Msg.OpenSheet { kind: SheetKind.Settings })
+                            if s.icon_atlas.get(6u64) is .Some(gid) {
+                                v.image("ic_gear", ui.Size { w: 16.0, h: 16.0 }, gid)
+                            } else {
+                                v.text("ic_gear_t", "S", text_san)
                             }
                         }
-                        row_i = row_i + 1u64
+                    }
+
+                    // 3-Line MultiPV Card
+                    v.col("engine_card", ui.Box { w: .Fill, h: .Fixed(92.0), gap: 6.0, style: bar_style }) { mut v =>
+                        if pv_count == 0u64 {
+                            v.row("pv_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.row("ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
+                                    v.text("ev0_t", "0.0", eval_pill_text)
+                                }
+                                v.text("pv0_t", status_text(s, pos), text_san)
+                            }
+                        } else {
+                            let pi = 0u64
+                            while pi < pv_count {
+                                let pv = s.live_analysis.pvs[pi]
+                                let sc = format_eval_label(pv.score)
+                                let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 4u64)
+                                v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                                    if pi == 0u64 {
+                                        v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
+                                            v.text("ev_t", sc, eval_pill_text)
+                                        }
+                                        v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                            v.text("ln_t", line_san, text_pv_primary)
+                                        }
+                                        v.text("d_t", "d${pv.depth}", text_san)
+                                    } else {
+                                        v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_muted_box }) { mut v =>
+                                            v.text("ev_t", sc, eval_pill_muted_text)
+                                        }
+                                        v.text("ln_t", line_san, text_san)
+                                    }
+                                }
+                                pi = pi + 1u64
+                            }
+                        }
+                    }
+
+                    // Move Tape
+                    v.row("move_tape", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center, style: bar_style }) { mut v =>
+                        let path = s.tree.branch_path()
+                        if path.len() <= 1u64 {
+                            v.text("tape_empty", "Play a move or import PGN / FEN", text_san)
+                        } else {
+                            let start_idx = if path.len() > 7u64 { path.len() - 6u64 } else { 1u64 }
+                            let ti = start_idx
+                            while ti < path.len() {
+                                let nid = path[ti]
+                                let san = s.tree.nodes[nid].san
+                                let lbl = if ti % 2u64 == 1u64 { "${(ti + 1u64) / 2u64}.${san}" } else { san }
+                                let st = if nid == s.tree.cursor { tape_active_style } else { tape_chip_style }
+                                v.button_styled("mv", lbl, st, Msg.SelectNode { node_id: nid })
+                                ti = ti + 1u64
+                            }
+                        }
+                    }
+
+                    // Flex spacer pushes the 6-button icon dock cleanly to the bottom
+                    v.col("land_spacer", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+
+                    // Full-width 6-button SVG Icon Dock
+                    v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0, align: .Center }) { mut v =>
+                        let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.Appearance }]
+                        let lbls: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Menu"]
+                        let bi = 0u64
+                        while bi < 6u64 {
+                            v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
+                                v.on_click(msgs[bi])
+                                if s.icon_atlas.get(bi) is .Some(iid) {
+                                    v.image("ic", ui.Size { w: 20.0, h: 20.0 }, iid)
+                                } else {
+                                    v.text("lbl", lbls[bi], text_pv_primary)
+                                }
+                            }
+                            bi = bi + 1u64
+                        }
                     }
                 }
             }
-
-            // Key-Moment scrubber (only visible when Game Review is loaded, clearly labeled)
-            if s.review is .Some(rev) {
-                if !rev.key_moments.is_empty() {
-                    v.row("review_scrubber", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
-                        v.text("km_label", "Key moments ${s.active_key_moment + 1u64}/${rev.key_moments.len()}", text_san)
-                        v.button_styled("km_prev", "<", btn_style, Msg.PrevKeyMoment)
-                        v.button_styled("km_next", ">", btn_style, Msg.NextKeyMoment)
-                        v.button_styled("km_summary", "Report", btn_style, Msg.OpenSheet { kind: SheetKind.GameReview })
+        } else {
+            // PORTRAIT: Top Bar -> 3-Line MultiPV -> Full-Width Board + Eval Bar -> Move Tape -> Spacer -> Pinned Full-Width 6-Icon Dock
+            v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: root_pad }) { mut v =>
+                // 1. Top bar: Opening title + Engine pill + Gear SVG icon
+                v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                    let label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
+                    v.row("opening_grow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("opening_label", label, text_heading)
+                    }
+                    let eng_lbl = if !s.live_analysis.engine_name.is_empty() { s.live_analysis.engine_name } else { "Stockfish 19" }
+                    v.button_styled("btn_eng_pill", eng_lbl, engine_chip_style, Msg.OpenSheet { kind: SheetKind.Engines })
+                    v.row("btn_gear", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
+                        v.on_click(Msg.OpenSheet { kind: SheetKind.Settings })
+                        if s.icon_atlas.get(6u64) is .Some(gid) {
+                            v.image("ic_gear", ui.Size { w: 16.0, h: 16.0 }, gid)
+                        } else {
+                            v.text("ic_gear_t", "S", text_san)
+                        }
                     }
                 }
-            }
 
-            // Honest status / offline / rate-limit banner when active (crisp 1-line copy)
-            if s.banner != StatusBanner.None {
-                let banner_msg = match s.banner {
-                    StatusBanner.EngineWarming => "Engine warming up",
-                    StatusBanner.WeightMissing => "Weights not downloaded",
-                    StatusBanner.MastersSignedOut => "Connect Lichess for Masters",
-                    StatusBanner.MastersRateLimited => "Masters paused (60s)",
-                    StatusBanner.ImportError => "Invalid FEN or PGN",
-                    StatusBanner.None => "",
-                }
-                v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
-                    v.text("banner_text", banner_msg, text_san)
-                    v.button_styled("banner_close", "Dismiss", btn_style, Msg.DismissBanner)
-                }
-            }
-
-            // Always-visible Move & Variation Tape (tap any move to jump)
-            let tape_chip_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
-                border_w: 1.0,
-                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-                color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-                font: font_san(),
-                text_trim: ui.TextTrim.Cap,
-                corners: ui.CornerShape.Squircle,
-                radius: 8.0,
-                pad: ui.Insets.xy(10.0, 5.0),
-            })
-            v.row("move_tape", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center, style: bar_style }) { mut v =>
-                let path = s.tree.branch_path()
-                if path.len() <= 1u64 {
-                    v.text("tape_empty", "Play a move or import PGN / FEN", text_san)
-                } else {
-                    let start_idx = if path.len() > 7u64 { path.len() - 6u64 } else { 1u64 }
-                    let ti = start_idx
-                    while ti < path.len() {
-                        let nid = path[ti]
-                        let san = s.tree.nodes[nid].san
-                        v.button_styled("mv", san, tape_chip_style, Msg.SelectNode { node_id: nid })
-                        ti = ti + 1u64
+                // 2. 3-Line MultiPV Card (CLS = 0 fixed 92dp height)
+                v.col("engine_strip", ui.Box { w: .Fill, h: .Fixed(92.0), gap: 6.0, style: bar_style }) { mut v =>
+                    if pv_count == 0u64 {
+                        v.row("pv_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                            v.row("ev0", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
+                                v.text("eval_badge", "0.0", eval_pill_text)
+                            }
+                            v.text("pv_line", status_text(s, pos), text_san)
+                        }
+                    } else {
+                        let pi = 0u64
+                        while pi < pv_count {
+                            let pv = s.live_analysis.pvs[pi]
+                            let sc = format_eval_label(pv.score)
+                            let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 4u64)
+                            v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                                if pi == 0u64 {
+                                    v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_box }) { mut v =>
+                                        v.text("eval_badge", sc, eval_pill_text)
+                                    }
+                                    v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("pv_line", line_san, text_pv_primary)
+                                    }
+                                    v.text("depth_pill", "d${pv.depth}", text_san)
+                                } else {
+                                    v.row("ev_p", ui.Box { w: .Fixed(50.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: eval_pill_muted_box }) { mut v =>
+                                        v.text("ev_t", sc, eval_pill_muted_text)
+                                    }
+                                    v.text("ln_t", line_san, text_san)
+                                }
+                            }
+                            pi = pi + 1u64
+                        }
                     }
                 }
-            }
 
-            // Clean 6-button bottom action dock (>=46px touch targets, zero truncation)
-            v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
-                v.button_styled("btn_start", "|<", btn_style, Msg.StepStart)
-                v.button_styled("btn_back", "<", btn_style, Msg.StepBack)
-                v.button_styled("btn_fwd", ">", btn_style, Msg.StepForward)
-                v.button_styled("btn_end", ">|", btn_style, Msg.StepEnd)
-                v.button_styled("btn_flip", "Flip", btn_style, Msg.FlipBoard)
-                v.button_styled("btn_appear", "Themes", btn_style, Msg.OpenSheet { kind: SheetKind.Appearance })
+                // 3. Full-Width 8x8 Chessboard (LEFT) + Slim 8dp Vertical Eval Bar (RIGHT)
+                v.row("board_row", ui.Box { w: .Fill, h: .Fixed(board_px), gap: eval_gap, justify: .Center }) { mut v =>
+                    v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
+                        v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                        let row_i = 0u64
+                        while row_i < 8u64 {
+                            v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
+                                let col_i = 0u64
+                                while col_i < 8u64 {
+                                    let file = if s.flipped { (7u64 - col_i).to_u8() } else { col_i.to_u8() }
+                                    let rank = if s.flipped { row_i.to_u8() } else { (7u64 - row_i).to_u8() }
+                                    let sq = chess.Square { file, rank }
+                                    let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
+                                    v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
+                                        v.on_click(Msg.TapSquare { sq })
+                                        if best_dest == .Some(sq) {
+                                            v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
+                                        }
+                                        if threat_dest == .Some(sq) {
+                                            v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
+                                        }
+                                        v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                            if pos.piece_at(sq) is .Some(p) {
+                                                if s.piece_atlas.get(p) is .Some(img_id) {
+                                                    v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
+                                                } else {
+                                                    let ink = match p.side {
+                                                        chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+                                                        chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                                    }
+                                                    let p_style = v.style(ui.Style { color: .Some(ink) })
+                                                    v.text("p", piece_glyph(p), p_style)
+                                                }
+                                            } else if legal_targets.contains(sq) {
+                                                v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
+                                            }
+                                        }
+                                    }
+                                    col_i = col_i + 1u64
+                                }
+                            }
+                            row_i = row_i + 1u64
+                        }
+                    }
+
+                    v.col("eval_bar", ui.Box { w: .Fixed(eval_w), h: .Fixed(board_px), gap: 0.0 }) { mut v =>
+                        if s.flipped {
+                            v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fixed(white_h), style: eval_white_style })
+                            v.rect("eval_seam", ui.Box { w: .Fixed(eval_w), h: .Fixed(seam_h), style: eval_seam_style })
+                            v.rect("eval_black", ui.Box { w: .Fixed(eval_w), h: .Fill, style: eval_black_style })
+                        } else {
+                            v.rect("eval_black", ui.Box { w: .Fixed(eval_w), h: .Fixed(black_h), style: eval_black_style })
+                            v.rect("eval_seam", ui.Box { w: .Fixed(eval_w), h: .Fixed(seam_h), style: eval_seam_style })
+                            v.rect("eval_white", ui.Box { w: .Fixed(eval_w), h: .Fill, style: eval_white_style })
+                        }
+                    }
+                }
+
+                // 4. Always-visible Move & Variation Tape
+                v.row("move_tape", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 6.0, align: .Center, style: bar_style }) { mut v =>
+                    let path = s.tree.branch_path()
+                    if path.len() <= 1u64 {
+                        v.text("tape_empty", "Play a move or import PGN / FEN", text_san)
+                    } else {
+                        let start_idx = if path.len() > 7u64 { path.len() - 6u64 } else { 1u64 }
+                        let ti = start_idx
+                        while ti < path.len() {
+                            let nid = path[ti]
+                            let san = s.tree.nodes[nid].san
+                            let lbl = if ti % 2u64 == 1u64 { "${(ti + 1u64) / 2u64}.${san}" } else { san }
+                            let st = if nid == s.tree.cursor { tape_active_style } else { tape_chip_style }
+                            v.button_styled("mv", lbl, st, Msg.SelectNode { node_id: nid })
+                            ti = ti + 1u64
+                        }
+                    }
+                }
+
+                // Optional Review Key Moments Bar or 1-line Status Banner
+                if s.review is .Some(rev) {
+                    if !rev.key_moments.is_empty() {
+                        v.row("review_scrubber", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                            v.row("km_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.text("km_label", "Key moments ${s.active_key_moment + 1u64} / ${rev.key_moments.len()}", text_pv_primary)
+                            }
+                            v.button_styled("km_prev", "<", tape_chip_style, Msg.PrevKeyMoment)
+                            v.button_styled("km_next", ">", tape_chip_style, Msg.NextKeyMoment)
+                        }
+                    }
+                }
+                if s.banner != StatusBanner.None {
+                    let banner_msg = match s.banner {
+                        StatusBanner.EngineWarming => "Engine warming up",
+                        StatusBanner.WeightMissing => "Weights not downloaded",
+                        StatusBanner.MastersSignedOut => "Connect Lichess for Masters",
+                        StatusBanner.MastersRateLimited => "Masters paused (60s)",
+                        StatusBanner.ImportError => "Invalid FEN or PGN",
+                        StatusBanner.None => "",
+                    }
+                    v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: bar_style }) { mut v =>
+                        v.row("b_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("banner_text", banner_msg, text_san)
+                        }
+                        v.button_styled("banner_close", "Dismiss", tape_chip_style, Msg.DismissBanner)
+                    }
+                }
+
+                // 5. Flex spacer pushes the 6-button SVG Icon Dock cleanly to the bottom edge
+                v.col("port_spacer", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+
+                // 6. Full-Width 6-Button Vector SVG Action Dock (pinned cleanly above gesture/nav bar)
+                v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
+                    let msgs: [Msg; 6] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd, Msg.FlipBoard, Msg.OpenSheet { kind: SheetKind.Appearance }]
+                    let lbls: [str; 6] = ["|<", "<", ">", ">|", "Flip", "Menu"]
+                    let bi = 0u64
+                    while bi < 6u64 {
+                        v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(48.0), align: .Center, justify: .Center, style: icon_btn_style }) { mut v =>
+                            v.on_click(msgs[bi])
+                            if s.icon_atlas.get(bi) is .Some(iid) {
+                                v.image("ic", ui.Size { w: 20.0, h: 20.0 }, iid)
+                            } else {
+                                v.text("lbl", lbls[bi], text_pv_primary)
+                            }
+                        }
+                        bi = bi + 1u64
+                    }
+                }
             }
         }
 
@@ -1059,105 +1243,129 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 shadow_blur: 20.0,
                 shadow_dy: -4.0,
                 shadow_alpha: 0.25,
-                pad: ui.Insets.all(16.0),
+                pad: ui.Insets { top: 16.0, right: 16.0 + s.inset_right, bottom: 16.0 + s.inset_bottom, left: 16.0 + s.inset_left },
             })
             v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, justify: .End, style: scrim_style }) { mut v =>
                 v.on_key(.Escape, ui.Mods {}, Msg.CloseSheet)
-                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: sheet_style }) { mut v =>
+                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: sheet_style }) { mut v =>
                     match kind {
                         SheetKind.Appearance => {
-                            v.text("sheet_title", "Appearance", text_heading)
-                            v.row("board_themes", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
-                                v.button_styled("th_green", "Green", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Green })
-                                v.button_styled("th_walnut", "Walnut", btn_style, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
-                                v.button_styled("th_slate", "Slate", btn_style, Msg.SetBoardTheme { theme: BoardTheme.SlateBlue })
-                                v.button_styled("th_bdark", "Blood Dark", btn_style, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
-                                v.button_styled("th_blight", "Blood Light", btn_style, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
-                                v.button_styled("th_indigo", "Indigo", btn_style, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Appearance", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
                             }
-                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
-                                v.button_styled("pt_regent", "Regent", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
-                                v.button_styled("pt_pebble", "Pebble", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
-                                v.button_styled("pt_vertex", "Vertex", btn_style, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
+                            v.row("board_themes", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("th_bdark", "Blood Dark", if s.board_theme == BoardTheme.BloodDark { tape_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.BloodDark })
+                                v.button_styled("th_blight", "Blood Light", if s.board_theme == BoardTheme.BloodLight { tape_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.BloodLight })
+                                v.button_styled("th_indigo", "Indigo", if s.board_theme == BoardTheme.RadiantIndigo { tape_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.RadiantIndigo })
+                                v.button_styled("th_walnut", "Walnut", if s.board_theme == BoardTheme.Walnut { tape_active_style } else { btn_style }, Msg.SetBoardTheme { theme: BoardTheme.Walnut })
                             }
-                            v.row("sheet_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
-                                v.button_styled("btn_motion", "Reduce motion", btn_style, Msg.ToggleReducedMotion)
+                            v.row("piece_themes", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("pt_regent", "Regent", if s.piece_theme == assets_svg.PieceTheme.Regent { tape_active_style } else { btn_style }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
+                                v.button_styled("pt_pebble", "Pebble", if s.piece_theme == assets_svg.PieceTheme.Pebble { tape_active_style } else { btn_style }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
+                                v.button_styled("pt_vertex", "Vertex", if s.piece_theme == assets_svg.PieceTheme.Vertex { tape_active_style } else { btn_style }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
+                            }
+                            v.row("sheet_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
+                                v.button_styled("btn_motion", if s.reduced_motion { "Motion: Reduced" } else { "Reduce motion" }, btn_style, Msg.ToggleReducedMotion)
                                 v.button_styled("btn_reset", "New board", btn_style, Msg.ResetBoard)
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                         SheetKind.Variations => {
-                            v.text("sheet_title", "Lines", text_heading)
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Lines", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
                             let path = s.tree.branch_path()
                             v.text("branch_len", "${path.len() - 1u64} half-moves", text_san)
-                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                            v.row("var_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
                                 if s.tree.cursor != 0u64 {
                                     v.button_styled("btn_promote", "Make main line", btn_style, Msg.PromoteVariation { node_id: s.tree.cursor })
                                     v.button_styled("btn_delete", "Delete line", btn_style, Msg.DeleteVariation { node_id: s.tree.cursor })
                                 }
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                         SheetKind.GameReview => {
-                            v.text("sheet_title", "Game Report", text_heading)
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Game Report", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
                             if s.review is .Some(rev) {
-                                v.text("rev_acc", "White ${rev.white.overall_accuracy_pct}%  ·  Black ${rev.black.overall_accuracy_pct}%", text_heading)
-                                v.text("rev_phases", "Opening ${rev.white.opening_accuracy_pct}%/${rev.black.opening_accuracy_pct}% · Mid ${rev.white.middlegame_accuracy_pct}%/${rev.black.middlegame_accuracy_pct}% · End ${rev.white.endgame_accuracy_pct}%/${rev.black.endgame_accuracy_pct}%", text_san)
-                                v.text("rev_counts", "W: !! ${rev.white.brilliant_count} ★ ${rev.white.best_count} ? ${rev.white.mistake_count} ?? ${rev.white.blunder_count}  |  B: !! ${rev.black.brilliant_count} ★ ${rev.black.best_count} ? ${rev.black.mistake_count} ?? ${rev.black.blunder_count}", text_san)
+                                v.text("rev_acc", "White ${rev.white.overall_accuracy_pct}%  -  Black ${rev.black.overall_accuracy_pct}%", text_heading)
+                                v.text("rev_phases", "Opening ${rev.white.opening_accuracy_pct}%/${rev.black.opening_accuracy_pct}%  Mid ${rev.white.middlegame_accuracy_pct}%/${rev.black.middlegame_accuracy_pct}%  End ${rev.white.endgame_accuracy_pct}%/${rev.black.endgame_accuracy_pct}%", text_san)
+                                v.text("rev_counts", "W: !! ${rev.white.brilliant_count} ? ${rev.white.mistake_count} ?? ${rev.white.blunder_count}  |  B: !! ${rev.black.brilliant_count} ? ${rev.black.mistake_count} ?? ${rev.black.blunder_count}", text_san)
                             } else {
                                 v.text("rev_empty", "Analyze a game to view White vs. Black accuracy.", text_san)
                             }
-                            v.row("rev_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
-                            }
                         },
                         SheetKind.Engines => {
-                            v.text("sheet_title", "Engines", text_heading)
-                            v.text("eng_active", "Active: ${s.active_engine_id} · ${s.engine_threads}T · ${s.engine_hash_mb} MB · MultiPV ${s.multipv}", text_san)
-                            v.row("eng_pick", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
-                                v.button_styled("e_sf", "Stockfish", btn_style, Msg.SelectEngineIndex { idx: 0u64 })
-                                v.button_styled("e_lc0", "Leela", btn_style, Msg.SelectEngineIndex { idx: 1u64 })
-                                v.button_styled("e_pat", "Patricia", btn_style, Msg.SelectEngineIndex { idx: 2u64 })
-                                v.button_styled("e_maia", "Maia-2", btn_style, Msg.SelectEngineIndex { idx: 3u64 })
-                                v.button_styled("e_toby", "Toby 2", btn_style, Msg.SelectEngineIndex { idx: 4u64 })
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Engines", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
                             }
-                            v.row("eng_knobs", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
+                            v.text("eng_active", "${s.engine_threads} threads  -  ${s.engine_hash_mb} MB hash  -  MultiPV ${s.multipv}", text_san)
+                            v.row("eng_pick", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("e_sf", "Stockfish", if s.active_engine_id == "stockfish" { tape_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 0u64 })
+                                v.button_styled("e_lc0", "Leela", if s.active_engine_id == "lc0" { tape_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 1u64 })
+                                v.button_styled("e_pat", "Patricia", if s.active_engine_id == "patricia" { tape_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 2u64 })
+                                v.button_styled("e_maia", "Maia-2", if s.active_engine_id == "maia2" { tape_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 3u64 })
+                                v.button_styled("e_toby", "Toby 2", if s.active_engine_id == "toby2" { tape_active_style } else { btn_style }, Msg.SelectEngineIndex { idx: 4u64 })
+                            }
+                            v.row("eng_knobs", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0 }) { mut v =>
                                 v.button_styled("t_dec", "-T", btn_style, Msg.StepThreads { delta: -1i32 })
                                 v.button_styled("t_inc", "+T", btn_style, Msg.StepThreads { delta: 1i32 })
                                 v.button_styled("h_dec", "-Hash", btn_style, Msg.StepHashMb { delta: -32i32 })
                                 v.button_styled("h_inc", "+Hash", btn_style, Msg.StepHashMb { delta: 32i32 })
                                 v.button_styled("p_inc", "PV+", btn_style, Msg.StepMultiPv { delta: 1i32 })
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                         SheetKind.ImportExport => {
-                            v.text("sheet_title", "Import & Export", text_heading)
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Import & Export", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
                             v.text("fen_cur", pos.to_fen(), text_san)
-                            v.row("ie_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                            v.row("ie_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
                                 v.button_styled("ie_960", if s.chess960 { "Chess960: On" } else { "Chess960: Off" }, btn_style, Msg.ToggleChess960)
                                 v.button_styled("ie_reset", "Reset board", btn_style, Msg.ResetBoard)
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                         SheetKind.Masters => {
-                            v.text("sheet_title", "Masters Explorer", text_heading)
-                            let m_status = if s.masters_opt_in { "Opt-in enabled (Lichess OAuth required)" } else { "Offline by default - opt in to query Masters" }
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Masters Explorer", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
+                            let m_status = if s.masters_opt_in { "Opt-in enabled (Lichess OAuth)" } else { "Offline by default" }
                             v.text("masters_state", m_status, text_san)
-                            v.row("m_actions", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0 }) { mut v =>
+                            v.row("m_actions", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0 }) { mut v =>
                                 v.button_styled("m_opt", if s.masters_opt_in { "Disable" } else { "Enable opt-in" }, btn_style, Msg.ToggleMastersOptIn)
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                         SheetKind.Settings => {
-                            v.text("sheet_title", "Settings", text_heading)
-                            v.text("set_maia", "Maia-2 target Elo: ${s.maia_elo} · GPLv3 Corresponding Source", text_san)
-                            v.row("set_row", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0 }) { mut v =>
-                                v.button_styled("s_arr", if s.show_arrows { "Arrows: On" } else { "Arrows: Off" }, btn_style, Msg.ToggleArrows)
-                                v.button_styled("s_thr", if s.show_threat { "Threat: On" } else { "Threat: Off" }, btn_style, Msg.ToggleThreat)
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.row("sh_t", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("sheet_title", "Settings", text_heading)
+                                }
+                                v.button_styled("btn_close", "Done", tape_chip_style, Msg.CloseSheet)
+                            }
+                            v.text("set_maia", "Maia-2 rating ${s.maia_elo}  -  GPLv3", text_san)
+                            v.row("set_row", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0 }) { mut v =>
+                                v.button_styled("s_arr", if s.show_arrows { "Arrows: On" } else { "Arrows: Off" }, if s.show_arrows { tape_active_style } else { btn_style }, Msg.ToggleArrows)
+                                v.button_styled("s_thr", if s.show_threat { "Threat: On" } else { "Threat: Off" }, if s.show_threat { tape_active_style } else { btn_style }, Msg.ToggleThreat)
                                 v.button_styled("s_elo", "Elo +100", btn_style, Msg.StepMaiaElo { delta: 100i32 })
                                 v.button_styled("s_imp", "Import", btn_style, Msg.OpenSheet { kind: SheetKind.ImportExport })
                                 v.button_styled("s_mst", "Masters", btn_style, Msg.OpenSheet { kind: SheetKind.Masters })
-                                v.button_styled("btn_close", "Done", btn_style, Msg.CloseSheet)
                             }
                         },
                     }
