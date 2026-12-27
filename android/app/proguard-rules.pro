@@ -1,0 +1,3 @@
+-keep class org.bloodlang.ui.BloodView { native <methods>; }
+-keep class org.bloodlang.ui.BloodAccessibility { *; }
+-keep class org.bloodlang.ui.BloodEditor { *; }
