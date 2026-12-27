@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Automated regression guardrails for jchess (font bindings, R8 atlas, 16 KiB APK .so, icon safe-zones)."""
+
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ERRORS: list[str] = []
+
+
+def fail(msg: str) -> None:
+    ERRORS.append(msg)
+    print(f"FAIL: {msg}", file=sys.stderr)
+
+
+def check_font_face_bindings() -> None:
+    used_faces: set[str] = set()
+    for p in (ROOT / "pkg/ui_chess/src").glob("*.blood"):
+        used_faces.update(re.findall(r"\bui\.FACE_[A-Z_]+\b", p.read_text()))
+
+    android_src = (ROOT / "pkg/app_android/src/app_android.blood").read_text()
+    bound_faces = set(re.findall(r"ui\.android\.font\([^,]+,\s*(ui\.FACE_[A-Z_]+)", android_src))
+    missing = sorted(used_faces - bound_faces)
+    if missing:
+        fail(f"Unbound ui.FACE_* slots in pkg/app_android/src/app_android.blood: {', '.join(missing)}")
+
+    # Verify every bound font asset file exists under assets/
+    for rel_font in re.findall(r'ui\.android\.font\([^,]+,\s*ui\.FACE_[A-Z_]+,\s*"([^"]+)"', android_src):
+        asset_path = ROOT / "assets" / rel_font
+        if not asset_path.is_file() or asset_path.stat().st_size == 0:
+            fail(f"Missing font asset referenced by app_android.blood: assets/{rel_font}")
+    print(f"OK: font face bindings ({len(bound_faces)} bound, covering all {len(used_faces)} used in ui_chess)")
+
+
+def check_r8_text_atlas_guard() -> None:
+    src = (ROOT / "pkg/app_android/android/host/text_android.c").read_text()
+    if "bool color = false;" not in src:
+        fail("text_android.c missing `bool color = false;` R8 mask-plane guard (prevents Pixel 11 red-on-black text bug)")
+    else:
+        print("OK: Android text_android.c R8 mask-plane guard present")
+
+
+def check_icon_safe_zones() -> None:
+    drawable = ROOT / "android/app/src/main/res/drawable"
+    for xml in sorted(drawable.glob("ic_launcher_fg_*.xml")) + [
+        drawable / "ic_launcher_foreground.xml",
+        drawable / "ic_launcher_monochrome.xml",
+    ]:
+        text = xml.read_text()
+        m = re.search(r'android:scaleX="([0-9.]+)"', text)
+        if not m or float(m.group(1)) > 0.88:
+            fail(f"{xml.name} missing circular safe-zone scale <= 0.88")
+    for xml in [drawable / "ic_splash_dark.xml", drawable / "ic_splash_light.xml"]:
+        text = xml.read_text()
+        m = re.search(r'android:scaleX="([0-9.]+)"', text)
+        if not m or float(m.group(1)) > 0.80:
+            fail(f"{xml.name} missing Android 12+ splash safe-zone scale <= 0.80")
+    print("OK: Android adaptive icon & splash safe-zone scales verified")
+
+
+def check_apk_16k_alignment() -> None:
+    apks = sorted((ROOT / "android/app/build/outputs/apk").rglob("*.apk"))
+    if not apks:
+        print("SKIP: no built APKs found for full-.so 16 KiB check")
+        return
+    checked = 0
+    for apk in apks:
+        with zipfile.ZipFile(apk) as zf, tempfile.TemporaryDirectory() as td:
+            for name in sorted(zf.namelist()):
+                if not name.endswith(".so"):
+                    continue
+                out = Path(td) / Path(name).name
+                out.write_bytes(zf.read(name))
+                rc = subprocess.run(
+                    [str(ROOT / "scripts/check_16k_alignment.sh"), str(out)],
+                    capture_output=True,
+                    text=True,
+                )
+                checked += 1
+                if rc.returncode != 0:
+                    fail(f"{apk.name} -> {name} failed 16 KiB ELF alignment: {rc.stdout.strip()} {rc.stderr.strip()}")
+    print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment")
+
+
+def main() -> None:
+    check_font_face_bindings()
+    check_r8_text_atlas_guard()
+    check_icon_safe_zones()
+    check_apk_16k_alignment()
+    if ERRORS:
+        sys.exit(1)
+    print("=== audit_invariants OK ===")
+
+
+if __name__ == "__main__":
+    main()

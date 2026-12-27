@@ -21,4 +21,7 @@ if [ -n "${ANDROID_NDK_HOME:-}" ] || [ -d "/nix/store/ip3lqwcm1jmpqslvncxd0jbj46
     ./scripts/build_android_cdylib.sh
 fi
 
+echo "=== 5. Regression invariant audit ==="
+python3 scripts/audit_invariants.py
+
 echo "=== verify OK ==="
