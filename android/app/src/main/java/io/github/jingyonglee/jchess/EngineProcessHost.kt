@@ -45,6 +45,9 @@ class EngineProcessHost(
                         while (running.get() && process === proc) {
                             val line = br.readLine() ?: break
                             if (line.isNotEmpty()) {
+                                if (line.startsWith("error", ignoreCase = true)) {
+                                    Log.w("jchess_uci", "[$engineId] $line")
+                                }
                                 nativeFeedLine(line.toByteArray(StandardCharsets.UTF_8))
                             }
                         }

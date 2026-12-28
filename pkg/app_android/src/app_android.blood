@@ -63,28 +63,35 @@ priv fn enqueue_uci_cmds(mut s: Session, move cmds: Vec<str>) {
 }
 
 priv fn sync_android_engine_focus(mut s: Session) {
-    // 0. Live engine binary switch (Stockfish 19 <-> Patricia 5.1, etc.)
+    // 0. Live engine binary switch (Stockfish 19 <-> Patricia 5.1 <-> Lc0, etc.)
     if s.app.active_engine_id != s.synced_engine_id {
         s.synced_engine_id = s.app.active_engine_id.clone()
         s.synced_threads = s.app.engine_threads
         s.synced_hash_mb = s.app.engine_hash_mb
         s.synced_multipv = s.app.multipv
+        s.synced_lc0_vms = s.app.lc0_verbose_move_stats
+        s.synced_lc0_weights = s.app.lc0_weight_path.clone()
         s.pending_uci_cmds.clear()
         s.pending_uci_head = 0u64
-        s.pending_uci_cmds.push("__SWITCH__:${s.synced_engine_id}")
+        let is_lc0 = s.synced_engine_id == "lc0"
+        let lc0_missing = is_lc0 && s.app.lc0_weight_path.is_empty()
+        let is_bundled_uci = s.synced_engine_id == "stockfish"
+            || s.synced_engine_id == "patricia"
+            || s.synced_engine_id == "berserk"
+            || s.synced_engine_id == "plentychess"
+            || (is_lc0 && !lc0_missing)
         let cfg = engine.Config {
             hash_mb: s.synced_hash_mb,
             threads: s.synced_threads,
             multipv: s.synced_multipv,
             mobile_profile: true,
+            lc0_verbose_move_stats: s.synced_lc0_vms,
+            weights_or_eval_path: if is_lc0 { s.app.lc0_weight_path.clone() } else { "" },
+            syzygy_path: s.app.syzygy_path.clone(),
         }
         s.engine_session = engine.Session.new(move cfg)
-        if s.synced_engine_id == "stockfish"
-            || s.synced_engine_id == "patricia"
-            || s.synced_engine_id == "berserk"
-            || s.synced_engine_id == "plentychess"
-            || s.synced_engine_id == "lc0"
-        {
+        if is_bundled_uci {
+            s.pending_uci_cmds.push("__SWITCH__:${s.synced_engine_id}")
             s.app.banner = ui_chess.StatusBanner.None
             let start_cmds = s.engine_session.start()
             enqueue_uci_cmds(mut s, move start_cmds)
@@ -95,6 +102,9 @@ priv fn sync_android_engine_focus(mut s: Session) {
         }
         s.app.on_position_changed()
         s.last_engine_gen = .None
+        s.review_active_gen = 0u64
+        s.review_sent_ns = 0u64
+        s.review_multipv_overridden = false
         s.threat_requested_gen = .None
         s.threat_active_gen = 0u64
         s.threat_focus_gen = 0u64
@@ -173,9 +183,19 @@ priv fn sync_android_engine_focus(mut s: Session) {
         s.last_engine_gen = .None
     }
 
-    // 1b. Fast on-demand Game Review pass (`MultiPV 1`, skip cached nodes, `go nodes 15000` via engine.Session)
+    // 1b. Fast on-demand Game Review pass (`MultiPV 1`, skip cached nodes; `movetime 350ms` for Lc0, `nodes 15000` for alpha-beta)
     match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
         ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
+            // Game Report requires a live UCI engine: if Maia-2 or weightless Lc0 is active, auto-switch to Stockfish.
+            if s.synced_engine_id == "maia2"
+                || (s.synced_engine_id == "lc0" && s.app.lc0_weight_path.is_empty())
+                || s.engine_session.state == engine.State.Idle
+            {
+                s.app.active_engine_id = "stockfish"
+                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx: .None }
+                s.dirty = true
+                return
+            }
             if !s.review_multipv_overridden {
                 s.review_multipv_overridden = true
                 let stop_cmds = s.engine_session.request_stop()
@@ -202,7 +222,12 @@ priv fn sync_android_engine_focus(mut s: Session) {
                     && s.review_sent_ns > 0u64
                     && s.last_tick_ns > s.review_sent_ns
                     && (s.last_tick_ns - s.review_sent_ns) > 4_000_000_000u64
-                if sent_idx != .Some(cur_idx) || timed_out {
+                if timed_out {
+                    // Gracefully force bestmove on stalled search so review advances instead of looping forever.
+                    s.pending_uci_cmds.push("stop")
+                    s.review_sent_ns = s.last_tick_ns
+                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
+                } else if sent_idx != .Some(cur_idx) {
                     let nid = queue[cur_idx]
                     if nid < s.app.tree.nodes.len() {
                         let node_pos = s.app.tree.nodes[nid].pos
@@ -210,13 +235,14 @@ priv fn sync_android_engine_focus(mut s: Session) {
                         let next_gen = s.engine_session.focus_gen + 1u64
                         s.review_active_gen = next_gen
                         s.review_sent_ns = s.last_tick_ns
+                        let is_mcts = s.synced_engine_id == "lc0"
                         let req = engine.SearchRequest {
                             gen: next_gen,
                             root_fen: fen,
                             moves_uci: Vec.new<str>(),
                             side_to_move: node_pos.side,
-                            movetime_ms: .None,
-                            nodes: .Some(15000u64),
+                            movetime_ms: if is_mcts { .Some(350u64) } else { .None },
+                            nodes: if is_mcts { .None } else { .Some(15000u64) },
                         }
                         let cmds = s.engine_session.request_search(move req)
                         enqueue_uci_cmds(mut s, move cmds)
@@ -635,6 +661,10 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 s.app.lc0_downloading = false
                 if s.app.banner == ui_chess.StatusBanner.WeightMissing {
                     s.app.banner = ui_chess.StatusBanner.None
+                }
+                if s.app.active_engine_id == "lc0" {
+                    // Trigger clean Lc0 spawn + WeightsFile option injection now that weights exist on disk.
+                    s.synced_engine_id = ""
                 }
             } else if clip_text == "LC0_ERR" {
                 s.app.lc0_downloading = false
