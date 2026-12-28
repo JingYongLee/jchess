@@ -1,11 +1,15 @@
 package io.github.jingyonglee.jchess
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
@@ -35,6 +39,16 @@ class MainActivity : ComponentActivity() {
     private var bleTransport: BleChessTransport? = null
     private var pendingExportPgn: String = ""
     private var pendingBleAction: String? = null
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                reportBlePreflight()
+            }
+        }
+    }
+    private val btEnableLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        reportBlePreflight()
+    }
     private val maia2Executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "jchess-maia2-ort").apply { isDaemon = true }
     }
@@ -73,9 +87,13 @@ class MainActivity : ComponentActivity() {
     private val blePermLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         val action = pendingBleAction
         pendingBleAction = null
-        if (grants.values.all { it } && action != null) {
-            dispatchBleCmd(action)
+        if (grants.values.all { it }) {
+            reportBlePreflight()
+            if (action != null && action != "REQ_PERM") {
+                dispatchBleCmd(action)
+            }
         } else {
+            EngineProcessHost.nativeFeedClipText("BLE_PREFLIGHT|PERM".toByteArray(StandardCharsets.UTF_8))
             EngineProcessHost.nativeFeedClipText("BLE_STATUS|Bluetooth permission denied".toByteArray(StandardCharsets.UTF_8))
         }
     }
@@ -94,6 +112,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         volumeControlStream = AudioManager.STREAM_MUSIC
         SoundPlayer.init(this)
+        ContextCompat.registerReceiver(
+            this,
+            btStateReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         val dbPath = File(filesDir, "jchess.db").absolutePath
         val openingsFile = extractAssetIfMissing("openings/names.tsv", File(filesDir, "openings/names.tsv"))
@@ -322,9 +346,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun reportBlePreflight() {
+        val hasPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            ).all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+        } else {
+            true
+        }
+        val btMgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = btMgr?.adapter
+        val status = when {
+            !hasPerm -> "BLE_PREFLIGHT|PERM"
+            adapter == null || !adapter.isEnabled -> "BLE_PREFLIGHT|BT_OFF"
+            else -> "BLE_PREFLIGHT|READY"
+        }
+        EngineProcessHost.nativeFeedClipText(status.toByteArray(StandardCharsets.UTF_8))
+    }
+
     private fun ensureBlePermissionsThen(cmd: String) {
         if (cmd == "DISCONNECT") {
             bleTransport?.stop()
+            return
+        }
+        if (cmd == "CHECK_PREFLIGHT") {
+            reportBlePreflight()
+            return
+        }
+        if (cmd == "ENABLE_BT") {
+            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+            btEnableLauncher.launch(intent)
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -341,6 +394,10 @@ class MainActivity : ComponentActivity() {
                 blePermLauncher.launch(missing.toTypedArray())
                 return
             }
+        }
+        if (cmd == "REQ_PERM") {
+            reportBlePreflight()
+            return
         }
         dispatchBleCmd(cmd)
     }
@@ -633,6 +690,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(btStateReceiver) } catch (_: Exception) {}
         bleTransport?.stop()
         bleTransport = null
         engineHost?.stop()

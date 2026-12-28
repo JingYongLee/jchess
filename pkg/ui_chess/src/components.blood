@@ -552,20 +552,32 @@ pub fn draw_stepper_row(
     ui_kit.stepper_row(mut v, kit.base, id, label, value_text, dec_msg, inc_msg)
 }
 
-/// WHOOP-style 2-column Bento KPI tile (delegated to `ui_kit.metric_tile`).
-pub fn draw_metric_tile(mut v: ui.View<Msg>, kit: UiKit, id: str, label: str, big_value: str) {
-    ui_kit.metric_tile(mut v, kit.base, id, label, big_value)
-}
-
-/// Native `View.canvas_static` Advantage-Flow Sparkline (White-perspective -800..+800 cp, <= 120 strokes).
-pub fn draw_advantage_sparkline(mut v: ui.View<Msg>, pal: Palette, cps: [i32], cursor_ply: u64, spark_w: f32) {
-    let h: f32 = 24.0
+/// 56dp Two-Tone Filled Advantage/Win% Area Graph (ivory above 0.0, dark below 0.0)
+/// with colored turning-point dots, vertical scrub cursor, and 16-bucket tap-to-scrub overlay.
+pub fn draw_advantage_sparkline(
+    mut v: ui.View<Msg>,
+    pal: Palette,
+    cps: [i32],
+    key_moments: [analysis.KeyMoment],
+    cursor_ply: u64,
+    spark_w: f32,
+) {
+    let h: f32 = 56.0
     let w: f32 = if spark_w > 120.0 { spark_w } else { 220.0 }
-    let base_col = ui.Color.from_rgb(pal.ink_muted, 0.30)
-    let line_col = ui.Color.from_rgb(pal.accent, 1.0)
-    let cur_col = ui.Color.from_rgb(pal.ink_primary, 0.70)
+    let base_col = ui.Color.from_rgb(pal.ink_muted, 0.35)
+    let w_fill = ui.Color.from_rgb(pal.chart_white_rgb, 0.85)
+    let b_fill = ui.Color.from_rgb(pal.chart_black_rgb, 0.85)
+    let line_col = ui.Color.from_rgb(pal.accent, 0.95)
+    let cur_col = ui.Color.from_rgb(pal.ink_primary, 0.88)
     let n = cps.len()
-    v.stack("adv_spark_wrap", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+    let graph_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 0.90)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+    })
+    v.stack("adv_spark_wrap", ui.Box { w: .Fixed(w), h: .Fixed(h), style: graph_bg }) { mut v =>
         v.canvas_static("adv_spark", ui.Size { w, h }) { mut c =>
             let mid_y = h * 0.5
             c.line(
@@ -574,28 +586,67 @@ pub fn draw_advantage_sparkline(mut v: ui.View<Msg>, pal: Palette, cps: [i32], c
                 ui.canvas.StrokeStyle { width: 1.0, ink: base_col },
             )
             if n >= 2u64 {
-                let step: u64 = if n > 100u64 { n / 100u64 } else { 1u64 }
+                // Two-tone filled area via <= 72 vertical bars (stays well under 256-stroke budget)
+                let bars = std.num.min(n, 72u64)
+                let bar_w = (w / bars.to_f32()) + 0.6
+                let bi = 0u64
+                while bi < bars {
+                    let src_idx = (bi * (n - 1u64)) / (bars - 1u64)
+                    let cp = cps[src_idx]
+                    let bx = (bi.to_f32() / (bars - 1u64).to_f32()) * w
+                    let dy = (cp.to_f32() / 800.0) * (h * 0.44)
+                    let fy = mid_y - dy
+                    if dy > 0.5 || dy < -0.5 {
+                        c.line(
+                            ui.canvas.Pt { x: bx, y: mid_y },
+                            ui.canvas.Pt { x: bx, y: fy },
+                            ui.canvas.StrokeStyle { width: bar_w, ink: if cp >= 0i32 { w_fill } else { b_fill } },
+                        )
+                    }
+                    bi = bi + 1u64
+                }
+                // Crisp contour line on top (<= 64 segments)
+                let step: u64 = if n > 64u64 { n / 64u64 } else { 1u64 }
                 let prev_x: f32 = 0.0
-                let prev_y: f32 = mid_y - (cps[0u64].to_f32() / 800.0) * (h * 0.42)
+                let prev_y: f32 = mid_y - (cps[0u64].to_f32() / 800.0) * (h * 0.44)
                 let i = step
                 while i < n {
                     let fx = (i.to_f32() / (n - 1u64).to_f32()) * w
-                    let fy = mid_y - (cps[i].to_f32() / 800.0) * (h * 0.42)
+                    let fy = mid_y - (cps[i].to_f32() / 800.0) * (h * 0.44)
                     c.line(
                         ui.canvas.Pt { x: prev_x, y: prev_y },
                         ui.canvas.Pt { x: fx, y: fy },
-                        ui.canvas.StrokeStyle { width: 2.0, ink: line_col },
+                        ui.canvas.StrokeStyle { width: 1.8, ink: line_col },
                     )
                     prev_x = fx
                     prev_y = fy
                     i = i + step
                 }
+                // Colored turning-point dots (up to 12)
+                let kmi = 0u64
+                let max_km = std.num.min(key_moments.len(), 12u64)
+                while kmi < max_km {
+                    let km = key_moments[kmi]
+                    let ply_i = if km.ply > 0u32 { km.ply.to_u64() - 1u64 } else { 0u64 }
+                    if ply_i < n {
+                        let kx = (ply_i.to_f32() / (n - 1u64).to_f32()) * w
+                        let ky = mid_y - (cps[ply_i].to_f32() / 800.0) * (h * 0.44)
+                        let km_col = ui.Color.from_rgb(km.color_rgb, 1.0)
+                        c.line(
+                            ui.canvas.Pt { x: kx - 2.0, y: ky },
+                            ui.canvas.Pt { x: kx + 2.0, y: ky },
+                            ui.canvas.StrokeStyle { width: 5.0, ink: km_col },
+                        )
+                    }
+                    kmi = kmi + 1u64
+                }
+                // Vertical scrub cursor
                 if cursor_ply > 0u64 && cursor_ply <= n {
                     let cx = ((cursor_ply - 1u64).to_f32() / (n - 1u64).to_f32()) * w
                     c.line(
                         ui.canvas.Pt { x: cx, y: 2.0 },
                         ui.canvas.Pt { x: cx, y: h - 2.0 },
-                        ui.canvas.StrokeStyle { width: 1.5, ink: cur_col },
+                        ui.canvas.StrokeStyle { width: 2.0, ink: cur_col },
                     )
                 }
             }
@@ -664,21 +715,100 @@ pub fn draw_eval_pill(mut v: ui.View<Msg>, kit: UiKit, id: str, score: engine.Sc
     }
 }
 
-/// Shared zero-truncation Game Report content (KPI tiles + Advantage Sparkline + truthful phase bars + quality grid).
+/// Shared zero-truncation Game Report v3 content (ACPL KPI tiles + 56dp Two-Tone Area Graph +
+/// Retry Mistakes drill + Tappable Turning Points + Phase bars + Semantic color-coded quality grid).
 pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp, avail_w: f32) {
-    let inner_w = if avail_w > 180.0 { avail_w - 48.0 } else { 260.0 }
+    let inner_w = if avail_w > 180.0 { avail_w - 28.0 } else { 240.0 }
     let bar_w = std.num.clamp((inner_w - 156.0).to_i64(), 56i64, 140i64).to_f32()
-    v.col("rp_body", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-        if s.review_state is ReviewState.Complete { summary: rev, .. } {
+    v.col("rp_body", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        // Interactive "Retry Mistakes" drill card at top when active or just completed
+        match s.retry_drill {
+            RetryDrillState.Active { km_indices, cur, hint_shown, solved, feedback } => {
+                let total_d = km_indices.len()
+                let step_d = cur + 1u64
+                v.col("rd_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.metric_tile }) { mut v =>
+                    v.row("rd_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.row("rd_tl", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("rd_t", "Retry Mistakes · ${step_d}/${total_d}", kit.text_side_active)
+                        }
+                        v.button_styled("rd_exit", "Exit", kit.tape_chip, Msg.ExitRetryDrill)
+                    }
+                    v.text("rd_fb", if !feedback.is_empty() { feedback } else { "Find a stronger move on the board." }, if solved { kit.text_side_active } else { kit.text_muted })
+                    v.row("rd_btns", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                        if !solved {
+                            v.button_styled("rd_hint", if hint_shown { "Hint shown" } else { "Hint" }, kit.tape_chip, Msg.RetryDrillHint)
+                            v.button_styled("rd_best", "Show Best", kit.tape_chip, Msg.RetryDrillShowBest)
+                        } else {
+                            v.button_styled("rd_next", "Next →", kit.tape_active, Msg.RetryDrillNext)
+                        }
+                    }
+                }
+            },
+            RetryDrillState.Complete { total } => {
+                v.row("rd_done", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                    v.row("rd_dl", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("rd_dt", "✓ All ${total} mistakes reviewed!", kit.text_side_active)
+                    }
+                    v.button_styled("rd_ok", "Done", kit.tape_chip, Msg.ExitRetryDrill)
+                }
+            },
+            RetryDrillState.Idle => {},
+        }
+
+        if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
             let w_kpi = if rev.white.move_count > 0u32 { "${rev.white.overall_accuracy_pct}%" } else { "-" }
             let b_kpi = if rev.black.move_count > 0u32 { "${rev.black.overall_accuracy_pct}%" } else { "-" }
-            v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
-                draw_metric_tile(mut v, kit, "kpi_w", "White", w_kpi)
-                draw_metric_tile(mut v, kit, "kpi_b", "Black", b_kpi)
+            let w_sub = if rev.white.move_count > 0u32 { "ACPL ${rev.white.avg_cpl}" } else { "No moves" }
+            let b_sub = if rev.black.move_count > 0u32 { "ACPL ${rev.black.avg_cpl}" } else { "No moves" }
+            v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                ui_kit.metric_tile_sub(mut v, kit.base, "kpi_w", ui_kit.MetricTileSpec { label: "White", subtitle: w_sub, value: w_kpi })
+                ui_kit.metric_tile_sub(mut v, kit.base, "kpi_b", ui_kit.MetricTileSpec { label: "Black", subtitle: b_sub, value: b_kpi })
             }
             if rev.ply_white_cp.len() >= 2u64 {
                 let cur_ply = s.tree.branch_path().len() - 1u64
-                draw_advantage_sparkline(mut v, pal, rev.ply_white_cp.view_of(), cur_ply, inner_w)
+                // Live scrub readout above the 56dp two-tone area graph
+                let cur_san = s.tree.nodes[s.tree.cursor].san
+                let scrub_lbl = if cur_ply > 0u64 && cur_ply <= rev.ply_white_cp.len() {
+                    let cp_val = rev.ply_white_cp[cur_ply - 1u64]
+                    let ev_s = format_eval_label(engine.Score.Cp { white_cp: cp_val })
+                    let mv_no = (cur_ply + 1u64) / 2u64
+                    let dots = if (cur_ply % 2u64) == 1u64 { "." } else { "..." }
+                    "${mv_no}${dots}${cur_san} · ${ev_s}"
+                } else {
+                    "Tap graph to jump to any move"
+                }
+                v.text("rp_scrub_lbl", scrub_lbl, kit.text_side_muted)
+                draw_advantage_sparkline(mut v, pal, rev.ply_white_cp.view_of(), rev.key_moments.view_of(), cur_ply, inner_w)
+            }
+            // Tappable Turning Points cards (top 4 swings)
+            if !rev.key_moments.is_empty() {
+                v.text("tp_hdr", "Turning points", kit.text_side_muted)
+                let max_tp = std.num.min(rev.key_moments.len(), 4u64)
+                let ti = 0u64
+                while ti < max_tp {
+                    let km = rev.key_moments[ti]
+                    let mv_no = (km.ply.to_u64() + 1u64) / 2u64
+                    let dots = if (km.ply % 2u32) == 1u32 { "." } else { "..." }
+                    let is_sel_km = ti == active_key_moment
+                    let dot_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.from_rgb(km.color_rgb, 1.0)),
+                        corners: ui.CornerShape.Circle,
+                    })
+                    let best_hint = if !km.best_uci.is_empty() && km.label != "Brilliant" && km.label != "Great" && km.label != "Checkmate" {
+                        "Best: ${km.best_uci}"
+                    } else {
+                        km.label.clone()
+                    }
+                    v.row_at("tp_c", ti, ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, style: if is_sel_km { kit.tape_active } else { kit.metric_tile } }) { mut v =>
+                        v.on_click(Msg.JumpToKeyMoment { idx: ti })
+                        v.rect("tp_d", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st })
+                        v.row("tp_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("tp_s", "${mv_no}${dots}${km.san} · ${km.label}", if is_sel_km { kit.text_on_accent } else { kit.text_primary })
+                        }
+                        v.text("tp_b", best_hint, if is_sel_km { kit.text_on_accent } else { kit.text_side_muted })
+                    }
+                    ti = ti + 1u64
+                }
             }
             draw_phase_bar_row(mut v, kit, "ph_open", "Opening", rev.white.opening_moves, rev.black.opening_moves, rev.white.opening_accuracy_pct, rev.black.opening_accuracy_pct, bar_w)
             draw_phase_bar_row(mut v, kit, "ph_mid", "Middlegame", rev.white.middlegame_moves, rev.black.middlegame_moves, rev.white.middlegame_accuracy_pct, rev.black.middlegame_accuracy_pct, bar_w)
@@ -693,10 +823,9 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             }
             draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
         } else {
-            v.text("rp_empty", "Analyze your game for White vs. Black accuracy.", kit.text_muted)
+            v.text("rp_empty", "Analyze your game for White vs. Black accuracy, ACPL, and turning points.", kit.text_muted)
         }
-        v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
             match s.review_state {
                 ReviewState.Running { .. } => {
                     v.button_styled("rp_cancel", "Cancel", kit.tape_chip, Msg.CancelGameReview)
@@ -705,10 +834,22 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                     let is_done = s.review_state is ReviewState.Complete { .. }
                     v.button_styled("rp_run", if is_done { "Reanalyze" } else { "Analyze Game" }, kit.tape_active, Msg.RunGameReview)
                     if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
+                        let mistake_cnt = 0u64
+                        for km in rev.key_moments {
+                            if km.bucket == analysis.ReviewBucket.Mistake
+                                || km.bucket == analysis.ReviewBucket.Miss
+                                || km.bucket == analysis.ReviewBucket.Blunder
+                            {
+                                mistake_cnt = mistake_cnt + 1u64
+                            }
+                        }
+                        if mistake_cnt > 0u64 && !s.retry_drill.is_active() {
+                            v.button_styled("rp_retry", "Retry (${mistake_cnt})", kit.tape_chip, Msg.StartRetryDrill)
+                        }
                         if !rev.key_moments.is_empty() {
                             let cur_k = active_key_moment + 1u64
                             v.button_styled("km_p", "‹", kit.tape_chip, Msg.PrevKeyMoment)
-                            v.text("km_cnt", "Key ${cur_k}/${rev.key_moments.len()}", kit.text_side_muted)
+                            v.text("km_cnt", "${cur_k}/${rev.key_moments.len()}", kit.text_side_muted)
                             v.button_styled("km_n", "›", kit.tape_chip, Msg.NextKeyMoment)
                         }
                     }
@@ -869,7 +1010,31 @@ pub fn draw_dice_stepper_row(
     }
 }
 
-/// Chesslume-style mirrored White vs. Black Move-Quality count table.
+priv fn draw_quality_row(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    id: str,
+    label: str,
+    w_cnt: u32,
+    b_cnt: u32,
+    bucket: analysis.ReviewBucket,
+    label_st: ui.StyleId,
+) {
+    let dot_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bucket.color_rgb(), 1.0)),
+        corners: ui.CornerShape.Circle,
+    })
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
+        v.row("${id}_w", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w", "${w_cnt}", kit.text_primary) }
+        v.row("${id}_c", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
+            v.text("c", label, label_st)
+        }
+        v.row("${id}_b", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b", "${b_cnt}", kit.text_primary) }
+    }
+}
+
+/// Chesslume-style mirrored White vs. Black Move-Quality count table with semantic color dots.
 pub fn draw_move_quality_table(
     mut v: ui.View<Msg>,
     kit: UiKit,
@@ -877,63 +1042,27 @@ pub fn draw_move_quality_table(
 ) {
     v.col("mq_tbl", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
         if rep.white.book_count > 0u32 || rep.black.book_count > 0u32 {
-            v.row("mq_rbk", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-                v.row("mq_wbk", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("wbk", "${rep.white.book_count}", kit.text_primary) }
-                v.row("mq_cbk", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("cbk", "Book", kit.text_muted) }
-                v.row("mq_bbk", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("bbk", "${rep.black.book_count}", kit.text_primary) }
-            }
+            draw_quality_row(mut v, kit, "mq_rbk", "Book", rep.white.book_count, rep.black.book_count, analysis.ReviewBucket.Book, kit.text_muted)
             draw_hairline(mut v, kit, "mq_hbk")
         }
-        v.row("mq_r1", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
-            v.row("mq_w1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w1", "${rep.white.brilliant_count}", kit.text_primary) }
-            v.row("mq_c1", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c1", "!! Brilliant", kit.text_side_active) }
-            v.row("mq_b1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b1", "${rep.black.brilliant_count}", kit.text_primary) }
-        }
+        draw_quality_row(mut v, kit, "mq_r1", "!! Brilliant", rep.white.brilliant_count, rep.black.brilliant_count, analysis.ReviewBucket.Brilliant, kit.text_side_active)
         if rep.white.great_count > 0u32 || rep.black.great_count > 0u32 {
             draw_hairline(mut v, kit, "mq_hgr")
-            v.row("mq_rgr", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-                v.row("mq_wgr", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("wgr", "${rep.white.great_count}", kit.text_primary) }
-                v.row("mq_cgr", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("cgr", "! Great", kit.text_side_active) }
-                v.row("mq_bgr", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("bgr", "${rep.black.great_count}", kit.text_primary) }
-            }
+            draw_quality_row(mut v, kit, "mq_rgr", "! Great", rep.white.great_count, rep.black.great_count, analysis.ReviewBucket.Great, kit.text_side_active)
         }
         draw_hairline(mut v, kit, "mq_h1")
-        v.row("mq_r2", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-            v.row("mq_w2", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2", "${rep.white.best_count}", kit.text_primary) }
-            v.row("mq_c2", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2", "Best", kit.text_muted) }
-            v.row("mq_b2", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2", "${rep.black.best_count}", kit.text_primary) }
-        }
+        draw_quality_row(mut v, kit, "mq_r2", "Best", rep.white.best_count, rep.black.best_count, analysis.ReviewBucket.Best, kit.text_muted)
         draw_hairline(mut v, kit, "mq_h2g")
-        v.row("mq_r2g", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-            v.row("mq_w2g", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2g", "${rep.white.good_count}", kit.text_primary) }
-            v.row("mq_c2g", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2g", "Good", kit.text_muted) }
-            v.row("mq_b2g", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2g", "${rep.black.good_count}", kit.text_primary) }
-        }
+        draw_quality_row(mut v, kit, "mq_r2g", "Good", rep.white.good_count, rep.black.good_count, analysis.ReviewBucket.Good, kit.text_muted)
         draw_hairline(mut v, kit, "mq_h2i")
-        v.row("mq_r2i", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-            v.row("mq_w2i", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2i", "${rep.white.inaccuracy_count}", kit.text_primary) }
-            v.row("mq_c2i", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2i", "?! Inaccuracy", kit.text_muted) }
-            v.row("mq_b2i", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2i", "${rep.black.inaccuracy_count}", kit.text_primary) }
-        }
+        draw_quality_row(mut v, kit, "mq_r2i", "?! Inaccuracy", rep.white.inaccuracy_count, rep.black.inaccuracy_count, analysis.ReviewBucket.Inaccuracy, kit.text_muted)
         draw_hairline(mut v, kit, "mq_h2")
-        v.row("mq_r3", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-            v.row("mq_w3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w3", "${rep.white.mistake_count}", kit.text_primary) }
-            v.row("mq_c3", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c3", "? Mistake", kit.text_muted) }
-            v.row("mq_b3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b3", "${rep.black.mistake_count}", kit.text_primary) }
-        }
+        draw_quality_row(mut v, kit, "mq_r3", "? Mistake", rep.white.mistake_count, rep.black.mistake_count, analysis.ReviewBucket.Mistake, kit.text_muted)
         if rep.white.miss_count > 0u32 || rep.black.miss_count > 0u32 {
             draw_hairline(mut v, kit, "mq_hms")
-            v.row("mq_rms", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
-                v.row("mq_wms", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("wms", "${rep.white.miss_count}", kit.text_primary) }
-                v.row("mq_cms", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("cms", "× Miss", kit.text_destructive) }
-                v.row("mq_bms", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("bms", "${rep.black.miss_count}", kit.text_primary) }
-            }
+            draw_quality_row(mut v, kit, "mq_rms", "× Miss", rep.white.miss_count, rep.black.miss_count, analysis.ReviewBucket.Miss, kit.text_destructive)
         }
         draw_hairline(mut v, kit, "mq_h3")
-        v.row("mq_r4", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
-            v.row("mq_w4", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w4", "${rep.white.blunder_count}", kit.text_primary) }
-            v.row("mq_c4", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c4", "?? Blunder", kit.text_destructive) }
-            v.row("mq_b4", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b4", "${rep.black.blunder_count}", kit.text_primary) }
-        }
+        draw_quality_row(mut v, kit, "mq_r4", "?? Blunder", rep.white.blunder_count, rep.black.blunder_count, analysis.ReviewBucket.Blunder, kit.text_destructive)
     }
 }

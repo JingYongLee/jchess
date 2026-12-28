@@ -255,9 +255,9 @@ priv fn sync_android_engine_focus(mut s: Session) {
     if s.app.play.is_ai_turn(pos_now.side) {
         if s.app.play.opponent == ui_chess.PlayOpponent.Maia2 {
             if s.app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(mp) } {
-                if !mp.top_moves.is_empty() {
+                if !mp.top_moves.is_empty() && s.app.play.pending_ai_move.is_none() {
                     let mv_uci = mp.top_moves[0u64].uci_move.clone()
-                    let _ = s.app.apply_external_uci_move(mv_uci)
+                    let _ = s.app.enqueue_ai_move(mv_uci)
                     s.dirty = true
                 }
             }
@@ -417,7 +417,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 let parts = line.split(" ")
                 if parts.len() >= 2u64 {
                     let bm = parts[1u64].clone()
-                    if s.app.apply_external_uci_move(bm) {
+                    if s.app.enqueue_ai_move(bm) {
                         s.dirty = true
                     }
                 }
@@ -839,6 +839,9 @@ pub fn blood_android_event(
                 s.app.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
                 s.dirty = true
             }
+            if s.app.tick_pending_ai_move(dt_ms) {
+                s.dirty = true
+            }
             if s.app.play.is_active() && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
                 if s.app.play.clock.tick(s.app.play.tc, s.app.current_position().side, now_ns) is .Some(flag_res) {
                     s.app.play.result = flag_res
@@ -923,7 +926,7 @@ pub fn blood_android_event(
                 || s.engine_session.state is engine.State.Stopping { .. })
         let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. } || s.threat_active_gen > 0u64
         let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-        if engine_active || review_active || clock_active || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 {
+        if engine_active || review_active || clock_active || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 || s.app.play.pending_ai_move.is_some() {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         // Request predictive Back when a confirmation dialog, modal sheet, or promotion picker is open

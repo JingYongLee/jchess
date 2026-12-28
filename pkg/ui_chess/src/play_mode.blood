@@ -15,6 +15,14 @@ pub fn BonusMode.label(m: BonusMode) -> str {
     }
 }
 
+pub fn BonusMode.short_desc(m: BonusMode) -> str {
+    match m {
+        BonusMode.Fischer => "Adds bonus seconds to your clock after every move.",
+        BonusMode.SimpleDelay => "Waits bonus seconds before your clock starts ticking.",
+        BonusMode.Bronstein => "Refunds time spent on the move, up to the bonus cap.",
+    }
+}
+
 pub fn BonusMode.code(m: BonusMode) -> u8 {
     match m {
         BonusMode.Fischer => 0u8,
@@ -91,6 +99,17 @@ pub enum PlayOpponent {
     Berserk
     PassAndPlay
     BluetoothPeer
+}
+
+pub fn PlayOpponent.display_name(o: PlayOpponent) -> str {
+    match o {
+        PlayOpponent.Maia2 => "Maia-2",
+        PlayOpponent.Stockfish => "Stockfish 19",
+        PlayOpponent.Patricia => "Patricia 5.1",
+        PlayOpponent.Berserk => "Berserk 14",
+        PlayOpponent.PassAndPlay => "Player 2",
+        PlayOpponent.BluetoothPeer => "Peer",
+    }
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -338,6 +357,8 @@ pub struct PlaySetupDraft {
     pub tc: TimeControl = TimeControl {}
     pub hide_eval_during_play: bool = true
     pub auto_queen: bool = false
+    pub natural_ai_pacing: bool = true
+    pub premoves_enabled: bool = true
     pub chess960: bool = false
     pub chess960_num: u32 = 518u32
     pub custom_minutes: u32 = 5u32
@@ -351,6 +372,8 @@ pub fn PlaySetupDraft.from_session(p: PlaySession, chess960: bool, chess960_num:
         tc: p.tc,
         hide_eval_during_play: p.hide_eval_during_play,
         auto_queen: p.auto_queen,
+        natural_ai_pacing: p.natural_ai_pacing,
+        premoves_enabled: p.premoves_enabled,
         chess960,
         chess960_num,
         custom_minutes: p.custom_minutes,
@@ -369,6 +392,8 @@ pub struct PlaySession {
     pub result: GameResult = GameResult.Ongoing
     pub hide_eval_during_play: bool = true
     pub auto_queen: bool = false
+    pub natural_ai_pacing: bool = true
+    pub premoves_enabled: bool = true
     pub resign_armed: bool = false
     pub resign_arm_elapsed_ms: i64 = 0i64
     pub draw_offered_by_peer: bool = false
@@ -376,11 +401,53 @@ pub struct PlaySession {
     pub pass_play_draw_armed: bool = false
     pub takeback_requested_by_peer: bool = false
     pub ai_requested_cursor: Option<u64> = .None
+    pub pending_ai_move: Option<str> = .None
+    pub pending_ai_remaining_ms: i32 = 0i32
+    pub premove: Option<Premove> = .None
     pub custom_minutes: u32 = 5u32
     pub custom_bonus_sec: u32 = 0u32
     pub ble_match_id: u64 = 0u64
     pub ble_vs_splash_ms: i32 = 0i32
     pub ble_peer_name: str = ""
+}
+
+/// Computes a realistic human-like AI think delay (ms) scaled by legal-move complexity,
+/// opening book, low-time scramble, and time control, with deterministic ±25% jitter.
+pub fn compute_natural_ai_delay_ms(
+    pos: chess.Position,
+    tc: TimeControl,
+    ai_clock_ms: i64,
+    ply: u64,
+    in_book: bool,
+    seed: u64,
+) -> i32 {
+    let legal_cnt = chess.legal_moves(pos).len()
+    let (lo_ms, hi_ms): (i32, i32) = if legal_cnt <= 2u64 {
+        (250i32, 450i32)
+    } else if tc.base_ms > 0i64 && ai_clock_ms < 15_000i64 {
+        (200i32, 450i32)
+    } else if in_book || ply <= 8u64 {
+        (400i32, 850i32)
+    } else if tc.base_ms > 0i64 && tc.base_ms <= 120_000i64 {
+        (350i32, 900i32)
+    } else if tc.base_ms > 0i64 && tc.base_ms <= 300_000i64 {
+        (800i32, 2200i32)
+    } else {
+        (1400i32, 3800i32)
+    }
+    let mid = (lo_ms + hi_ms) / 2i32
+    let half_span = (hi_ms - lo_ms) / 2i32
+    let mix = ((seed % 100_003u64) * 31_337u64 + 17u64) % 51u64
+    let pct = mix.to_i32() - 25i32 // -25..=+25%
+    let raw = mid + (half_span * pct) / 25i32
+    std.num.clamp(raw.to_i64(), lo_ms.to_i64(), hi_ms.to_i64()).to_i32()
+}
+
+pub fn PlaySession.allows_premove(p: PlaySession) -> bool {
+    p.mode == AppMode.Playing
+        && p.result == GameResult.Ongoing
+        && p.premoves_enabled
+        && p.opponent != PlayOpponent.PassAndPlay
 }
 
 pub fn PlaySession.idle() -> PlaySession {

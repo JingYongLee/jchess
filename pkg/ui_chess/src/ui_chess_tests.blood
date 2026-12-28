@@ -399,7 +399,8 @@ test "report_review_and_sheet_dismiss_state" {
     app.update(Msg.StepEnd)
     app.update(Msg.RunGameReview)
     assert app.review_state is ReviewState.Running { .. }
-    assert app.sheet == SheetState.Open { kind: SheetKind.GameReview }
+    assert app.sheet == SheetState.Closed
+    assert app.active_tab == PanelTab.Report
     app.update(Msg.CancelGameReview)
     assert app.review_state is ReviewState.Idle
 
@@ -610,4 +611,70 @@ test "threat inbox and variation review navigation" {
     assert app.tree.cursor == 0u64
     app.update(Msg.ScrubSparkline { bucket: 3u64, total_buckets: 4u64 })
     assert app.tree.cursor == var_node
+}
+
+test "docked_report_zero_obstruction_invariant_and_retry_drill" {
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0")
+    // Triggering Game Report MUST keep sheet closed (0% board obstruction) and activate Report tab
+    app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+    assert app.sheet != SheetState.Closed
+    app.update(Msg.RunGameReview)
+    assert app.sheet == SheetState.Closed
+    assert app.active_tab == PanelTab.Report
+
+    // Complete review and verify key-moment & sparkline navigation NEVER open a blocking modal sheet
+    app.run_game_review()
+    app.update(Msg.JumpToKeyMoment { idx: 0u64 })
+    assert app.sheet == SheetState.Closed
+    assert app.active_tab == PanelTab.Report
+    app.update(Msg.PrevKeyMoment)
+    assert app.sheet == SheetState.Closed
+    app.update(Msg.NextKeyMoment)
+    assert app.sheet == SheetState.Closed
+    app.update(Msg.ScrubSparkline { bucket: 2u64, total_buckets: 6u64 })
+    assert app.sheet == SheetState.Closed
+    assert app.active_tab == PanelTab.Report
+}
+
+test "single_premove_and_natural_ai_pacing_and_untimed_clamp" {
+    let app = BoardApp.new()
+    // Untimed preset disables minute stepping; timed minutes clamp to 1..=90
+    app.update(Msg.PlaySelectPreset { base_ms: 0i64, bonus_ms: 0i64 })
+    assert app.play_draft.tc.base_ms == 0i64
+    app.update(Msg.PlayStepMinutes { delta: 1i32 })
+    assert app.play_draft.tc.base_ms == 0i64
+    app.update(Msg.PlaySelectPreset { base_ms: 60_000i64, bonus_ms: 0i64 })
+    app.update(Msg.PlayStepMinutes { delta: -5i32 })
+    assert app.play_draft.custom_minutes == 1u32
+
+    // Lichess-style unobstructed premove: white bishop on c1 can premove diagonally across d2 pawn to g5
+    let start = chess.Position.startpos()
+    assert is_valid_premove(start, chess.Square { file: 2u8, rank: 0u8 }, chess.Square { file: 6u8, rank: 4u8 }, chess.Side.White)
+    // White pawn on e2 can premove to d3, e3, f3, e4
+    assert is_valid_premove(start, chess.Square { file: 4u8, rank: 1u8 }, chess.Square { file: 3u8, rank: 2u8 }, chess.Side.White)
+    assert is_valid_premove(start, chess.Square { file: 4u8, rank: 1u8 }, chess.Square { file: 4u8, rank: 3u8 }, chess.Side.White)
+
+    // Natural AI pacing holds move until timer elapses, then executes + fires legal premove at 0ms
+    app.play_draft.opponent = PlayOpponent.Stockfish
+    app.play_draft.side_choice = PlaySideChoice.White
+    app.play_draft.natural_ai_pacing = true
+    app.play_draft.premoves_enabled = true
+    app.update(Msg.PlayStartGame)
+    assert app.play.is_active()
+    // Human plays 1. e4
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    assert app.play.is_ai_turn(app.current_position().side)
+    // Human queues premove 2. Nf3 while AI is thinking
+    app.update(Msg.TapSquare { sq: chess.Square { file: 6u8, rank: 0u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 5u8, rank: 2u8 } })
+    assert app.play.premove == .Some(Premove { from: chess.Square { file: 6u8, rank: 0u8 }, to: chess.Square { file: 5u8, rank: 2u8 } })
+    // AI enqueues 1...e5 with natural pacing delay
+    assert app.enqueue_ai_move("e7e5")
+    assert app.play.pending_ai_move == .Some("e7e5")
+    // Tick past delay -> 1...e5 lands AND 2. Nf3 premove auto-executes!
+    assert app.tick_pending_ai_move(5000i64)
+    assert app.play.premove.is_none()
+    assert app.tree.branch_path().len() == 4u64 // root + e4 + e5 + Nf3
 }

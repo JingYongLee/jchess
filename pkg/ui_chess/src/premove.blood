@@ -1,0 +1,127 @@
+namespace ui_chess
+
+/// Lichess-style single queued premove (`from -> to`), executed at 0ms clock cost
+/// immediately when the opponent's move lands if legal, or silently cancelled if illegal.
+@derive(Copy, Eq, Hash, Show)
+pub struct Premove {
+    pub from: chess.Square
+    pub to: chess.Square
+}
+
+priv fn push_ray(mut out: Vec<chess.Square>, f0: i32, r0: i32, df: i32, dr: i32) {
+    let f = f0 + df
+    let r = r0 + dr
+    while f >= 0i32 && f < 8i32 && r >= 0i32 && r < 8i32 {
+        out.push(chess.Square { file: f.to_u8(), rank: r.to_u8() })
+        f = f + df
+        r = r + dr
+    }
+}
+
+/// Computes Lichess-style (`chessground/src/premove.ts`) unobstructed pseudo-legal premove
+/// destination squares for `side`'s piece standing on `from`.
+pub fn premove_targets(pos: chess.Position, from: chess.Square, side: chess.Side) -> Vec<chess.Square> {
+    let out = Vec.new<chess.Square>()
+    let pc = match pos.piece_at(from) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    if pc.side != side {
+        return out
+    }
+    let f0 = from.file.to_i32()
+    let r0 = from.rank.to_i32()
+    match pc.kind {
+        chess.PieceKind.Pawn => {
+            let step = if side == chess.Side.White { 1i32 } else { -1i32 }
+            let start_rank = if side == chess.Side.White { 1i32 } else { 6i32 }
+            let r1 = r0 + step
+            if r1 >= 0i32 && r1 < 8i32 {
+                out.push(chess.Square { file: f0.to_u8(), rank: r1.to_u8() })
+                if f0 > 0i32 {
+                    out.push(chess.Square { file: (f0 - 1i32).to_u8(), rank: r1.to_u8() })
+                }
+                if f0 < 7i32 {
+                    out.push(chess.Square { file: (f0 + 1i32).to_u8(), rank: r1.to_u8() })
+                }
+            }
+            if r0 == start_rank {
+                let r2 = r0 + step * 2i32
+                if r2 >= 0i32 && r2 < 8i32 {
+                    out.push(chess.Square { file: f0.to_u8(), rank: r2.to_u8() })
+                }
+            }
+        },
+        chess.PieceKind.Knight => {
+            let dfs: [i32; 8] = [-2i32, -2i32, -1i32, -1i32, 1i32, 1i32, 2i32, 2i32]
+            let drs: [i32; 8] = [-1i32, 1i32, -2i32, 2i32, -2i32, 2i32, -1i32, 1i32]
+            let i = 0u64
+            while i < 8u64 {
+                let nf = f0 + dfs[i]
+                let nr = r0 + drs[i]
+                if nf >= 0i32 && nf < 8i32 && nr >= 0i32 && nr < 8i32 {
+                    out.push(chess.Square { file: nf.to_u8(), rank: nr.to_u8() })
+                }
+                i = i + 1u64
+            }
+        },
+        chess.PieceKind.Bishop => {
+            push_ray(mut out, f0, r0, -1i32, -1i32)
+            push_ray(mut out, f0, r0, -1i32, 1i32)
+            push_ray(mut out, f0, r0, 1i32, -1i32)
+            push_ray(mut out, f0, r0, 1i32, 1i32)
+        },
+        chess.PieceKind.Rook => {
+            push_ray(mut out, f0, r0, -1i32, 0i32)
+            push_ray(mut out, f0, r0, 1i32, 0i32)
+            push_ray(mut out, f0, r0, 0i32, -1i32)
+            push_ray(mut out, f0, r0, 0i32, 1i32)
+        },
+        chess.PieceKind.Queen => {
+            push_ray(mut out, f0, r0, -1i32, -1i32)
+            push_ray(mut out, f0, r0, -1i32, 1i32)
+            push_ray(mut out, f0, r0, 1i32, -1i32)
+            push_ray(mut out, f0, r0, 1i32, 1i32)
+            push_ray(mut out, f0, r0, -1i32, 0i32)
+            push_ray(mut out, f0, r0, 1i32, 0i32)
+            push_ray(mut out, f0, r0, 0i32, -1i32)
+            push_ray(mut out, f0, r0, 0i32, 1i32)
+        },
+        chess.PieceKind.King => {
+            let df = -1i32
+            while df <= 1i32 {
+                let dr = -1i32
+                while dr <= 1i32 {
+                    if df != 0i32 || dr != 0i32 {
+                        let nf = f0 + df
+                        let nr = r0 + dr
+                        if nf >= 0i32 && nf < 8i32 && nr >= 0i32 && nr < 8i32 {
+                            out.push(chess.Square { file: nf.to_u8(), rank: nr.to_u8() })
+                        }
+                    }
+                    dr = dr + 1i32
+                }
+                df = df + 1i32
+            }
+            // Castling premove targets if king is on home square and castling rights remain
+            if side == chess.Side.White && from.file == 4u8 && from.rank == 0u8 {
+                if pos.castling.white_king_side.is_some() { out.push(chess.Square { file: 6u8, rank: 0u8 }) }
+                if pos.castling.white_queen_side.is_some() { out.push(chess.Square { file: 2u8, rank: 0u8 }) }
+            } else if side == chess.Side.Black && from.file == 4u8 && from.rank == 7u8 {
+                if pos.castling.black_king_side.is_some() { out.push(chess.Square { file: 6u8, rank: 7u8 }) }
+                if pos.castling.black_queen_side.is_some() { out.push(chess.Square { file: 2u8, rank: 7u8 }) }
+            }
+        },
+    }
+    out
+}
+
+/// Returns `true` iff `from -> to` is an unobstructed Lichess-style premove for `side`.
+pub fn is_valid_premove(pos: chess.Position, from: chess.Square, to: chess.Square, side: chess.Side) -> bool {
+    for sq in premove_targets(pos, from, side) {
+        if sq == to {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,88 @@
+namespace ui_kit
+
+/// 1dp hairline divider inside a grouped inset section.
+pub fn hairline<M>(mut v: ui.View<M>, kit: Kit, id: str) {
+    v.rect(id, ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.hairline_sep })
+}
+
+/// Full-width constraint-first button with mathematically centered label text.
+/// Eliminates left-aligned `.Fill` `button_box` labels and raw padding/height bugs by construction.
+pub fn fill_button<M>(
+    mut v: ui.View<M>,
+    kit: Kit,
+    id: str,
+    label: str,
+    kind: ButtonKind,
+    move msg: M,
+) {
+    let (bg_st, tx_st) = match kind {
+        ButtonKind.Primary => (kit.btn_active, kit.text_on_accent),
+        ButtonKind.Secondary => (kit.btn_default, kit.text_primary),
+        ButtonKind.Destructive => (kit.btn_destructive, kit.text_on_accent),
+    }
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, justify: .Center, style: bg_st }) { mut v =>
+        v.on_click(move msg)
+        v.text("${id}_t", label, tx_st)
+    }
+}
+
+/// Compact inline `(i)` disclosure pill trigger.
+pub fn info_button<M>(mut v: ui.View<M>, kit: Kit, id: str, expanded: bool, move msg: M) {
+    v.button_styled(id, if expanded { "i ▾" } else { "i" }, if expanded { kit.chip_active } else { kit.chip_default }, move msg)
+}
+
+/// Shared 18dp partial-arc loading spinner.
+pub fn loading_spinner<M>(mut v: ui.View<M>, tok: ThemeTokens, id: str, reduced_motion: bool) {
+    let sp_accent = ui.Color.from_rgb(tok.accent, 1.0)
+    let sp_track = ui.Color.from_rgb(tok.border_rgb, 0.35)
+    let _ = reduced_motion
+    v.canvas_static(id, ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+        let cx: f32 = 9.0
+        let cy: f32 = 9.0
+        let rad: f32 = 6.5
+        let k = 0u64
+        while k < 8u64 {
+            let a0: f32 = k.to_f32() * 0.785398
+            let a1: f32 = (k + 1u64).to_f32() * 0.785398
+            c.line(
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a0), y: cy + rad * std.f32.sin(a0) },
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a1), y: cy + rad * std.f32.sin(a1) },
+                ui.canvas.StrokeStyle { width: 1.8, ink: sp_track },
+            )
+            k = k + 1u64
+        }
+        let s = 0u64
+        while s < 3u64 {
+            let a0: f32 = s.to_f32() * 0.785398
+            let a1: f32 = (s + 1u64).to_f32() * 0.785398
+            c.line(
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a0), y: cy + rad * std.f32.sin(a0) },
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a1), y: cy + rad * std.f32.sin(a1) },
+                ui.canvas.StrokeStyle { width: 2.2, ink: sp_accent },
+            )
+            s = s + 1u64
+        }
+    }
+}
+
+/// Slim determinate 5dp rounded progress bar (`frac` in `0.0..=1.0`) scaled to `track_w`.
+pub fn progress_bar<M>(mut v: ui.View<M>, tok: ThemeTokens, id: str, frac: f32, track_w: f32) {
+    let clamped = std.num.clamp(frac, 0.0f32, 1.0f32)
+    let safe_w = if track_w >= 40.0 { track_w } else { 40.0 }
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(tok.surface_l3, 1.0)),
+        corners: ui.CornerShape.Capsule,
+        radius: 3.0,
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(tok.accent, 1.0)),
+        corners: ui.CornerShape.Capsule,
+        radius: 3.0,
+    })
+    let fill_w = clamped * safe_w
+    v.row(id, ui.Box { w: .Fixed(safe_w), h: .Fixed(5.0), style: track_st }) { mut v =>
+        if fill_w > 1.0 {
+            v.rect("${id}_f", ui.Box { w: .Fixed(fill_w), h: .Fixed(5.0), style: fill_st })
+        }
+    }
+}

@@ -130,6 +130,8 @@ pub struct KeyMoment {
     pub bucket: ReviewBucket
     pub label: str
     pub color_rgb: u32
+    pub best_uci: str = ""
+    pub eval_after_cp: i32 = 0i32
 }
 
 /// Per-side accuracy & move-quality summary (White or Black).
@@ -140,6 +142,7 @@ pub struct SideReviewStats {
     pub middlegame_moves: u32 = 0u32
     pub endgame_moves: u32 = 0u32
     pub overall_accuracy_pct: u32
+    pub avg_cpl: u32 = 0u32
     pub opening_accuracy_pct: u32
     pub middlegame_accuracy_pct: u32
     pub endgame_accuracy_pct: u32
@@ -172,6 +175,7 @@ pub fn move_accuracy_from_loss(loss_pp: f64) -> f64 {
 priv struct SideAccum {
     pub accs: Vec<f64> = Vec.new<f64>()
     pub weights: Vec<f64> = Vec.new<f64>()
+    pub cpl_sum: u64 = 0u64
     pub open_sum: f64 = 0.0
     pub open_cnt: u32 = 0u32
     pub mid_sum: f64 = 0.0
@@ -220,12 +224,14 @@ priv fn finalize_side(a: SideAccum) -> SideReviewStats {
     let open = if a.open_cnt > 0u32 { a.open_sum / a.open_cnt.to_f64() } else { overall }
     let mid = if a.mid_cnt > 0u32 { a.mid_sum / a.mid_cnt.to_f64() } else { overall }
     let end = if a.end_cnt > 0u32 { a.end_sum / a.end_cnt.to_f64() } else { overall }
+    let avg_cpl = if total_cnt > 0u32 { (a.cpl_sum / total_cnt.to_u64()).to_u32() } else { 0u32 }
     SideReviewStats {
         move_count: total_cnt,
         opening_moves: a.open_cnt,
         middlegame_moves: a.mid_cnt,
         endgame_moves: a.end_cnt,
         overall_accuracy_pct: (overall + 0.5).to_u32(),
+        avg_cpl,
         opening_accuracy_pct: (open + 0.5).to_u32(),
         middlegame_accuracy_pct: (mid + 0.5).to_u32(),
         endgame_accuracy_pct: (end + 0.5).to_u32(),
@@ -241,9 +247,10 @@ priv fn finalize_side(a: SideAccum) -> SideReviewStats {
     }
 }
 
-priv fn record_side_move(mut a: SideAccum, phase: GamePhase, acc: f64, weight: f64, bucket: ReviewBucket) {
+priv fn record_side_move(mut a: SideAccum, phase: GamePhase, acc: f64, weight: f64, cpl: u64, bucket: ReviewBucket) {
     a.accs.push(acc)
     a.weights.push(weight)
+    a.cpl_sum = a.cpl_sum + cpl
     match phase {
         GamePhase.Opening => {
             a.open_sum = a.open_sum + acc
@@ -354,9 +361,25 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
             }
         }
 
+        let best_mover_cp: i64 = match m.best_score {
+            engine.Score.Cp { white_cp } => if m.mover == chess.Side.White { white_cp.to_i64() } else { -white_cp.to_i64() },
+            engine.Score.Mate { white_mate } => {
+                let sgn = if m.mover == chess.Side.White { 1i64 } else { -1i64 }
+                if white_mate > 0i32 { 1000i64 * sgn } else { -1000i64 * sgn }
+            },
+        }
+        let played_mover_cp: i64 = match m.played_score {
+            engine.Score.Cp { white_cp } => if m.mover == chess.Side.White { white_cp.to_i64() } else { -white_cp.to_i64() },
+            engine.Score.Mate { white_mate } => {
+                let sgn = if m.mover == chess.Side.White { 1i64 } else { -1i64 }
+                if white_mate > 0i32 { 1000i64 * sgn } else { -1000i64 * sgn }
+            },
+        }
+        let raw_cpl = if best_mover_cp > played_mover_cp { best_mover_cp - played_mover_cp } else { 0i64 }
+        let move_cpl: u64 = if m.is_book { 0u64 } else { std.num.clamp(raw_cpl, 0i64, 1000i64).to_u64() }
         match m.mover {
-            chess.Side.White => record_side_move(mut w_acc, phase, acc, vol_w, bucket),
-            chess.Side.Black => record_side_move(mut b_acc, phase, acc, vol_w, bucket),
+            chess.Side.White => record_side_move(mut w_acc, phase, acc, vol_w, move_cpl, bucket),
+            chess.Side.Black => record_side_move(mut b_acc, phase, acc, vol_w, move_cpl, bucket),
         }
 
         let is_turning_point = bucket == ReviewBucket.Brilliant
@@ -386,6 +409,8 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
                 bucket,
                 label,
                 color_rgb: bucket.color_rgb(),
+                best_uci: m.best_uci.clone(),
+                eval_after_cp: clamped_cp,
             })
         }
         mi = mi + 1u64
