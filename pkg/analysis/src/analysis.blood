@@ -62,17 +62,76 @@ pub fn classify_played_move(
     MoveQuality.Good
 }
 
-/// Detects an "only move" when either:
-/// 1. Only 1 legal move exists in `pos`, OR
-/// 2. Rank-1 and Rank-2 PVs are both exact (`ScoreBound.Exact`), depth >= 12,
-///    and the winning-chance gap is >= 15.0 percentage points.
-pub fn detect_only_move(pos: chess.Position, pvs: [engine.PvLine]) -> Option<str> {
+/// Syntactic filter for trivial forced moves that should NOT earn an "Only Move" or "Great" badge:
+/// 1. Immediate recapture on `last_move.to` (material parity restored).
+/// 2. Simple retreat of an attacked non-pawn/non-king piece to one of <= 2 safe quiet squares
+///    (eliminates false positives like `6. Bb3` after `5... b5` in the Ruy Lopez Morphy Defense).
+pub fn is_trivial_forced_move(pos: chess.Position, uci: str, last_move: Option<chess.Move>) -> bool {
     let legals = chess.legal_moves(pos)
-    if legals.is_empty() {
+    let matched: Option<chess.Move> = .None
+    for m in legals {
+        if m.to_uci(pos.chess960) == uci {
+            matched = .Some(m)
+            break
+        }
+    }
+    let mv = match matched { .Some(v) => v, .None => return false }
+
+    // 1. Immediate recapture on the square the opponent just moved/captured on
+    if last_move is .Some(lm) {
+        if mv.to == lm.to && pos.piece_at(mv.to).is_some() {
+            return true
+        }
+    }
+
+    // 2. Simple retreat of an attacked piece (N/B/R/Q) to its unique/sparse safe quiet square
+    if pos.piece_at(mv.from) is .Some(pc) {
+        let is_minor_or_major = pc.kind != chess.PieceKind.Pawn && pc.kind != chess.PieceKind.King
+        if is_minor_or_major && pos.piece_at(mv.to).is_none() && chess.is_square_attacked(pos, mv.from, pos.side.other()) {
+            let after_mv = chess.apply_move_unchecked(pos, mv)
+            if !chess.is_square_attacked(after_mv, mv.to, pos.side.other()) {
+                let safe_retreats = 0u32
+                for alt in legals {
+                    if alt.from == mv.from && pos.piece_at(alt.to).is_none() {
+                        let after_alt = chess.apply_move_unchecked(pos, alt)
+                        if !chess.is_square_attacked(after_alt, alt.to, pos.side.other()) {
+                            safe_retreats = safe_retreats + 1u32
+                        }
+                    }
+                }
+                if safe_retreats <= 2u32 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns Maia-2's predicted human probability (`0.0..1.0`) for `uci` (0.0 if absent).
+pub fn human_prob_for_move(pred: Maia2Prediction, uci: str) -> f64 {
+    find_human_prob(pred, uci)
+}
+
+/// Hardened Only-Move detector (Chess.com V2 / Lichess / Maia-2 standards):
+/// - Opening-book exemption (`in_book == true` -> `.None`).
+/// - Equal-depth MultiPV invariant (`p1.depth == p2.depth && p1.depth >= 16`, both `ScoreBound.Exact`).
+/// - Contested-state gate (skip already-decided positions unless PV1 saves a draw/win while PV2 loses).
+/// - Syntactic trivial forced recapture/retreat filter (kills Ruy Lopez `6. Bb3` false positive).
+/// - Maia-2 findability filter (suppress when `human_prob >= 0.50` = Trivial Forced).
+pub fn detect_only_move_strict(
+    pos: chess.Position,
+    pvs: [engine.PvLine],
+    last_move: Option<chess.Move>,
+    in_book: bool,
+    human_prob: f64,
+) -> Option<str> {
+    if in_book {
         return .None
     }
-    if legals.len() == 1u64 {
-        return .Some(legals[0u64].to_uci(pos.chess960))
+    let legals = chess.legal_moves(pos)
+    if legals.len() <= 1u64 {
+        return .None
     }
 
     let pv1_idx: Option<u64> = .None
@@ -88,7 +147,7 @@ pub fn detect_only_move(pos: chess.Position, pvs: [engine.PvLine]) -> Option<str
 
     let p1 = pvs[i1]
     let p2 = pvs[i2]
-    if p1.depth < 12u32 || p2.depth < 12u32 {
+    if p1.depth < 16u32 || p2.depth < 16u32 || p1.depth != p2.depth {
         return .None
     }
     if p1.bound != engine.ScoreBound.Exact || p2.bound != engine.ScoreBound.Exact {
@@ -97,11 +156,55 @@ pub fn detect_only_move(pos: chess.Position, pvs: [engine.PvLine]) -> Option<str
     if p1.pv_uci.is_empty() {
         return .None
     }
-    let gap = winning_chance(p1.score, pos.side) - winning_chance(p2.score, pos.side)
-    if gap >= 15.0 {
-        return .Some(p1.pv_uci[0u64].clone())
+
+    let wc1 = winning_chance(p1.score, pos.side)
+    let wc2 = winning_chance(p2.score, pos.side)
+    let gap = wc1 - wc2
+    if gap < 15.0 {
+        return .None
     }
-    .None
+    // Contested-state gate: skip already-decided positions unless PV2 actually falls into losing territory
+    let dist_from_eq = if wc1 >= 50.0 { wc1 - 50.0 } else { 50.0 - wc1 }
+    if dist_from_eq > 35.0 && wc2 > 35.0 {
+        return .None
+    }
+
+    let best_uci = p1.pv_uci[0u64].clone()
+    if is_trivial_forced_move(pos, best_uci.clone(), last_move) {
+        return .None
+    }
+    if human_prob >= 0.50 {
+        return .None
+    }
+    .Some(best_uci)
+}
+
+/// Detects a non-trivial "only move" using hardened equal-depth MultiPV invariants.
+pub fn detect_only_move(pos: chess.Position, pvs: [engine.PvLine]) -> Option<str> {
+    detect_only_move_strict(pos, pvs, .None, false, 0.0)
+}
+
+/// Returns `true` iff the null-move reply creates a genuine threat (forced mate for the opponent,
+/// OR swings opponent's winning chance by >= 12.0 pp against the current position's evaluation).
+/// Filters out harmless quiet developing moves.
+pub fn is_significant_threat(
+    pos: chess.Position,
+    main_score: engine.Score,
+    null_score: engine.Score,
+) -> bool {
+    let opp = pos.side.other()
+    if null_score is engine.Score.Mate { white_mate } {
+        let opp_mating = match opp {
+            chess.Side.White => white_mate > 0i32,
+            chess.Side.Black => white_mate < 0i32,
+        }
+        if opp_mating {
+            return true
+        }
+    }
+    let opp_now = winning_chance(main_score, opp)
+    let opp_if_pass = winning_chance(null_score, opp)
+    opp_if_pass - opp_now >= 12.0
 }
 
 /// Constructs the hypothetical null-move position for threat analysis:

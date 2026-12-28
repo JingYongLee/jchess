@@ -273,3 +273,84 @@ test "maia2_board_tensor_elo_buckets_move_dict_and_logit_decoding" {
     assert payload.starts_with("MAIA2_OK|1500|60|e7e5:")
     assert payload.contains(",d7d5:")
 }
+
+test "ruy_lopez_morphy_defense_and_mixed_depth_only_move_regression" {
+    // 1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Ba4 Nf6 5.O-O b5 — 6.Bb3 is a trivial forced bishop retreat, NOT an Only Move!
+    let tree = chess.MoveTree.startpos()
+    let moves: [str; 10] = ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "b7b5"]
+    for u in moves {
+        let p = tree.current_position()
+        let _ = tree.play_move(chess.parse_uci_move(p, u)?)?
+    }
+    let pos = tree.current_position()
+    let last_mv = tree.nodes[tree.cursor].mv
+    let pvs = Vec.new<engine.PvLine>()
+    pvs.push(engine.PvLine {
+        rank: 1u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: 35i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["a4b3"],
+    })
+    pvs.push(engine.PvLine {
+        rank: 2u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: -280i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["a4b5"],
+    })
+    // Filtered as trivial forced retreat even when out of book
+    assert detect_only_move_strict(pos, pvs.view_of(), last_mv, false, 0.0) == .None
+    // Filtered when in opening book
+    assert detect_only_move_strict(pos, pvs.view_of(), .None, true, 0.0) == .None
+
+    // Mixed-depth MultiPV must be rejected
+    let start = chess.Position.startpos()
+    let mixed = Vec.new<engine.PvLine>()
+    mixed.push(engine.PvLine {
+        rank: 1u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: 320i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["e2e4"],
+    })
+    mixed.push(engine.PvLine {
+        rank: 2u32,
+        depth: 16u32,
+        score: engine.Score.Cp { white_cp: 0i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["d2d4"],
+    })
+    assert detect_only_move(start, mixed.view_of()) == .None
+}
+
+test "null_move_threat_significance_and_lichess_divider_and_brilliant_gate" {
+    let start = chess.Position.startpos()
+    // Quiet developing null-move reply (+40 cp swing) is NOT a significant threat
+    assert !is_significant_threat(start, engine.Score.Cp { white_cp: 20i32 }, engine.Score.Cp { white_cp: -20i32 })
+    // Hanging piece / tactical swing (>= 12 pp) IS a significant threat
+    assert is_significant_threat(start, engine.Score.Cp { white_cp: 20i32 }, engine.Score.Cp { white_cp: -220i32 })
+    // Forced mate by opponent IS always a significant threat
+    assert is_significant_threat(start, engine.Score.Cp { white_cp: 200i32 }, engine.Score.Mate { white_mate: -2i32 })
+
+    // Lichess Divider.scala: queenless move-12 endgame (<= 6 major/minor pieces) is Endgame, NOT Opening
+    let eg_pos = chess.Position.from_fen("4k3/ppp2ppp/8/8/8/8/PPP2PPP/3RK2R w K - 0 12")?
+    assert detect_game_phase(eg_pos) == GamePhase.Endgame
+    assert detect_game_phase(start) == GamePhase.Opening
+
+    // Brilliant (!!) gate: sacrifice when already +9.0 (+900 cp, Win% > 85%) must NOT earn Brilliant
+    let decided = Vec.new<ReviewMoveInput>()
+    decided.push(ReviewMoveInput {
+        ply: 25u32,
+        san: "Rxf7",
+        uci: "f1f7",
+        mover: chess.Side.White,
+        best_uci: "f1f7",
+        best_score: engine.Score.Cp { white_cp: 900i32 },
+        played_score: engine.Score.Cp { white_cp: 900i32 },
+        is_sacrifice: true,
+    })
+    let rep_dec = compute_game_review(decided.view_of())
+    assert rep_dec.white.brilliant_count == 0u32
+    assert rep_dec.white.best_count == 1u32
+}

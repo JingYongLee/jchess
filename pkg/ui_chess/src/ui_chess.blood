@@ -846,9 +846,24 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
         let top = s.live_analysis.pvs[0u64]
         let best_uci = s.live_analysis.best_uci ?? ""
         s.record_node_eval(s.tree.cursor, top.score, best_uci)
-        if top.pv_uci.len() >= 2u64 {
-            s.live_analysis.threat_uci = .Some(top.pv_uci[1u64].clone())
+        // Recompute hardened Only-Move with last-move, opening-book, and Maia-2 findability context
+        let last_mv = s.tree.nodes[s.tree.cursor].mv
+        let in_book = match s.opening_book {
+            .Some(book) => book.by_epd.get_view(pos.to_epd()).is_some(),
+            .None => false,
         }
+        let hp = match s.maia2 {
+            Maia2State.Ready { pred: .Some(mp) } => analysis.human_prob_for_move(mp, best_uci.clone()),
+            _ => 0.0,
+        }
+        s.live_analysis.only_move_uci = analysis.detect_only_move_strict(
+            pos,
+            s.live_analysis.pvs.view_of(),
+            last_mv,
+            in_book,
+            hp,
+        )
+        // Never copy PV[1] into threat_uci (PV[1] is opponent's reply AFTER your best move, not a threat).
         if s.maia2 is Maia2State.Ready { pred: .Some(_) } {
             s.recompute_practicality()
         }
@@ -857,7 +872,8 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
 }
 
 /// Runs an offline White vs. Black Game Report over the active branch of `MoveTree`,
-/// combining cached live engine evaluations with a deterministic static fallback.
+/// combining cached live engine evaluations with board-structure phase detection,
+/// opening-book recognition, and genuine piece-sacrifice detection.
 pub fn BoardApp.run_game_review(mut s: BoardApp) {
     let path = s.tree.branch_path()
     let inputs = Vec.new<analysis.ReviewMoveInput>()
@@ -871,6 +887,14 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
         let uci_str = match cur_node.mv {
             .Some(m) => m.to_uci(s.chess960),
             .None => "",
+        }
+        let is_sac = match cur_node.mv {
+            .Some(m) => analysis.detect_piece_sacrifice(prev_pos, cur_pos, m),
+            .None => false,
+        }
+        let is_book = match s.opening_book {
+            .Some(book) => book.by_epd.get_view(cur_pos.to_epd()).is_some(),
+            .None => false,
         }
         let (best_score, best_uci) = match s.lookup_node_eval(prev_id) {
             .Some((sc, bu)) => (sc, if bu.is_empty() { uci_str.clone() } else { bu }),
@@ -889,6 +913,9 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
             best_uci,
             best_score,
             played_score,
+            phase: .Some(analysis.detect_game_phase(prev_pos)),
+            is_book,
+            is_sacrifice: is_sac,
             is_checkmate: is_mate,
         })
         i = i + 1u64
@@ -2781,12 +2808,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         fx_callout_txt = "CHECKMATE!"
         fx_accent_rgb = 0xEF4444u32
     } else if s.review_state is ReviewState.Complete { summary: rev_fx, .. } {
+        // Strictly retrospective played-move badges on `last_dest_sq` (never prospective next-move hints!)
         for km in rev_fx.key_moments {
             if km.ply.to_u64() == cur_ply_fx {
                 if km.label == "Brilliant" {
                     fx_badge_glyph = "!!"
                     fx_callout_txt = "!! BRILLIANT"
                     fx_accent_rgb = 0x06B6D4u32
+                } else if km.label == "Great" {
+                    fx_badge_glyph = "!"
+                    fx_callout_txt = "! GREAT MOVE"
+                    fx_accent_rgb = 0x38BDF8u32
+                } else if km.label == "Miss" {
+                    fx_badge_glyph = "×"
+                    fx_callout_txt = "MISS"
+                    fx_accent_rgb = 0xF97316u32
                 } else if km.label == "Blunder" {
                     fx_badge_glyph = "??"
                     fx_callout_txt = "?? BLUNDER"
@@ -2796,18 +2832,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     fx_callout_txt = "? MISTAKE"
                     fx_accent_rgb = 0xF59E0Bu32
                 }
-            }
-        }
-    } else if !s.play.is_active() && s.live_analysis.only_move_uci.is_some() {
-        fx_badge_glyph = "!"
-        fx_callout_txt = "ONLY MOVE"
-        fx_accent_rgb = 0x14B8A6u32
-    } else if !s.play.is_active() && !s.practicality_badges.is_empty() {
-        for pb in s.practicality_badges {
-            if pb is analysis.PracticalityBadge.HumanTrap { .. } {
-                fx_badge_glyph = "!"
-                fx_callout_txt = "HUMAN TRAP"
-                fx_accent_rgb = 0x8B5CF6u32
             }
         }
     }

@@ -1,25 +1,104 @@
 namespace analysis
 
-/// Six-bucket move-classification spectrum for chess analysis reports.
+/// Move-classification spectrum for chess analysis reports (Chess.com V2 / Lichess aligned).
 @derive(Copy, Eq, Hash, Show)
 pub enum ReviewBucket {
+    Book
     Brilliant
+    Great
     Best
     Good
     Inaccuracy
     Mistake
+    Miss
     Blunder
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GamePhase {
+    Opening
+    Middlegame
+    Endgame
 }
 
 pub fn ReviewBucket.color_rgb(b: ReviewBucket) -> u32 {
     match b {
+        ReviewBucket.Book => 0xA88B6Au32,
         ReviewBucket.Brilliant => 0x22D3EEu32,
+        ReviewBucket.Great => 0x38BDF8u32,
         ReviewBucket.Best => 0x7C5CFFu32,
         ReviewBucket.Good => 0x34D399u32,
         ReviewBucket.Inaccuracy => 0xF59E0Bu32,
         ReviewBucket.Mistake => 0xFB7185u32,
+        ReviewBucket.Miss => 0xF97316u32,
         ReviewBucket.Blunder => 0xEF4444u32,
     }
+}
+
+/// Lichess `Divider.scala` board-structure game phase detector:
+/// - `<= 6` major/minor pieces (Q/R/B/N) -> Endgame
+/// - `<= 10` major/minor pieces OR sparse backrank (< 4 pieces on rank 1 or 8) -> Middlegame
+/// - Otherwise -> Opening
+pub fn detect_game_phase(pos: chess.Position) -> GamePhase {
+    let majors_minors = 0u32
+    let w_back = 0u32
+    let b_back = 0u32
+    let i = 0u64
+    while i < 64u64 {
+        let sq = chess.Square { file: (i % 8u64).to_u8(), rank: (i / 8u64).to_u8() }
+        if pos.piece_at(sq) is .Some(pc) {
+            if pc.kind != chess.PieceKind.Pawn && pc.kind != chess.PieceKind.King {
+                majors_minors = majors_minors + 1u32
+            }
+            if sq.rank == 0u8 && pc.side == chess.Side.White { w_back = w_back + 1u32 }
+            if sq.rank == 7u8 && pc.side == chess.Side.Black { b_back = b_back + 1u32 }
+        }
+        i = i + 1u64
+    }
+    if majors_minors <= 6u32 {
+        return GamePhase.Endgame
+    }
+    if majors_minors <= 10u32 || w_back < 4u32 || b_back < 4u32 {
+        return GamePhase.Middlegame
+    }
+    GamePhase.Opening
+}
+
+priv fn piece_static_val(kind: chess.PieceKind) -> i32 {
+    match kind {
+        chess.PieceKind.Pawn => 1i32,
+        chess.PieceKind.Knight => 3i32,
+        chess.PieceKind.Bishop => 3i32,
+        chess.PieceKind.Rook => 5i32,
+        chess.PieceKind.Queen => 9i32,
+        chess.PieceKind.King => 0i32,
+    }
+}
+
+/// Detects a genuine piece sacrifice (Chess.com Classification V2 style):
+/// A non-pawn/non-king piece (N/B/R/Q) lands on a square attacked by the opponent (or drops
+/// material value on capture, e.g. Rook takes Bishop / Queen takes Rook) without being a
+/// trivial equal-value capture.
+pub fn detect_piece_sacrifice(prev_pos: chess.Position, cur_pos: chess.Position, mv: chess.Move) -> bool {
+    let mover_pc = match prev_pos.piece_at(mv.from) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let moved_val = piece_static_val(mover_pc.kind)
+    if moved_val < 3i32 {
+        return false
+    }
+    let captured_val = match prev_pos.piece_at(mv.to) {
+        .Some(cap) => piece_static_val(cap.kind),
+        .None => 0i32,
+    }
+    // Only a sacrifice if the destination square is attacked by the opponent after the move
+    // AND the moved piece is strictly more valuable than what it captured (e.g., Bxh7+, Rxe6, Nf7).
+    let opp = mover_pc.side.other()
+    if !chess.is_square_attacked(cur_pos, mv.to, opp) {
+        return false
+    }
+    moved_val > captured_val
 }
 
 pub struct ReviewMoveInput {
@@ -30,6 +109,8 @@ pub struct ReviewMoveInput {
     pub best_uci: str
     pub best_score: engine.Score
     pub played_score: engine.Score
+    pub phase: Option<GamePhase> = .None
+    pub is_book: bool = false
     pub is_sacrifice: bool = false
     pub is_only_move: bool = false
     pub is_checkmate: bool = false
@@ -80,8 +161,8 @@ pub fn move_accuracy_from_loss(loss_pp: f64) -> f64 {
 }
 
 priv struct SideAccum {
-    pub total_sum: f64 = 0.0
-    pub total_cnt: u32 = 0u32
+    pub accs: Vec<f64> = Vec.new<f64>()
+    pub weights: Vec<f64> = Vec.new<f64>()
     pub open_sum: f64 = 0.0
     pub open_cnt: u32 = 0u32
     pub mid_sum: f64 = 0.0
@@ -96,13 +177,39 @@ priv struct SideAccum {
     pub blunder: u32 = 0u32
 }
 
+/// Lichess `AccuracyPercent.scala` volatility-weighted mean + harmonic mean blend:
+/// `(WeightedMean + HarmonicMean) / 2.0`, preventing quiet-position inflation.
+priv fn lichess_blended_accuracy(accs: [f64], weights: [f64]) -> f64 {
+    let n = accs.len()
+    if n == 0u64 {
+        return 100.0
+    }
+    let w_sum = 0.0
+    let w_acc = 0.0
+    let harm_denom = 0.0
+    let i = 0u64
+    while i < n {
+        let a = std.num.clamp(accs[i], 0.0, 100.0)
+        let w = if i < weights.len() { weights[i] } else { 1.0 }
+        w_sum = w_sum + w
+        w_acc = w_acc + a * w
+        let safe_a = if a < 1.0 { 1.0 } else { a }
+        harm_denom = harm_denom + (1.0 / safe_a)
+        i = i + 1u64
+    }
+    let weighted_mean = if w_sum > 0.0 { w_acc / w_sum } else { 100.0 }
+    let harmonic_mean = if harm_denom > 0.0 { n.to_f64() / harm_denom } else { 100.0 }
+    std.num.clamp((weighted_mean + harmonic_mean) * 0.5, 0.0, 100.0)
+}
+
 priv fn finalize_side(a: SideAccum) -> SideReviewStats {
-    let overall = if a.total_cnt > 0u32 { a.total_sum / a.total_cnt.to_f64() } else { 100.0 }
+    let total_cnt = a.accs.len().to_u32()
+    let overall = lichess_blended_accuracy(a.accs.view_of(), a.weights.view_of())
     let open = if a.open_cnt > 0u32 { a.open_sum / a.open_cnt.to_f64() } else { overall }
     let mid = if a.mid_cnt > 0u32 { a.mid_sum / a.mid_cnt.to_f64() } else { overall }
     let end = if a.end_cnt > 0u32 { a.end_sum / a.end_cnt.to_f64() } else { overall }
     SideReviewStats {
-        move_count: a.total_cnt,
+        move_count: total_cnt,
         opening_moves: a.open_cnt,
         middlegame_moves: a.mid_cnt,
         endgame_moves: a.end_cnt,
@@ -119,38 +226,79 @@ priv fn finalize_side(a: SideAccum) -> SideReviewStats {
     }
 }
 
-priv fn record_side_move(mut a: SideAccum, ply: u32, acc: f64, bucket: ReviewBucket) {
-    a.total_sum = a.total_sum + acc
-    a.total_cnt = a.total_cnt + 1u32
-    if ply <= 20u32 {
-        a.open_sum = a.open_sum + acc
-        a.open_cnt = a.open_cnt + 1u32
-    } else if ply <= 60u32 {
-        a.mid_sum = a.mid_sum + acc
-        a.mid_cnt = a.mid_cnt + 1u32
-    } else {
-        a.end_sum = a.end_sum + acc
-        a.end_cnt = a.end_cnt + 1u32
+priv fn record_side_move(mut a: SideAccum, phase: GamePhase, acc: f64, weight: f64, bucket: ReviewBucket) {
+    a.accs.push(acc)
+    a.weights.push(weight)
+    match phase {
+        GamePhase.Opening => {
+            a.open_sum = a.open_sum + acc
+            a.open_cnt = a.open_cnt + 1u32
+        },
+        GamePhase.Middlegame => {
+            a.mid_sum = a.mid_sum + acc
+            a.mid_cnt = a.mid_cnt + 1u32
+        },
+        GamePhase.Endgame => {
+            a.end_sum = a.end_sum + acc
+            a.end_cnt = a.end_cnt + 1u32
+        },
     }
     match bucket {
         ReviewBucket.Brilliant => { a.brilliant = a.brilliant + 1u32 },
-        ReviewBucket.Best => { a.best = a.best + 1u32 },
+        ReviewBucket.Book | ReviewBucket.Great | ReviewBucket.Best => { a.best = a.best + 1u32 },
         ReviewBucket.Good => { a.good = a.good + 1u32 },
         ReviewBucket.Inaccuracy => { a.inaccuracy = a.inaccuracy + 1u32 },
-        ReviewBucket.Mistake => { a.mistake = a.mistake + 1u32 },
+        ReviewBucket.Mistake | ReviewBucket.Miss => { a.mistake = a.mistake + 1u32 },
         ReviewBucket.Blunder => { a.blunder = a.blunder + 1u32 },
     }
 }
 
-/// Computes an offline White vs. Black Game Report: phase accuracy, 6-bucket move counts
-/// for both sides, and Key Turning Points for the analysis scrubber.
+priv fn window_volatility(wcs: [f64], idx: u64) -> f64 {
+    let n = wcs.len()
+    if n < 2u64 {
+        return 1.0
+    }
+    let start = if idx >= 2u64 { idx - 2u64 } else { 0u64 }
+    let end = std.num.min(idx + 3u64, n)
+    let cnt = (end - start).to_f64()
+    if cnt < 2.0 {
+        return 1.0
+    }
+    let mean = 0.0
+    let k = start
+    while k < end {
+        mean = mean + wcs[k]
+        k = k + 1u64
+    }
+    mean = mean / cnt
+    let var_sum = 0.0
+    let j = start
+    while j < end {
+        let d = wcs[j] - mean
+        var_sum = var_sum + d * d
+        j = j + 1u64
+    }
+    let std_dev = std.f64.sqrt(var_sum / cnt)
+    std.num.clamp(std_dev, 0.5, 12.0)
+}
+
+/// Computes an offline White vs. Black Game Report: Lichess volatility-weighted + harmonic
+/// accuracy, board-structure phase accuracy, move counts, and Key Turning Points.
 pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
     let w_acc = SideAccum {}
     let b_acc = SideAccum {}
     let key_moments = Vec.new<KeyMoment>()
     let ply_white_cp = Vec.new<i32>()
 
-    for m in moves {
+    // Precompute White-perspective Win% series for sliding-window volatility weighting
+    let white_wcs = Vec.with_capacity<f64>(moves.len())
+    for m0 in moves {
+        white_wcs.push(winning_chance(m0.played_score, chess.Side.White))
+    }
+
+    let mi = 0u64
+    while mi < moves.len() {
+        let m = moves[mi]
         let clamped_cp: i32 = match m.played_score {
             engine.Score.Cp { white_cp } => std.num.clamp(white_cp.to_i64(), -800i64, 800i64).to_i32(),
             engine.Score.Mate { white_mate } => if white_mate > 0i32 { 800i32 } else { -800i32 },
@@ -159,11 +307,25 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         let wc_best = winning_chance(m.best_score, m.mover)
         let wc_played = winning_chance(m.played_score, m.mover)
         let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
-        let acc = move_accuracy_from_loss(loss)
+        let acc = if m.is_book { 100.0 } else { move_accuracy_from_loss(loss) }
+        let vol_w = window_volatility(white_wcs.view_of(), mi)
+        let phase = match m.phase {
+            .Some(ph) => ph,
+            .None => if m.ply <= 20u32 { GamePhase.Opening } else if m.ply <= 60u32 { GamePhase.Middlegame } else { GamePhase.Endgame },
+        }
 
         let is_best = m.uci == m.best_uci || loss < 1.5
-        let bucket = if is_best && (m.is_sacrifice || (m.is_only_move && m.dodged_human_trap)) {
+        let is_brilliant = is_best && m.is_sacrifice && wc_played >= 45.0 && wc_best < 85.0 && loss < 2.0
+        let is_great = !is_brilliant && is_best && (m.is_only_move || m.dodged_human_trap)
+        let is_miss = !is_best && wc_best >= 75.0 && wc_played <= 55.0 && wc_played >= 35.0
+        let bucket = if m.is_book {
+            ReviewBucket.Book
+        } else if is_brilliant {
             ReviewBucket.Brilliant
+        } else if is_great {
+            ReviewBucket.Great
+        } else if is_miss {
+            ReviewBucket.Miss
         } else {
             match classify_played_move(m.best_uci, m.uci, m.best_score, m.played_score, m.mover) {
                 MoveQuality.Best => ReviewBucket.Best,
@@ -175,22 +337,25 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         }
 
         match m.mover {
-            chess.Side.White => record_side_move(mut w_acc, m.ply, acc, bucket),
-            chess.Side.Black => record_side_move(mut b_acc, m.ply, acc, bucket),
+            chess.Side.White => record_side_move(mut w_acc, phase, acc, vol_w, bucket),
+            chess.Side.Black => record_side_move(mut b_acc, phase, acc, vol_w, bucket),
         }
 
         let is_turning_point = bucket == ReviewBucket.Brilliant
+            || bucket == ReviewBucket.Great
+            || bucket == ReviewBucket.Miss
             || bucket == ReviewBucket.Mistake
             || bucket == ReviewBucket.Blunder
             || m.is_checkmate
-            || (m.is_only_move && is_best)
         if is_turning_point {
             let label = if m.is_checkmate {
                 "Checkmate"
             } else if bucket == ReviewBucket.Brilliant {
                 "Brilliant"
-            } else if m.is_only_move && is_best {
-                "Only move"
+            } else if bucket == ReviewBucket.Great {
+                "Great"
+            } else if bucket == ReviewBucket.Miss {
+                "Miss"
             } else if bucket == ReviewBucket.Blunder {
                 "Blunder"
             } else {
@@ -205,6 +370,7 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
                 color_rgb: bucket.color_rgb(),
             })
         }
+        mi = mi + 1u64
     }
 
     GameReviewSummary {
