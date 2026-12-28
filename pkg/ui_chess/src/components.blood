@@ -872,19 +872,18 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
     let bar_d_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.70)) })
     let bar_b_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.chart_black_rgb, 1.0)) })
 
-    v.col("ms_body", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+    // Bounded scrollable container prevents Masters content from ever overflowing into the engine strip below.
+    v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
         v.text("ms_eco", eco_lbl, kit.text_primary)
         match s.lichess_auth {
             LichessAuthState.SignedOut => {
-                v.text("ms_state", "Sign in with Lichess to browse real Masters games.", kit.text_muted)
-                v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+                v.text("ms_state", "Sign in with Lichess to browse Masters games.", kit.text_muted)
                 v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
                     v.button_styled("ms_auth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
                 }
             },
             LichessAuthState.Authorizing => {
                 v.text("ms_state", "Opening Lichess in browser...", kit.text_muted)
-                v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
             },
             LichessAuthState.Connected { username } => {
                 match s.masters_fetch {
@@ -908,7 +907,7 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                             v.text("ms_nov", "No master games reached this position.", kit.text_muted)
                         } else {
                             let mi = 0u64
-                            let max_r = std.num.min(s.masters_moves.len(), 4u64)
+                            let max_r = std.num.min(s.masters_moves.len(), 5u64)
                             while mi < max_r {
                                 let row = s.masters_moves[mi]
                                 let bar_total: f32 = 88.0
@@ -935,9 +934,25 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                                 mi = mi + 1u64
                             }
                         }
+                        // Top Master Games from this position — tap any game to load its full PGN onto the board
+                        if !s.masters_games.is_empty() {
+                            v.text("ms_gm_hdr", "Top master games", kit.text_side_muted)
+                            v.col("ms_gm_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                let gi = 0u64
+                                let max_g = std.num.min(s.masters_games.len(), 4u64)
+                                while gi < max_g {
+                                    let g = s.masters_games[gi]
+                                    if gi > 0u64 {
+                                        draw_hairline(mut v, kit, "ms_gh_${gi}")
+                                    }
+                                    let detail = if g.year.is_empty() { "${g.result} ›" } else { "${g.year} · ${g.result} ›" }
+                                    draw_menu_row(mut v, kit, "ms_gm_${gi}", "${g.white} vs ${g.black}", detail, false, Msg.LoadMastersGame { index: gi })
+                                    gi = gi + 1u64
+                                }
+                            }
+                        }
                     },
                 }
-                v.col("ms_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
                 v.row("ms_foot", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
                     v.rect("ms_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: kit.eng_dot_live })
                     v.row("ms_ug", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>

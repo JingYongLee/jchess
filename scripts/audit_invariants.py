@@ -186,6 +186,23 @@ def check_ui_glyph_coverage() -> None:
     print(f"OK: all UI glyphs in pkg/ui_chess covered by outfit_regular.ttf ({len(cps)} glyphs)")
 
 
+def check_workspace_tab_scroll_bounds() -> None:
+    """Every workspace tab body (Moves, Masters, Report) must live in a bounded v.scroll(...)
+    so variable-height content can never overflow into the inline engine strip below."""
+    ui_chess = (ROOT / "pkg/ui_chess/src/ui_chess.blood").read_text()
+    comps = (ROOT / "pkg/ui_chess/src/components.blood").read_text()
+    required = [
+        ("Moves tab scroll", 'v.scroll("moves_scroll"', ui_chess),
+        ("Report tab scroll", 'v.scroll("rpt_scroll"', ui_chess),
+        ("Masters tab scroll", 'v.scroll("ms_scroll"', comps),
+    ]
+    for label, needle, src in required:
+        if needle not in src:
+            fail(f"{label} missing bounded scroll container ({needle})")
+            return
+    print("OK: all 3 workspace tabs (Moves, Masters, Report) bounded by v.scroll containers")
+
+
 def main() -> None:
     check_font_face_bindings()
     check_ui_glyph_coverage()
@@ -194,6 +211,7 @@ def main() -> None:
     check_gear_icon_aspect_ratio()
     check_oauth_redirect_parity()
     check_state_machine_invariants()
+    check_workspace_tab_scroll_bounds()
     check_apk_16k_alignment()
     if ERRORS:
         sys.exit(1)

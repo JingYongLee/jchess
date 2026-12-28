@@ -137,6 +137,7 @@ pub enum Msg {
     RequestLichessAuth
     RequestLichessDisconnect
     PlayMastersMove { index: u64 }
+    LoadMastersGame { index: u64 }
     RequestMaia2Download
     ScrubSparkline { bucket: u64, total_buckets: u64 }
     ToggleSound
@@ -218,6 +219,14 @@ pub struct MastersMoveRow {
     pub black_pct: u32 = 33u32
 }
 
+pub struct MastersGameRow {
+    pub id: str
+    pub white: str
+    pub black: str
+    pub year: str
+    pub result: str
+}
+
 pub struct BoardApp {
     pub tree: chess.MoveTree
     pub flipped: bool = false
@@ -286,6 +295,7 @@ pub struct BoardApp {
     pub lichess_auth: LichessAuthState = LichessAuthState.SignedOut
     pub masters_fetch: MastersFetchState = MastersFetchState.Idle
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
+    pub masters_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
     pub review_state: ReviewState = ReviewState.Idle
@@ -398,6 +408,7 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         s.masters_opt_in = false
         s.masters_fetch = MastersFetchState.Idle
         s.masters_moves.clear()
+        s.masters_games.clear()
         return
     }
     if payload.starts_with("MASTERS_429") {
@@ -416,6 +427,7 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         return
     }
     s.masters_moves.clear()
+    s.masters_games.clear()
     s.banner = StatusBanner.None
     let first = true
     for line in payload.split("\n") {
@@ -427,7 +439,15 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
             continue
         }
         let parts = line.split("|")
-        if parts.len() >= 4u64 {
+        if parts.len() >= 6u64 && parts[0u64] == "G" {
+            s.masters_games.push(MastersGameRow {
+                id: parts[1u64].clone(),
+                white: parts[2u64].clone(),
+                black: parts[3u64].clone(),
+                year: parts[4u64].clone(),
+                result: parts[5u64].clone(),
+            })
+        } else if parts.len() >= 4u64 {
             let wp = if parts.len() >= 7u64 { std.num.parse_u32(parts[4u64]) ?? 34u32 } else { 34u32 }
             let dp = if parts.len() >= 7u64 { std.num.parse_u32(parts[5u64]) ?? 33u32 } else { 33u32 }
             let bp = if parts.len() >= 7u64 { std.num.parse_u32(parts[6u64]) ?? 33u32 } else { 33u32 }
@@ -1891,6 +1911,17 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.RequestLichessDisconnect => {
             s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DisconnectLichess }
+        },
+        Msg.LoadMastersGame { index } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if index < s.masters_games.len() {
+                let gid = s.masters_games[index].id.clone()
+                if !gid.is_empty() {
+                    s.push_effect(HostEffect.LoadMasterGame { id: gid })
+                }
+            }
         },
         Msg.PlayMastersMove { index } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {

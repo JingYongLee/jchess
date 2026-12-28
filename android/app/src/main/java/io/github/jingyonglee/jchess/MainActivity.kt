@@ -277,6 +277,11 @@ class MainActivity : ComponentActivity() {
         } else if (req.startsWith("MASTERS:")) {
             val fen = req.removePrefix("MASTERS:")
             fetchMastersAsync(fen)
+        } else if (req.startsWith("LOAD_MASTER_GAME:")) {
+            val gid = req.removePrefix("LOAD_MASTER_GAME:").trim()
+            if (gid.isNotEmpty()) {
+                fetchPublicLichessGameAsync(gid)
+            }
         } else if (req == "LICHESS_DISCONNECT") {
             lichessToken = null
             synchronized(mastersCache) { mastersCache.clear() }
@@ -671,6 +676,28 @@ class MainActivity : ComponentActivity() {
                                 .append(wp).append('|')
                                 .append(dp).append('|')
                                 .append(bp).append('\n')
+                        }
+                    }
+                    val topGames = json.optJSONArray("topGames")
+                    if (topGames != null) {
+                        for (i in 0 until minOf(topGames.length(), 4)) {
+                            val g = topGames.getJSONObject(i)
+                            val gid = g.optString("id")
+                            val wName = g.optJSONObject("white")?.optString("name")?.substringBefore(",") ?: "White"
+                            val bName = g.optJSONObject("black")?.optString("name")?.substringBefore(",") ?: "Black"
+                            val yr = if (g.has("year") && !g.isNull("year")) g.optInt("year").toString() else ""
+                            val res = when (g.optString("winner")) {
+                                "white" -> "1-0"
+                                "black" -> "0-1"
+                                else -> "1/2"
+                            }
+                            if (gid.isNotEmpty()) {
+                                sb.append("G|").append(gid).append('|')
+                                    .append(wName).append('|')
+                                    .append(bName).append('|')
+                                    .append(yr).append('|')
+                                    .append(res).append('\n')
+                            }
                         }
                     }
                     val payload = sb.toString()
