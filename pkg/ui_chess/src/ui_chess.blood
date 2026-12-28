@@ -4153,6 +4153,13 @@ priv fn split_pv_two_lines(full_san: str) -> (str, str) {
 }
 
 pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
+    // Always read v.width()/v.height() so Blood ui marks this frame `reads_viewport = true`
+    // and immediately rebuilds on compositor/window resize (no stale 1120x720 cold-launch frame!).
+    let live_vw = v.width()
+    let live_vh = v.height()
+    let vp_w: f32 = if live_vw > 0.0 { live_vw } else { s.viewport_w }
+    let vp_h: f32 = if live_vh > 0.0 { live_vh } else { s.viewport_h }
+
     let pal = palette_for(s.board_theme, s.surface_mode)
     let kit = UiKit.build(mut v, pal)
     let pos = s.current_position()
@@ -4183,9 +4190,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let threat_tint_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xE11D48u32, 0.28)),
     })
-    let budget = compute_desktop_layout_budget(s.viewport_w, s.viewport_h, s.layout_mode, s.desktop_sidebar_open)
+    let budget = compute_desktop_layout_budget(vp_w, vp_h, s.layout_mode, s.desktop_sidebar_open)
     let is_landscape = budget.size_class != WindowSizeClass.StackedNarrow
-    let is_compact = s.viewport_w < 340.0 || (!is_landscape && s.viewport_h < 640.0)
+    let is_compact = vp_w < 340.0 || (!is_landscape && vp_h < 640.0)
     let pad_l: f32 = s.inset_left + if is_compact { 8.0 } else { 12.0 }
     let pad_r: f32 = s.inset_right + if is_compact { 8.0 } else { 12.0 }
     let pad_t: f32 = s.inset_top + 6.0
@@ -4196,19 +4203,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let eval_w: f32 = 8.0
     let eval_gap: f32 = 6.0
     let side_row_h: f32 = 20.0
-    let show_desktop_chrome = budget.show_rail || s.layout_mode == LayoutMode.Desktop || s.viewport_w >= 1100.0
+    let show_desktop_chrome = budget.show_rail || s.layout_mode == LayoutMode.Desktop || vp_w >= 1100.0
     let tab_bar_h: f32 = if is_landscape && show_desktop_chrome && !s.game_tabs.is_empty() { 38.0 } else { 0.0 }
     let max_sq: f32 = if is_landscape {
-        let avail_h = s.viewport_h - pad_t - pad_b - tab_bar_h - (side_row_h * 2.0) - 8.0
+        let avail_h = vp_h - pad_t - pad_b - tab_bar_h - (side_row_h * 2.0) - 8.0
         let resize_handle_w: f32 = 24.0
-        let avail_w_cap = s.viewport_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - budget.min_right_w
+        let avail_w_cap = vp_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - budget.min_right_w
         let cap = if avail_w_cap < avail_h { avail_w_cap } else { avail_h }
         cap / 8.0
     } else {
-        let avail_w = s.viewport_w - pad_l - pad_r - eval_w - eval_gap
-        let min_ws_h: f32 = if is_compact { 132.0 } else if s.viewport_h >= 850.0 && s.viewport_w >= 600.0 { 260.0 } else { 185.0 }
+        let avail_w = vp_w - pad_l - pad_r - eval_w - eval_gap
+        let min_ws_h: f32 = if is_compact { 132.0 } else if vp_h >= 850.0 && vp_w >= 600.0 { 260.0 } else { 185.0 }
         // Budget header(44) + 2*side_row(40) + resize(14) + dock(44) + gaps(36) + min workspace
-        let max_board_h = s.viewport_h - pad_t - pad_b - 44.0 - (side_row_h * 2.0) - 14.0 - 44.0 - 36.0 - min_ws_h
+        let max_board_h = vp_h - pad_t - pad_b - 44.0 - (side_row_h * 2.0) - 14.0 - 44.0 - 36.0 - min_ws_h
         let cap = if max_board_h < avail_w { max_board_h } else { avail_w }
         cap / 8.0
     }
@@ -4398,7 +4405,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             // LANDSCAPE / DESKTOP: Flush 52dp Pure-SVG Rail + Optional Drawer + Board Column + Flat Integrated Inspector
             v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: if budget.show_rail { 0.0 } else { 10.0 } }) { mut v =>
                 if budget.show_rail {
-                    draw_desktop_icon_rail(mut v, kit, s, s.viewport_w >= 1280.0)
+                    draw_desktop_icon_rail(mut v, kit, s, vp_w >= 1280.0)
                 }
                 if budget.show_drawer {
                     draw_desktop_left_sidebar(mut v, kit, s)
