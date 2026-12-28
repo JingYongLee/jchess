@@ -9,14 +9,137 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_LINUX_X64_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+  BLOOD_MACOS_ARM64_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+
 jobs:
+  linux-desktop:
+    name: Build Linux Desktop (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (Linux x86_64, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
+          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Install Linux desktop dev headers
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxcb1-dev libxkbcommon-dev libvulkan-dev \
+            libfreetype-dev libfontconfig1-dev libgl-dev
+
+      - name: Build & package jchess-linux-x86_64.tar.gz
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          mkdir -p release-dist/pkg-linux/scripts
+          blood build pkg/app_desktop/ -o release-dist/pkg-linux/jchess-desktop
+          cp -R assets release-dist/pkg-linux/assets
+          cp scripts/desktop_host_helper.py scripts/bluez_ble_bridge.py release-dist/pkg-linux/scripts/
+          tar -czf release-dist/jchess-linux-x86_64.tar.gz -C release-dist/pkg-linux .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-desktop
+          path: release-dist/jchess-linux-x86_64.tar.gz
+          retention-days: 14
+
+  macos-desktop:
+    name: Build macOS Desktop (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (macOS arm64, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
+          echo "${BLOOD_MACOS_ARM64_SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Build & package jchess-macos-arm64.tar.gz
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          mkdir -p release-dist/pkg-macos/scripts
+          blood build pkg/app_desktop/ -o release-dist/pkg-macos/jchess-desktop
+          cp -R assets release-dist/pkg-macos/assets
+          cp scripts/desktop_host_helper.py release-dist/pkg-macos/scripts/
+          tar -czf release-dist/jchess-macos-arm64.tar.gz -C release-dist/pkg-macos .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-desktop
+          path: release-dist/jchess-macos-arm64.tar.gz
+          retention-days: 14
+
+  ios-staticlib:
+    name: Build iOS Staticlib (sim arm64)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (macOS arm64, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
+          echo "${BLOOD_MACOS_ARM64_SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Build & package jchess-ios-sim-arm64.tar.gz
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          ./scripts/build_ios_staticlib.sh
+          mkdir -p release-dist
+          tar -czf release-dist/jchess-ios-sim-arm64.tar.gz -C build/ios libjchess_ios.a jchess_ios.h
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-ios-staticlib
+          path: release-dist/jchess-ios-sim-arm64.tar.gz
+          retention-days: 14
+
   android-release:
     name: Build 16 KiB Android APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
@@ -24,44 +147,65 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Blood 0.0.25 (SHA-256 verified)
-        shell: bash
+      - name: Install Blood toolchain (Linux x86_64, SHA-256 verified)
         run: |
           set -euo pipefail
-          URL="https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz"
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o /tmp/blood.tar.gz
-          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  /tmp/blood.tar.gz" | sha256sum -c -
+          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.blood"
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           rm -f /tmp/blood.tar.gz
           BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-          "$BLOOD_BIN" --version
 
-      - name: Build 16 KiB libjchess.so, libstockfish.so, libpatricia.so
-        shell: bash
+      - name: Build 16 KiB libjchess.so & bundled Android engines
         run: |
           set -euo pipefail
+          blood pkg fetch
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
           ./scripts/build_android_cdylib.sh
           python3 scripts/build_stockfish.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
           python3 scripts/build_patricia.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
+          python3 scripts/build_berserk.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
+          python3 scripts/build_plentychess.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
+          python3 scripts/build_lc0.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
 
       - name: Assemble Android Release & Debug APKs
-        shell: bash
         run: |
           set -euo pipefail
           ./android/gradlew -p android assembleRelease assembleDebug
           mkdir -p release-dist
           cp android/app/build/outputs/apk/debug/app-debug.apk release-dist/jchess-android-arm64-debug.apk
           cp android/app/build/outputs/apk/release/app-release-unsigned.apk release-dist/jchess-android-arm64-release-unsigned.apk
-          (cd release-dist && sha256sum *.apk > SHA256SUMS.txt)
 
-      - name: Upload Release Artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d196a052 # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: jchess-android-apks
+          name: release-android-apks
           path: release-dist/
+          retention-days: 14
+
+  publish-release:
+    name: Assemble SHA256SUMS & Publish Release
+    needs: [linux-desktop, macos-desktop, ios-staticlib, android-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: release-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd release-all && sha256sum * | tee SHA256SUMS.txt)
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jchess-release-bundle
+          path: release-all/
           retention-days: 14
 
       - name: Publish GitHub Release (on tag push)
@@ -69,6 +213,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-dist/* \
+          gh release create "${GITHUB_REF_NAME}" release-all/* \
             --title "jchess ${GITHUB_REF_NAME}" \
             --generate-notes
