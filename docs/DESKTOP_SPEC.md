@@ -4,65 +4,89 @@
 
 | Benchmark | Strengths Adopted in `jchess` Desktop | Anti-Patterns Avoided |
 |---|---|---|
-| **En Croissant** | Multi-tab top bar (open multiple games/studies), local SQLite reference DB, clean modern dark/light cards, PGN annotations & repertoire SRS | Electron memory overhead; fragmented modal trees |
+| **En Croissant** | Multi-tab top bar (open multiple games/studies), flush monochrome SVG rail, local SQLite reference DB, PGN annotations & repertoire SRS | Electron memory overhead; fragmented modal trees |
 | **Nibbler** | Real-time Lc0 policy/visit-count/WDL overlays, crisp multi-PV comparison, keyboard-first stepping | Cluttered raw debug tables with poor visual hierarchy |
-| **ChessBase / HIARCS Pro** | Concurrent multi-engine kibitzers (2–3 engines side-by-side with disagreement highlights), full PGN round-trip (`{comments}`, NAGs, `[%cal]`, `[%csl]`, `[%clk]`), local 5–6-piece Syzygy | Dated Windows 95 chrome; low-contrast dense toolbars |
+| **ChessBase / HIARCS Pro** | Concurrent multi-engine kibitzers (2–3 engines side-by-side with disagreement highlights), 2-column algebraic move table, full PGN round-trip (`{comments}`, NAGs, `[%cal]`, `[%csl]`, `[%clk]`), local 5–6-piece Syzygy | Dated Windows 95 chrome; low-contrast dense toolbars |
 | **Chessable MoveTrainer** | Level-based Spaced-Repetition System (SRS) extending `Retry Mistakes` for White/Black opening repertoires | Paywalled / cloud-only training lock-in |
-| **Lichess Study & Analysis** | Instant `Masters | Lichess | My Games` explorer, Cloud Eval fallback, Study/Broadcast URL import, single premove, right-click colored arrows/squares | Browser-only local engine limits (WASM threads/hash) |
-| **ChessEver** | Clean tabbed inspector with synchronized variation tree + inline notes | Single-engine ceiling |
+| **Lichess Study & Analysis** | Instant `Masters \| Lichess \| My Games` explorer, Cloud Eval fallback, Study/Broadcast URL import, single premove, right-click colored arrows/squares | Browser-only local engine limits (WASM threads/hash) |
+| **Linear / VS Code** | Flat graphite tonal layering (`#14171B` → `#16191D` → `#191D22`), 1dp opaque hairlines, zero box-on-box outlines, right-aligned shortcut keycaps | Boxed wireframe card stacks |
 
 ---
 
 ## 2. 4-Tier Responsive Desktop Workbench Grid
 
-Window layouts are driven by container dimensions (`classify_window_size` + `compute_desktop_layout_budget` in `pkg/ui_chess/src/desktop_workspace.blood`) with hard minimum pane widths so tiled, compact, standard, and ultrawide windows never crush or clip:
+Window layouts are driven reactively from `v.width()` / `v.height()` (`ui_chess.draw` sets `reads_viewport = true` so Wayland/X11/macOS `EV_RESIZE` triggers an immediate `FrameKind.Rebuild`) through `classify_window_size` + `compute_desktop_layout_budget` in [`pkg/ui_chess/src/desktop_workspace.blood`](../pkg/ui_chess/src/desktop_workspace.blood):
 
 | Tier | Window Condition | Layout Structure | Hard Budgets |
 |---|---|---|---|
-| **Tier 1 — Stacked Narrow** | `w < 760dp` or `w < h * 0.9` (e.g. `780×950` tiled half-screen) | Vertical `Portrait` stack (Header → Board + Eval → Dock → Tabbed Workspace) | Zero side-panel starvation |
-| **Tier 2 — Compact Split** | `760dp <= w < 1100dp` (and `w >= h * 0.9`) | 2-column (Board + single tabbed right pane; rail/drawer hidden) | `min_right_w = 320dp` |
-| **Tier 3 — Standard Desktop** | `1100dp <= w < 1440dp` (e.g. `1280×800`) | `48dp` Left Icon Rail + Resizable Board + Vertically Split Right Workbench (collapses to single pane if `h < 620dp`) | `left_chrome = 58dp`, `min_right_w = 380dp` |
-| **Tier 4 — Wide Desktop** | `w >= 1440dp` (e.g. `1576×950`) | `48dp` Left Icon Rail + Collapsible `260dp` Left Drawer (`Ctrl+B`, defaults collapsed) + Resizable Board (up to `768dp` / `96dp` squares when `>= 1200×820`) + Vertically Split Right Workbench | `min_right_w = 400dp`, drawer auto-hidden below `1280dp` |
+| **Tier 1 — Stacked Narrow** | `w < 760dp` or `w < h * 0.9` (e.g. `780 × 950` tiled half-screen) | Vertical `Portrait` stack (Header → Board + Eval → Dock → Tabbed Workspace) | `min_ws_h = 260dp` on tall narrow tiles |
+| **Tier 2 — Compact Split** | `760dp <= w < 1100dp` (and `w >= h * 0.9`, e.g. `960 × 640`) | 2-column (Board + single tabbed right pane; rail/drawer hidden) | `min_right_w = 360dp`, `max_sq = 80dp` |
+| **Tier 3 — Standard Desktop** | `1100dp <= w < 1440dp` (e.g. `1280 × 800`) | Flush `52dp` Pure-SVG Activity Rail + Resizable Board + Flat Integrated Right Inspector | `left_chrome = 53dp`, `min_right_w = 400dp`, `max_sq = 96dp` (`>= 1200 × 820`) |
+| **Tier 4 — Wide Desktop** | `w >= 1440dp` (e.g. `1576 × 950`) | Flush `52dp` Pure-SVG Rail + Collapsible `260dp` Left Drawer (`Ctrl+B`, defaults collapsed, guarded `>= 1280dp`) + Resizable Board (up to `816dp` / `102dp` squares when `>= 1440 × 880`) + Flat Integrated Right Inspector | `left_chrome = 53dp` (closed) / `314dp` (open), `min_right_w = 460dp` |
 
-### Standard & Wide Workbench (`>= 1100×620` — En Croissant / Nibbler Split)
+### Standard & Wide Workbench (`>= 1100 × 620` — Flat Graphite Shell)
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ [ Game 1 ] [ Study Ch.1 × ] [ + ]                                            │  32dp Top Tab Bar
+│ [ Game 1 ] [ + ]                                                    [?] [≡]  │  40dp Document Tab Bar
 ├───┬───────────┬──────────────────────────────────┬───────────────────────────┤
-│ P │ (Optional │   Top Player / Clock / Material  │ Opening · [Stockfish 19]  │
-│ D │  260dp    │  ┌──────────────────────────┬─┐  ├───────────────────────────┤
-│ R │  Drawer   │  │                          │E│  │ [Engines][Explorer][Rpt][A│
-│ L │  Ctrl+B:  │  │     Resizable Board      │v│  │ Top Workbench (~48% h):   │
-│ E │  DB /     │  │     (up to 768dp)        │a│  │ MultiPV + Kibitzers /     │
-│   │  Rep /    │  │     + Right-Click Arrows │l│  │ Explorer / Report / NAGs  │
-│   │  Live)    │  └──────────────────────────┴─┘  ├───────────────────────────┤
-│ T │           │   Bottom Player / Clock          │ Moves (ALWAYS visible!)   │
-│ C │           │                                  │ Variation Tree + Inline   │
-│ ≡ │           │                                  │ Eval Sparkline            │
-│   │           │                                  │ [⇅][🧠][⏮][◀][▶][⏭][≡]   │
+│ ▦ │ (Optional │   Top Player · Material       ⇅  │ Analysis  Explorer  Rpt N │  42dp Flat Tab Strip
+│ ♟ │  260dp    │  ┌──────────────────────────┬─┐  ├───────────────────────────┤
+│ 📖│  Drawer   │  │                          │E│  │ +0.36  Stockfish 19 [||]⚙ │  Content-Sized Engine
+│ 🗄│  Ctrl+B:  │  │     Resizable Board      │v│  │ +0.36  1. e4 c5 2. Nf3... │  Summary + Numbered
+│ 📡│  Rep /    │  │     (up to 816dp)        │a│  │ +0.25  1. d4 Nf6 2. c4... │  2-dp MultiPV Lines
+│   │  DB /     │  │     + 1024px HiDPI Arrows│l│  │ +0.24  1. Nf3 Nf6 2. c4.. │  (or Explorer/Report/
+│   │  Live)    │  └──────────────────────────┴─┘  ├───────────────────────────┤   Inline Notes)
+│   │           │   Bottom Player · Material       │ Moves              [Note] │  Persistent 2-Column
+│   │           │                                  │  1.  e4     c5            │  Algebraic Move Table
+│   │           │                                  │  2.  Nf3    d6            │  + Variation Sub-rows
+│ ⚙ │           │                                  ├───────────────────────────┤
+│   │           │                                  │       ⏮   ◀   ▶   ⏭       │  44dp Borderless Footer
 └───┴───────────┴──────────────────────────────────┴───────────────────────────┘
+ 52dp Pure-SVG Rail                                  Flat Graphite Inspector
 ```
 
 ---
 
 ## 3. Cross-Platform PGN Annotation Data Model (Mobile + Desktop)
 
-Every `chess.MoveNode` in `pkg/chess/src/tree.blood` preserves full PGN round-trip fidelity:
+Every `chess.MoveNode` in [`pkg/chess/src/tree.blood`](../pkg/chess/src/tree.blood) preserves full PGN round-trip fidelity:
 - **Headers (`PgnGame.headers`):** `Event`, `Site`, `Date`, `Round`, `White`, `Black`, `Result`, `ECO`, `WhiteElo`, `BlackElo`, `FEN`, `SetUp`.
 - **Comments (`comment: str`):** `{...}` text notes on root (`id == 0`) and any move node.
 - **NAGs (`nags: Vec<u8>`):** Standard numeric annotation glyphs:
   - Move quality: `$1` (`!`), `$2` (`?`), `$3` (`!!`), `$4` (`??`), `$5` (`!?`), `$6` (`?!`).
   - Positional evaluation: `$10` (`=`), `$14` (`+=`), `$15` (`=+`), `$18` (`+-`), `$19` (`-+`).
 - **Graphical Annotations (`arrows: Vec<BoardArrow>`, `highlights: Vec<SquareHighlight>`):**
-  - Serialized as standard Lichess/ChessBase `[%cal Ge2e4,Rd7d5]` and `[%csl Ye4,Bf6]` tags inside PGN comments.
-  - Colors: `G` (Green), `R` (Red), `Y` (Yellow), `B` (Blue).
+  - Serialized as standard Lichess/ChessBase `[%cal Ge2e4,Rd7d5]` and `[%csl Ye4,Bf6]` tags inside PGN comments (`G` Green, `R` Red, `Y` Yellow, `B` Blue).
 - **Clock Stamps (`clk: str`):** Preserved as `[%clk h:mm:ss]` inside PGN comments.
 
 ---
 
-## 4. Desktop Ergonomics & Hardware Parity
+## 4. Desktop Ergonomics, Shortcuts & Hardware Parity
 
-- **Keyboard Navigation:** `←`/`→` step back/forward, `↑`/`↓` switch variations, `Home`/`End` jump to start/end, `f` flip board, `Space` pause/resume engine, `Ctrl+C`/`Ctrl+V` copy/paste FEN/PGN, `Ctrl+Z` undo/back, `?` shortcuts overlay.
-- **Mouse Interactions:** Scroll wheel steps moves; right-click drag draws colored arrows (`G` default, `Shift`=Red, `Alt`=Yellow, `Ctrl`=Blue); right-click square toggles colored highlight.
-- **Linux BlueZ D-Bus Nearby Match:** Uses the exact GATT UUIDs from `BleChessTransport.kt` (`9b2d0001/0002/0003-6a63-6865-7373-626c65676174`) for direct offline Desktop ↔ Android BLE matches.
-- **Design System Rigor:** Every new component belongs in `pkg/ui_kit`, satisfies WCAG AA (`>= 4.5:1`) in both Dark and Porcelain Light modes, and is covered by VRT states at `1120×720` and `1440×900`.
+- **Keyboard Navigation (Primary modifier = `Ctrl` on Linux/Windows, `Cmd` on macOS via Blood `ui.Mods { cmd: true }`):**
+  - `Left` / `Right` — Step backward / forward
+  - `Home` / `End` — Jump to start / end
+  - `Ctrl+Z` — Step back (undo view)
+  - `F` — Flip board
+  - `Space` — Pause / resume engine
+  - `Ctrl+C` / `Ctrl+V` — Copy FEN / Paste PGN, FEN, or Lichess URL
+  - `N` — Open inline Move Notes tab
+  - `A` — Toggle board arrow/square drawing mode
+  - `Ctrl+B` — Toggle collapsible left drawer (`>= 1280dp`)
+  - `?` — Open centered Keyboard Shortcuts reference (right-aligned keycaps)
+  - `Esc` — Close open modal / cancel promotion
+- **Mouse Interactions:** Right-click drag draws colored arrows; right-click square toggles colored highlight; drag board resize divider tracks 1:1.
+- **Honest Running Engine Identity:** `BoardApp.running_engine_label()` always displays the actual spawned UCI engine binary (e.g. `Stockfish 19`) rather than mislabeling a fallback binary.
+- **Non-Blocking Background Weight Downloads:** `scripts/desktop_host_helper.py` streams Maia-2 (`~42 MB`) and Lc0 (`~35 MB`) weights in a detached background worker into `~/.local/share/jchess/weights/`, driving live `ui_kit.DownloadPhase` progress & shimmer animations in the Engines sheet.
+- **Linux BlueZ D-Bus Nearby Match:** Uses the exact GATT UUIDs from `BleChessTransport.kt` (`9b2d0001/0002/0003-6a63-6865-7373-626c65676174`) via [`scripts/bluez_ble_bridge.py`](../scripts/bluez_ble_bridge.py) for direct offline Desktop ↔ Android BLE matches.
+
+---
+
+## 5. Linux Desktop Packaging & Real-Renderer Smoke Gate
+
+Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` package Linux x86_64 Desktop through the single shared script [`scripts/package_linux_desktop.sh`](../scripts/package_linux_desktop.sh):
+
+1. Downloads and SHA-256 verifies official **`wgpu-native v29.0.1.1`** (`wgpu-linux-x86_64-release.zip`).
+2. Installs `webgpu/webgpu.h` and `webgpu/wgpu.h` into `/usr/include/webgpu` and compiles `pkg/app_desktop/` with `clang-19+` (required for C23 `#embed` in `shaders_wgsl.h`), mandatory `-DUI_LINUX_HAS_WGPU=1`, and relocatable `-Wl,-rpath,'$ORIGIN/lib'`.
+3. Bundles `lib/libwgpu_native.so` inside `jchess-linux-x86_64.tar.gz` alongside `jchess-desktop`, `assets/`, `scripts/desktop_host_helper.py`, and `scripts/bluez_ble_bridge.py` (leaving host Vulkan loader/drivers to the OS/NixOS wrapper).
+4. Removes build-time `wgpu-native` files, unpacks the tarball into a clean directory, verifies `readelf -d` + `ldd` resolve `$ORIGIN/lib/libwgpu_native.so`, and runs `./jchess-desktop --headless-render ... --frames 2` on Mesa software Vulkan (`lavapipe`), asserting a valid non-empty rendered PNG.
