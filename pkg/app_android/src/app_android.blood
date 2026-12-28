@@ -51,6 +51,7 @@ pub struct Session {
     pub last_tick_ns: u64 = 0u64
     pub last_maia2_key: str = ""
     pub last_masters_fen: str = ""
+    pub last_cloud_eval_fen: str = ""
     pub dirty: bool = false
     pub fonts_bound: bool = false
 }
@@ -495,6 +496,17 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 s.last_masters_fen = fen.clone()
                 let _ = Bridge.clip_push_req(std.bytes.of_str("MASTERS:${fen}").view_of())
             },
+            ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
+                s.last_masters_fen = fen.clone()
+                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPLORER_LICHESS:${fen}").view_of())
+            },
+            ui_chess.HostEffect.UserRecentGamesQuery { username } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("USER_GAMES:${username}").view_of())
+            },
+            ui_chess.HostEffect.CloudEvalQuery { fen } => {
+                s.last_cloud_eval_fen = fen.clone()
+                let _ = Bridge.clip_push_req(std.bytes.of_str("CLOUD_EVAL:${fen}").view_of())
+            },
             ui_chess.HostEffect.LoadMasterGame { id } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("LOAD_MASTER_GAME:${id}").view_of())
             },
@@ -573,6 +585,14 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             let _ = Bridge.clip_push_req(std.bytes.of_str(pred_req).view_of())
         }
     }
+    // Opt-in Lichess Cloud Eval auto-query on position change (Analysis mode)
+    if s.app.cloud_eval_enabled && !s.app.play.is_active() {
+        let cf = s.app.current_position().to_fen()
+        if cf != s.last_cloud_eval_fen {
+            s.last_cloud_eval_fen = cf.clone()
+            let _ = Bridge.clip_push_req(std.bytes.of_str("CLOUD_EVAL:${cf}").view_of())
+        }
+    }
     let clip_drained = 0u64
     while clip_drained < 8u64 {
         let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
@@ -590,7 +610,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             }
         }
         if !clip_text.is_empty() {
-            if clip_text.starts_with("MASTERS_") || clip_text.starts_with("LICHESS_") {
+            if clip_text.starts_with("MASTERS_") || clip_text.starts_with("LICHESS_") || clip_text.starts_with("USER_GAMES_") || clip_text.starts_with("CLOUD_EVAL_") {
                 s.app.apply_masters_payload(clip_text)
                 if clip_text.starts_with("LICHESS_AUTH|") {
                     s.last_masters_fen = ""

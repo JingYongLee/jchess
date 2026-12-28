@@ -138,6 +138,9 @@ pub enum Msg {
     RequestLichessDisconnect
     PlayMastersMove { index: u64 }
     LoadMastersGame { index: u64 }
+    LoadUserGame { index: u64 }
+    SelectExplorerSource { src: u8 }
+    ToggleCloudEval
     RequestMaia2Download
     ScrubSparkline { bucket: u64, total_buckets: u64 }
     ToggleSound
@@ -296,6 +299,10 @@ pub struct BoardApp {
     pub masters_fetch: MastersFetchState = MastersFetchState.Idle
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
     pub masters_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
+    pub user_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
+    pub explorer_source: u8 = 0u8
+    pub cloud_eval_enabled: bool = false
+    pub cloud_eval_active: bool = false
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
     pub review_state: ReviewState = ReviewState.Idle
@@ -392,6 +399,71 @@ pub fn BoardApp.refresh_opening(mut s: BoardApp) {
 /// Advances the generational analysis inbox and clears stale live eval/PVs
 /// whenever the board position or cursor changes (CLS = 0).
 pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
+    if payload.starts_with("USER_GAMES_OK") {
+        s.user_games.clear()
+        let first_u = true
+        for line in payload.split("\n") {
+            if first_u {
+                first_u = false
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() >= 6u64 && parts[0u64] == "G" {
+                s.user_games.push(MastersGameRow {
+                    id: parts[1u64].clone(),
+                    white: parts[2u64].clone(),
+                    black: parts[3u64].clone(),
+                    year: parts[4u64].clone(),
+                    result: parts[5u64].clone(),
+                })
+            }
+        }
+        return
+    }
+    if payload.starts_with("CLOUD_EVAL_OK|") {
+        let parts = payload.split("|")
+        if parts.len() >= 4u64 {
+            let depth = std.num.parse_u32(parts[1u64]) ?? 30u32
+            let cp = std.num.parse_i32(parts[2u64]) ?? 0i32
+            let moves_str = parts[3u64]
+            let pv_uci = Vec.new<str>()
+            for tok in moves_str.split(" ") {
+                if !tok.is_empty() {
+                    pv_uci.push(tok.clone())
+                }
+            }
+            if !pv_uci.is_empty() {
+                let sc = engine.Score.Cp { white_cp: cp }
+                let pv_line = engine.PvLine {
+                    rank: 1u32,
+                    depth,
+                    seldepth: depth,
+                    score: sc,
+                    bound: engine.ScoreBound.Exact,
+                    nodes: 0u64,
+                    nps: 0u64,
+                    time_ms: 0u64,
+                    wdl: .None,
+                    pv_uci: move pv_uci,
+                }
+                let pvs = Vec.new<engine.PvLine>()
+                pvs.push(move pv_line)
+                let snap = engine.AnalysisSnapshot {
+                    gen: s.analysis_inbox.focus_gen,
+                    engine_name: "Lichess Cloud",
+                    caps: s.live_analysis.caps,
+                    pvs: move pvs,
+                    lc0_stats: Vec.new<engine.Lc0MoveStat>(),
+                    bestmove: .None,
+                }
+                if s.analysis_inbox.post_snapshot(move snap) {
+                    let _ = s.pump_analysis()
+                    s.cloud_eval_active = true
+                }
+            }
+        }
+        return
+    }
     if payload.starts_with("LICHESS_AUTH|") {
         let user = payload.replace("LICHESS_AUTH|", "")
         let name = if user.is_empty() { "Connected" } else { user }
@@ -409,6 +481,7 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         s.masters_fetch = MastersFetchState.Idle
         s.masters_moves.clear()
         s.masters_games.clear()
+        s.user_games.clear()
         return
     }
     if payload.starts_with("MASTERS_429") {
@@ -466,6 +539,7 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
 }
 
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
+    s.cloud_eval_active = false
     let next_gen = s.analysis_inbox.advance_focus()
     s.live_analysis.clear_for_gen(next_gen)
     if s.maia2.is_ready() {
@@ -1396,7 +1470,8 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.show_threat = !s.show_threat
         },
         Msg.ClearAnalysis => {
-            let next_gen = s.analysis_inbox.advance_focus()
+            s.cloud_eval_active = false
+    let next_gen = s.analysis_inbox.advance_focus()
             s.live_analysis.clear_for_gen(next_gen)
         },
         Msg.PrevKeyMoment => {
@@ -1911,6 +1986,41 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.RequestLichessDisconnect => {
             s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DisconnectLichess }
+        },
+        Msg.LoadUserGame { index } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if index < s.user_games.len() {
+                let gid = s.user_games[index].id.clone()
+                if !gid.is_empty() {
+                    s.push_effect(HostEffect.LoadMasterGame { id: gid })
+                }
+            }
+        },
+        Msg.SelectExplorerSource { src } => {
+            s.explorer_source = src
+            let fen = s.current_position().to_fen()
+            if src == 0u8 {
+                s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
+                s.push_effect(HostEffect.MastersQuery { fen })
+            } else if src == 1u8 {
+                s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
+                s.push_effect(HostEffect.ExplorerLichessQuery { fen })
+            } else if src == 2u8 {
+                if s.lichess_auth is LichessAuthState.Connected { username } {
+                    s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone() })
+                }
+            }
+        },
+        Msg.ToggleCloudEval => {
+            s.cloud_eval_enabled = !s.cloud_eval_enabled
+            if !s.cloud_eval_enabled {
+                s.cloud_eval_active = false
+            } else {
+                s.push_effect(HostEffect.CloudEvalQuery { fen: s.current_position().to_fen() })
+            }
+            s.storage_dirty = true
         },
         Msg.LoadMastersGame { index } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -2908,7 +3018,7 @@ priv fn draw_two_tab_workspace(
         // First-class 3-tab segmented bar (Moves | Masters | Report) — board stays 100% visible during Report!
         v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
             v.button_styled("tab_moves", "Moves", if is_moves { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Moves })
-            v.button_styled("tab_masters", "Masters", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
+            v.button_styled("tab_masters", "Explorer", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
             v.button_styled("tab_report", "Report", if is_report { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Report })
             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
             if total_pieces <= 7u32 && !pos.castling.white_king_side.is_some() && !pos.castling.white_queen_side.is_some() && !pos.castling.black_king_side.is_some() && !pos.castling.black_queen_side.is_some() {
@@ -4331,6 +4441,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
                                 draw_hairline(mut v, kit, "hl_s3")
                                 draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
+                                draw_hairline(mut v, kit, "hl_s4")
+                                ui_kit.toggle_row_sub(mut v, kit.base, "s_cld", "Cloud eval (Lichess)", "Uses deep cached Lichess evals to save battery.", s.cloud_eval_enabled, Msg.ToggleCloudEval)
                             }
                             v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_menu_row(mut v, kit, "s_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.OpenSheet { kind: SheetKind.Appearance })

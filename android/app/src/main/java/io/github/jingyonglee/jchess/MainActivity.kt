@@ -201,8 +201,13 @@ class MainActivity : ComponentActivity() {
                 ""
             }
             if (text.isNotEmpty()) {
+                val studyMatch = Regex("""https?://(?:www\.)?lichess\.org/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?""").find(text)
                 val lichessMatch = Regex("""https?://(?:www\.)?lichess\.org/([A-Za-z0-9]{8})(?:/|\?|$)""").find(text)
-                if (lichessMatch != null) {
+                if (studyMatch != null) {
+                    val studyId = studyMatch.groupValues[1]
+                    val chapterId = studyMatch.groupValues.getOrNull(2).orEmpty()
+                    fetchLichessStudyPgnAsync(studyId, chapterId)
+                } else if (lichessMatch != null) {
                     val gameId = lichessMatch.groupValues[1]
                     fetchPublicLichessGameAsync(gameId)
                 } else {
@@ -276,7 +281,18 @@ class MainActivity : ComponentActivity() {
             LichessOAuthHelper.launchBrowserAuth(this, pkce)
         } else if (req.startsWith("MASTERS:")) {
             val fen = req.removePrefix("MASTERS:")
-            fetchMastersAsync(fen)
+            fetchExplorerAsync("masters", fen)
+        } else if (req.startsWith("EXPLORER_LICHESS:")) {
+            val fen = req.removePrefix("EXPLORER_LICHESS:")
+            fetchExplorerAsync("lichess", fen)
+        } else if (req.startsWith("USER_GAMES:")) {
+            val uname = req.removePrefix("USER_GAMES:").trim()
+            if (uname.isNotEmpty()) {
+                fetchUserRecentGamesAsync(uname)
+            }
+        } else if (req.startsWith("CLOUD_EVAL:")) {
+            val fen = req.removePrefix("CLOUD_EVAL:")
+            fetchCloudEvalAsync(fen)
         } else if (req.startsWith("LOAD_MASTER_GAME:")) {
             val gid = req.removePrefix("LOAD_MASTER_GAME:").trim()
             if (gid.isNotEmpty()) {
@@ -632,8 +648,115 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun fetchMastersAsync(fen: String) {
-        val cached = synchronized(mastersCache) { mastersCache[fen] }
+    private fun fetchLichessStudyPgnAsync(studyId: String, chapterId: String) {
+        maia2Executor.execute {
+            try {
+                val path = if (chapterId.isNotEmpty()) "$studyId/$chapterId.pgn" else "$studyId.pgn"
+                val url = URL("https://lichess.org/api/study/$path?clocks=false&comments=false")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 15_000
+                    setRequestProperty("Accept", "application/x-chess-pgn")
+                    lichessToken?.let { setRequestProperty("Authorization", "Bearer $it") }
+                }
+                if (conn.responseCode == 200) {
+                    val pgn = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
+                    if (pgn.isNotEmpty()) {
+                        EngineProcessHost.nativeFeedClipText(pgn.toByteArray(StandardCharsets.UTF_8))
+                        runOnUiThread { Toast.makeText(this, "Imported Lichess study $studyId", Toast.LENGTH_SHORT).show() }
+                        return@execute
+                    }
+                }
+                runOnUiThread { Toast.makeText(this, "Lichess study not found ($studyId)", Toast.LENGTH_SHORT).show() }
+            } catch (_: Exception) {
+                runOnUiThread { Toast.makeText(this, "Could not fetch Lichess study", Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun fetchUserRecentGamesAsync(username: String) {
+        maia2Executor.execute {
+            try {
+                val enc = URLEncoder.encode(username, "UTF-8")
+                val conn = (URL("https://lichess.org/api/games/user/$enc?max=15&moves=false&pgnInJson=false").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 12_000
+                    setRequestProperty("Accept", "application/x-ndjson")
+                    setRequestProperty("User-Agent", "jchess-android/0.1.0")
+                    lichessToken?.let { setRequestProperty("Authorization", "Bearer $it") }
+                }
+                if (conn.responseCode in 200..299) {
+                    val sb = StringBuilder("USER_GAMES_OK\n")
+                    conn.inputStream.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
+                        lines.take(15).forEach { line ->
+                            if (line.isNotBlank()) {
+                                val g = JSONObject(line)
+                                val gid = g.optString("id")
+                                val players = g.optJSONObject("players")
+                                val wName = players?.optJSONObject("white")?.optJSONObject("user")?.optString("name") ?: "White"
+                                val bName = players?.optJSONObject("black")?.optJSONObject("user")?.optString("name") ?: "Black"
+                                val spd = g.optString("speed", "")
+                                val res = when (g.optString("winner")) {
+                                    "white" -> "1-0"
+                                    "black" -> "0-1"
+                                    else -> "1/2"
+                                }
+                                if (gid.isNotEmpty()) {
+                                    sb.append("G|").append(gid).append('|')
+                                        .append(wName).append('|')
+                                        .append(bName).append('|')
+                                        .append(spd).append('|')
+                                        .append(res).append('\n')
+                                }
+                            }
+                        }
+                    }
+                    EngineProcessHost.nativeFeedClipText(sb.toString().toByteArray(StandardCharsets.UTF_8))
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+                // Keep UI silent on transient network error
+            }
+        }
+    }
+
+    private fun fetchCloudEvalAsync(fen: String) {
+        maia2Executor.execute {
+            try {
+                val enc = URLEncoder.encode(fen, "UTF-8")
+                val conn = (URL("https://lichess.org/api/cloud-eval?fen=$enc&multiPv=1").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6_000
+                    readTimeout = 8_000
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", "jchess-android/0.1.0")
+                }
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    val json = JSONObject(body)
+                    val depth = json.optInt("depth", 30)
+                    val pvs = json.optJSONArray("pvs")
+                    if (pvs != null && pvs.length() > 0) {
+                        val pv0 = pvs.getJSONObject(0)
+                        val cp = if (pv0.has("cp")) pv0.optInt("cp", 0) else if (pv0.optInt("mate", 0) > 0) 9999 else -9999
+                        val moves = pv0.optString("moves", "")
+                        if (moves.isNotEmpty()) {
+                            val payload = "CLOUD_EVAL_OK|$depth|$cp|$moves"
+                            EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                        }
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+                // Gracefully fall back to active local engine
+            }
+        }
+    }
+
+    private fun fetchExplorerAsync(endpoint: String, fen: String) {
+        val cacheKey = "$endpoint|$fen"
+        val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
         if (cached != null) {
             EngineProcessHost.nativeFeedClipText(cached.toByteArray(StandardCharsets.UTF_8))
             return
@@ -641,7 +764,7 @@ class MainActivity : ComponentActivity() {
         Thread({
             try {
                 val encoded = URLEncoder.encode(fen, "UTF-8")
-                val conn = (URL("https://explorer.lichess.ovh/masters?fen=$encoded&moves=5").openConnection() as HttpURLConnection).apply {
+                val conn = (URL("https://explorer.lichess.ovh/$endpoint?fen=$encoded&moves=5").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8_000
                     readTimeout = 8_000
@@ -701,7 +824,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     val payload = sb.toString()
-                    synchronized(mastersCache) { mastersCache[fen] = payload }
+                    synchronized(mastersCache) { mastersCache[cacheKey] = payload }
                     EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
                 } else {
                     EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))

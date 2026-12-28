@@ -405,7 +405,8 @@ pub fn draw_engine_strip(
                         v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                             v.text("pv_line", line_san, kit.text_primary)
                         }
-                        v.text("es_d", "d${pv.depth}", kit.text_side_muted)
+                        let d_txt = if s.cloud_eval_active { "d${pv.depth} · Cloud" } else { "d${pv.depth}" }
+                        v.text("es_d", d_txt, kit.text_side_muted)
                     }
                 }
                 v.button_styled("es_exp", "+3", kit.tape_chip, Msg.ToggleEngineStrip)
@@ -872,12 +873,18 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
     let bar_d_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.70)) })
     let bar_b_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.chart_black_rgb, 1.0)) })
 
-    // Bounded scrollable container prevents Masters content from ever overflowing into the engine strip below.
+    // Bounded scrollable container prevents Explorer content from ever overflowing into the engine strip below.
     v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        // Tonal 3-way Explorer source switcher (Masters | Lichess | My Games)
+        v.row("ex_src", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+            v.button_styled("ex_m", "Masters", if s.explorer_source == 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectExplorerSource { src: 0u8 })
+            v.button_styled("ex_l", "Lichess", if s.explorer_source == 1u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectExplorerSource { src: 1u8 })
+            v.button_styled("ex_u", "My Games", if s.explorer_source == 2u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectExplorerSource { src: 2u8 })
+        }
         v.text("ms_eco", eco_lbl, kit.text_primary)
         match s.lichess_auth {
             LichessAuthState.SignedOut => {
-                v.text("ms_state", "Sign in with Lichess to browse Masters games.", kit.text_muted)
+                v.text("ms_state", "Sign in with Lichess for Explorer & My Games.", kit.text_muted)
                 v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
                     v.button_styled("ms_auth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
                 }
@@ -886,6 +893,25 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                 v.text("ms_state", "Opening Lichess in browser...", kit.text_muted)
             },
             LichessAuthState.Connected { username } => {
+                if s.explorer_source == 2u8 {
+                    if s.user_games.is_empty() {
+                        v.text("ug_empty", "Tap My Games to load recent Lichess games.", kit.text_muted)
+                    } else {
+                        v.col("ug_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                            let ui_i = 0u64
+                            let max_ug = std.num.min(s.user_games.len(), 12u64)
+                            while ui_i < max_ug {
+                                let ug = s.user_games[ui_i]
+                                if ui_i > 0u64 {
+                                    draw_hairline(mut v, kit, "ug_h_${ui_i}")
+                                }
+                                let det = if ug.year.is_empty() { "${ug.result} ›" } else { "${ug.year} · ${ug.result} ›" }
+                                draw_menu_row(mut v, kit, "ug_r_${ui_i}", "${ug.white} vs ${ug.black}", det, false, Msg.LoadUserGame { index: ui_i })
+                                ui_i = ui_i + 1u64
+                            }
+                        }
+                    }
+                } else {
                 match s.masters_fetch {
                     MastersFetchState.Idle | MastersFetchState.Loading { .. } => {
                         v.text("ms_loading", "Loading Masters games...", kit.text_muted)
@@ -936,7 +962,8 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                         }
                         // Top Master Games from this position — tap any game to load its full PGN onto the board
                         if !s.masters_games.is_empty() {
-                            v.text("ms_gm_hdr", "Top master games", kit.text_side_muted)
+                            let gm_hdr = if s.explorer_source == 1u8 { "Top Lichess games" } else { "Top master games" }
+                            v.text("ms_gm_hdr", gm_hdr, kit.text_side_muted)
                             v.col("ms_gm_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 let gi = 0u64
                                 let max_g = std.num.min(s.masters_games.len(), 4u64)
@@ -952,6 +979,7 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                             }
                         }
                     },
+                }
                 }
                 v.row("ms_foot", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
                     v.rect("ms_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: kit.eng_dot_live })

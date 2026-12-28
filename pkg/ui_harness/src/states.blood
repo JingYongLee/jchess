@@ -61,6 +61,17 @@ pub struct UiStateSpec {
     pub show_threat: bool = false
     pub active_engine_id: str = "stockfish"
     pub masters_opt_in: bool = false
+    pub play_hub_mode: u8 = 0u8
+    pub play_setup_step: u8 = 0u8
+    pub open_disclosure: u8 = 0u8
+    pub ble_preflight: ui_chess.BlePreflightState = ui_chess.BlePreflightState.Ready
+    pub engine_strip_expanded: bool = false
+    pub explorer_source: u8 = 0u8
+    pub explorer_loaded: bool = false
+    pub retry_drill_active: bool = false
+    pub premove_queued: bool = false
+    pub cloud_eval_active: bool = false
+    pub untimed_setup: bool = false
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -309,6 +320,44 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
     app.active_tab = spec.tab
     app.sheet = spec.sheet
     app.banner = spec.banner
+    app.play_hub_mode = spec.play_hub_mode
+    app.play_setup_step = spec.play_setup_step
+    app.open_disclosure = spec.open_disclosure
+    app.ble_preflight = spec.ble_preflight
+    app.engine_strip_expanded = spec.engine_strip_expanded
+    app.explorer_source = spec.explorer_source
+    if spec.untimed_setup {
+        app.play_draft.tc.base_ms = 0i64
+        app.play_draft.tc.bonus_ms = 0i64
+        app.play_draft.custom_minutes = 0u32
+    }
+    if spec.explorer_loaded {
+        app.apply_masters_payload("LICHESS_AUTH|Grandmaster")
+        if spec.explorer_source == 2u8 {
+            app.apply_masters_payload("USER_GAMES_OK\nG|gm100001|Grandmaster|StockfishBot|blitz|1-0\nG|gm100002|TacticalPro|Grandmaster|rapid|0-1\nG|gm100003|Grandmaster|EndgameAce|classical|1/2\n")
+        } else {
+            app.apply_masters_payload("MASTERS_OK\nNf6|g8f6|18420|38/34/28%|38|34|28\na6|a7a6|9140|36/35/29%|36|35|29\nNc6|b8c6|6210|41/32/27%|41|32|27\nG|top00001|Carlsen|Nepomniachtchi|2021|1-0\nG|top00002|Kasparov|Topalov|1999|1-0\n")
+        }
+    }
+    if spec.retry_drill_active {
+        app.retry_drill = ui_chess.RetryDrillState.Active {
+            km_indices: [0u64],
+            cur: 0u64,
+            hint_shown: true,
+            solved: false,
+            feedback: "Hint: move the piece on g8.",
+        }
+    }
+    if spec.premove_queued {
+        app.play.premove = .Some(ui_chess.Premove {
+            from: chess.Square { file: 6u8, rank: 0u8 },
+            to: chess.Square { file: 5u8, rank: 2u8 },
+        })
+    }
+    if spec.cloud_eval_active {
+        app.cloud_eval_enabled = true
+        app.cloud_eval_active = true
+    }
     app
 }
 
@@ -871,6 +920,388 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Light,
         board_theme: ui_chess.BoardTheme.Green,
         sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+    })
+
+    // --- Group 9: Portrait Curated Coverage Expansion (59-70) ---
+    out.push(UiStateSpec {
+        id: "59_portrait_play_step2_disclosure",
+        label: "Play Setup Step 2 + Bonus (i) Disclosure",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_setup_step: 1u8,
+        open_disclosure: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "60_portrait_play_step2_untimed",
+        label: "Play Setup Step 2 Untimed (Off)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_setup_step: 1u8,
+        untimed_setup: true,
+    })
+    out.push(UiStateSpec {
+        id: "61_portrait_play_pass_and_play",
+        label: "Play Hub Step 1: Pass & Play",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_hub_mode: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "62_portrait_nearby_bt_off",
+        label: "Play Hub Nearby: Bluetooth Off Preflight",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_hub_mode: 2u8,
+        ble_preflight: ui_chess.BlePreflightState.BluetoothOff,
+    })
+    out.push(UiStateSpec {
+        id: "63_portrait_nearby_perm_needed",
+        label: "Play Hub Nearby: Permission Preflight",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_hub_mode: 2u8,
+        ble_preflight: ui_chess.BlePreflightState.PermissionNeeded,
+    })
+    out.push(UiStateSpec {
+        id: "64_portrait_explorer_masters_loaded",
+        label: "Explorer: Masters Moves + Top Master Games",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        explorer_loaded: true,
+    })
+    out.push(UiStateSpec {
+        id: "65_portrait_explorer_my_games",
+        label: "Explorer: My Recent Lichess Games",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.SlateBlue,
+        tab: ui_chess.PanelTab.Masters,
+        explorer_source: 2u8,
+        explorer_loaded: true,
+    })
+    out.push(UiStateSpec {
+        id: "66_portrait_report_retry_drill",
+        label: "Docked Report v3 + Retry Mistakes Drill",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+        retry_drill_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "67_portrait_engine_strip_expanded",
+        label: "Expanded 3-Line Engine Strip + Cloud Chip",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        engine_strip_expanded: true,
+        cloud_eval_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "68_portrait_premove_queued",
+        label: "Play Mode: Lichess Single Premove Tint",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PlayClockRunning,
+        premove_queued: true,
+    })
+    out.push(UiStateSpec {
+        id: "69_portrait_engines_lc0",
+        label: "Sheet: Engines (Leela Lc0 Capabilities)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Walnut,
+        active_engine_id: "lc0",
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+    })
+    out.push(UiStateSpec {
+        id: "70_portrait_ruby_rose_dark",
+        label: "Harmonized Obsidian Ruby Rose Theme",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.BloodDark,
+        position: PositionPreset.PlayLowTimeReplenish,
+    })
+
+    // --- Group 10: Compact 320x568 Resilience Expansion (71-76) ---
+    out.push(UiStateSpec {
+        id: "71_compact_play_active",
+        label: "Compact 320x568 Active Play + Clocks",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PlayClockRunning,
+    })
+    out.push(UiStateSpec {
+        id: "72_compact_play_step2",
+        label: "Compact 320x568 Play Setup Step 2",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_setup_step: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "73_compact_docked_report",
+        label: "Compact 320x568 Docked Report Tab",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+    })
+    out.push(UiStateSpec {
+        id: "74_compact_sheet_menu",
+        label: "Compact 320x568 Command Menu",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandMenu },
+    })
+    out.push(UiStateSpec {
+        id: "75_compact_sheet_engines",
+        label: "Compact 320x568 Sheet: Engines",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+    })
+    out.push(UiStateSpec {
+        id: "76_compact_sheet_editor",
+        label: "Compact 320x568 Board Editor",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Walnut,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.BoardEditor },
+    })
+
+    // --- Group 11: Landscape 915x412 Short-Height Coverage (77-88) ---
+    out.push(UiStateSpec {
+        id: "77_landscape_play_active",
+        label: "Landscape Active Play + Clocks",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PlayClockRunning,
+    })
+    out.push(UiStateSpec {
+        id: "78_landscape_play_low_time",
+        label: "Landscape Low-Time + Resign? Armed",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PlayLowTimeReplenish,
+    })
+    out.push(UiStateSpec {
+        id: "79_landscape_game_over",
+        label: "Landscape Game Over Checkmate",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.GameOverCheckmate,
+    })
+    out.push(UiStateSpec {
+        id: "80_landscape_promotion",
+        label: "Landscape Promotion Picker",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PawnPromotion,
+    })
+    out.push(UiStateSpec {
+        id: "81_landscape_confirm_dialog",
+        label: "Landscape Confirm Dialog",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.ConfirmDiscardDialog,
+    })
+    out.push(UiStateSpec {
+        id: "82_landscape_vs_splash",
+        label: "Landscape VS Match Splash",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.BleVsSplash,
+    })
+    out.push(UiStateSpec {
+        id: "83_landscape_draw_offer",
+        label: "Landscape Incoming Draw Offer",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.BleDrawOffer,
+    })
+    out.push(UiStateSpec {
+        id: "84_landscape_explorer_loaded",
+        label: "Landscape Explorer Loaded + Games",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        explorer_loaded: true,
+    })
+    out.push(UiStateSpec {
+        id: "85_landscape_retry_drill",
+        label: "Landscape Report Retry Mistakes Drill",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+        retry_drill_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "86_landscape_play_step2_disc",
+        label: "Landscape Play Setup Step 2 + Disclosure",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_setup_step: 1u8,
+        open_disclosure: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "87_landscape_sheet_menu",
+        label: "Landscape Command Menu",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandMenu },
+    })
+    out.push(UiStateSpec {
+        id: "88_landscape_sheet_editor",
+        label: "Landscape Board Editor",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Walnut,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.BoardEditor },
+    })
+
+    // --- Group 12: Desktop 1120x720 Exhaustive Expansion (89-96) ---
+    out.push(UiStateSpec {
+        id: "89_desktop_play_step2_disc",
+        label: "Desktop Centered Play Setup Step 2 + Disclosure",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_setup_step: 1u8,
+        open_disclosure: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "90_desktop_nearby_preflight",
+        label: "Desktop Play Hub Nearby Preflight",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_hub_mode: 2u8,
+        ble_preflight: ui_chess.BlePreflightState.BluetoothOff,
+    })
+    out.push(UiStateSpec {
+        id: "91_desktop_explorer_loaded",
+        label: "Desktop Explorer Masters + Top Games",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        explorer_loaded: true,
+    })
+    out.push(UiStateSpec {
+        id: "92_desktop_retry_drill",
+        label: "Desktop Docked Report + Retry Drill",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.GameReviewed,
+        tab: ui_chess.PanelTab.Report,
+        retry_drill_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "93_desktop_engine_strip_expanded",
+        label: "Desktop Expanded Engine Strip + Cloud Eval",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        engine_strip_expanded: true,
+        cloud_eval_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "94_desktop_promotion_picker",
+        label: "Desktop Promotion Picker Overlay",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PawnPromotion,
+    })
+    out.push(UiStateSpec {
+        id: "95_desktop_vs_splash",
+        label: "Desktop VS Match Splash",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.BleVsSplash,
+    })
+    out.push(UiStateSpec {
+        id: "96_desktop_full_pv_modal",
+        label: "Desktop Centered Full Lines Modal",
+        group: "desktop",
+        viewport: ViewportPreset.Desktop,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.FullVariations },
     })
 
     out
