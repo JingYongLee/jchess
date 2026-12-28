@@ -131,6 +131,7 @@ pub enum Msg {
     ToggleEngineStrip
     ToggleMoveActions
     ResizeBoardDrag { ev: ui.DragEvent }
+    SnapBoardSize
     ToggleEnginePause
     PlayPvLine { index: u64 }
     RequestMastersQuery
@@ -140,6 +141,7 @@ pub enum Msg {
     LoadMastersGame { index: u64 }
     LoadUserGame { index: u64 }
     SelectExplorerSource { src: u8 }
+    SetMyGamesColor { as_white: bool }
     ToggleCloudEval
     RequestMaia2Download
     ScrubSparkline { bucket: u64, total_buckets: u64 }
@@ -239,6 +241,7 @@ pub struct BoardApp {
     pub show_move_actions: bool = false
     pub portrait_board_scale: f32 = 1.0
     pub landscape_board_scale: f32 = 1.0
+    pub resizing_board: bool = false
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
@@ -299,8 +302,10 @@ pub struct BoardApp {
     pub masters_fetch: MastersFetchState = MastersFetchState.Idle
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
     pub masters_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
+    pub player_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
     pub user_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
     pub explorer_source: u8 = 0u8
+    pub my_games_as_white: bool = true
     pub cloud_eval_enabled: bool = false
     pub cloud_eval_active: bool = false
     pub storage_db_path: Option<str> = .None
@@ -400,11 +405,16 @@ pub fn BoardApp.refresh_opening(mut s: BoardApp) {
 /// whenever the board position or cursor changes (CLS = 0).
 pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
     if payload.starts_with("USER_GAMES_OK") {
+        s.player_moves.clear()
         s.user_games.clear()
+        s.banner = StatusBanner.None
         let first_u = true
         for line in payload.split("\n") {
             if first_u {
                 first_u = false
+                continue
+            }
+            if line.is_empty() {
                 continue
             }
             let parts = line.split("|")
@@ -416,8 +426,22 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
                     year: parts[4u64].clone(),
                     result: parts[5u64].clone(),
                 })
+            } else if parts.len() >= 4u64 {
+                let wp = if parts.len() >= 7u64 { std.num.parse_u32(parts[4u64]) ?? 34u32 } else { 34u32 }
+                let dp = if parts.len() >= 7u64 { std.num.parse_u32(parts[5u64]) ?? 33u32 } else { 33u32 }
+                let bp = if parts.len() >= 7u64 { std.num.parse_u32(parts[6u64]) ?? 33u32 } else { 33u32 }
+                s.player_moves.push(MastersMoveRow {
+                    san: parts[0u64].clone(),
+                    uci: parts[1u64].clone(),
+                    games: parts[2u64].clone(),
+                    wdb: parts[3u64].clone(),
+                    white_pct: wp,
+                    draw_pct: dp,
+                    black_pct: bp,
+                })
             }
         }
+        s.masters_fetch = MastersFetchState.Loaded { fen: s.current_position().to_fen() }
         return
     }
     if payload.starts_with("CLOUD_EVAL_OK|") {
@@ -481,6 +505,7 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         s.masters_fetch = MastersFetchState.Idle
         s.masters_moves.clear()
         s.masters_games.clear()
+        s.player_moves.clear()
         s.user_games.clear()
         return
     }
@@ -1948,20 +1973,50 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.show_move_actions = !s.show_move_actions
         },
         Msg.ResizeBoardDrag { ev } => {
-            if ev.kind == ui.DragKind.Move {
+            if ev.kind == ui.DragKind.Start {
+                s.resizing_board = true
+            } else if ev.kind == ui.DragKind.Move {
+                s.resizing_board = true
                 let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
                 if is_land {
                     let delta = ev.dx / 240.0
                     let next = s.landscape_board_scale + delta
-                    s.landscape_board_scale = if next < 0.60 { 0.60 } else if next > 1.0 { 1.0 } else { next }
+                    s.landscape_board_scale = if next < 0.55 { 0.55 } else if next > 1.0 { 1.0 } else { next }
                 } else {
                     let delta = ev.dy / 220.0
                     let next = s.portrait_board_scale + delta
-                    s.portrait_board_scale = if next < 0.60 { 0.60 } else if next > 1.0 { 1.0 } else { next }
+                    s.portrait_board_scale = if next < 0.55 { 0.55 } else if next > 1.0 { 1.0 } else { next }
                 }
             } else if ev.kind == ui.DragKind.End {
+                s.resizing_board = false
+                let total_dx = if ev.x >= ev.start_x { ev.x - ev.start_x } else { ev.start_x - ev.x }
+                let total_dy = if ev.y >= ev.start_y { ev.y - ev.start_y } else { ev.start_y - ev.y }
+                if total_dx < 8.0 && total_dy < 8.0 {
+                    s.update(Msg.SnapBoardSize)
+                }
                 s.storage_dirty = true
             }
+        },
+        Msg.SnapBoardSize => {
+            let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
+            if is_land {
+                s.landscape_board_scale = if s.landscape_board_scale > 0.86 {
+                    0.72
+                } else if s.landscape_board_scale > 0.63 {
+                    0.55
+                } else {
+                    1.0
+                }
+            } else {
+                s.portrait_board_scale = if s.portrait_board_scale > 0.86 {
+                    0.72
+                } else if s.portrait_board_scale > 0.63 {
+                    0.55
+                } else {
+                    1.0
+                }
+            }
+            s.storage_dirty = true
         },
         Msg.PlayPvLine { index } => {
             if index < s.live_analysis.pvs.len() {
@@ -1977,7 +2032,16 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             let fen = s.current_position().to_fen()
             s.masters_opt_in = true
             s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
-            s.push_effect(HostEffect.MastersQuery { fen })
+            if s.explorer_source == 1u8 {
+                s.push_effect(HostEffect.ExplorerLichessQuery { fen })
+            } else if s.explorer_source == 2u8 {
+                if s.lichess_auth is LichessAuthState.Connected { username } {
+                    let col_s = if s.my_games_as_white { "white" } else { "black" }
+                    s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone(), color: col_s, fen })
+                }
+            } else {
+                s.push_effect(HostEffect.MastersQuery { fen })
+            }
         },
         Msg.RequestLichessAuth => {
             s.masters_opt_in = true
@@ -2009,8 +2073,19 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 s.push_effect(HostEffect.ExplorerLichessQuery { fen })
             } else if src == 2u8 {
                 if s.lichess_auth is LichessAuthState.Connected { username } {
-                    s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone() })
+                    let col_s = if s.my_games_as_white { "white" } else { "black" }
+                    s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
+                    s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone(), color: col_s, fen })
                 }
+            }
+        },
+        Msg.SetMyGamesColor { as_white } => {
+            s.my_games_as_white = as_white
+            if s.lichess_auth is LichessAuthState.Connected { username } {
+                let fen = s.current_position().to_fen()
+                let col_s = if as_white { "white" } else { "black" }
+                s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
+                s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone(), color: col_s, fen })
             }
         },
         Msg.ToggleCloudEval => {
@@ -2037,7 +2112,13 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if index < s.masters_moves.len() {
+            if s.explorer_source == 2u8 {
+                if index < s.player_moves.len() {
+                    if parse_uci_squares(s.player_moves[index].uci) is .Some((from, to)) {
+                        let _ = try_move_squares(mut s, from, to)
+                    }
+                }
+            } else if index < s.masters_moves.len() {
                 if parse_uci_squares(s.masters_moves[index].uci) is .Some((from, to)) {
                     let _ = try_move_squares(mut s, from, to)
                 }
@@ -3737,7 +3818,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                draw_board_resize_handle(mut v, kit, true)
+                draw_board_resize_handle(mut v, kit, s, true)
 
                 // Right column: Header -> Quick Action Bar -> Unified 2-Tab Workspace + Collapsible Engine Strip
                 let maia_strip = match s.maia2 {
@@ -3965,7 +4046,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
 
                 // 5. Sleek Draggable Board Resize Pill (14dp) + Board-Adjacent Quick Action Bar
-                draw_board_resize_handle(mut v, kit, false)
+                draw_board_resize_handle(mut v, kit, s, false)
                 draw_floating_dock(mut v, kit, s)
 
                 // 6. Unified 2-Tab Workspace (Moves | Masters) + Inline Collapsible Engine Strip

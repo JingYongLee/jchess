@@ -181,10 +181,21 @@ class MainActivity : ComponentActivity() {
             EngineProcessHost.nativeFeedClipText("LC0_READY|${lc0Net.absolutePath}".toByteArray(StandardCharsets.UTF_8))
         }
         val lPrefs = getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
-        lichessToken = lPrefs.getString("access_token", null)
-        if (!lichessToken.isNullOrEmpty()) {
-            val uname = lPrefs.getString("username", "Connected") ?: "Connected"
-            EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$uname".toByteArray(StandardCharsets.UTF_8))
+        val savedTok = lPrefs.getString("access_token", null)
+        lichessToken = savedTok
+        if (!savedTok.isNullOrEmpty()) {
+            val uname = lPrefs.getString("username", "").orEmpty().trim()
+            val disp = uname.ifEmpty { "Connected" }
+            EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$disp".toByteArray(StandardCharsets.UTF_8))
+            if (uname.isEmpty() || uname.equals("Connected", ignoreCase = true)) {
+                maia2Executor.execute {
+                    val realUser = LichessOAuthHelper.fetchUsername(savedTok).trim()
+                    if (realUser.isNotEmpty() && !realUser.equals("Connected", ignoreCase = true)) {
+                        lPrefs.edit().putString("username", realUser).apply()
+                        EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
+                    }
+                }
+            }
         }
         bleTransport = BleChessTransport(this) { ev ->
             EngineProcessHost.nativeFeedClipText(ev.toByteArray(StandardCharsets.UTF_8))
@@ -285,10 +296,10 @@ class MainActivity : ComponentActivity() {
         } else if (req.startsWith("EXPLORER_LICHESS:")) {
             val fen = req.removePrefix("EXPLORER_LICHESS:")
             fetchExplorerAsync("lichess", fen)
-        } else if (req.startsWith("USER_GAMES:")) {
-            val uname = req.removePrefix("USER_GAMES:").trim()
-            if (uname.isNotEmpty()) {
-                fetchUserRecentGamesAsync(uname)
+        } else if (req.startsWith("PLAYER_EXPLORER|")) {
+            val parts = req.split("|", limit = 4)
+            if (parts.size >= 4) {
+                fetchPlayerExplorerAsync(parts[1].trim(), parts[2].trim(), parts[3].trim())
             }
         } else if (req.startsWith("CLOUD_EVAL:")) {
             val fen = req.removePrefix("CLOUD_EVAL:")
@@ -674,29 +685,93 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun fetchUserRecentGamesAsync(username: String) {
+    private fun fetchPlayerExplorerAsync(username: String, color: String, fen: String) {
+        if (username.isEmpty() || username.equals("Connected", ignoreCase = true)) {
+            val tok = lichessToken
+            if (!tok.isNullOrEmpty()) {
+                maia2Executor.execute {
+                    val realUser = LichessOAuthHelper.fetchUsername(tok).trim()
+                    if (realUser.isNotEmpty() && !realUser.equals("Connected", ignoreCase = true)) {
+                        getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
+                            .edit().putString("username", realUser).apply()
+                        EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
+                        fetchPlayerExplorerAsync(realUser, color, fen)
+                    } else {
+                        EngineProcessHost.nativeFeedClipText("USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
+                    }
+                }
+            } else {
+                EngineProcessHost.nativeFeedClipText("USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
+            }
+            return
+        }
+        val safeColor = if (color == "black") "black" else "white"
+        val cacheKey = "player|${username.lowercase()}|$safeColor|$fen"
+        val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
+        if (cached != null) {
+            EngineProcessHost.nativeFeedClipText(cached.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
         maia2Executor.execute {
             try {
-                val enc = URLEncoder.encode(username, "UTF-8")
-                val conn = (URL("https://lichess.org/api/games/user/$enc?max=15&moves=false&pgnInJson=false").openConnection() as HttpURLConnection).apply {
+                val encUser = URLEncoder.encode(username, "UTF-8")
+                val encFen = URLEncoder.encode(fen, "UTF-8")
+                val url = URL("https://explorer.lichess.ovh/player?player=$encUser&color=$safeColor&fen=$encFen&recentGames=4")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 10_000
-                    readTimeout = 12_000
+                    readTimeout = 15_000
                     setRequestProperty("Accept", "application/x-ndjson")
                     setRequestProperty("User-Agent", "jchess-android/0.1.0")
                     lichessToken?.let { setRequestProperty("Authorization", "Bearer $it") }
                 }
-                if (conn.responseCode in 200..299) {
-                    val sb = StringBuilder("USER_GAMES_OK\n")
+                val code = conn.responseCode
+                if (code == 429) {
+                    EngineProcessHost.nativeFeedClipText("MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                } else if (code == 401 || code == 403) {
+                    EngineProcessHost.nativeFeedClipText("MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                } else if (code in 200..299) {
+                    // Player Explorer streams NDJSON; the last non-empty JSON line is the final aggregated response.
+                    var lastLine = ""
                     conn.inputStream.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
-                        lines.take(15).forEach { line ->
-                            if (line.isNotBlank()) {
-                                val g = JSONObject(line)
+                        for (line in lines) {
+                            val t = line.trim()
+                            if (t.startsWith("{")) {
+                                lastLine = t
+                            }
+                        }
+                    }
+                    val sb = StringBuilder("USER_GAMES_OK\n")
+                    if (lastLine.isNotEmpty()) {
+                        val json = JSONObject(lastLine)
+                        val moves = json.optJSONArray("moves")
+                        if (moves != null) {
+                            for (i in 0 until minOf(moves.length(), 5)) {
+                                val m = moves.getJSONObject(i)
+                                val w = m.optLong("white", 0L)
+                                val d = m.optLong("draws", 0L)
+                                val b = m.optLong("black", 0L)
+                                val tot = maxOf(1L, w + d + b)
+                                val wp = (w * 100L) / tot
+                                val dp = (d * 100L) / tot
+                                val bp = maxOf(0L, 100L - wp - dp)
+                                sb.append(m.optString("san")).append('|')
+                                    .append(m.optString("uci")).append('|')
+                                    .append("$tot").append('|')
+                                    .append("$wp/$dp/$bp%").append('|')
+                                    .append(wp).append('|')
+                                    .append(dp).append('|')
+                                    .append(bp).append('\n')
+                            }
+                        }
+                        val recentGames = json.optJSONArray("recentGames")
+                        if (recentGames != null) {
+                            for (i in 0 until minOf(recentGames.length(), 4)) {
+                                val g = recentGames.getJSONObject(i)
                                 val gid = g.optString("id")
-                                val players = g.optJSONObject("players")
-                                val wName = players?.optJSONObject("white")?.optJSONObject("user")?.optString("name") ?: "White"
-                                val bName = players?.optJSONObject("black")?.optJSONObject("user")?.optString("name") ?: "Black"
-                                val spd = g.optString("speed", "")
+                                val wName = g.optJSONObject("white")?.optString("name") ?: "White"
+                                val bName = g.optJSONObject("black")?.optString("name") ?: "Black"
+                                val yr = if (g.has("year") && !g.isNull("year")) g.optInt("year").toString() else ""
                                 val res = when (g.optString("winner")) {
                                     "white" -> "1-0"
                                     "black" -> "0-1"
@@ -706,17 +781,21 @@ class MainActivity : ComponentActivity() {
                                     sb.append("G|").append(gid).append('|')
                                         .append(wName).append('|')
                                         .append(bName).append('|')
-                                        .append(spd).append('|')
+                                        .append(yr).append('|')
                                         .append(res).append('\n')
                                 }
                             }
                         }
                     }
-                    EngineProcessHost.nativeFeedClipText(sb.toString().toByteArray(StandardCharsets.UTF_8))
+                    val payload = sb.toString()
+                    synchronized(mastersCache) { mastersCache[cacheKey] = payload }
+                    EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                } else {
+                    EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
             } catch (_: Exception) {
-                // Keep UI silent on transient network error
+                EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }

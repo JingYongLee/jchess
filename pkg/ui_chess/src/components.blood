@@ -327,24 +327,26 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     }
 }
 
-/// Sleek zero-bloat draggable board resize pill (`36x4dp` in Portrait, `4x36dp` in Landscape).
-pub fn draw_board_resize_handle(mut v: ui.View<Msg>, kit: UiKit, is_landscape: bool) {
+/// DroidChess-grade resizable board handle (`28dp` Portrait / `24dp` Landscape grab zone):
+/// smooth drag (`0.55..=1.00`) + tap-to-snap (`100%` <-> `72%` <-> `55%`), accent-tinted while dragging.
+pub fn draw_board_resize_handle(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, is_landscape: bool) {
+    let pill_st = if s.resizing_board { kit.turn_dot_active } else { kit.grab_handle }
     if is_landscape {
-        v.col("board_resize_handle", ui.Box { w: .Fixed(14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("board_resize_handle", ui.Box { w: .Fixed(24.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.on_drag { ev => .Some(Msg.ResizeBoardDrag { ev }) }
-            v.rect("br_pill", ui.Box { w: .Fixed(4.0), h: .Fixed(36.0), style: kit.grab_handle })
+            v.rect("br_pill", ui.Box { w: .Fixed(5.0), h: .Fixed(44.0), style: pill_st })
         }
     } else {
-        v.row("board_resize_handle", ui.Box { w: .Fill, h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+        v.row("board_resize_handle", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
             v.on_drag { ev => .Some(Msg.ResizeBoardDrag { ev }) }
-            v.rect("br_pill", ui.Box { w: .Fixed(36.0), h: .Fixed(4.0), style: kit.grab_handle })
+            v.rect("br_pill", ui.Box { w: .Fixed(44.0), h: .Fixed(5.0), style: pill_st })
         }
     }
 }
 
-/// Inline collapsible cinematic Engine Strip inside the unified workspace panel:
-/// - Collapsed (default, 1 line): `[eval] top PV · d18 [3L]` — saves ~86dp on compact phones
-/// - Expanded (on tap): Engine header + Maia-2 chip + 3 MultiPV lines + `Full` button
+/// Always-expanded configurable Engine Strip inside the unified workspace panel:
+/// Renders up to the user's configured `s.multipv` (`1..=5`, default `3`), bounded in a
+/// scrollable container when `4..=5` lines so it never overflows the workspace.
 pub fn draw_engine_strip(
     mut v: ui.View<Msg>,
     kit: UiKit,
@@ -357,97 +359,54 @@ pub fn draw_engine_strip(
         return
     }
     draw_hairline(mut v, kit, "es_div")
-    let max_pvs: u64 = if !s.engine_strip_expanded {
-        1u64
-    } else if is_compact {
-        2u64
-    } else {
-        3u64
-    }
+    let cfg_pvs: u64 = std.num.clamp(s.multipv.to_i64(), 1i64, 5i64).to_u64()
+    let max_pvs: u64 = if is_compact { std.num.min(cfg_pvs, 2u64) } else { cfg_pvs }
     let pv_count = std.num.min(s.live_analysis.pvs.len(), max_pvs)
-    v.col("engine_strip", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        if !s.engine_strip_expanded {
-            // Compact 1-line summary strip (30dp height)
-            v.row("es_compact", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
-                if pv_count == 0u64 {
-                    let out = chess.outcome(pos)
-                    let (term_badge, st_msg) = match out {
-                        chess.GameOutcome.Checkmate { winner } => match winner {
-                            chess.Side.White => ("1-0", "Checkmate · White wins"),
-                            chess.Side.Black => ("0-1", "Checkmate · Black wins"),
-                        },
-                        chess.GameOutcome.Stalemate => ("1/2", "Stalemate · Draw"),
-                        chess.GameOutcome.FiftyMoveRule => ("1/2", "Draw · 50-move rule"),
-                        chess.GameOutcome.InsufficientMaterial => ("1/2", "Draw · Insufficient material"),
-                        chess.GameOutcome.Ongoing => ("0.0", if s.engine_paused { "Engine paused" } else { "Analyzing..." }),
-                    }
-                    v.row("es_ev0", ui.Box { w: .Fixed(48.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
-                        v.text("eval_badge", term_badge, kit.eval_white_text)
-                    }
-                    v.row("es_g0", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        v.text("pv_line", st_msg, kit.text_muted)
-                    }
+    v.col("engine_strip", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        v.row("es_hdr", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+            let eng_lbl = engine.short_name_for_id(s.active_engine_id)
+            let depth_s = if pv_count > 0u64 {
+                if s.cloud_eval_active {
+                    " · d${s.live_analysis.pvs[0u64].depth} · Cloud"
                 } else {
-                    let pv = s.live_analysis.pvs[0u64]
-                    let sc = format_eval_label(pv.score)
-                    let white_adv = match pv.score {
-                        engine.Score.Cp { white_cp } => white_cp >= 0i32,
-                        engine.Score.Mate { white_mate } => white_mate > 0i32,
-                    }
-                    let pill_bg = if white_adv { kit.eval_white_box } else { kit.eval_black_box }
-                    let pill_tx = if white_adv { kit.eval_white_text } else { kit.eval_black_text }
-                    let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 4u64)
-                    v.row("es_pv0_hit", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
-                        v.on_click(Msg.PlayPvLine { index: 0u64 })
-                        v.row("ev_p", ui.Box { w: .Fixed(48.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
-                            v.text("eval_badge", sc, pill_tx)
-                        }
-                        v.row("ln_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            v.text("pv_line", line_san, kit.text_primary)
-                        }
-                        let d_txt = if s.cloud_eval_active { "d${pv.depth} · Cloud" } else { "d${pv.depth}" }
-                        v.text("es_d", d_txt, kit.text_side_muted)
-                    }
-                }
-                v.button_styled("es_exp", "+3", kit.tape_chip, Msg.ToggleEngineStrip)
-            }
-        } else {
-            // Expanded 3-line MultiPV view + Maia-2 chip + Full button
-            v.row("es_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
-                let eng_lbl = engine.short_name_for_id(s.active_engine_id)
-                let depth_s = if pv_count > 0u64 { " · d${s.live_analysis.pvs[0u64].depth}" } else { "" }
-                v.row("es_title_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.on_click(Msg.OpenSheet { kind: SheetKind.FullVariations })
-                    v.text("es_title", "${eng_lbl}${depth_s}", kit.text_side_active)
-                }
-                if !maia_summary.is_empty() && !is_compact {
-                    v.row("es_maia", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v =>
-                        v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
-                        v.text("es_mt", maia_summary, kit.text_side_muted)
-                    }
-                }
-                v.button_styled("es_full", "Full", kit.tab_idle, Msg.OpenSheet { kind: SheetKind.FullVariations })
-                v.button_styled("es_col", "1L", kit.tape_chip, Msg.ToggleEngineStrip)
-            }
-            if pv_count == 0u64 {
-                let out = chess.outcome(pos)
-                let (term_badge, st_msg) = match out {
-                    chess.GameOutcome.Checkmate { winner } => match winner {
-                        chess.Side.White => ("1-0", "Checkmate · White wins"),
-                        chess.Side.Black => ("0-1", "Checkmate · Black wins"),
-                    },
-                    chess.GameOutcome.Stalemate => ("1/2", "Stalemate · Draw"),
-                    chess.GameOutcome.FiftyMoveRule => ("1/2", "Draw · 50-move rule"),
-                    chess.GameOutcome.InsufficientMaterial => ("1/2", "Draw · Insufficient material"),
-                    chess.GameOutcome.Ongoing => ("0.0", if s.engine_paused { "Engine paused" } else { "Analyzing..." }),
-                }
-                v.row("es_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
-                    v.row("es_ev0", ui.Box { w: .Fixed(48.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
-                        v.text("eval_badge", term_badge, kit.eval_white_text)
-                    }
-                    v.text("pv_line", st_msg, kit.text_muted)
+                    " · d${s.live_analysis.pvs[0u64].depth}"
                 }
             } else {
+                ""
+            }
+            v.row("es_title_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.on_click(Msg.OpenSheet { kind: SheetKind.FullVariations })
+                v.text("es_title", "${eng_lbl}${depth_s}", kit.text_side_active)
+            }
+            if !maia_summary.is_empty() && !is_compact {
+                v.row("es_maia", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v =>
+                    v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
+                    v.text("es_mt", maia_summary, kit.text_side_muted)
+                }
+            }
+            v.button_styled("es_full", "Full", kit.tab_idle, Msg.OpenSheet { kind: SheetKind.FullVariations })
+        }
+        if pv_count == 0u64 {
+            let out = chess.outcome(pos)
+            let (term_badge, st_msg) = match out {
+                chess.GameOutcome.Checkmate { winner } => match winner {
+                    chess.Side.White => ("1-0", "Checkmate · White wins"),
+                    chess.Side.Black => ("0-1", "Checkmate · Black wins"),
+                },
+                chess.GameOutcome.Stalemate => ("1/2", "Stalemate · Draw"),
+                chess.GameOutcome.FiftyMoveRule => ("1/2", "Draw · 50-move rule"),
+                chess.GameOutcome.InsufficientMaterial => ("1/2", "Draw · Insufficient material"),
+                chess.GameOutcome.Ongoing => ("0.0", if s.engine_paused { "Engine paused" } else { "Analyzing..." }),
+            }
+            v.row("es_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("es_ev0", ui.Box { w: .Fixed(48.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
+                    v.text("eval_badge", term_badge, kit.eval_white_text)
+                }
+                v.text("pv_line", st_msg, kit.text_muted)
+            }
+        } else {
+            let max_list_h: f32 = if pv_count > 3u64 { 84.0 } else { 78.0 }
+            v.scroll("es_pv_scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_list_h, gap: 2.0 }) { mut v =>
                 let pi = 0u64
                 while pi < pv_count {
                     let pv = s.live_analysis.pvs[pi]
@@ -459,7 +418,7 @@ pub fn draw_engine_strip(
                     let pill_bg = if white_adv { kit.eval_white_box } else { kit.eval_black_box }
                     let pill_tx = if white_adv { kit.eval_white_text } else { kit.eval_black_text }
                     let line_san = format_pv_preview(pos, pv.pv_uci.view_of(), 5u64)
-                    v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(23.0), gap: 8.0, align: .Center }) { mut v =>
                         v.on_click(Msg.PlayPvLine { index: pi })
                         v.row("ev_p", ui.Box { w: .Fixed(48.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: pill_bg }) { mut v =>
                             if pi == 0u64 {
@@ -759,11 +718,9 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
         if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
             let w_kpi = if rev.white.move_count > 0u32 { "${rev.white.overall_accuracy_pct}%" } else { "-" }
             let b_kpi = if rev.black.move_count > 0u32 { "${rev.black.overall_accuracy_pct}%" } else { "-" }
-            let w_sub = if rev.white.move_count > 0u32 { "ACPL ${rev.white.avg_cpl}" } else { "No moves" }
-            let b_sub = if rev.black.move_count > 0u32 { "ACPL ${rev.black.avg_cpl}" } else { "No moves" }
-            v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
-                ui_kit.metric_tile_sub(mut v, kit.base, "kpi_w", ui_kit.MetricTileSpec { label: "White", subtitle: w_sub, value: w_kpi })
-                ui_kit.metric_tile_sub(mut v, kit.base, "kpi_b", ui_kit.MetricTileSpec { label: "Black", subtitle: b_sub, value: b_kpi })
+            v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+                ui_kit.metric_tile_sub(mut v, kit.base, "kpi_w", ui_kit.MetricTileSpec { label: "White", subtitle: "", value: w_kpi })
+                ui_kit.metric_tile_sub(mut v, kit.base, "kpi_b", ui_kit.MetricTileSpec { label: "Black", subtitle: "", value: b_kpi })
             }
             if rev.ply_white_cp.len() >= 2u64 {
                 let cur_ply = s.tree.branch_path().len() - 1u64
@@ -824,7 +781,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             }
             draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
         } else {
-            v.text("rp_empty", "Analyze accuracy, ACPL, and turning points.", kit.text_muted)
+            v.text("rp_empty", "Analyze your game for accuracy and key moments.", kit.text_muted)
         }
         v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
             match s.review_state {
@@ -893,23 +850,89 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                 v.text("ms_state", "Opening Lichess in browser...", kit.text_muted)
             },
             LichessAuthState.Connected { username } => {
+                let user_lc = username.lower()
                 if s.explorer_source == 2u8 {
-                    if s.user_games.is_empty() {
-                        v.text("ug_empty", "Tap My Games to load recent Lichess games.", kit.text_muted)
-                    } else {
-                        v.col("ug_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                            let ui_i = 0u64
-                            let max_ug = std.num.min(s.user_games.len(), 12u64)
-                            while ui_i < max_ug {
-                                let ug = s.user_games[ui_i]
-                                if ui_i > 0u64 {
-                                    draw_hairline(mut v, kit, "ug_h_${ui_i}")
-                                }
-                                let det = if ug.year.is_empty() { "${ug.result} ›" } else { "${ug.year} · ${ug.result} ›" }
-                                draw_menu_row(mut v, kit, "ug_r_${ui_i}", "${ug.white} vs ${ug.black}", det, false, Msg.LoadUserGame { index: ui_i })
-                                ui_i = ui_i + 1u64
+                    v.row("ug_col_row", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                        v.button_styled("ug_w", "As White", if s.my_games_as_white { kit.tape_active } else { kit.tape_chip }, Msg.SetMyGamesColor { as_white: true })
+                        v.button_styled("ug_b", "As Black", if !s.my_games_as_white { kit.tape_active } else { kit.tape_chip }, Msg.SetMyGamesColor { as_white: false })
+                    }
+                    match s.masters_fetch {
+                        MastersFetchState.Idle | MastersFetchState.Loading { .. } => {
+                            v.text("ug_loading", "Loading your games...", kit.text_muted)
+                        },
+                        MastersFetchState.RateLimited => {
+                            v.text("ug_err", "Lichess rate limit reached — wait a moment.", kit.text_muted)
+                            v.row("ug_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                                v.button_styled("ug_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
                             }
-                        }
+                        },
+                        MastersFetchState.Failed => {
+                            v.text("ug_err", "Could not load your games.", kit.text_muted)
+                            v.row("ug_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                                v.button_styled("ug_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                            }
+                        },
+                        MastersFetchState.Loaded { .. } => {
+                            if s.player_moves.is_empty() && s.user_games.is_empty() {
+                                v.text("ug_empty", "No games of yours reached this position.", kit.text_muted)
+                            } else {
+                                let pmi = 0u64
+                                let max_pm = std.num.min(s.player_moves.len(), 5u64)
+                                while pmi < max_pm {
+                                    let row = s.player_moves[pmi]
+                                    let bar_total: f32 = 88.0
+                                    let ww = (row.white_pct.to_f32() / 100.0) * bar_total
+                                    let dw = (row.draw_pct.to_f32() / 100.0) * bar_total
+                                    v.row_at("pm_r", pmi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+                                        v.on_click(Msg.PlayMastersMove { index: pmi })
+                                        v.row("pm_sn", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
+                                            v.text("pm_san", row.san, kit.text_primary)
+                                        }
+                                        v.row("pm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                            v.text("pm_cnt", row.games, kit.text_side_muted)
+                                        }
+                                        v.row("pm_bar", ui.Box { w: .Fixed(bar_total), h: .Fixed(8.0), gap: 0.0, style: kit.bar_track }) { mut v =>
+                                            if ww > 0.5 {
+                                                v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st })
+                                            }
+                                            if dw > 0.5 {
+                                                v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st })
+                                            }
+                                            v.rect("bb", ui.Box { w: .Fill, h: .Fixed(8.0), style: bar_b_st })
+                                        }
+                                    }
+                                    pmi = pmi + 1u64
+                                }
+                                if !s.user_games.is_empty() {
+                                    v.text("ug_hdr", "Your games from here", kit.text_side_muted)
+                                    v.col("ug_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        let ui_i = 0u64
+                                        let max_ug = std.num.min(s.user_games.len(), 6u64)
+                                        while ui_i < max_ug {
+                                            let ug = s.user_games[ui_i]
+                                            if ui_i > 0u64 {
+                                                draw_hairline(mut v, kit, "ug_h_${ui_i}")
+                                            }
+                                            let w_is_me = !user_lc.is_empty() && user_lc != "connected" && ug.white.lower() == user_lc
+                                            let b_is_me = !user_lc.is_empty() && user_lc != "connected" && ug.black.lower() == user_lc
+                                            let w_disp = if w_is_me { "me" } else { ug.white }
+                                            let b_disp = if b_is_me { "me" } else { ug.black }
+                                            let det = if ug.year.is_empty() { "${ug.result} ›" } else { "${ug.year} · ${ug.result} ›" }
+                                            v.row("ug_r_${ui_i}", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                                v.on_click(Msg.LoadUserGame { index: ui_i })
+                                                v.row("ug_nm", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                                    v.text("ug_wn", w_disp, if w_is_me { kit.text_side_active } else { kit.text_primary })
+                                                    v.text("ug_vs", "vs", kit.text_side_muted)
+                                                    v.text("ug_bn", b_disp, if b_is_me { kit.text_side_active } else { kit.text_primary })
+                                                }
+                                                v.text("ug_dt", det, kit.text_side_muted)
+                                            }
+                                            ui_i = ui_i + 1u64
+                                        }
+                                    }
+                                }
+                            }
+                        },
                     }
                 } else {
                 match s.masters_fetch {

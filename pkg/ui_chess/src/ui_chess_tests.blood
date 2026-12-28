@@ -455,7 +455,7 @@ test "uncapped_dfs_variation_tree_and_confirm_dialogs" {
     app.update(Msg.ResizeBoardDrag {
         ev: ui.DragEvent { kind: ui.DragKind.Move, x: 195.0, y: 0.0, start_x: 195.0, start_y: 100.0, dx: 0.0, dy: -200.0, rect: r },
     })
-    assert app.portrait_board_scale >= 0.60 && app.portrait_board_scale < 1.0
+    assert app.portrait_board_scale >= 0.55 && app.portrait_board_scale < 1.0
 }
 
 test "chess960_new_game_move_context_tablebase_and_export_effects" {
@@ -690,11 +690,30 @@ test "masters_top_games_parse_and_load_effect" {
     app.update(Msg.LoadMastersGame { index: 0u64 })
     assert app.host_effects.len() == 1u64
 
-    // Explorer 3-way switcher + User recent games + Cloud eval hit
-    app.apply_masters_payload("USER_GAMES_OK\nG|xyz98765|alice|bob|blitz|0-1\n")
+    // Explorer 3-way switcher + Position-filtered Player Explorer (As White | As Black) + Cloud eval hit
+    app.apply_masters_payload("LICHESS_AUTH|alice")
+    app.host_effects.clear()
+    app.update(Msg.SelectExplorerSource { src: 2u8 })
+    assert app.explorer_source == 2u8
+    assert app.my_games_as_white
+    assert app.host_effects.len() == 1u64
+    app.update(Msg.SetMyGamesColor { as_white: false })
+    assert !app.my_games_as_white
+    assert app.host_effects.len() == 2u64
+    app.apply_masters_payload("USER_GAMES_OK\ne4|e2e4|12|50/17/33%|50|17|33\nG|xyz98765|alice|bob|2025|0-1\n")
+    assert app.player_moves.len() == 1u64
     assert app.user_games.len() == 1u64
     app.update(Msg.LoadUserGame { index: 0u64 })
-    assert app.host_effects.len() == 2u64
+    assert app.host_effects.len() == 3u64
+
+    // Board tap-to-snap cycle (1.0 -> 0.72 -> 0.55 -> 1.0)
+    app.portrait_board_scale = 1.0
+    app.update(Msg.SnapBoardSize)
+    assert app.portrait_board_scale < 0.75 && app.portrait_board_scale > 0.70
+    app.update(Msg.SnapBoardSize)
+    assert app.portrait_board_scale < 0.58 && app.portrait_board_scale > 0.52
+    app.update(Msg.SnapBoardSize)
+    assert app.portrait_board_scale > 0.98
 
     app.update(Msg.ToggleCloudEval)
     assert app.cloud_eval_enabled

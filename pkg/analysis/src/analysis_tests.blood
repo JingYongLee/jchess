@@ -392,4 +392,26 @@ test "null_move_threat_significance_and_lichess_divider_and_brilliant_gate" {
     assert rep_dist.black.best_count == 0u32
     assert rep_dist.white.miss_count == 1u32
     assert rep_dist.white.mistake_count == 0u32
+
+    // Option A SEE sacrifice check:
+    // 1) Defended equal trade (Nf4 defended by Bc1, attacked by Black Knight on e6) -> SEE == 0 -> NOT a sacrifice!
+    let trade_pos = chess.Position.from_fen("4k3/8/4n3/8/8/8/4N3/2B1K3 w - - 0 1")?
+    let nf4 = chess.parse_uci_move(trade_pos, "e2f4")?
+    let after_nf4 = chess.apply_move_unchecked(trade_pos, nf4)
+    assert see_after_move_cp(trade_pos, after_nf4, nf4) == 0i32
+    assert !detect_piece_sacrifice(trade_pos, after_nf4, nf4)
+
+    // 2) Simple recapture (Bxd4 taking Black Knight, even if Black Rook can capture on d4 and White Queen defends) -> SEE >= 0
+    let recap_pos = chess.Position.from_fen("3rk3/8/8/8/3n4/8/1B1Q4/4K3 w - - 0 1")?
+    let bxd4 = chess.parse_uci_move(recap_pos, "b2d4")?
+    let after_bxd4 = chess.apply_move_unchecked(recap_pos, bxd4)
+    assert see_after_move_cp(recap_pos, after_bxd4, bxd4) >= 0i32
+    assert !detect_piece_sacrifice(recap_pos, after_bxd4, bxd4)
+
+    // 3) Genuine piece sacrifice (Rxf7 taking pawn defended by Black King) -> SEE == -400 <= -200 -> IS a sacrifice!
+    let sac_pos = chess.Position.from_fen("5k2/5p2/8/8/8/8/8/4KR2 w - - 0 1")?
+    let rxf7 = chess.parse_uci_move(sac_pos, "f1f7")?
+    let after_rxf7 = chess.apply_move_unchecked(sac_pos, rxf7)
+    assert see_after_move_cp(sac_pos, after_rxf7, rxf7) == -400i32
+    assert detect_piece_sacrifice(sac_pos, after_rxf7, rxf7)
 }

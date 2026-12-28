@@ -493,15 +493,16 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("TABLEBASE:${fen}").view_of())
             },
             ui_chess.HostEffect.MastersQuery { fen } => {
-                s.last_masters_fen = fen.clone()
+                s.last_masters_fen = "0|${fen}"
                 let _ = Bridge.clip_push_req(std.bytes.of_str("MASTERS:${fen}").view_of())
             },
             ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
-                s.last_masters_fen = fen.clone()
+                s.last_masters_fen = "1|${fen}"
                 let _ = Bridge.clip_push_req(std.bytes.of_str("EXPLORER_LICHESS:${fen}").view_of())
             },
-            ui_chess.HostEffect.UserRecentGamesQuery { username } => {
-                let _ = Bridge.clip_push_req(std.bytes.of_str("USER_GAMES:${username}").view_of())
+            ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
+                s.last_masters_fen = "2|${color}|${username}|${fen}"
+                let _ = Bridge.clip_push_req(std.bytes.of_str("PLAYER_EXPLORER|${username}|${color}|${fen}").view_of())
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
                 s.last_cloud_eval_fen = fen.clone()
@@ -557,13 +558,25 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             },
         }
     }
-    // Auto-fetch Lichess Masters when opted-in, connected, and viewing the Masters tab
-    if s.app.masters_opt_in && s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { .. } {
+    // Auto-fetch Lichess Explorer (Masters / Lichess / My Games) when connected and viewing Explorer tab
+    if s.app.masters_opt_in && s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { username } {
         let cur_fen = s.app.current_position().to_fen()
-        if cur_fen != s.last_masters_fen {
-            s.last_masters_fen = cur_fen.clone()
+        let col_s = if s.app.my_games_as_white { "white" } else { "black" }
+        let m_key = if s.app.explorer_source == 2u8 {
+            "2|${col_s}|${username}|${cur_fen}"
+        } else {
+            "${s.app.explorer_source}|${cur_fen}"
+        }
+        if m_key != s.last_masters_fen {
+            s.last_masters_fen = m_key
             s.app.masters_fetch = ui_chess.MastersFetchState.Loading { fen: cur_fen.clone() }
-            let m_req = "MASTERS:${cur_fen}"
+            let m_req = if s.app.explorer_source == 1u8 {
+                "EXPLORER_LICHESS:${cur_fen}"
+            } else if s.app.explorer_source == 2u8 {
+                "PLAYER_EXPLORER|${username}|${col_s}|${cur_fen}"
+            } else {
+                "MASTERS:${cur_fen}"
+            }
             let _ = Bridge.clip_push_req(std.bytes.of_str(m_req).view_of())
             s.dirty = true
         }
