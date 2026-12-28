@@ -73,8 +73,9 @@ class BleChessTransport(
             val dev = result?.device ?: return
             if (discoveredDevices.none { it.address == dev.address }) {
                 discoveredDevices.add(dev)
-                val name = result.scanRecord?.deviceName ?: dev.name ?: "Nearby Table (${dev.address.takeLast(5)})"
-                onEvent("BLE_PEER|$name")
+                val name = result.scanRecord?.deviceName ?: dev.name ?: "Nearby Table"
+                val suffix = dev.address.takeLast(5)
+                onEvent("BLE_PEER|$name ($suffix)")
             }
         }
 

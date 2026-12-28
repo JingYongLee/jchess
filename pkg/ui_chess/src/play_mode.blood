@@ -15,6 +15,20 @@ pub fn BonusMode.label(m: BonusMode) -> str {
     }
 }
 
+pub fn BonusMode.code(m: BonusMode) -> u8 {
+    match m {
+        BonusMode.Fischer => 0u8,
+        BonusMode.SimpleDelay => 1u8,
+        BonusMode.Bronstein => 2u8,
+    }
+}
+
+pub fn bonus_mode_from_code(c: u8) -> BonusMode {
+    if c == 1u8 { return BonusMode.SimpleDelay }
+    if c == 2u8 { return BonusMode.Bronstein }
+    BonusMode.Fischer
+}
+
 pub fn BonusMode.next(m: BonusMode) -> BonusMode {
     match m {
         BonusMode.Fischer => BonusMode.SimpleDelay,
@@ -117,10 +131,28 @@ pub fn GameResult.label(r: GameResult) -> str {
     }
 }
 
+pub fn GameResult.pgn_tag(r: GameResult) -> str {
+    match r {
+        GameResult.Ongoing => "*",
+        GameResult.WhiteWins { .. } => "1-0",
+        GameResult.BlackWins { .. } => "0-1",
+        GameResult.Draw { .. } => "1/2-1/2",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClockSnapshot {
+    pub white_ms: i64
+    pub black_ms: i64
+    pub delay_remaining_ms: i64
+}
+
 @derive(Copy, Eq, Show)
 pub struct ClockState {
     pub white_ms: i64 = 300_000i64
     pub black_ms: i64 = 300_000i64
+    pub white_sub_ns: i32 = 0i32
+    pub black_sub_ns: i32 = 0i32
     pub delay_remaining_ms: i64 = 0i64
     pub turn_spent_ms: i64 = 0i64
     pub last_tick_ns: u64 = 0u64
@@ -136,6 +168,8 @@ pub fn ClockState.for_tc(tc: TimeControl) -> ClockState {
     ClockState {
         white_ms: tc.base_ms,
         black_ms: tc.base_ms,
+        white_sub_ns: 0i32,
+        black_sub_ns: 0i32,
         delay_remaining_ms: if tc.bonus_mode == BonusMode.SimpleDelay { tc.bonus_ms } else { 0i64 },
         turn_spent_ms: 0i64,
         last_tick_ns: 0u64,
@@ -148,7 +182,24 @@ pub fn ClockState.for_tc(tc: TimeControl) -> ClockState {
     }
 }
 
-/// Advances the active player's clock by elapsed time since `last_tick_ns`.
+pub fn ClockState.snapshot(c: ClockState) -> ClockSnapshot {
+    ClockSnapshot { white_ms: c.white_ms, black_ms: c.black_ms, delay_remaining_ms: c.delay_remaining_ms }
+}
+
+pub fn ClockState.restore(mut c: ClockState, snap: ClockSnapshot) {
+    c.white_ms = snap.white_ms
+    c.black_ms = snap.black_ms
+    c.delay_remaining_ms = snap.delay_remaining_ms
+    c.white_sub_ns = 0i32
+    c.black_sub_ns = 0i32
+    c.turn_spent_ms = 0i64
+    c.white_replenish_ms = 0i32
+    c.black_replenish_ms = 0i32
+    c.replenish_ttl_ms = 0i32
+}
+
+/// Advances the active player's clock by exact elapsed nanoseconds since `last_tick_ns`
+/// (preserving sub-millisecond remainder and never silently discarding background pauses).
 /// Returns `Some(GameResult)` if the active player flagged (reached 0 ms).
 pub fn ClockState.tick(mut c: ClockState, tc: TimeControl, side: chess.Side, now_ns: u64) -> Option<GameResult> {
     if tc.base_ms <= 0i64 || now_ns == 0u64 {
@@ -158,8 +209,19 @@ pub fn ClockState.tick(mut c: ClockState, tc: TimeControl, side: chess.Side, now
         c.last_tick_ns = now_ns
         return .None
     }
-    let dt_ms: i64 = std.num.min(((now_ns - c.last_tick_ns) / 1_000_000u64).to_i64(), 1000i64)
+    let elapsed_ns: i64 = (now_ns - c.last_tick_ns).to_i64()
     c.last_tick_ns = now_ns
+    let rem_sub: i64 = match side {
+        chess.Side.White => c.white_sub_ns.to_i64(),
+        chess.Side.Black => c.black_sub_ns.to_i64(),
+    }
+    let total_ns = elapsed_ns + rem_sub
+    let dt_ms: i64 = total_ns / 1_000_000i64
+    let next_sub: i32 = (total_ns % 1_000_000i64).to_i32()
+    match side {
+        chess.Side.White => { c.white_sub_ns = next_sub },
+        chess.Side.Black => { c.black_sub_ns = next_sub },
+    }
     if dt_ms <= 0i64 {
         return .None
     }
@@ -268,6 +330,34 @@ pub enum AppMode {
 
 pub const RESIGN_ARM_TIMEOUT_MS: i64 = 3_000i64
 
+/// Separate draft state for Play Setup & BLE Lobby so editing options never mutates an active game.
+@derive(Copy, Eq, Show)
+pub struct PlaySetupDraft {
+    pub opponent: PlayOpponent = PlayOpponent.Maia2
+    pub side_choice: PlaySideChoice = PlaySideChoice.White
+    pub tc: TimeControl = TimeControl {}
+    pub hide_eval_during_play: bool = true
+    pub auto_queen: bool = false
+    pub chess960: bool = false
+    pub chess960_num: u32 = 518u32
+    pub custom_minutes: u32 = 5u32
+    pub custom_bonus_sec: u32 = 0u32
+}
+
+pub fn PlaySetupDraft.from_session(p: PlaySession, chess960: bool, chess960_num: u32) -> PlaySetupDraft {
+    PlaySetupDraft {
+        opponent: p.opponent,
+        side_choice: p.side_choice,
+        tc: p.tc,
+        hide_eval_during_play: p.hide_eval_during_play,
+        auto_queen: p.auto_queen,
+        chess960,
+        chess960_num,
+        custom_minutes: p.custom_minutes,
+        custom_bonus_sec: p.custom_bonus_sec,
+    }
+}
+
 pub struct PlaySession {
     pub mode: AppMode = AppMode.Analysis
     pub opponent: PlayOpponent = PlayOpponent.Maia2
@@ -275,16 +365,22 @@ pub struct PlaySession {
     pub human_side: chess.Side = chess.Side.White
     pub tc: TimeControl = TimeControl {}
     pub clock: ClockState = ClockState {}
+    pub clock_history: Vec<ClockSnapshot> = Vec.new<ClockSnapshot>()
     pub result: GameResult = GameResult.Ongoing
     pub hide_eval_during_play: bool = true
     pub auto_queen: bool = false
     pub resign_armed: bool = false
     pub resign_arm_elapsed_ms: i64 = 0i64
     pub draw_offered_by_peer: bool = false
+    pub draw_offer_sent: bool = false
+    pub pass_play_draw_armed: bool = false
     pub takeback_requested_by_peer: bool = false
     pub ai_requested_cursor: Option<u64> = .None
     pub custom_minutes: u32 = 5u32
     pub custom_bonus_sec: u32 = 0u32
+    pub ble_match_id: u64 = 0u64
+    pub ble_vs_splash_ms: i32 = 0i32
+    pub ble_peer_name: str = ""
 }
 
 pub fn PlaySession.idle() -> PlaySession {

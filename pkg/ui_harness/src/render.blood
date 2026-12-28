@@ -190,10 +190,16 @@ priv fn render_viewport_bucket(
     }
     defer win.close()
 
-    // Upload icon atlas once for this offscreen GPU window
-    let atlas_carrier = ui_chess.BoardApp.new()
-    atlas_carrier.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
-    let shared_icons = atlas_carrier.icon_atlas
+    // Upload dark-mode and light-mode icon atlases once for this offscreen GPU window
+    let dark_icon_carrier = ui_chess.BoardApp.new()
+    dark_icon_carrier.surface_mode = ui_chess.SurfaceMode.Dark
+    dark_icon_carrier.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
+    let dark_icons = dark_icon_carrier.icon_atlas
+
+    let light_icon_carrier = ui_chess.BoardApp.new()
+    light_icon_carrier.surface_mode = ui_chess.SurfaceMode.Light
+    light_icon_carrier.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
+    let light_icons = light_icon_carrier.icon_atlas
 
     // Cache piece atlases per PieceTheme so switching themes reuses uploaded textures
     let regent_carrier = ui_chess.BoardApp.new()
@@ -219,7 +225,10 @@ priv fn render_viewport_bucket(
         if spec.viewport == vp {
             let _ = win.set_theme(spec.ui_theme)
             let app = build_app(spec)
-            app.icon_atlas = shared_icons.clone()
+            app.icon_atlas = match spec.ui_theme {
+                ui.tokens.Theme.Light => light_icons.clone(),
+                ui.tokens.Theme.Dark => dark_icons.clone(),
+            }
             app.piece_atlas = match spec.piece_theme {
                 assets_svg.PieceTheme.Vertex => vertex_atlas.clone(),
                 _ => regent_atlas.clone(),

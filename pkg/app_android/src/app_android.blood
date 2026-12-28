@@ -92,18 +92,15 @@ priv fn sync_android_engine_focus(mut s: Session) {
         s.dirty = true
     }
 
-    // 0b. Live engine pause/resume toggle
+    // 0b. Live engine pause/resume toggle (ONLY pauses background analysis — NEVER blocks AI play turns or Game Report!)
     if s.app.engine_paused != s.synced_paused {
         s.synced_paused = s.app.engine_paused
-        if s.synced_paused {
+        if s.synced_paused && !(s.app.review_state is ui_chess.ReviewState.Running { .. }) && !s.app.play.is_ai_turn(s.app.current_position().side) {
             s.pending_uci_cmds.push("stop")
-        } else {
+        } else if !s.synced_paused {
             s.last_engine_gen = .None
         }
         s.dirty = true
-    }
-    if s.synced_paused {
-        return
     }
 
     // 1. Live engine option sync (Threads / Hash / MultiPV / Skill Level / UCI_Elo / Contempt / Normalize / Minimal / Lc0)
@@ -266,7 +263,10 @@ priv fn sync_android_engine_focus(mut s: Session) {
         return
     }
 
-    // 2. Active board focus generation -> position + go infinite
+    // 2. Active board focus generation -> position + go infinite (skipped only when analysis is paused)
+    if s.synced_paused {
+        return
+    }
     let want_gen = s.app.analysis_inbox.focus_gen
     if s.last_engine_gen != .Some(want_gen) {
         let req = s.app.current_search_request()
@@ -723,9 +723,7 @@ pub fn blood_android_event(
                 s.dirty = true
             }
         } else if kind == 2u32 {
-            // EV_RESIZE: `a` and `b` are fixed-16 dp (dp * 16.0) from native_activity.c
-            let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
-            ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+            // EV_RESIZE: update viewport & layout_mode BEFORE route() so the first rotated frame never renders stale orientation!
             if a > 0i32 && b > 0i32 {
                 s.app.viewport_w = a.to_f32() / 16.0
                 s.app.viewport_h = b.to_f32() / 16.0
@@ -734,8 +732,12 @@ pub fn blood_android_event(
                 } else {
                     ui_chess.LayoutMode.Portrait
                 }
+                s.app.arrow_overlay_key = ""
+                s.app.interaction = ui_chess.BoardInteraction.Idle
                 s.dirty = true
             }
+            let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+            ui.android.route(mut s.surface.inner.window, mut s.app, ev)
         } else if kind == 1u32 {
             // EV_TICK: tick chess clock + resign auto-disarm, upload SVG atlases, pump engine, render frame
             let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
@@ -746,6 +748,11 @@ pub fn blood_android_event(
             s.last_tick_ns = now_ns
             s.app.last_tick_ns = now_ns
             if s.app.play.tick_resign_timeout(dt_ms) {
+                s.dirty = true
+            }
+            if s.app.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
+                let rem = s.app.play.ble_vs_splash_ms - dt_ms.to_i32()
+                s.app.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
                 s.dirty = true
             }
             if s.app.play.is_active() && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
@@ -832,7 +839,7 @@ pub fn blood_android_event(
                 || s.engine_session.state is engine.State.Stopping { .. })
         let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. }
         let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-        if engine_active || review_active || clock_active || s.app.play.resign_armed {
+        if engine_active || review_active || clock_active || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         // Request predictive Back when a confirmation dialog, modal sheet, or promotion picker is open

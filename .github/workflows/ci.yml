@@ -62,16 +62,16 @@ jobs:
           python3 -m py_compile scripts/*.py
           blood test --skip-tag slow
           python3 scripts/audit_invariants.py
-          JCHESS_HARNESS_OUT=vrt-out/harness JCHESS_HARNESS_MODE=grid blood run pkg/ui_harness || \
-            JCHESS_HARNESS_OUT=vrt-out/harness JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
+          JCHESS_HARNESS_OUT=vrt-out/linux JCHESS_HARNESS_MODE=all blood run pkg/ui_harness || \
+            JCHESS_HARNESS_OUT=vrt-out/linux JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
 
-      - name: Upload VRT artifacts (if generated)
+      - name: Upload Linux VRT artifacts (contact sheets + full-res PNGs)
         if: always() && hashFiles('vrt-out/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vrt-snapshots
+          name: vrt-snapshots-linux
           path: vrt-out/
-          retention-days: 7
+          retention-days: 14
 
   android-cdylib:
     runs-on: ubuntu-24.04
@@ -132,11 +132,21 @@ jobs:
           BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
-      - name: Build iOS simulator arm64 staticlib & C header
+      - name: Build iOS simulator arm64 staticlib & capture macOS Metal headless VRT
         run: |
           set -euo pipefail
           blood pkg fetch
           ./scripts/build_ios_staticlib.sh
+          JCHESS_HARNESS_OUT=vrt-out/macos JCHESS_HARNESS_MODE=all blood run pkg/ui_harness || \
+            JCHESS_HARNESS_OUT=vrt-out/macos JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
+
+      - name: Upload macOS Metal VRT artifacts
+        if: always() && hashFiles('vrt-out/**') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vrt-snapshots-macos
+          path: vrt-out/
+          retention-days: 14
 
       - name: Upload iOS staticlib artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

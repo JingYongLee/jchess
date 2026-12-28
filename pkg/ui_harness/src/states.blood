@@ -35,6 +35,13 @@ pub enum PositionPreset {
     PawnPromotion
     EndgameSyzygy
     GameReviewed
+    PlayClockRunning
+    PlayLowTimeReplenish
+    PlayDelayShield
+    BleVsSplash
+    BleDrawOffer
+    GameOverCheckmate
+    ConfirmDiscardDialog
 }
 
 pub struct UiStateSpec {
@@ -109,8 +116,9 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
         app.inset_left = 8.0
         app.inset_right = 8.0
     } else {
-        app.inset_top = 12.0
-        app.inset_bottom = 12.0
+        // Match real Android 3-button nav bar (48dp) + status bar (24dp) so VRT catches clipped buttons
+        app.inset_top = 24.0
+        app.inset_bottom = 48.0
         app.inset_left = 0.0
         app.inset_right = 0.0
     }
@@ -181,8 +189,112 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
         PositionPreset.GameReviewed => {
             let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
             app.refresh_opening()
-            app.update(ui_chess.Msg.RunGameReview)
+            app.run_game_review()
         },
+        PositionPreset.PlayClockRunning => {
+            let _ = app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+            app.refresh_opening()
+            app.play.mode = ui_chess.AppMode.Playing
+            app.play.opponent = ui_chess.PlayOpponent.Stockfish
+            app.play.human_side = chess.Side.White
+            app.play.hide_eval_during_play = true
+            app.play.tc = ui_chess.TimeControl { base_ms: 300_000i64, bonus_ms: 2000i64, bonus_mode: ui_chess.BonusMode.Fischer }
+            app.play.clock = ui_chess.ClockState.for_tc(app.play.tc)
+            app.play.clock.white_ms = 282_000i64
+            app.play.clock.black_ms = 294_000i64
+        },
+        PositionPreset.PlayLowTimeReplenish => {
+            let _ = app.import_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 *")
+            app.refresh_opening()
+            app.play.mode = ui_chess.AppMode.Playing
+            app.play.opponent = ui_chess.PlayOpponent.PassAndPlay
+            app.play.hide_eval_during_play = true
+            app.play.resign_armed = true
+            app.play.tc = ui_chess.TimeControl { base_ms: 180_000i64, bonus_ms: 2000i64, bonus_mode: ui_chess.BonusMode.Fischer }
+            app.play.clock = ui_chess.ClockState.for_tc(app.play.tc)
+            app.play.clock.white_ms = 42_000i64
+            app.play.clock.black_ms = 8_400i64
+            app.play.clock.white_replenish_ms = 2000i32
+            app.play.clock.replenish_ttl_ms = 700i32
+        },
+        PositionPreset.PlayDelayShield => {
+            let _ = app.import_pgn("1. d4 d5 2. c4 *")
+            app.refresh_opening()
+            app.play.mode = ui_chess.AppMode.Playing
+            app.play.opponent = ui_chess.PlayOpponent.PassAndPlay
+            app.play.hide_eval_during_play = true
+            app.play.tc = ui_chess.TimeControl { base_ms: 300_000i64, bonus_ms: 3000i64, bonus_mode: ui_chess.BonusMode.SimpleDelay }
+            app.play.clock = ui_chess.ClockState.for_tc(app.play.tc)
+            app.play.clock.delay_remaining_ms = 2400i64
+        },
+        PositionPreset.BleVsSplash => {
+            app.player_handle = "Alex"
+            app.play.mode = ui_chess.AppMode.Playing
+            app.play.opponent = ui_chess.PlayOpponent.BluetoothPeer
+            app.play.human_side = chess.Side.White
+            app.play.ble_peer_name = "Maya"
+            app.play.ble_vs_splash_ms = 1800i32
+            app.play.tc = ui_chess.TimeControl { base_ms: 180_000i64, bonus_ms: 2000i64, bonus_mode: ui_chess.BonusMode.Fischer }
+            app.play.clock = ui_chess.ClockState.for_tc(app.play.tc)
+            app.ble = ui_chess.BleSessionState.Playing { role: ui_chess.BleRole.Host, peer_name: "Maya", seq: 0u32, pending_offer: false }
+        },
+        PositionPreset.BleDrawOffer => {
+            let _ = app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+            app.refresh_opening()
+            app.player_handle = "Alex"
+            app.play.mode = ui_chess.AppMode.Playing
+            app.play.opponent = ui_chess.PlayOpponent.BluetoothPeer
+            app.play.human_side = chess.Side.White
+            app.play.ble_peer_name = "Maya"
+            app.play.draw_offered_by_peer = true
+            app.play.tc = ui_chess.TimeControl { base_ms: 300_000i64, bonus_ms: 0i64, bonus_mode: ui_chess.BonusMode.Fischer }
+            app.play.clock = ui_chess.ClockState.for_tc(app.play.tc)
+            app.play.clock.white_ms = 264_000i64
+            app.play.clock.black_ms = 271_000i64
+            app.ble = ui_chess.BleSessionState.Playing { role: ui_chess.BleRole.Host, peer_name: "Maya", seq: 4u32, pending_offer: true }
+        },
+        PositionPreset.GameOverCheckmate => {
+            let _ = app.import_pgn("1. f3 e5 2. g4 Qh4# *")
+            app.refresh_opening()
+            app.play.mode = ui_chess.AppMode.Playing
+            app.play.opponent = ui_chess.PlayOpponent.Stockfish
+            app.play.human_side = chess.Side.White
+            app.play.result = ui_chess.GameResult.BlackWins { reason: 1u8 }
+            app.play.tc = ui_chess.TimeControl { base_ms: 180_000i64, bonus_ms: 2000i64, bonus_mode: ui_chess.BonusMode.Fischer }
+            app.play.clock = ui_chess.ClockState.for_tc(app.play.tc)
+        },
+        PositionPreset.ConfirmDiscardDialog => {
+            let _ = app.import_pgn("1. e4 e5 2. Nf3 *")
+            app.refresh_opening()
+            app.confirm_dialog = ui_chess.ConfirmDialogState.Pending { action: ui_chess.ConfirmAction.NewLine }
+        },
+    }
+
+    // Populate sheet-specific backing state so every sheet renders realistic, non-empty content
+    if spec.sheet is ui_chess.SheetState.Open { kind } {
+        match kind {
+            ui_chess.SheetKind.NewGame => {
+                app.new_game_960 = true
+                app.new_game_960_num = 518u32
+            },
+            ui_chess.SheetKind.BoardEditor => {
+                app.editor_pos = app.current_position().duplicate()
+            },
+            ui_chess.SheetKind.SavedGames => {
+                app.saved_games.push(storage.SavedGameRow { id: 1i64, title: "Sicilian Najdorf", pgn: "1. e4 c5 *", ply_count: 14u32 })
+                app.saved_games.push(storage.SavedGameRow { id: 2i64, title: "Ruy Lopez", pgn: "1. e4 e5 2. Nf3 Nc6 3. Bb5 *", ply_count: 22u32 })
+            },
+            ui_chess.SheetKind.Tablebase => {
+                app.apply_tablebase_payload("TB_OK|win|19|Kd3:e2d3:win:19,Ke3:e2e3:win:21,e6:e5e6:draw:0")
+            },
+            ui_chess.SheetKind.MaiaBreakdown => {
+                app.apply_maia2_payload("MAIA2_OK|1500|54|g8f6:410,b8c6:280,e7e5:160,a7a6:95")
+            },
+            ui_chess.SheetKind.PlaySetup | ui_chess.SheetKind.BluetoothPlay => {
+                app.play_draft = ui_chess.PlaySetupDraft.from_session(app.play, app.play_setup_960, app.new_game_960_num)
+            },
+            _ => {},
+        }
     }
 
     app.active_tab = spec.tab
@@ -547,6 +659,78 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.Green,
         sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+    })
+    out.push(UiStateSpec {
+        id: "37_portrait_play_clock_running",
+        label: "Play Mode (Live Clocks)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PlayClockRunning,
+    })
+    out.push(UiStateSpec {
+        id: "38_portrait_play_low_time_replenish",
+        label: "Play Mode (Low Time + Replenish + Resign)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.PlayLowTimeReplenish,
+    })
+    out.push(UiStateSpec {
+        id: "39_portrait_play_delay_shield",
+        label: "Play Mode (Simple Delay Shield)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.SlateBlue,
+        position: PositionPreset.PlayDelayShield,
+    })
+    out.push(UiStateSpec {
+        id: "40_portrait_ble_vs_splash",
+        label: "BLE Dramatic VS Match Splash",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.BleVsSplash,
+    })
+    out.push(UiStateSpec {
+        id: "41_portrait_ble_draw_offer",
+        label: "BLE Live Match (Draw Offer)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.BleDrawOffer,
+    })
+    out.push(UiStateSpec {
+        id: "42_portrait_game_over_checkmate",
+        label: "Game Over Checkmate Card",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.GameOverCheckmate,
+    })
+    out.push(UiStateSpec {
+        id: "43_portrait_confirm_dialog",
+        label: "Confirm Discard Dialog",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.ConfirmDiscardDialog,
+    })
+    out.push(UiStateSpec {
+        id: "44_portrait_light_menu",
+        label: "Porcelain Light Mode Menu",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandMenu },
     })
 
     out

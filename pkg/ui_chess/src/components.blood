@@ -329,11 +329,29 @@ pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.
                 v.text("opening_label", raw_label, kit.text_heading)
             }
         }
-        let eng_lbl = engine_display_name(s.active_engine_id)
-        v.row("btn_eng_pill", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style: kit.engine_chip }) { mut v =>
-            v.on_click(Msg.OpenSheet { kind: SheetKind.Engines })
-            v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if s.engine_paused { kit.eng_dot_paused } else { kit.eng_dot_live } })
-            v.text("eng_t", eng_lbl, kit.text_primary)
+        if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer {
+            let ble_lbl = match s.ble {
+                BleSessionState.Reconnecting { .. } => "Reconnecting...",
+                _ => "vs. ${s.play.ble_peer_name}",
+            }
+            let ble_live = !(s.ble is BleSessionState.Reconnecting { .. })
+            v.row("btn_eng_pill", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style: kit.engine_chip }) { mut v =>
+                v.on_click(Msg.OpenSheet { kind: SheetKind.BluetoothPlay })
+                v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if ble_live { kit.eng_dot_live } else { kit.eng_dot_paused } })
+                v.text("eng_t", ble_lbl, kit.text_primary)
+            }
+        } else if s.play.is_active() && s.play.opponent == PlayOpponent.PassAndPlay {
+            v.row("btn_eng_pill", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style: kit.engine_chip }) { mut v =>
+                v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: kit.eng_dot_live })
+                v.text("eng_t", "Pass & Play", kit.text_primary)
+            }
+        } else {
+            let eng_lbl = engine_display_name(s.active_engine_id)
+            v.row("btn_eng_pill", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style: kit.engine_chip }) { mut v =>
+                v.on_click(Msg.OpenSheet { kind: SheetKind.Engines })
+                v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if s.engine_paused { kit.eng_dot_paused } else { kit.eng_dot_live } })
+                v.text("eng_t", eng_lbl, kit.text_primary)
+            }
         }
     }
 }
@@ -437,9 +455,17 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                         v.text("t_tb", "Undo", kit.text_primary)
                     }
                 }
-                v.row("pb_dr", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                let draw_armed = s.play.pass_play_draw_armed || s.play.draw_offer_sent
+                let draw_lbl = if s.play.pass_play_draw_armed {
+                    "Agree?"
+                } else if s.play.draw_offer_sent {
+                    "Offered"
+                } else {
+                    "Draw"
+                }
+                v.row("pb_dr", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: if draw_armed { kit.tape_active } else { kit.dock_icon_hit } }) { mut v =>
                     v.on_click(Msg.PlayOfferDraw)
-                    v.text("t_dr", "Draw", kit.text_primary)
+                    v.text("t_dr", draw_lbl, kit.text_primary)
                 }
                 v.row("pb_rs", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: if s.play.resign_armed { kit.btn_destructive } else { kit.dock_icon_hit } }) { mut v =>
                     v.on_click(Msg.PlayResignTap)
@@ -542,10 +568,20 @@ pub fn draw_engine_strip(
             // Compact 1-line summary strip (30dp height)
             v.row("es_compact", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
                 if pv_count == 0u64 {
-                    v.row("es_ev0", ui.Box { w: .Fixed(48.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
-                        v.text("eval_badge", "0.0", kit.eval_white_text)
+                    let out = chess.outcome(pos)
+                    let (term_badge, st_msg) = match out {
+                        chess.GameOutcome.Checkmate { winner } => match winner {
+                            chess.Side.White => ("1-0", "Checkmate · White wins"),
+                            chess.Side.Black => ("0-1", "Checkmate · Black wins"),
+                        },
+                        chess.GameOutcome.Stalemate => ("1/2", "Stalemate · Draw"),
+                        chess.GameOutcome.FiftyMoveRule => ("1/2", "Draw · 50-move rule"),
+                        chess.GameOutcome.InsufficientMaterial => ("1/2", "Draw · Insufficient material"),
+                        chess.GameOutcome.Ongoing => ("0.0", if s.engine_paused { "Engine paused" } else { "Analyzing..." }),
                     }
-                    let st_msg = if s.engine_paused { "Engine paused" } else { "Analyzing..." }
+                    v.row("es_ev0", ui.Box { w: .Fixed(48.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
+                        v.text("eval_badge", term_badge, kit.eval_white_text)
+                    }
                     v.row("es_g0", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.text("pv_line", st_msg, kit.text_muted)
                     }
@@ -591,11 +627,21 @@ pub fn draw_engine_strip(
                 v.button_styled("es_col", "1L", kit.tape_chip, Msg.ToggleEngineStrip)
             }
             if pv_count == 0u64 {
+                let out = chess.outcome(pos)
+                let (term_badge, st_msg) = match out {
+                    chess.GameOutcome.Checkmate { winner } => match winner {
+                        chess.Side.White => ("1-0", "Checkmate · White wins"),
+                        chess.Side.Black => ("0-1", "Checkmate · Black wins"),
+                    },
+                    chess.GameOutcome.Stalemate => ("1/2", "Stalemate · Draw"),
+                    chess.GameOutcome.FiftyMoveRule => ("1/2", "Draw · 50-move rule"),
+                    chess.GameOutcome.InsufficientMaterial => ("1/2", "Draw · Insufficient material"),
+                    chess.GameOutcome.Ongoing => ("0.0", if s.engine_paused { "Engine paused" } else { "Analyzing..." }),
+                }
                 v.row("es_empty", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
                     v.row("es_ev0", ui.Box { w: .Fixed(48.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: kit.eval_white_box }) { mut v =>
-                        v.text("eval_badge", "0.0", kit.eval_white_text)
+                        v.text("eval_badge", term_badge, kit.eval_white_text)
                     }
-                    let st_msg = if s.engine_paused { "Engine paused" } else { "Analyzing..." }
                     v.text("pv_line", st_msg, kit.text_muted)
                 }
             } else {
@@ -652,6 +698,26 @@ pub fn draw_menu_row(
         if !detail.is_empty() {
             v.text("mr_d", detail, kit.text_side_muted)
         }
+    }
+}
+
+/// Constraint-first equal-track modal/dialog action bar: guarantees mathematically centered,
+/// symmetrical buttons regardless of label length or viewport width.
+pub fn draw_action_pair(
+    mut v: ui.View<Msg>,
+    id: str,
+    left_id: str,
+    left_lbl: str,
+    left_style: ui.StyleId,
+    left_msg: Msg,
+    right_id: str,
+    right_lbl: str,
+    right_style: ui.StyleId,
+    right_msg: Msg,
+) {
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        v.button_box(left_id, left_lbl, .Fill, .Fixed(42.0), left_style, left_msg)
+        v.button_box(right_id, right_lbl, .Fill, .Fixed(42.0), right_style, right_msg)
     }
 }
 
@@ -833,9 +899,11 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
     let bar_w = std.num.clamp((inner_w - 156.0).to_i64(), 56i64, 140i64).to_f32()
     v.col("rp_body", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         if s.review_state is ReviewState.Complete { summary: rev, .. } {
+            let w_kpi = if rev.white.move_count > 0u32 { "${rev.white.overall_accuracy_pct}%" } else { "-" }
+            let b_kpi = if rev.black.move_count > 0u32 { "${rev.black.overall_accuracy_pct}%" } else { "-" }
             v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
-                draw_metric_tile(mut v, kit, "kpi_w", "White", "${rev.white.overall_accuracy_pct}%")
-                draw_metric_tile(mut v, kit, "kpi_b", "Black", "${rev.black.overall_accuracy_pct}%")
+                draw_metric_tile(mut v, kit, "kpi_w", "White", w_kpi)
+                draw_metric_tile(mut v, kit, "kpi_b", "Black", b_kpi)
             }
             if rev.ply_white_cp.len() >= 2u64 {
                 let cur_ply = s.tree.branch_path().len() - 1u64
@@ -857,13 +925,13 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             v.text("rp_empty", "Analyze your game for White vs. Black accuracy.", kit.text_muted)
         }
         v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
             match s.review_state {
                 ReviewState.Running { .. } => {
-                    v.button_styled("rp_cancel", "Cancel", kit.btn_default, Msg.CancelGameReview)
+                    v.button_styled("rp_cancel", "Cancel", kit.tape_chip, Msg.CancelGameReview)
                 },
                 _ => {
-                    v.button_styled("rp_run", "Analyze Game", kit.btn_active, Msg.RunGameReview)
+                    v.button_styled("rp_run", "Analyze Game", kit.tape_active, Msg.RunGameReview)
                     if s.review_state is ReviewState.Complete { summary: rev, active_key_moment } {
                         if !rev.key_moments.is_empty() {
                             let cur_k = active_key_moment + 1u64
@@ -1081,13 +1149,25 @@ pub fn draw_move_quality_table(
             v.row("mq_b1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b1", "${rep.black.brilliant_count}", kit.text_primary) }
         }
         draw_hairline(mut v, kit, "mq_h1")
-        v.row("mq_r2", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+        v.row("mq_r2", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
             v.row("mq_w2", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2", "${rep.white.best_count}", kit.text_primary) }
             v.row("mq_c2", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2", "Best", kit.text_muted) }
             v.row("mq_b2", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2", "${rep.black.best_count}", kit.text_primary) }
         }
+        draw_hairline(mut v, kit, "mq_h2g")
+        v.row("mq_r2g", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
+            v.row("mq_w2g", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2g", "${rep.white.good_count}", kit.text_primary) }
+            v.row("mq_c2g", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2g", "Good", kit.text_muted) }
+            v.row("mq_b2g", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2g", "${rep.black.good_count}", kit.text_primary) }
+        }
+        draw_hairline(mut v, kit, "mq_h2i")
+        v.row("mq_r2i", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
+            v.row("mq_w2i", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2i", "${rep.white.inaccuracy_count}", kit.text_primary) }
+            v.row("mq_c2i", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2i", "?! Inaccuracy", kit.text_muted) }
+            v.row("mq_b2i", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2i", "${rep.black.inaccuracy_count}", kit.text_primary) }
+        }
         draw_hairline(mut v, kit, "mq_h2")
-        v.row("mq_r3", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+        v.row("mq_r3", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
             v.row("mq_w3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w3", "${rep.white.mistake_count}", kit.text_primary) }
             v.row("mq_c3", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c3", "? Mistake", kit.text_muted) }
             v.row("mq_b3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b3", "${rep.black.mistake_count}", kit.text_primary) }
