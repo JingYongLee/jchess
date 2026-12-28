@@ -3433,14 +3433,18 @@ priv fn draw_desktop_split_workbench(
     total_pieces: u32,
     maia_strip: str,
 ) {
+    let hide_top_for_play = s.play.is_active() && s.play.hide_eval_during_play
     let top_tab = s.desktop_top_tab
-    // Top Pane (~48% height): Engines | Explorer | Report | Annotate
+    // Top Pane (~48% height): Engines | Explorer | Report | Notes (collapsed cleanly during live play when eval is hidden)
+    if !hide_top_for_play {
     v.col("desk_wb_top", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: kit.card }) { mut v =>
-        v.row("dwt_tabs", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
-            v.button_styled("dwt_eng", "Engines", if top_tab == 0u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 0u8 })
-            v.button_styled("dwt_exp", "Explorer", if top_tab == 1u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 1u8 })
-            v.button_styled("dwt_rpt", "Report", if top_tab == 2u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 2u8 })
-            v.button_styled("dwt_ann", "Annotate", if top_tab == 3u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 3u8 })
+        v.row("dwt_tabs", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+            v.row("dwt_seg", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center, style: kit.seg_track }) { mut v =>
+                v.button_styled("dwt_eng", "Engines", if top_tab == 0u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 0u8 })
+                v.button_styled("dwt_exp", "Explorer", if top_tab == 1u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 1u8 })
+                v.button_styled("dwt_rpt", "Report", if top_tab == 2u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 2u8 })
+                v.button_styled("dwt_ann", "Notes", if top_tab == 3u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopTopTab { tab: 3u8 })
+            }
             v.row("dwt_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
             if total_pieces <= 7u32 && !pos.castling.white_king_side.is_some() && !pos.castling.white_queen_side.is_some() && !pos.castling.black_king_side.is_some() && !pos.castling.black_queen_side.is_some() {
                 v.button_styled("tb_chip", "TB ${total_pieces}p", kit.tape_chip, Msg.RequestTablebaseQuery)
@@ -3461,6 +3465,7 @@ priv fn draw_desktop_split_workbench(
         } else {
             draw_desktop_inline_annotate(mut v, kit, s)
         }
+    }
     }
 
     // Bottom Pane (~52% height): Persistent Moves Tree + Inline Sparkline + Pinned Transport Bar
@@ -3518,7 +3523,7 @@ priv fn draw_desktop_split_workbench(
             let empty_msg = if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 "Make your first move."
             } else {
-                "Click or drag pieces, or select an engine line to start analyzing."
+                "Click or drag pieces to start analyzing."
             }
             v.col("mv_empty_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
                 v.text("mv_empty", empty_msg, kit.text_muted)
@@ -3594,11 +3599,13 @@ priv fn draw_two_tab_workspace(
     let is_report = s.active_tab == PanelTab.Report
     let is_moves = !is_masters && !is_report
     v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: kit.card }) { mut v =>
-        // First-class 3-tab segmented bar (Moves | Masters | Report) — board stays 100% visible during Report!
-        v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
-            v.button_styled("tab_moves", "Moves", if is_moves { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Moves })
-            v.button_styled("tab_masters", "Explorer", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
-            v.button_styled("tab_report", "Report", if is_report { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Report })
+        // First-class 3-tab segmented bar (Moves | Explorer | Report) inside a recessed pill track
+        v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+            v.row("ws_seg", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center, style: kit.seg_track }) { mut v =>
+                v.button_styled("tab_moves", "Moves", if is_moves { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Moves })
+                v.button_styled("tab_masters", "Explorer", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
+                v.button_styled("tab_report", "Report", if is_report { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Report })
+            }
             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
             if total_pieces <= 7u32 && !pos.castling.white_king_side.is_some() && !pos.castling.white_queen_side.is_some() && !pos.castling.black_king_side.is_some() && !pos.castling.black_queen_side.is_some() {
                 v.button_styled("tb_chip", "TB ${total_pieces}p", kit.tape_chip, Msg.RequestTablebaseQuery)
@@ -3679,7 +3686,7 @@ priv fn draw_two_tab_workspace(
                     "Make your first move."
                 } else {
                     if s.layout_mode == LayoutMode.Desktop {
-                        "Click or drag pieces, or select an engine line to start analyzing."
+                        "Click or drag pieces to start analyzing."
                     } else {
                         "Tap pieces or an engine line to start analyzing."
                     }
@@ -3963,7 +3970,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         cap / 8.0
     } else {
         let avail_w = s.viewport_w - pad_l - pad_r - eval_w - eval_gap
-        let min_ws_h: f32 = if is_compact { 132.0 } else { 185.0 }
+        let min_ws_h: f32 = if is_compact { 132.0 } else if s.viewport_h >= 850.0 && s.viewport_w >= 600.0 { 260.0 } else { 185.0 }
         // Budget header(44) + 2*side_row(40) + resize(14) + dock(44) + gaps(36) + min workspace
         let max_board_h = s.viewport_h - pad_t - pad_b - 44.0 - (side_row_h * 2.0) - 14.0 - 44.0 - 36.0 - min_ws_h
         let cap = if max_board_h < avail_w { max_board_h } else { avail_w }
@@ -4100,7 +4107,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         border_w: 1.0,
         border: .Some(ui.Color.from_rgb(pal.board_frame_rgb, 0.90)),
         corners: ui.CornerShape.Squircle,
-        radius: 8.0,
+        radius: 10.0,
+        shadow_blur: 20.0,
+        shadow_dy: 6.0,
+        shadow_alpha: if pal.is_light { 0.14 } else { 0.36 },
         clip_children: true,
     })
     let hide_eval_now = (s.play.is_active() && s.play.hide_eval_during_play) || s.retry_drill.is_active()
@@ -5031,7 +5041,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             let tb_status = if s.syzygy_tables_count > 0u32 {
                                 "Syzygy tablebases: ${s.syzygy_tables_count} files ready"
                             } else {
-                                "Syzygy tablebases: drop .rtbw/.rtbz into files/syzygy/"
+                                if s.layout_mode == LayoutMode.Desktop {
+                                    "Set JCHESS_SYZYGY_PATH for local Syzygy tablebases."
+                                } else {
+                                    "Syzygy tablebases: drop .rtbw/.rtbz into files/syzygy/"
+                                }
                             }
                             v.text("syzygy_lbl", tb_status, kit.text_side_muted)
                         },
@@ -5580,7 +5594,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.text("ng_warn", "Starting a new game discards your current analysis.", kit.text_destructive)
                             }
                             v.text("ng_vl", "Variant", kit.text_side_muted)
-                            draw_action_pair(mut v, kit, "ng_var", "ng_std", "Standard", if !s.new_game_960 { ui_kit.ButtonKind.Primary } else { ui_kit.ButtonKind.Secondary }, Msg.NewGameSet960 { enabled: false }, "ng_960", "Chess960", if s.new_game_960 { ui_kit.ButtonKind.Primary } else { ui_kit.ButtonKind.Secondary }, Msg.NewGameSet960 { enabled: true })
+                            v.row("ng_var", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.button_box("ng_std", "Standard", .Fill, .Fixed(40.0), if !s.new_game_960 { kit.tape_active } else { kit.btn_default }, Msg.NewGameSet960 { enabled: false })
+                                v.button_box("ng_960", "Chess960", .Fill, .Fixed(40.0), if s.new_game_960 { kit.tape_active } else { kit.btn_default }, Msg.NewGameSet960 { enabled: true })
+                            }
                             if s.new_game_960 {
                                 v.col("ng_960_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                     draw_dice_stepper_row(mut v, kit, s.icon_atlas, "ng_num", "Position #", "#${s.new_game_960_num}", Msg.NewGameStepNum { delta: -1i32 }, Msg.NewGameStepNum { delta: 1i32 }, Msg.NewGameRandomNum)

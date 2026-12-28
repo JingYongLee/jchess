@@ -36,11 +36,24 @@ priv fn copy_to_clipboard(text: str) needs { std.sys.Process } {
     let _ = run_python_capture(argv)
 }
 
+priv fn desktop_export_path(filename: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => "",
+    }
+    if !home.is_empty() {
+        let dl = "${home}/Downloads"
+        let _ = try { std.sys.Fs.make_dir_all(dl)?; true } catch { std.sys.IoError { .. } => false }
+        return "${dl}/${filename}"
+    }
+    "/tmp/${filename}"
+}
+
 /// Drains all 22 `ui_chess.HostEffect` variants on Desktop (Linux / macOS) for 100% mobile parity.
 pub fn drain_desktop_host_effects(
     mut app: ui_chess.BoardApp,
     assets_dir: str,
-) -> bool needs { std.sys.Fs, std.sys.Process } {
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let effects = app.drain_host_effects()
     if effects.is_empty() {
         return false
@@ -65,10 +78,12 @@ pub fn drain_desktop_host_effects(
                 copy_to_clipboard(pgn)
             },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
-                let _ = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, "jchess_export.png")
+                let out_path = desktop_export_path("jchess_export.png")
+                let _ = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path)
             },
             ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
-                let _ = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, "jchess_export.gif")
+                let out_path = desktop_export_path("jchess_export.gif")
+                let _ = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path)
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
                 let res = run_helper(["tablebase", fen])
@@ -146,8 +161,9 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.SafExportPgn { pgn } | ui_chess.HostEffect.SharePgn { pgn } => {
+                let out_path = desktop_export_path("jchess_export.pgn")
                 let _ = try {
-                    std.sys.Fs.write("jchess_export.pgn", std.bytes.of_str(pgn))?
+                    std.sys.Fs.write(out_path, std.bytes.of_str(pgn))?
                     true
                 } catch {
                     std.sys.IoError { .. } => false
