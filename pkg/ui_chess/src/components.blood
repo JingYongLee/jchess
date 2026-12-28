@@ -691,7 +691,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 draw_loading_spinner(mut v, pal, "rp_spn", s.reduced_motion)
                 v.text("rp_sp_t", "Analyzing position ${idx} of ${total}…", kit.text_primary)
             }
-            draw_progress_bar(mut v, pal, "rp_pbar", frac)
+            draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
         } else {
             v.text("rp_empty", "Analyze your game for White vs. Black accuracy.", kit.text_muted)
         }
@@ -704,7 +704,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 _ => {
                     let is_done = s.review_state is ReviewState.Complete { .. }
                     v.button_styled("rp_run", if is_done { "Reanalyze" } else { "Analyze Game" }, kit.tape_active, Msg.RunGameReview)
-                    if s.review_state is ReviewState.Complete { summary: rev, active_key_moment } {
+                    if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
                         if !rev.key_moments.is_empty() {
                             let cur_k = active_key_moment + 1u64
                             v.button_styled("km_p", "‹", kit.tape_chip, Msg.PrevKeyMoment)
@@ -815,8 +815,8 @@ pub fn draw_loading_spinner(mut v: ui.View<Msg>, pal: Palette, id: str, reduced_
 }
 
 /// Slim determinate 5dp rounded progress bar (delegated to `ui_kit.progress_bar`).
-pub fn draw_progress_bar(mut v: ui.View<Msg>, pal: Palette, id: str, frac: f32) {
-    ui_kit.progress_bar(mut v, pal.to_ui_tokens(), id, frac)
+pub fn draw_progress_bar(mut v: ui.View<Msg>, pal: Palette, id: str, frac: f32, track_w: f32) {
+    ui_kit.progress_bar(mut v, pal.to_ui_tokens(), id, frac, track_w)
 }
 
 /// Maps raw Lichess Tablebase category IDs into crisp human-readable labels.
@@ -876,10 +876,26 @@ pub fn draw_move_quality_table(
     rep: analysis.GameReviewSummary,
 ) {
     v.col("mq_tbl", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+        if rep.white.book_count > 0u32 || rep.black.book_count > 0u32 {
+            v.row("mq_rbk", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
+                v.row("mq_wbk", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("wbk", "${rep.white.book_count}", kit.text_primary) }
+                v.row("mq_cbk", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("cbk", "Book", kit.text_muted) }
+                v.row("mq_bbk", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("bbk", "${rep.black.book_count}", kit.text_primary) }
+            }
+            draw_hairline(mut v, kit, "mq_hbk")
+        }
         v.row("mq_r1", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
             v.row("mq_w1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w1", "${rep.white.brilliant_count}", kit.text_primary) }
             v.row("mq_c1", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c1", "!! Brilliant", kit.text_side_active) }
             v.row("mq_b1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b1", "${rep.black.brilliant_count}", kit.text_primary) }
+        }
+        if rep.white.great_count > 0u32 || rep.black.great_count > 0u32 {
+            draw_hairline(mut v, kit, "mq_hgr")
+            v.row("mq_rgr", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
+                v.row("mq_wgr", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("wgr", "${rep.white.great_count}", kit.text_primary) }
+                v.row("mq_cgr", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("cgr", "! Great", kit.text_side_active) }
+                v.row("mq_bgr", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("bgr", "${rep.black.great_count}", kit.text_primary) }
+            }
         }
         draw_hairline(mut v, kit, "mq_h1")
         v.row("mq_r2", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
@@ -904,6 +920,14 @@ pub fn draw_move_quality_table(
             v.row("mq_w3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w3", "${rep.white.mistake_count}", kit.text_primary) }
             v.row("mq_c3", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c3", "? Mistake", kit.text_muted) }
             v.row("mq_b3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b3", "${rep.black.mistake_count}", kit.text_primary) }
+        }
+        if rep.white.miss_count > 0u32 || rep.black.miss_count > 0u32 {
+            draw_hairline(mut v, kit, "mq_hms")
+            v.row("mq_rms", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center }) { mut v =>
+                v.row("mq_wms", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("wms", "${rep.white.miss_count}", kit.text_primary) }
+                v.row("mq_cms", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("cms", "× Miss", kit.text_destructive) }
+                v.row("mq_bms", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("bms", "${rep.black.miss_count}", kit.text_primary) }
+            }
         }
         draw_hairline(mut v, kit, "mq_h3")
         v.row("mq_r4", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>

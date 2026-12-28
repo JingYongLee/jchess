@@ -41,6 +41,11 @@ pub struct Session {
     pub review_multipv_overridden: bool = false
     pub review_active_gen: u64 = 0u64
     pub review_sent_ns: u64 = 0u64
+    pub threat_requested_gen: Option<u64> = .None
+    pub threat_active_gen: u64 = 0u64
+    pub threat_focus_gen: u64 = 0u64
+    pub threat_main_score: Option<engine.Score> = .None
+    pub threat_multipv_overridden: bool = false
     pub synced_icon_key: str = ""
     pub synced_keep_screen: bool = false
     pub last_tick_ns: u64 = 0u64
@@ -89,6 +94,11 @@ priv fn sync_android_engine_focus(mut s: Session) {
         }
         s.app.on_position_changed()
         s.last_engine_gen = .None
+        s.threat_requested_gen = .None
+        s.threat_active_gen = 0u64
+        s.threat_focus_gen = 0u64
+        s.threat_main_score = .None
+        s.threat_multipv_overridden = false
         s.dirty = true
     }
 
@@ -268,11 +278,59 @@ priv fn sync_android_engine_focus(mut s: Session) {
         return
     }
     let want_gen = s.app.analysis_inbox.focus_gen
+    if s.threat_active_gen > 0u64 {
+        if !s.app.show_threat || s.threat_focus_gen != want_gen {
+            if s.threat_multipv_overridden {
+                s.threat_multipv_overridden = false
+                let stop_cmds = s.engine_session.request_stop()
+                enqueue_uci_cmds(mut s, move stop_cmds)
+                s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+            }
+            s.threat_active_gen = 0u64
+            s.threat_main_score = .None
+            s.last_engine_gen = .None
+        } else {
+            return
+        }
+    }
     if s.last_engine_gen != .Some(want_gen) {
         let req = s.app.current_search_request()
         let cmds = s.engine_session.request_search(move req)
         enqueue_uci_cmds(mut s, move cmds)
         s.last_engine_gen = .Some(want_gen)
+        return
+    }
+    // 2b. Real null-move threat worker: after main MultiPV reaches depth >= 12,
+    // run a fast bounded 25k-node search on the hypothetical null-move position
+    // and publish `threat_uci` only when `analysis.is_significant_threat` holds.
+    if s.app.show_threat
+        && !s.app.play.is_active()
+        && s.threat_requested_gen != .Some(want_gen)
+        && s.app.live_analysis.gen == want_gen
+        && s.app.live_analysis.depth >= 12u32
+        && !s.app.live_analysis.pvs.is_empty()
+    {
+        s.threat_requested_gen = .Some(want_gen)
+        if analysis.build_threat_null_position(pos_now) is .Some(null_pos) {
+            s.threat_main_score = .Some(s.app.live_analysis.pvs[0u64].score)
+            s.threat_focus_gen = want_gen
+            s.threat_multipv_overridden = true
+            let stop_cmds = s.engine_session.request_stop()
+            enqueue_uci_cmds(mut s, move stop_cmds)
+            s.pending_uci_cmds.push("setoption name MultiPV value 1")
+            let next_gen = s.engine_session.focus_gen + 1u64
+            s.threat_active_gen = next_gen
+            let treq = engine.SearchRequest {
+                gen: next_gen,
+                root_fen: null_pos.to_fen(),
+                moves_uci: Vec.new<str>(),
+                side_to_move: null_pos.side,
+                movetime_ms: .None,
+                nodes: .Some(25000u64),
+            }
+            let tcmds = s.engine_session.request_search(move treq)
+            enqueue_uci_cmds(mut s, move tcmds)
+        }
     }
 }
 
@@ -293,9 +351,34 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             }
             let was_review_gen = s.review_active_gen > 0u64
                 && s.engine_session.state == engine.State.Searching { gen: s.review_active_gen }
+            let was_threat_gen = s.threat_active_gen > 0u64
+                && s.engine_session.state == engine.State.Searching { gen: s.threat_active_gen }
             let follow_up = s.engine_session.on_line(line)
             enqueue_uci_cmds(mut s, move follow_up)
-            if was_review_gen && s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
+            if was_threat_gen {
+                if line.starts_with("bestmove ") {
+                    let parts = line.split(" ")
+                    let bm = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+                    if !bm.is_empty() && bm != "(none)" && !s.engine_session.snapshot.pvs.is_empty() {
+                        if s.threat_main_score is .Some(ms) {
+                            let ns = s.engine_session.snapshot.pvs[0u64].score
+                            if analysis.is_significant_threat(s.app.current_position(), ms, ns) {
+                                let _ = s.app.analysis_inbox.post_threat_uci(s.threat_focus_gen, bm)
+                                if s.app.pump_analysis() {
+                                    s.dirty = true
+                                }
+                            }
+                        }
+                    }
+                    if s.threat_multipv_overridden {
+                        s.threat_multipv_overridden = false
+                        s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                    }
+                    s.threat_active_gen = 0u64
+                    s.threat_main_score = .None
+                    s.last_engine_gen = .None
+                }
+            } else if was_review_gen && s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
                 match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
                     ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
                         if idx < queue.len() {
@@ -838,7 +921,7 @@ pub fn blood_android_event(
             && (s.engine_session.state == engine.State.Starting
                 || s.engine_session.state is engine.State.Searching { .. }
                 || s.engine_session.state is engine.State.Stopping { .. })
-        let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. }
+        let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. } || s.threat_active_gen > 0u64
         let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
         if engine_active || review_active || clock_active || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 {
             req = req | ui.android.REQ_WANTS_FRAME

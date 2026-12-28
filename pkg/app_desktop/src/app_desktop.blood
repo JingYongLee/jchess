@@ -11,7 +11,20 @@ priv fn step_live_engine(
     mut eng: engine.SubprocessEngine,
     mut app: ui_chess.BoardApp,
     mut last_gen: Option<u64>,
+    mut synced_paused: bool,
 ) {
+    if app.engine_paused != synced_paused {
+        synced_paused = app.engine_paused
+        if synced_paused {
+            let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
+            return
+        } else {
+            last_gen = .None
+        }
+    }
+    if synced_paused {
+        return
+    }
     let want_gen = app.analysis_inbox.focus_gen
     if last_gen != .Some(want_gen) {
         let req = app.current_search_request()
@@ -49,6 +62,7 @@ priv fn run_desktop_with_engine(
     let opened = false
     let clean = true
     let last_engine_gen: Option<u64> = .None
+    let synced_paused = false
     defer { if !clean { r.abort_turn() } }
 
     let exit_code = 0u8
@@ -66,7 +80,7 @@ priv fn run_desktop_with_engine(
             opened = true
         }
 
-        step_live_engine(mut eng, mut s, mut last_engine_gen)
+        step_live_engine(mut eng, mut s, mut last_engine_gen, mut synced_paused)
 
         let pump = r.begin_pre_shell()
         let want_quit = false

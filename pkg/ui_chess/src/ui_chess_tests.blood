@@ -587,3 +587,27 @@ test "adversarial_p0_p1_guards_tc_anim_and_editor_validation" {
         _ => { assert false },
     }
 }
+
+test "threat inbox and variation review navigation" {
+    let app = BoardApp.new()
+    let g = app.analysis_inbox.focus_gen
+    // Stale threat gen is dropped; active gen is accepted and drained into live_analysis.threat_uci
+    assert !app.analysis_inbox.post_threat_uci(g + 99u64, "d8h4")
+    assert app.analysis_inbox.post_threat_uci(g, "d8h4")
+    assert app.pump_analysis()
+    assert app.live_analysis.threat_uci == .Some("d8h4")
+
+    // Variation branch review: key moments & sparkline scrub must jump to variation node IDs, not raw ply
+    assert app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    // Go back to ply 2 (after 1...e5) and play a sideline 2. Bc4 (creates variation node_id > ply)
+    let _ = app.tree.go_to(2u64)
+    assert app.apply_external_uci_move("f1c4")
+    let var_node = app.tree.cursor
+    assert var_node > 3u64
+    app.run_game_review()
+    // Scrub to last bucket -> must land on var_node (the variation leaf), not mainline node 3
+    app.update(Msg.ScrubSparkline { bucket: 0u64, total_buckets: 4u64 })
+    assert app.tree.cursor == 0u64
+    app.update(Msg.ScrubSparkline { bucket: 3u64, total_buckets: 4u64 })
+    assert app.tree.cursor == var_node
+}
