@@ -67,12 +67,10 @@ priv fn sync_desktop_viewport_dims(mut s: ui_chess.BoardApp, w: f32, h: f32) -> 
     if w <= 0.0 || h <= 0.0 {
         return false
     }
-    let next_mode = if w >= 960.0 {
-        ui_chess.LayoutMode.Desktop
-    } else if w > h {
-        ui_chess.LayoutMode.Landscape
-    } else {
-        ui_chess.LayoutMode.Portrait
+    let next_mode = match ui_chess.classify_window_size(w, h) {
+        ui_chess.WindowSizeClass.StackedNarrow => ui_chess.LayoutMode.Portrait,
+        ui_chess.WindowSizeClass.CompactSplit => ui_chess.LayoutMode.Landscape,
+        ui_chess.WindowSizeClass.StandardDesktop | ui_chess.WindowSizeClass.WideDesktop => ui_chess.LayoutMode.Desktop,
     }
     let dw = if s.viewport_w > w { s.viewport_w - w } else { w - s.viewport_w }
     let dh = if s.viewport_h > h { s.viewport_h - h } else { h - s.viewport_h }
@@ -226,6 +224,7 @@ priv fn run_desktop_with_engine(
     let s = move state
     let eng = move engine_proc
     let opened = false
+    let synced_initial_size = false
     let clean = true
     let last_engine_gen: Option<u64> = .None
     let synced_paused = false
@@ -236,6 +235,9 @@ priv fn run_desktop_with_engine(
         clean = false
         r.sh.clear()
         r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
+        if !synced_initial_size {
+            r.sh.frame()
+        }
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) {
@@ -244,6 +246,8 @@ priv fn run_desktop_with_engine(
                 break
             }
             opened = true
+        } else if !synced_initial_size {
+            synced_initial_size = true
         }
 
         let dirty = sync_main_slot_metrics(mut r, mut s)
@@ -322,6 +326,7 @@ priv fn run_desktop_no_engine(
     r.set_idle_wait_ms(33u64)
     let s = move state
     let opened = false
+    let synced_initial_size = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
 
@@ -330,6 +335,9 @@ priv fn run_desktop_no_engine(
         clean = false
         r.sh.clear()
         r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
+        if !synced_initial_size {
+            r.sh.frame()
+        }
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) {
@@ -338,6 +346,8 @@ priv fn run_desktop_no_engine(
                 break
             }
             opened = true
+        } else if !synced_initial_size {
+            synced_initial_size = true
         }
 
         let dirty = sync_main_slot_metrics(mut r, mut s)

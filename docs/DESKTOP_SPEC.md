@@ -13,33 +13,35 @@
 
 ---
 
-## 2. Responsive Desktop Layout Grid
+## 2. 4-Tier Responsive Desktop Workbench Grid
 
-### Standard Desktop (`1120×720` — 2-Column Primary Layout)
+Window layouts are driven by container dimensions (`classify_window_size` + `compute_desktop_layout_budget` in `pkg/ui_chess/src/desktop_workspace.blood`) with hard minimum pane widths so tiled, compact, standard, and ultrawide windows never crush or clip:
+
+| Tier | Window Condition | Layout Structure | Hard Budgets |
+|---|---|---|---|
+| **Tier 1 — Stacked Narrow** | `w < 760dp` or `w < h * 0.9` (e.g. `780×950` tiled half-screen) | Vertical `Portrait` stack (Header → Board + Eval → Dock → Tabbed Workspace) | Zero side-panel starvation |
+| **Tier 2 — Compact Split** | `760dp <= w < 1100dp` (and `w >= h * 0.9`) | 2-column (Board + single tabbed right pane; rail/drawer hidden) | `min_right_w = 320dp` |
+| **Tier 3 — Standard Desktop** | `1100dp <= w < 1440dp` (e.g. `1280×800`) | `48dp` Left Icon Rail + Resizable Board + Vertically Split Right Workbench (collapses to single pane if `h < 620dp`) | `left_chrome = 58dp`, `min_right_w = 380dp` |
+| **Tier 4 — Wide Desktop** | `w >= 1440dp` (e.g. `1576×950`) | `48dp` Left Icon Rail + Collapsible `260dp` Left Drawer (`Ctrl+B`, defaults collapsed) + Resizable Board (up to `768dp` / `96dp` squares when `>= 1200×820`) + Vertically Split Right Workbench | `min_right_w = 400dp`, drawer auto-hidden below `1280dp` |
+
+### Standard & Wide Workbench (`>= 1100×620` — En Croissant / Nibbler Split)
 ```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│ [ Tab 1: Alekhine Defense × ] [ Tab 2: Study Ch.1 × ] [ + ]   [Engine] [≡] │  34dp Top Tab Bar
-├──────────────────────────────────────┬─────────────────────────────────────┤
-│                                      │  [Moves][Explorer][Report][DB][Rep] │
-│   Top Player / Clock / Material      │ ┌─────────────────────────────────┐ │
-│  ┌──────────────────────────────┬─┐  │ │  Tabbed Inspector (Bounded      │ │
-│  │                              │E│  │ │  v.scroll):                     │ │
-│  │      Resizable Board         │v│  │ │  • Variation Tree + Inline      │ │
-│  │      (0.55..1.00 + snap)     │a│  │ │    NAGs / Notes / [%cal/%csl]   │ │
-│  │      + Right-Click Arrows    │l│  │ │  • Explorer (Masters/Lichess/Me)│ │
-│  │                              │ │  │ │  • Docked Game Report v3        │ │
-│  └──────────────────────────────┴─┘  │ │  • Local Reference DB           │ │
-│   Bottom Player / Clock / Material   │ │  • Repertoire SRS Trainer       │ │
-│   [ ⇅ ][ 🧠 ][ ⏮ ][ ◀ ][ ▶ ][ ⏭ ]    │ ├─────────────────────────────────┤ │
-│                                      │ │  Multi-Engine Kibitzer Dock     │ │
-│                                      │ │  (1–3 concurrent engines + WDL) │ │
-└──────────────────────────────────────┴─────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ [ Game 1 ] [ Study Ch.1 × ] [ + ]                                            │  32dp Top Tab Bar
+├───┬───────────┬──────────────────────────────────┬───────────────────────────┤
+│ P │ (Optional │   Top Player / Clock / Material  │ Opening · [Stockfish 19]  │
+│ D │  260dp    │  ┌──────────────────────────┬─┐  ├───────────────────────────┤
+│ R │  Drawer   │  │                          │E│  │ [Engines][Explorer][Rpt][A│
+│ L │  Ctrl+B:  │  │     Resizable Board      │v│  │ Top Workbench (~48% h):   │
+│ E │  DB /     │  │     (up to 768dp)        │a│  │ MultiPV + Kibitzers /     │
+│   │  Rep /    │  │     + Right-Click Arrows │l│  │ Explorer / Report / NAGs  │
+│   │  Live)    │  └──────────────────────────┴─┘  ├───────────────────────────┤
+│ T │           │   Bottom Player / Clock          │ Moves (ALWAYS visible!)   │
+│ C │           │                                  │ Variation Tree + Inline   │
+│ ≡ │           │                                  │ Eval Sparkline            │
+│   │           │                                  │ [⇅][🧠][⏮][◀][▶][⏭][≡]   │
+└───┴───────────┴──────────────────────────────────┴───────────────────────────┘
 ```
-
-### Wide Monitor (`>= 1440×900` — 3-Column Power Workspace)
-- **Left Column (~300dp):** Repertoire / Reference DB / Broadcasts / Saved Games browser.
-- **Center Column (Flexible):** Resizable Board + Eval Bar + Clocks + Capsule Dock.
-- **Right Column (~420dp):** Docked Variation Tree + PGN Note/Annotation Editor + Concurrent Multi-Engine Kibitzer Dock (Stockfish 19 + Lc0 GPU + Toby 2 / Patricia).
 
 ---
 
