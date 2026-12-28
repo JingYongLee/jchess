@@ -888,6 +888,12 @@ pub fn blood_android_event(
             }
             let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+            // Safety net: if touch UP (4) or BLUR (8) completes without DragKind.End,
+            // auto-settle the sheet so it can never get stuck half-dismissed.
+            if (kind == 4u32 || kind == 8u32) && s.app.sheet_dragging {
+                s.app.finish_sheet_drag()
+                s.dirty = true
+            }
         } else if kind == 1u32 {
             // EV_TICK: tick chess clock + resign auto-disarm, upload SVG atlases, pump engine, render frame
             let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
@@ -906,6 +912,9 @@ pub fn blood_android_event(
                 s.dirty = true
             }
             if s.app.tick_pending_ai_move(dt_ms) {
+                s.dirty = true
+            }
+            if s.app.tick_sheet_settle(dt_ms) {
                 s.dirty = true
             }
             if s.app.play.is_active() && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
@@ -973,6 +982,12 @@ pub fn blood_android_event(
                 t_ns: now_ns,
             }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+            // Safety net: if touch UP (4) or BLUR (8) completes without DragKind.End,
+            // auto-settle the sheet so it can never get stuck half-dismissed.
+            if (kind == 4u32 || kind == 8u32) && s.app.sheet_dragging {
+                s.app.finish_sheet_drag()
+                s.dirty = true
+            }
             if s.app.storage_dirty {
                 provide { std.sys.SystemFs } {
                     let _ = s.app.flush_auto_save()
@@ -992,7 +1007,8 @@ pub fn blood_android_event(
                 || s.engine_session.state is engine.State.Stopping { .. })
         let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. } || s.threat_active_gen > 0u64
         let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-        if engine_active || review_active || clock_active || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 || s.app.play.pending_ai_move.is_some() {
+        let sheet_settling = s.app.sheet_settle != ui_chess.SheetSettleState.Idle
+        if engine_active || review_active || clock_active || sheet_settling || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 || s.app.play.pending_ai_move.is_some() {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         // Request predictive Back when a confirmation dialog, modal sheet, or promotion picker is open
@@ -1002,8 +1018,8 @@ pub fn blood_android_event(
         {
             req = req | ui.android.REQ_BACK
         }
-        // Capture both touch axes during active chess piece drag
-        if s.app.interaction is ui_chess.BoardInteraction.Dragging { .. } {
+        // Capture both touch axes during active chess piece drag, board resize, or sheet swipe
+        if (s.app.interaction is ui_chess.BoardInteraction.Dragging { .. }) || s.app.resizing_board || s.app.sheet_dragging {
             req = req | ui.android.REQ_CAPTURE
         }
         req

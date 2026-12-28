@@ -31,6 +31,13 @@ pub enum SheetKind {
 }
 
 @derive(Copy, Eq, Show)
+pub enum SheetSettleState {
+    Idle
+    Restoring
+    Dismissing
+}
+
+@derive(Copy, Eq, Show)
 pub enum LayoutMode {
     Portrait
     Landscape
@@ -273,6 +280,7 @@ pub struct BoardApp {
     pub resize_start_scale: f32 = 1.0
     pub sheet_dragging: bool = false
     pub sheet_drag_dy: f32 = 0.0
+    pub sheet_settle: SheetSettleState = SheetSettleState.Idle
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
@@ -1395,6 +1403,67 @@ pub fn BoardApp.enqueue_ai_move(mut s: BoardApp, uci: str) -> bool {
 }
 
 /// Advances the natural AI pacing timer by `dt_ms` and executes the held move when it expires.
+/// Finalizes a bottom-sheet swipe gesture (on pointer release or cancel),
+/// launching a smooth auto-dismiss (>= 96dp) or auto-restore (< 96dp) animation.
+pub fn BoardApp.finish_sheet_drag(mut s: BoardApp) {
+    s.sheet_dragging = false
+    if s.sheet_drag_dy >= 96.0 {
+        s.sheet_settle = SheetSettleState.Dismissing
+    } else if s.sheet_drag_dy > 0.5 {
+        s.sheet_settle = SheetSettleState.Restoring
+    } else {
+        s.sheet_drag_dy = 0.0
+        s.sheet_settle = SheetSettleState.Idle
+    }
+}
+
+/// Advances the smooth 60/120fps auto-restore or auto-dismiss settle animation for mobile bottom sheets.
+pub fn BoardApp.tick_sheet_settle(mut s: BoardApp, dt_ms: i64) -> bool {
+    if s.sheet_settle == SheetSettleState.Idle {
+        return false
+    }
+    if s.reduced_motion {
+        let was_dismiss = s.sheet_settle == SheetSettleState.Dismissing
+        s.sheet_settle = SheetSettleState.Idle
+        s.sheet_drag_dy = 0.0
+        if was_dismiss {
+            s.sheet = SheetState.Closed
+        }
+        return true
+    }
+    let dt_f = std.num.clamp(dt_ms, 4i64, 50i64).to_f32()
+    let k = std.num.min(1.0f32, dt_f * 0.018)
+    let min_step = 22.0 * (dt_f / 16.0)
+    match s.sheet_settle {
+        SheetSettleState.Restoring => {
+            let dec = std.num.max(s.sheet_drag_dy * k, min_step)
+            let next = s.sheet_drag_dy - dec
+            if next <= 0.5 {
+                s.sheet_drag_dy = 0.0
+                s.sheet_settle = SheetSettleState.Idle
+            } else {
+                s.sheet_drag_dy = next
+            }
+            true
+        },
+        SheetSettleState.Dismissing => {
+            let exit_y: f32 = if s.viewport_h > 480.0 { s.viewport_h * 0.78 } else { 420.0 }
+            let rem = exit_y - s.sheet_drag_dy
+            let inc = std.num.max(rem * k, min_step * 1.4)
+            let next = s.sheet_drag_dy + inc
+            if next >= exit_y {
+                s.sheet_drag_dy = 0.0
+                s.sheet_settle = SheetSettleState.Idle
+                s.sheet = SheetState.Closed
+            } else {
+                s.sheet_drag_dy = next
+            }
+            true
+        },
+        SheetSettleState.Idle => false,
+    }
+}
+
 pub fn BoardApp.tick_pending_ai_move(mut s: BoardApp, dt_ms: i64) -> bool {
     if !s.play.is_active() || s.play.result != GameResult.Ongoing || dt_ms <= 0i64 {
         return false
@@ -1484,6 +1553,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         Msg.OpenSheet { kind } => {
             s.sheet_dragging = false
             s.sheet_drag_dy = 0.0
+            s.sheet_settle = SheetSettleState.Idle
             if kind == SheetKind.BoardEditor {
                 s.editor_pos = s.current_position().duplicate()
             } else if kind == SheetKind.PlaySetup || kind == SheetKind.BluetoothPlay {
@@ -1501,21 +1571,24 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.sheet = SheetState.Closed
             s.sheet_dragging = false
             s.sheet_drag_dy = 0.0
+            s.sheet_settle = SheetSettleState.Idle
         },
         Msg.SheetHeaderDrag { ev } => {
             let dy = ev.y - ev.start_y
             if ev.kind == ui.DragKind.Start {
                 s.sheet_dragging = true
+                s.sheet_settle = SheetSettleState.Idle
                 s.sheet_drag_dy = 0.0
             } else if ev.kind == ui.DragKind.Move {
                 s.sheet_dragging = true
+                s.sheet_settle = SheetSettleState.Idle
                 s.sheet_drag_dy = if dy > 0.0 { dy } else { 0.0 }
-            } else if ev.kind == ui.DragKind.End {
-                s.sheet_dragging = false
-                s.sheet_drag_dy = 0.0
-                if dy >= 96.0 {
-                    s.sheet = SheetState.Closed
+            } else {
+                // DragKind.End or DragKind.Cancel: auto full dismiss (>= 96dp) or auto full restore (< 96dp)
+                if ev.kind == ui.DragKind.End {
+                    s.sheet_drag_dy = if dy > 0.0 { dy } else { 0.0 }
                 }
+                s.finish_sheet_drag()
             }
         },
         Msg.ResetBoard => {
@@ -4408,7 +4481,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 shadow_blur: 24.0,
                 shadow_dy: if is_desktop_modal { 8.0 } else { -4.0 },
                 shadow_alpha: if is_desktop_modal { 0.35 } else { 0.25 },
-                animate: !s.sheet_dragging,
+                animate: false,
                 fade_enter: true,
                 fade_exit: true,
                 enter_dy: if is_desktop_modal { 16.0 } else { 220.0 },
