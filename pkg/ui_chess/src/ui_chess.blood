@@ -2003,11 +2003,7 @@ priv fn square_is_light(sq: chess.Square) -> bool {
 }
 
 priv fn square_color(s: BoardApp, pos: chess.Position, sq: chess.Square, in_check_king: Option<chess.Square>) -> ui.Color {
-    if in_check_king is .Some(ksq) {
-        if ksq == sq {
-            return ui.Color.from_rgb(0xC94A4Au32, 1.0)
-        }
-    }
+    let _ = in_check_king
     if s.interaction.selected_square() is .Some(sel) {
         if sel == sq {
             return ui.Color.from_rgb(0xB9ADA0u32, 1.0)
@@ -2583,6 +2579,91 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let eval_white_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_white_rgb, 1.0)) })
     let eval_black_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_black_rgb, 1.0)) })
     let eval_seam_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_meniscus_rgb, 1.0)) })
+
+    // Cinematic Board FX state: radial check halo, circular move-quality corner badge, and edge-clamped callout pill
+    let check_halo_outer = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xEF4444u32, 0.34)),
+        corners: ui.CornerShape.Circle,
+        shadow_blur: 14.0,
+        shadow_dy: 0.0,
+        shadow_alpha: 0.55,
+    })
+    let check_halo_inner = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xDC2626u32, 0.62)),
+        corners: ui.CornerShape.Circle,
+    })
+    let last_dest_sq: Option<chess.Square> = match s.tree.nodes[s.tree.cursor].mv {
+        .Some(lm) => .Some(lm.to),
+        .None => .None,
+    }
+    let fx_badge_glyph = ""
+    let fx_callout_txt = ""
+    let fx_accent_rgb: u32 = 0x06B6D4u32
+    let cur_ply_fx = s.tree.branch_path().len() - 1u64
+    if chess.outcome(pos) is chess.GameOutcome.Checkmate { .. } {
+        fx_badge_glyph = "#"
+        fx_callout_txt = "CHECKMATE!"
+        fx_accent_rgb = 0xEF4444u32
+    } else if s.review_state is ReviewState.Complete { summary: rev_fx, .. } {
+        for km in rev_fx.key_moments {
+            if km.ply.to_u64() == cur_ply_fx {
+                if km.label == "Brilliant" {
+                    fx_badge_glyph = "!!"
+                    fx_callout_txt = "!! BRILLIANT"
+                    fx_accent_rgb = 0x06B6D4u32
+                } else if km.label == "Blunder" {
+                    fx_badge_glyph = "??"
+                    fx_callout_txt = "?? BLUNDER"
+                    fx_accent_rgb = 0xEF4444u32
+                } else if km.label == "Mistake" {
+                    fx_badge_glyph = "?"
+                    fx_callout_txt = "? MISTAKE"
+                    fx_accent_rgb = 0xF59E0Bu32
+                }
+            }
+        }
+    } else if !s.play.is_active() && s.live_analysis.only_move_uci.is_some() {
+        fx_badge_glyph = "!"
+        fx_callout_txt = "ONLY MOVE"
+        fx_accent_rgb = 0x14B8A6u32
+    } else if !s.play.is_active() && !s.practicality_badges.is_empty() {
+        for pb in s.practicality_badges {
+            if pb is analysis.PracticalityBadge.HumanTrap { .. } {
+                fx_badge_glyph = "!"
+                fx_callout_txt = "HUMAN TRAP"
+                fx_accent_rgb = 0x8B5CF6u32
+            }
+        }
+    }
+    let fx_badge_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(fx_accent_rgb, 1.0)),
+        border_w: 1.5,
+        border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.92)),
+        corners: ui.CornerShape.Circle,
+        shadow_blur: 6.0,
+        shadow_dy: 2.0,
+        shadow_alpha: 0.45,
+    })
+    let fx_badge_tx = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+        font: ui.Font { face: ui.FACE_BOLD, size_pt: 9.0, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    let fx_pill_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(fx_accent_rgb, 0.96)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.40)),
+        corners: ui.CornerShape.Capsule,
+        shadow_blur: 14.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.48,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let fx_pill_tx = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+        font: ui.Font { face: ui.FACE_BOLD, size_pt: 10.5, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
     let seam_h: f32 = if s.board_theme.is_radiant_variant() { 2.0 } else { 1.0 }
     let board_frame_style = v.style(ui.Style {
         border_w: 1.0,
@@ -2670,8 +2751,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.text("fl_t", file_chars[file.to_u64()], coord_st)
                                                 }
                                             }
+                                            if in_check_king == .Some(sq) {
+                                                v.col("chk_g", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                                    v.col("chk_o", ui.Box { w: .Fixed(sq_px * 0.90), h: .Fixed(sq_px * 0.90), align: .Center, justify: .Center, style: check_halo_outer }) { mut v =>
+                                                        v.rect("chk_i", ui.Box { w: .Fixed(sq_px * 0.56), h: .Fixed(sq_px * 0.56), style: check_halo_inner })
+                                                    }
+                                                }
+                                            }
                                             v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                                if pos.piece_at(sq) is .Some(p) {
+                                                let hidden_by_drag = match s.interaction {
+                                                    BoardInteraction.Dragging { from: df, .. } => df == sq,
+                                                    _ => false,
+                                                }
+                                                if !hidden_by_drag && pos.piece_at(sq) is .Some(p) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
@@ -2686,6 +2778,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
                                                 }
                                             }
+                                            if !fx_badge_glyph.is_empty() && last_dest_sq == .Some(sq) {
+                                                v.row("mq_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(1.5) }) { mut v =>
+                                                    v.row("mq_b", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: fx_badge_style }) { mut v =>
+                                                        v.text("mq_t", fx_badge_glyph, fx_badge_tx)
+                                                    }
+                                                }
+                                            }
                                         }
                                         col_i = col_i + 1u64
                                     }
@@ -2696,6 +2795,43 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if !hide_eval_now {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                            }
+                        }
+                        if !fx_callout_txt.is_empty() {
+                            if last_dest_sq is .Some(dsq) {
+                                let dcol = if s.flipped { (7u8 - dsq.file).to_f32() } else { dsq.file.to_f32() }
+                                let drow = if s.flipped { dsq.rank.to_f32() } else { (7u8 - dsq.rank).to_f32() }
+                                let pill_w: f32 = 108.0
+                                let px = std.num.clamp(((dcol + 0.5) * sq_px - pill_w * 0.5).to_i64(), 6i64, (board_px - pill_w - 6.0).to_i64()).to_f32()
+                                let py_raw = if drow >= 1.0 { drow * sq_px - 24.0 } else { (drow + 1.0) * sq_px + 4.0 }
+                                let py = std.num.clamp(py_raw.to_i64(), 6i64, (board_px - 28.0).to_i64()).to_f32()
+                                v.col("fx_pill_wrap", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets { top: py, right: 0.0, bottom: 0.0, left: px } }) { mut v =>
+                                    v.row("fx_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, style: fx_pill_style }) { mut v =>
+                                        v.text("fx_pt", fx_callout_txt, fx_pill_tx)
+                                    }
+                                }
+                            }
+                        }
+                        if s.play.is_active() && s.play.result != GameResult.Ongoing {
+                            let res_card_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(pal.surface, 0.96)),
+                                border_w: 1.0,
+                                border: .Some(ui.Color.from_rgb(pal.accent, 0.70)),
+                                corners: ui.CornerShape.Squircle,
+                                radius: 16.0,
+                                shadow_blur: 20.0,
+                                shadow_dy: 6.0,
+                                shadow_alpha: 0.45,
+                                pad: ui.Insets.all(14.0),
+                            })
+                            v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
+                                v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 32.0, 260.0)), h: .Hug, gap: 10.0, align: .Center, style: res_card_st }) { mut v =>
+                                    v.text("res_t", s.play.result.label(), kit.text_heading)
+                                    v.row("res_b", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+                                        v.button_styled("res_an", "Analyze Game", kit.btn_active, Msg.PlayAnalyzeAfterGame)
+                                        v.button_styled("res_rm", "Rematch", kit.btn_default, Msg.PlayRematch)
+                                    }
+                                }
                             }
                         }
                         if s.interaction is BoardInteraction.Dragging { from, x, y } {
@@ -2833,8 +2969,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.text("fl_t", file_chars[file.to_u64()], coord_st)
                                                 }
                                             }
+                                            if in_check_king == .Some(sq) {
+                                                v.col("chk_g", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                                    v.col("chk_o", ui.Box { w: .Fixed(sq_px * 0.90), h: .Fixed(sq_px * 0.90), align: .Center, justify: .Center, style: check_halo_outer }) { mut v =>
+                                                        v.rect("chk_i", ui.Box { w: .Fixed(sq_px * 0.56), h: .Fixed(sq_px * 0.56), style: check_halo_inner })
+                                                    }
+                                                }
+                                            }
                                             v.col("pc_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                                if pos.piece_at(sq) is .Some(p) {
+                                                let hidden_by_drag = match s.interaction {
+                                                    BoardInteraction.Dragging { from: df, .. } => df == sq,
+                                                    _ => false,
+                                                }
+                                                if !hidden_by_drag && pos.piece_at(sq) is .Some(p) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
@@ -2849,6 +2996,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
                                                 }
                                             }
+                                            if !fx_badge_glyph.is_empty() && last_dest_sq == .Some(sq) {
+                                                v.row("mq_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(1.5) }) { mut v =>
+                                                    v.row("mq_b", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: fx_badge_style }) { mut v =>
+                                                        v.text("mq_t", fx_badge_glyph, fx_badge_tx)
+                                                    }
+                                                }
+                                            }
                                         }
                                         col_i = col_i + 1u64
                                     }
@@ -2859,6 +3013,43 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if !hide_eval_now {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                            }
+                        }
+                        if !fx_callout_txt.is_empty() {
+                            if last_dest_sq is .Some(dsq) {
+                                let dcol = if s.flipped { (7u8 - dsq.file).to_f32() } else { dsq.file.to_f32() }
+                                let drow = if s.flipped { dsq.rank.to_f32() } else { (7u8 - dsq.rank).to_f32() }
+                                let pill_w: f32 = 108.0
+                                let px = std.num.clamp(((dcol + 0.5) * sq_px - pill_w * 0.5).to_i64(), 6i64, (board_px - pill_w - 6.0).to_i64()).to_f32()
+                                let py_raw = if drow >= 1.0 { drow * sq_px - 24.0 } else { (drow + 1.0) * sq_px + 4.0 }
+                                let py = std.num.clamp(py_raw.to_i64(), 6i64, (board_px - 28.0).to_i64()).to_f32()
+                                v.col("fx_pill_wrap", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets { top: py, right: 0.0, bottom: 0.0, left: px } }) { mut v =>
+                                    v.row("fx_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, style: fx_pill_style }) { mut v =>
+                                        v.text("fx_pt", fx_callout_txt, fx_pill_tx)
+                                    }
+                                }
+                            }
+                        }
+                        if s.play.is_active() && s.play.result != GameResult.Ongoing {
+                            let res_card_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(pal.surface, 0.96)),
+                                border_w: 1.0,
+                                border: .Some(ui.Color.from_rgb(pal.accent, 0.70)),
+                                corners: ui.CornerShape.Squircle,
+                                radius: 16.0,
+                                shadow_blur: 20.0,
+                                shadow_dy: 6.0,
+                                shadow_alpha: 0.45,
+                                pad: ui.Insets.all(14.0),
+                            })
+                            v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
+                                v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 32.0, 260.0)), h: .Hug, gap: 10.0, align: .Center, style: res_card_st }) { mut v =>
+                                    v.text("res_t", s.play.result.label(), kit.text_heading)
+                                    v.row("res_b", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+                                        v.button_styled("res_an", "Analyze Game", kit.btn_active, Msg.PlayAnalyzeAfterGame)
+                                        v.button_styled("res_rm", "Rematch", kit.btn_default, Msg.PlayRematch)
+                                    }
+                                }
                             }
                         }
                         if s.interaction is BoardInteraction.Dragging { from, x, y } {

@@ -245,14 +245,26 @@ class BleChessTransport(
                             @Suppress("DEPRECATION")
                             gatt.writeDescriptor(cccd)
                         }
-                    }
-                    if (chalCh != null) {
+                    } else if (chalCh != null) {
                         gatt.readCharacteristic(chalCh)
                     } else {
                         onEvent("BLE_CHALLENGE|Nearby Host|5+0|std|white")
                     }
                 } else {
                     onEvent("BLE_STATUS|Chess service not found")
+                }
+            }
+
+            override fun onDescriptorWrite(
+                gatt: BluetoothGatt,
+                descriptor: BluetoothGattDescriptor,
+                status: Int,
+            ) {
+                val chalCh = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHALLENGE_CHAR_UUID)
+                if (chalCh != null) {
+                    gatt.readCharacteristic(chalCh)
+                } else {
+                    onEvent("BLE_CHALLENGE|Nearby Host|5+0|std|white")
                 }
             }
 
