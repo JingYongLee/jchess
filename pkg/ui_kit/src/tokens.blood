@@ -1,0 +1,122 @@
+namespace ui_kit
+
+/// Responsive window size class derived from available content width (Material 3 / SwiftUI aligned).
+@derive(Copy, Eq, Hash, Show)
+pub enum SizeClass {
+    Compact
+    Medium
+    Expanded
+}
+
+/// Classifies available logical viewport width into a responsive size class.
+pub fn size_class_for_width(width_dp: f32) -> SizeClass {
+    if width_dp < 600.0 {
+        SizeClass.Compact
+    } else if width_dp < 840.0 {
+        SizeClass.Medium
+    } else {
+        SizeClass.Expanded
+    }
+}
+
+/// Input density / pointer capability for minimum touch-target enforcement.
+@derive(Copy, Eq, Hash, Show)
+pub enum PointerDensity {
+    Touch
+    Pointer
+}
+
+/// Layout and hit-target metrics owned by `ui_kit` (never hardcoded per-screen).
+@derive(Copy, Eq)
+pub struct Metrics {
+    pub min_target_dp: f32
+    pub row_height_dp: f32
+    pub action_height_dp: f32
+    pub control_gap_dp: f32
+    pub sheet_radius_dp: f32
+}
+
+pub fn Metrics.for_density(density: PointerDensity) -> Metrics {
+    match density {
+        PointerDensity.Touch => Metrics {
+            min_target_dp: 48.0,
+            row_height_dp: 48.0,
+            action_height_dp: 44.0,
+            control_gap_dp: 10.0,
+            sheet_radius_dp: 20.0,
+        },
+        PointerDensity.Pointer => Metrics {
+            min_target_dp: 36.0,
+            row_height_dp: 40.0,
+            action_height_dp: 38.0,
+            control_gap_dp: 8.0,
+            sheet_radius_dp: 16.0,
+        },
+    }
+}
+
+/// Semantic button intent (screens choose intent, never raw padding or colors).
+@derive(Copy, Eq, Hash, Show)
+pub enum ButtonKind {
+    Primary
+    Secondary
+    Destructive
+}
+
+/// Chess-agnostic semantic chrome tokens (strictly separate from any domain/board palette).
+/// Implements L0 -> L1 -> L2 -> L3 tonal elevation in both Dark and Light surface modes.
+@derive(Copy, Eq)
+pub struct ThemeTokens {
+    pub is_light: bool
+    pub bg: u32
+    pub surface: u32
+    pub surface_elevated: u32
+    pub surface_l3: u32
+    pub border_rgb: u32
+    pub border_alpha: f32
+    pub ink_primary: u32
+    pub ink_secondary: u32
+    pub ink_muted: u32
+    pub accent: u32
+    pub accent_hover: u32
+    pub accent_pressed: u32
+    pub chart_white_rgb: u32
+    pub chart_black_rgb: u32
+    pub chart_track_rgb: u32
+}
+
+priv fn srgb_channel_linear(c8: u32) -> f64 {
+    let s = c8.to_f64() / 255.0
+    if s <= 0.03928 {
+        s / 12.92
+    } else {
+        std.f64.pow((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// WCAG 2.x relative luminance (`0.0..=1.0`) for a packed `0xRRGGBB` sRGB color.
+pub fn relative_luminance(rgb: u32) -> f64 {
+    let r = srgb_channel_linear((rgb >> 16u32) & 0xFFu32)
+    let g = srgb_channel_linear((rgb >> 8u32) & 0xFFu32)
+    let b = srgb_channel_linear(rgb & 0xFFu32)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// WCAG 2.x contrast ratio (`1.0..=21.0`) between two packed `0xRRGGBB` colors.
+pub fn wcag_contrast_ratio(fg_rgb: u32, bg_rgb: u32) -> f64 {
+    let l1 = relative_luminance(fg_rgb)
+    let l2 = relative_luminance(bg_rgb)
+    let hi = if l1 >= l2 { l1 } else { l2 }
+    let lo = if l1 < l2 { l1 } else { l2 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns `true` iff `(fg_rgb, bg_rgb)` satisfies WCAG AA normal text (`>= 4.5:1`).
+pub fn meets_aa_normal(fg_rgb: u32, bg_rgb: u32) -> bool {
+    wcag_contrast_ratio(fg_rgb, bg_rgb) >= 4.5
+}
+
+/// Returns `true` iff `(fg_rgb, bg_rgb)` satisfies WCAG AA large text / UI icons (`>= 3.0:1`).
+pub fn meets_aa_large(fg_rgb: u32, bg_rgb: u32) -> bool {
+    wcag_contrast_ratio(fg_rgb, bg_rgb) >= 3.0
+}
