@@ -145,7 +145,9 @@ All deterministic GPU VRT renders and clean notification-free physical hardware 
 | `59–70` | Portrait (`412 × 915`) | 12 | Play Setup Step 2 + `(i)` Disclosure, Untimed `Off`, Pass & Play, Nearby BT Off & Permission Preflight, Explorer Masters + Top Games, Explorer My Games, Docked Report v3 + Retry Mistakes Drill, Expanded Engine Strip + Cloud Eval, Single Premove Tint, Lc0 Capabilities, Harmonized Obsidian Ruby Rose |
 | `71–76` | Compact (`320 × 568`) | 6 | Active Play + Clocks, Play Setup Step 2, Docked Report Tab, Command Menu, Engines, Board Editor |
 | `77–88` | Landscape (`915 × 412`) | 12 | Active Play, Low-Time + `Resign?`, Game Over, Promotion Picker, Confirm Dialog, VS Splash, Draw Offer, Explorer Loaded + Top Games, Retry Mistakes Drill, Play Setup Step 2 + Disclosure, Command Menu, Board Editor |
-| `89–96` | Desktop (`1120 × 720`) | 8 | Centered Play Setup Step 2 + Disclosure, Nearby Preflight, Explorer Loaded + Top Games, Retry Mistakes Drill, Expanded Engine Strip + Cloud Eval, Promotion Picker, VS Splash, Centered Full Lines Modal |
+| `89–97` | Desktop (`1120 × 720`) | 9 | Centered Play Setup Step 2 + Disclosure, Nearby Preflight, Explorer Loaded + Top Games, Retry Mistakes Drill, Expanded Engine Strip + Cloud Eval, Promotion Picker, VS Splash, Centered Full Lines Modal, Move Note & NAG Annotations Sheet |
+
+All 23 Desktop GPU renders (`1120 × 720`, Dark & Porcelain Light) are also collected directly in `docs/ui_states/desktop/`.
 
 ---
 
