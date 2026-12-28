@@ -19,6 +19,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -380,6 +381,140 @@ def ensure_sfx_wav(name: str) -> Path:
     return path
 
 
+WEIGHT_SPECS: dict[str, tuple[str, str, int]] = {
+    "maia2": (
+        "maia2_rapid.onnx",
+        "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx",
+        44_040_192,
+    ),
+    "lc0": (
+        "t1-256x10-distilled-swa-2432500.pb.gz",
+        "https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz",
+        36_700_160,
+    ),
+}
+
+
+def _data_dir() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    d = base / "jchess"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _weights_dir() -> Path:
+    d = _data_dir() / "weights"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _downloads_dir() -> Path:
+    d = _data_dir() / "downloads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _write_dl_status(dl_id: str, line: str) -> None:
+    st_path = _downloads_dir() / f"{dl_id}.status"
+    tmp_path = _downloads_dir() / f"{dl_id}.status.tmp"
+    tmp_path.write_text(line, encoding="utf-8")
+    tmp_path.replace(st_path)
+
+
+def cmd_download_status(dl_id: str) -> str:
+    spec = WEIGHT_SPECS.get(dl_id)
+    if spec is None:
+        return "NONE"
+    filename, _url, _est = spec
+    target = _weights_dir() / filename
+    st_path = _downloads_dir() / f"{dl_id}.status"
+    if st_path.exists():
+        text = st_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    if target.exists() and target.stat().st_size > 0:
+        return f"READY|{target}|{target.stat().st_size}|0|"
+    return "NONE"
+
+
+def cmd_download_cancel(dl_id: str) -> str:
+    cancel_flag = _downloads_dir() / f"{dl_id}.cancel"
+    cancel_flag.write_text("1", encoding="utf-8")
+    _write_dl_status(dl_id, "CANCELLED|0|0|0|")
+    return "CANCELLED|0|0|0|"
+
+
+def cmd_download_start(dl_id: str) -> str:
+    if dl_id not in WEIGHT_SPECS:
+        return "FAILED|0|0|0|Unknown weight id"
+    cancel_flag = _downloads_dir() / f"{dl_id}.cancel"
+    if cancel_flag.exists():
+        cancel_flag.unlink()
+    _write_dl_status(dl_id, "CONNECTING|0|0|0|")
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "download_worker", dl_id],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return "CONNECTING|0|0|0|"
+
+
+def cmd_download_worker(dl_id: str) -> None:
+    spec = WEIGHT_SPECS.get(dl_id)
+    if spec is None:
+        return
+    filename, url, est_size = spec
+    target = _weights_dir() / filename
+    tmp = _weights_dir() / f"{filename}.tmp"
+    cancel_flag = _downloads_dir() / f"{dl_id}.cancel"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "jchess-desktop/0.1.0"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            cl = resp.headers.get("Content-Length")
+            total = int(cl) if cl and cl.isdigit() and int(cl) > 0 else est_size
+            downloaded = 0
+            t_start = time.monotonic()
+            t_last = t_start
+            ema_bps = 0.0
+            with open(tmp, "wb") as out:
+                while True:
+                    if cancel_flag.exists():
+                        out.close()
+                        if tmp.exists():
+                            tmp.unlink()
+                        _write_dl_status(dl_id, "CANCELLED|0|0|0|")
+                        return
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - t_last >= 0.12:
+                        dt = max(0.001, now - t_start)
+                        inst_bps = downloaded / dt
+                        ema_bps = inst_bps if ema_bps <= 0.0 else (0.3 * inst_bps + 0.7 * ema_bps)
+                        _write_dl_status(
+                            dl_id,
+                            f"DOWNLOADING|{downloaded}|{total}|{int(ema_bps)}|",
+                        )
+                        t_last = now
+            _write_dl_status(dl_id, f"VERIFYING|{downloaded}|{total}|0|")
+            if downloaded <= 0:
+                raise RuntimeError("Empty download response")
+            tmp.replace(target)
+            _write_dl_status(dl_id, f"READY|{target}|{downloaded}|0|")
+    except Exception as exc:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        reason = str(exc).replace("|", " ").replace("\n", " ").strip()[:80] or "Network error"
+        _write_dl_status(dl_id, f"FAILED|0|0|0|{reason}")
+
+
 def cmd_sfx(name: str) -> None:
     wav = ensure_sfx_wav(name)
     for player in ("paplay", "aplay", "afplay"):
@@ -426,6 +561,14 @@ def main(argv: list[str]) -> int:
         cmd_clip_copy(sys.stdin.read())
     elif cmd == "sfx" and len(argv) >= 3:
         cmd_sfx(argv[2])
+    elif cmd == "download_start" and len(argv) >= 3:
+        sys.stdout.write(cmd_download_start(argv[2]))
+    elif cmd == "download_status" and len(argv) >= 3:
+        sys.stdout.write(cmd_download_status(argv[2]))
+    elif cmd == "download_cancel" and len(argv) >= 3:
+        sys.stdout.write(cmd_download_cancel(argv[2]))
+    elif cmd == "download_worker" and len(argv) >= 3:
+        cmd_download_worker(argv[2])
     return 0
 
 

@@ -1,0 +1,295 @@
+namespace ui_kit
+
+/// Explicit tagged-enum lifecycle for downloadable engine weights/models across Desktop & Mobile.
+pub enum DownloadPhase {
+    NotInstalled
+    Connecting { tick_ms: u32 }
+    Downloading { downloaded_bytes: u64, total_bytes: u64, speed_bps: u32, tick_ms: u32 }
+    Verifying { tick_ms: u32 }
+    Installed { tick_ms: u32 }
+    Failed { reason: str, tick_ms: u32 }
+}
+
+pub fn DownloadPhase.is_active(p: DownloadPhase) -> bool {
+    match p {
+        DownloadPhase.Connecting { .. }
+        | DownloadPhase.Downloading { .. }
+        | DownloadPhase.Verifying { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn DownloadPhase.is_installed(p: DownloadPhase) -> bool {
+    match p {
+        DownloadPhase.Installed { .. } => true,
+        _ => false,
+    }
+}
+
+/// Advances the monotonic animation clock (`tick_ms`) for active or freshly-installed phases.
+pub fn DownloadPhase.advance(move p: DownloadPhase, dt_ms: u32) -> DownloadPhase {
+    if dt_ms == 0u32 {
+        return move p
+    }
+    match move p {
+        DownloadPhase.Connecting { tick_ms } => {
+            DownloadPhase.Connecting { tick_ms: (tick_ms + dt_ms) % 600_000u32 }
+        },
+        DownloadPhase.Downloading { downloaded_bytes, total_bytes, speed_bps, tick_ms } => {
+            DownloadPhase.Downloading {
+                downloaded_bytes,
+                total_bytes,
+                speed_bps,
+                tick_ms: (tick_ms + dt_ms) % 600_000u32,
+            }
+        },
+        DownloadPhase.Verifying { tick_ms } => {
+            DownloadPhase.Verifying { tick_ms: (tick_ms + dt_ms) % 600_000u32 }
+        },
+        DownloadPhase.Installed { tick_ms } => {
+            let next = if tick_ms < 2000u32 { tick_ms + dt_ms } else { 2000u32 }
+            DownloadPhase.Installed { tick_ms: next }
+        },
+        DownloadPhase.Failed { reason, tick_ms } => {
+            let next = if tick_ms < 2000u32 { tick_ms + dt_ms } else { 2000u32 }
+            DownloadPhase.Failed { reason: move reason, tick_ms: next }
+        },
+        DownloadPhase.NotInstalled => DownloadPhase.NotInstalled,
+    }
+}
+
+/// Formats a byte count into a compact human-readable label (e.g., `24.8 MB`, `512 KB`).
+pub fn format_bytes(n: u64) -> str {
+    if n >= 1_048_576u64 {
+        let tenths = (n * 10u64) / 1_048_576u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        "${whole}.${frac} MB"
+    } else if n >= 1024u64 {
+        let kb = n / 1024u64
+        "${kb} KB"
+    } else {
+        "${n} B"
+    }
+}
+
+/// Formats throughput bytes/sec into a compact tabular speed label (`4.2 MB/s`, `512 KB/s`).
+pub fn format_speed(bps: u32) -> str {
+    if bps == 0u32 {
+        return ""
+    }
+    let b64 = bps.to_u64()
+    if b64 >= 1_048_576u64 {
+        let tenths = (b64 * 10u64) / 1_048_576u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        "${whole}.${frac} MB/s"
+    } else if b64 >= 1024u64 {
+        let kb = b64 / 1024u64
+        "${kb} KB/s"
+    } else {
+        "${bps} B/s"
+    }
+}
+
+/// Reusable tactile Download Progress organism shared identically across Desktop & Mobile.
+/// Renders animated connecting/verifying shimmer, determinate fill with leading highlight glow,
+/// live tabular MB / % / speed readout, Cancel during transfer, Installed confirmation, and Retry.
+pub fn download_progress_row<M: std.Clone + std.Storable>(
+    mut v: ui.View<M>,
+    kit: Kit,
+    tok: ThemeTokens,
+    id: str,
+    title: str,
+    size_hint: str,
+    phase: DownloadPhase,
+    reduced_motion: bool,
+    bar_w: f32,
+    move on_start: M,
+    move on_cancel: M,
+) {
+    let track_w: f32 = if bar_w < 120.0 { 120.0 } else { bar_w }
+    let track_h: f32 = 7.0
+    match phase {
+        DownloadPhase.NotInstalled => {
+            v.row(id, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: kit.info_box }) { mut v =>
+                v.col("${id}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("${id}_t", title, kit.text_primary)
+                    v.text("${id}_s", "Offline weights · ${size_hint}", kit.text_side_muted)
+                }
+                v.button_styled("${id}_go", "Download", kit.btn_active, move on_start)
+            }
+        },
+        DownloadPhase.Connecting { tick_ms } => {
+            let phase_t: f32 = if reduced_motion {
+                0.35
+            } else {
+                ((tick_ms % 1200u32).to_f32()) / 1200.0
+            }
+            let band_w: f32 = track_w * 0.30
+            let sweep_x: f32 = (track_w - band_w) * phase_t
+            let track_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.surface_l3, 1.0)),
+                corners: ui.CornerShape.Capsule,
+                clip_children: true,
+            })
+            let band_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.accent, 0.42)),
+                corners: ui.CornerShape.Capsule,
+            })
+            v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.info_box }) { mut v =>
+                v.row("${id}_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.col("${id}_tl", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("${id}_t", title, kit.text_primary)
+                        v.text("${id}_st", "Connecting to mirror...", kit.text_side_active)
+                    }
+                    v.button_styled("${id}_can", "Cancel", kit.chip_default, move on_cancel)
+                }
+                v.row("${id}_trk", ui.Box { w: .Fixed(track_w), h: .Fixed(track_h), pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: sweep_x }, style: track_st }) { mut v =>
+                    v.rect("${id}_swp", ui.Box { w: .Fixed(band_w), h: .Fixed(track_h), style: band_st })
+                }
+            }
+        },
+        DownloadPhase.Downloading { downloaded_bytes, total_bytes, speed_bps, tick_ms } => {
+            let has_total = total_bytes > 0u64
+            let frac: f32 = if has_total {
+                let raw = downloaded_bytes.to_f32() / total_bytes.to_f32()
+                if raw < 0.02 { 0.02 } else if raw > 1.0 { 1.0 } else { raw }
+            } else if reduced_motion {
+                0.40
+            } else {
+                ((tick_ms % 1200u32).to_f32()) / 1200.0
+            }
+            let pct_i: u64 = if has_total {
+                let p = (downloaded_bytes * 100u64) / total_bytes
+                if p > 100u64 { 100u64 } else { p }
+            } else {
+                0u64
+            }
+            let spd = format_speed(speed_bps)
+            let readout = if has_total {
+                if spd.is_empty() {
+                    "${format_bytes(downloaded_bytes)} / ${format_bytes(total_bytes)} · ${pct_i}%"
+                } else {
+                    "${format_bytes(downloaded_bytes)} / ${format_bytes(total_bytes)} · ${pct_i}% · ${spd}"
+                }
+            } else {
+                if spd.is_empty() {
+                    "${format_bytes(downloaded_bytes)} downloaded"
+                } else {
+                    "${format_bytes(downloaded_bytes)} · ${spd}"
+                }
+            }
+            let track_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.surface_l3, 1.0)),
+                corners: ui.CornerShape.Capsule,
+                clip_children: true,
+            })
+            let pulse_alpha: f32 = if reduced_motion {
+                0.85
+            } else {
+                let cyc = ((tick_ms % 900u32).to_f32()) / 900.0
+                if cyc < 0.5 { 0.65 + cyc * 0.70 } else { 1.0 - (cyc - 0.5) * 0.70 }
+            }
+            let fill_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.accent, 1.0)),
+                corners: ui.CornerShape.Capsule,
+            })
+            let glow_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, pulse_alpha * 0.45)),
+                corners: ui.CornerShape.Capsule,
+            })
+            v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.info_box }) { mut v =>
+                v.row("${id}_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.col("${id}_tl", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("${id}_t", title, kit.text_primary)
+                        v.text("${id}_rd", readout, kit.text_side_active)
+                    }
+                    v.button_styled("${id}_can", "Cancel", kit.chip_default, move on_cancel)
+                }
+                if has_total {
+                    let fill_w: f32 = std.num.max(8.0f32, track_w * frac)
+                    let lead_w: f32 = if fill_w > 12.0 { 4.0 } else { 0.0 }
+                    v.row("${id}_trk", ui.Box { w: .Fixed(track_w), h: .Fixed(track_h), style: track_st }) { mut v =>
+                        v.row("${id}_fl", ui.Box { w: .Fixed(fill_w), h: .Fixed(track_h), justify: .End, style: fill_st }) { mut v =>
+                            if lead_w > 0.0 {
+                                v.rect("${id}_gl", ui.Box { w: .Fixed(lead_w), h: .Fixed(track_h), style: glow_st })
+                            }
+                        }
+                    }
+                } else {
+                    let band_w: f32 = track_w * 0.30
+                    let sweep_x: f32 = (track_w - band_w) * frac
+                    v.row("${id}_trk", ui.Box { w: .Fixed(track_w), h: .Fixed(track_h), pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: sweep_x }, style: track_st }) { mut v =>
+                        v.rect("${id}_swp", ui.Box { w: .Fixed(band_w), h: .Fixed(track_h), style: fill_st })
+                    }
+                }
+            }
+        },
+        DownloadPhase.Verifying { tick_ms } => {
+            let phase_t: f32 = if reduced_motion {
+                0.50
+            } else {
+                ((tick_ms % 1000u32).to_f32()) / 1000.0
+            }
+            let band_w: f32 = track_w * 0.35
+            let sweep_x: f32 = (track_w - band_w) * phase_t
+            let track_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.surface_l3, 1.0)),
+                corners: ui.CornerShape.Capsule,
+                clip_children: true,
+            })
+            let band_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.success_ink, 0.70)),
+                corners: ui.CornerShape.Capsule,
+            })
+            v.col(id, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.info_box }) { mut v =>
+                v.text("${id}_t", title, kit.text_primary)
+                v.text("${id}_st", "Verifying integrity...", kit.text_side_active)
+                v.row("${id}_trk", ui.Box { w: .Fixed(track_w), h: .Fixed(track_h), pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: sweep_x }, style: track_st }) { mut v =>
+                    v.rect("${id}_swp", ui.Box { w: .Fixed(band_w), h: .Fixed(track_h), style: band_st })
+                }
+            }
+        },
+        DownloadPhase.Installed { .. } => {
+            let ok_box = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.success_surface, 0.85)),
+                border_w: 1.0,
+                border: .Some(ui.Color.from_rgb(tok.success_ink, 0.40)),
+                corners: ui.CornerShape.Squircle,
+                radius: 10.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+            })
+            let ok_tx = v.style(ui.Style {
+                color: .Some(ui.Color.from_rgb(tok.success_ink, 1.0)),
+                font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
+                text_trim: ui.TextTrim.Cap,
+            })
+            v.row(id, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: ok_box }) { mut v =>
+                v.col("${id}_txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("${id}_t", title, kit.text_primary)
+                    v.text("${id}_s", "Installed locally · ${size_hint}", kit.text_side_muted)
+                }
+                v.text("${id}_ok", "Ready", ok_tx)
+            }
+        },
+        DownloadPhase.Failed { reason, .. } => {
+            let err_box = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(tok.danger_surface, 0.85)),
+                border_w: 1.0,
+                border: .Some(ui.Color.from_rgb(tok.danger_ink, 0.45)),
+                corners: ui.CornerShape.Squircle,
+                radius: 10.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+            })
+            let msg_txt = if reason.is_empty() { "Download failed. Check your connection." } else { reason }
+            v.row(id, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: err_box }) { mut v =>
+                v.col("${id}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("${id}_t", title, kit.text_destructive)
+                    v.text("${id}_r", msg_txt, kit.text_side_muted)
+                }
+                v.button_styled("${id}_ret", "Retry", kit.btn_active, move on_start)
+            }
+        },
+    }
+}

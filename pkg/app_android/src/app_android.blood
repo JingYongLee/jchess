@@ -550,6 +550,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.Lc0WeightDownload => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("LC0_DL").view_of())
             },
+            ui_chess.HostEffect.CancelDownload { id: _ } => {},
             ui_chess.HostEffect.RequestStaticEval => {
                 let fen = s.app.current_position().to_fen()
                 s.pending_uci_cmds.push("stop")
@@ -659,6 +660,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             } else if clip_text.starts_with("LC0_READY|") {
                 s.app.lc0_weight_path = clip_text.replace("LC0_READY|", "")
                 s.app.lc0_downloading = false
+                s.app.lc0_dl = ui_kit.DownloadPhase.Installed { tick_ms: 0u32 }
                 if s.app.banner == ui_chess.StatusBanner.WeightMissing {
                     s.app.banner = ui_chess.StatusBanner.None
                 }
@@ -668,6 +670,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 }
             } else if clip_text == "LC0_ERR" {
                 s.app.lc0_downloading = false
+                s.app.lc0_dl = ui_kit.DownloadPhase.Failed { reason: "Network download failed", tick_ms: 0u32 }
                 s.app.banner = ui_chess.StatusBanner.WeightMissing
             } else if clip_text.starts_with("TB_") {
                 s.app.apply_tablebase_payload(clip_text)

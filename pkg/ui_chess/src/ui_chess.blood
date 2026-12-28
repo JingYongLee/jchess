@@ -13,7 +13,6 @@ pub enum SheetKind {
     GameReview
     Engines
     ImportExport
-    Masters
     Settings
     CommandMenu
     FullVariations
@@ -225,6 +224,8 @@ pub enum Msg {
     BleAcceptDraw
     BleDeclineDraw
     DismissVsSplash
+    CancelWeightDownload { kind: u8 }
+    OpenExplorerFromSettings
 }
 
 pub enum LichessAuthState {
@@ -315,6 +316,9 @@ pub struct BoardApp {
     pub show_threat: bool = false
     pub engine_paused: bool = false
     pub active_engine_id: str = "stockfish"
+    pub running_engine_name: str = ""
+    pub maia2_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
+    pub lc0_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
     pub engine_threads: u32 = 2u32
     pub engine_hash_mb: u32 = 32u32
     pub multipv: u32 = 3u32
@@ -738,6 +742,7 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
         if !s.maia2.is_ready() {
             s.maia2 = Maia2State.Ready { pred: .None }
         }
+        s.maia2_dl = ui_kit.DownloadPhase.Installed { tick_ms: 0u32 }
         if s.banner == StatusBanner.WeightMissing {
             s.banner = StatusBanner.None
         }
@@ -745,6 +750,7 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
     }
     if payload == "MAIA2_ERR" {
         s.maia2 = Maia2State.Failed { reason: "Weight download failed" }
+        s.maia2_dl = ui_kit.DownloadPhase.Failed { reason: "Weight download failed", tick_ms: 0u32 }
         s.banner = StatusBanner.WeightMissing
         return
     }
@@ -780,6 +786,109 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
         }),
     }
     s.recompute_practicality()
+}
+
+/// Returns the authoritative running engine label (never mislabeling a fallback binary).
+pub fn BoardApp.running_engine_label(s: BoardApp) -> str {
+    if !s.running_engine_name.is_empty() {
+        s.running_engine_name.clone()
+    } else {
+        engine.short_name_for_id(s.active_engine_id)
+    }
+}
+
+/// Advances download shimmer/progress animation clocks by `dt_ms` (returns true when redraw needed).
+pub fn BoardApp.tick_downloads(mut s: BoardApp, dt_ms: i64) -> bool {
+    if dt_ms <= 0i64 {
+        return false
+    }
+    let dt_u = dt_ms.to_u32()
+    let dirty = false
+    if s.maia2_dl.is_active() {
+        let prev = std.mem.replace(mut s.maia2_dl, ui_kit.DownloadPhase.NotInstalled)
+        s.maia2_dl = (move prev).advance(dt_u)
+        dirty = true
+    }
+    if s.lc0_dl.is_active() {
+        let prev = std.mem.replace(mut s.lc0_dl, ui_kit.DownloadPhase.NotInstalled)
+        s.lc0_dl = (move prev).advance(dt_u)
+        dirty = true
+    }
+    dirty
+}
+
+/// Applies a background weight download status line (`CONNECTING|...`, `DOWNLOADING|dl|tot|bps|`, `VERIFYING|...`, `READY|path|sz|0|`, `FAILED|...|reason`, `CANCELLED|...`).
+pub fn BoardApp.apply_download_status(mut s: BoardApp, id: str, status_line: str) -> bool {
+    let trimmed = status_line.trim()
+    if trimmed.is_empty() || trimmed == "NONE" {
+        return false
+    }
+    let parts = trimmed.split("|")
+    if parts.is_empty() {
+        return false
+    }
+    let tag = parts[0u64]
+    let cur_tick: u32 = if id == "maia2" {
+        match s.maia2_dl {
+            ui_kit.DownloadPhase.Connecting { tick_ms } => tick_ms,
+            ui_kit.DownloadPhase.Downloading { tick_ms, .. } => tick_ms,
+            ui_kit.DownloadPhase.Verifying { tick_ms } => tick_ms,
+            _ => 0u32,
+        }
+    } else {
+        match s.lc0_dl {
+            ui_kit.DownloadPhase.Connecting { tick_ms } => tick_ms,
+            ui_kit.DownloadPhase.Downloading { tick_ms, .. } => tick_ms,
+            ui_kit.DownloadPhase.Verifying { tick_ms } => tick_ms,
+            _ => 0u32,
+        }
+    }
+    let next_phase: ui_kit.DownloadPhase = if tag == "CONNECTING" {
+        ui_kit.DownloadPhase.Connecting { tick_ms: cur_tick }
+    } else if tag == "DOWNLOADING" && parts.len() >= 4u64 {
+        let dl = std.num.parse_u64(parts[1u64]) ?? 0u64
+        let tot = std.num.parse_u64(parts[2u64]) ?? 0u64
+        let bps = std.num.parse_u32(parts[3u64]) ?? 0u32
+        ui_kit.DownloadPhase.Downloading { downloaded_bytes: dl, total_bytes: tot, speed_bps: bps, tick_ms: cur_tick }
+    } else if tag == "VERIFYING" {
+        ui_kit.DownloadPhase.Verifying { tick_ms: cur_tick }
+    } else if tag == "READY" {
+        if id == "maia2" {
+            if !s.maia2.is_ready() {
+                s.maia2 = Maia2State.Ready { pred: .None }
+            }
+        } else if id == "lc0" && parts.len() >= 2u64 {
+            s.lc0_weight_path = parts[1u64].clone()
+            s.lc0_downloading = false
+        }
+        if s.banner == StatusBanner.WeightMissing {
+            s.banner = StatusBanner.None
+        }
+        ui_kit.DownloadPhase.Installed { tick_ms: 0u32 }
+    } else if tag == "CANCELLED" {
+        if id == "maia2" && !s.maia2.is_ready() {
+            s.maia2 = Maia2State.NotInstalled
+        } else if id == "lc0" {
+            s.lc0_downloading = false
+        }
+        ui_kit.DownloadPhase.NotInstalled
+    } else if tag == "FAILED" {
+        let reason = if parts.len() >= 5u64 && !parts[4u64].is_empty() { parts[4u64].clone() } else { "Network download failed" }
+        if id == "maia2" {
+            s.maia2 = Maia2State.Failed { reason: reason.clone() }
+        } else if id == "lc0" {
+            s.lc0_downloading = false
+        }
+        ui_kit.DownloadPhase.Failed { reason, tick_ms: 0u32 }
+    } else {
+        return false
+    }
+    if id == "maia2" {
+        s.maia2_dl = next_phase
+    } else if id == "lc0" {
+        s.lc0_dl = next_phase
+    }
+    true
 }
 
 /// Applies peer-to-peer BLE GATT events pushed from Android's `BleChessTransport`.
@@ -2443,10 +2552,29 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.RequestMaia2Download => {
-            if !s.maia2.is_ready() && !s.maia2.is_downloading() {
+            if !s.maia2.is_ready() && !s.maia2_dl.is_active() {
                 s.maia2 = Maia2State.Downloading
+                s.maia2_dl = ui_kit.DownloadPhase.Connecting { tick_ms: 0u32 }
                 s.push_effect(HostEffect.Maia2Download)
             }
+        },
+        Msg.CancelWeightDownload { kind } => {
+            if kind == 0u8 {
+                s.maia2 = Maia2State.NotInstalled
+                s.maia2_dl = ui_kit.DownloadPhase.NotInstalled
+                s.push_effect(HostEffect.CancelDownload { id: "maia2" })
+            } else if kind == 1u8 {
+                s.lc0_downloading = false
+                s.lc0_dl = ui_kit.DownloadPhase.NotInstalled
+                s.push_effect(HostEffect.CancelDownload { id: "lc0" })
+            }
+        },
+        Msg.OpenExplorerFromSettings => {
+            s.active_tab = PanelTab.Masters
+            s.desktop_top_tab = 1u8
+            s.sheet = SheetState.Closed
+            s.sheet_drag_dy = 0.0
+            s.sheet_settle = SheetSettleState.Idle
         },
         Msg.ScrubSparkline { bucket, total_buckets } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -2569,8 +2697,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.push_effect(HostEffect.RequestStaticEval)
         },
         Msg.RequestLc0WeightDownload => {
-            if s.lc0_weight_path.is_empty() && !s.lc0_downloading {
+            if s.lc0_weight_path.is_empty() && !s.lc0_dl.is_active() {
                 s.lc0_downloading = true
+                s.lc0_dl = ui_kit.DownloadPhase.Connecting { tick_ms: 0u32 }
                 s.push_effect(HostEffect.Lc0WeightDownload)
             }
         },
@@ -3486,7 +3615,7 @@ priv fn draw_desktop_split_workbench(
                                 v.text("eval_badge", hero_ev, kit.desk_eval_hero)
                             }
                             v.col("de_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                let eng_nm = engine.short_name_for_id(s.active_engine_id)
+                                let eng_nm = s.running_engine_label()
                                 v.text("de_nm", eng_nm, kit.text_heading)
                                 let meta_s = if s.engine_paused {
                                     "Paused"
@@ -3899,10 +4028,6 @@ priv fn format_maia2_summary(
         return "Maia-2 (${pred.elo_self}): ${san0} ${p0}%"
     }
     ""
-}
-
-priv fn engine_display_name(id: str) -> str {
-    engine.short_name_for_id(id)
 }
 
 priv fn count_total_pieces(pos: chess.Position) -> u32 {
@@ -4860,10 +4985,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.Engines => "Engines",
                     SheetKind.ImportExport => "Import & Export",
                     SheetKind.SavedGames => "Saved Games",
-                    SheetKind.Masters => "Masters Explorer",
                     SheetKind.Settings => "Settings",
                     SheetKind.CommandMenu => "Menu",
-                    SheetKind.FullVariations => "${engine_display_name(s.active_engine_id)} - Full Lines",
+                    SheetKind.FullVariations => "${s.running_engine_label()} - Full Lines",
                     SheetKind.BoardEditor => "Board Editor",
                     SheetKind.PlaySetup => "Play Game",
                     SheetKind.MaiaBreakdown => "Maia-2 Human Prior (${s.maia_elo} Elo)",
@@ -4964,12 +5088,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                                 ap_i = ap_i + 1u64
                             }
-                            let maia_btn_lbl = match s.maia2 {
-                                Maia2State.Ready { .. } => "Maia-2 ONNX Ready (${s.maia_elo} Elo)",
-                                Maia2State.Downloading => "Downloading Maia-2 ONNX...",
-                                Maia2State.Failed { .. } => "Retry Maia-2 ONNX (89 MB)",
-                                Maia2State.NotInstalled => "Download Maia-2 ONNX (89 MB)",
-                            }
+                            let dl_bar_w: f32 = if is_wide_sheet { 360.0 } else { std.num.max(180.0f32, s.viewport_w - 76.0) }
+                            let tok = pal.to_ui_tokens()
                             if is_wide_sheet {
                                 // Option 4B Master-Detail Split on Desktop & Landscape (zero vertical scroll!)
                                 v.row("eng_md", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
@@ -4989,7 +5109,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             ri = ri + 1u64
                                         }
                                     }
-                                    // Right Detail Pane: Active Engine Profile + Capability-Gated UCI Options
+                                    // Right Detail Pane: Active Engine Profile + Per-Engine Weights + Capability-Gated Options
                                     v.col("eng_det", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                                         v.col("eng_prof", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: kit.metric_tile }) { mut v =>
                                             v.row("ep_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -4998,11 +5118,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             }
                                             v.text("ep_desc", all_descs[active_pos], kit.text_muted)
                                             v.text("ep_chips", all_chips[active_pos], kit.text_side_muted)
-                                        }
-                                        if caps.rating_conditioned_wdl || !s.maia2.is_ready() {
-                                            v.row("maia_dl_row", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center }) { mut v =>
-                                                v.button_styled("btn_maia_dl", maia_btn_lbl, if s.maia2.is_ready() { kit.btn_default } else { kit.btn_active }, Msg.RequestMaia2Download)
+                                            if !s.running_engine_name.is_empty() && s.running_engine_name != engine.short_name_for_id(all_ids[active_pos]) {
+                                                v.text("ep_run", "Active binary on this host: ${s.running_engine_name}", kit.text_side_muted)
                                             }
+                                        }
+                                        if caps.rating_conditioned_wdl {
+                                            ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~42 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
+                                        }
+                                        if caps.verbose_move_stats && caps.weights_file {
+                                            ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
                                         }
                                         v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                             draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
@@ -5089,8 +5213,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                     pi = pi + 1u64
                                 }
-                                v.row("maia_dl_row", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
-                                    v.button_styled("btn_maia_dl", maia_btn_lbl, if s.maia2.is_ready() { kit.btn_default } else { kit.btn_active }, Msg.RequestMaia2Download)
+                                if caps.rating_conditioned_wdl {
+                                    ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~42 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
+                                }
+                                if caps.verbose_move_stats && caps.weights_file {
+                                    ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
                                 }
                                 v.text("eng_cfg_lbl", "Search & engine options", kit.text_side_muted)
                                 v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
@@ -5158,28 +5285,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                 }
                             }
-                            if caps.verbose_move_stats && caps.weights_file {
-                                let lc0_lbl = if !s.lc0_weight_path.is_empty() {
-                                    "Lc0 Network Ready (t1-256x10)"
-                                } else if s.lc0_downloading {
-                                    "Downloading Lc0 Network..."
-                                } else {
-                                    "Download Lc0 Network (~35 MB)"
-                                }
-                                v.row("lc0_dl_row", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
-                                    v.button_styled("btn_lc0_dl", lc0_lbl, if s.lc0_weight_path.is_empty() { kit.btn_active } else { kit.btn_default }, Msg.RequestLc0WeightDownload)
-                                }
-                            }
-                            let tb_status = if s.syzygy_tables_count > 0u32 {
-                                "Syzygy tablebases: ${s.syzygy_tables_count} files ready"
-                            } else {
-                                if s.layout_mode == LayoutMode.Desktop {
-                                    "Set JCHESS_SYZYGY_PATH for local Syzygy tablebases."
-                                } else {
-                                    "Syzygy tablebases: drop .rtbw/.rtbz into files/syzygy/"
-                                }
-                            }
-                            v.text("syzygy_lbl", tb_status, kit.text_side_muted)
                         },
                         SheetKind.ImportExport => {
                             let legal_cnt = chess.legal_moves(pos).len()
@@ -5228,14 +5333,44 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                         },
-                        SheetKind.Masters => {
-                            let m_status = if s.masters_opt_in { "Opt-in enabled (Lichess OAuth)" } else { "Offline by default" }
-                            v.text("masters_state", m_status, kit.text_muted)
-                            v.col("ms_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_toggle_row(mut v, kit, "m_opt", "Lichess Masters opt-in", s.masters_opt_in, Msg.ToggleMastersOptIn)
-                            }
-                        },
                         SheetKind.Settings => {
+                            // 1. Unified Lichess Hub (Account + Cloud Eval + Explorer + Study URL)
+                            v.text("set_li_h", "Lichess", kit.text_side_muted)
+                            v.col("set_li_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                match s.lichess_auth {
+                                    LichessAuthState.SignedOut => {
+                                        v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                            v.col("li_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                                v.text("li_acc_l", "Lichess account", kit.text_primary)
+                                                v.text("li_acc_s", "Sign in for Masters, My Games & Cloud Eval.", kit.text_side_muted)
+                                            }
+                                            v.button_styled("li_conn", "Connect", kit.btn_active, Msg.RequestLichessAuth)
+                                        }
+                                    },
+                                    LichessAuthState.Authorizing => {
+                                        v.row("li_acc_row", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("li_acc_l", "Opening Lichess sign-in in browser...", kit.text_side_active)
+                                        }
+                                    },
+                                    LichessAuthState.Connected { username } => {
+                                        v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                            v.col("li_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                                v.text("li_acc_l", "@${username}", kit.text_side_active)
+                                                v.text("li_acc_s", "Connected to Lichess", kit.text_side_muted)
+                                            }
+                                            v.button_styled("li_disc", "Disconnect", kit.btn_destructive, Msg.RequestLichessDisconnect)
+                                        }
+                                    },
+                                }
+                                draw_hairline(mut v, kit, "hl_li1")
+                                ui_kit.toggle_row_sub(mut v, kit.base, "s_cld", "Cloud eval (Lichess)", "Uses deep cached Lichess evals to save battery.", s.cloud_eval_enabled, Msg.ToggleCloudEval)
+                                draw_hairline(mut v, kit, "hl_li2")
+                                draw_menu_row(mut v, kit, "li_exp", "Opening Explorer", "Masters · Lichess · My Games ›", false, Msg.OpenExplorerFromSettings)
+                                draw_hairline(mut v, kit, "hl_li3")
+                                draw_menu_row(mut v, kit, "li_stu", "Open Study / Broadcast URL", "Clipboard ›", false, Msg.RequestClipboardImport)
+                            }
+                            // 2. Analysis & Feedback
+                            v.text("set_an_h", "Analysis & Feedback", kit.text_side_muted)
                             v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
                                 draw_hairline(mut v, kit, "hl_s1")
@@ -5244,9 +5379,23 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
                                 draw_hairline(mut v, kit, "hl_s3")
                                 draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
-                                draw_hairline(mut v, kit, "hl_s4")
-                                ui_kit.toggle_row_sub(mut v, kit.base, "s_cld", "Cloud eval (Lichess)", "Uses deep cached Lichess evals to save battery.", s.cloud_eval_enabled, Msg.ToggleCloudEval)
                             }
+                            // 3. Storage & Tablebases (moved out of Engines sheet)
+                            v.text("set_st_h", "Storage & Tablebases", kit.text_side_muted)
+                            v.col("set_st_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                let tb_status = if s.syzygy_tables_count > 0u32 {
+                                    "Syzygy tablebases: ${s.syzygy_tables_count} files ready"
+                                } else if s.layout_mode == LayoutMode.Desktop {
+                                    "Syzygy: set JCHESS_SYZYGY_PATH for offline probing."
+                                } else {
+                                    "Syzygy: place .rtbw/.rtbz files in files/syzygy/"
+                                }
+                                v.row("st_syz_r", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                                    v.text("syzygy_lbl", tb_status, kit.text_side_muted)
+                                }
+                            }
+                            // 4. General
+                            v.text("set_gn_h", "General", kit.text_side_muted)
                             v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_menu_row(mut v, kit, "s_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.OpenSheet { kind: SheetKind.Appearance })
                                 draw_hairline(mut v, kit, "hl_s_imp")
@@ -5271,7 +5420,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             // Group 2 — Import, Export & Share
                             v.text("cm_g2_h", "Import, Export & Share", kit.text_side_muted)
                             v.col("cm_g2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_menu_row(mut v, kit, "cm_paste", "Paste PGN / FEN / Lichess URL", "", false, Msg.RequestClipboardImport)
+                                draw_menu_row(mut v, kit, "cm_paste", "Paste PGN / FEN", "", false, Msg.RequestClipboardImport)
+                                draw_hairline(mut v, kit, "cm_h3b")
+                                draw_menu_row(mut v, kit, "cm_study", "Open Lichess Study / Broadcast URL", "", false, Msg.RequestClipboardImport)
                                 draw_hairline(mut v, kit, "cm_h4")
                                 draw_menu_row(mut v, kit, "cm_cfen", "Copy FEN", "", false, Msg.RequestClipboardCopyFen)
                                 draw_hairline(mut v, kit, "cm_h5")
@@ -5283,9 +5434,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_hairline(mut v, kit, "cm_h7")
                                 draw_menu_row(mut v, kit, "cm_png", "Export & Share PNG", "", false, Msg.RequestExportPng)
                             }
-                            // Group 3 — Customize (single consolidated hub for Appearance, Settings & About)
-                            v.text("cm_g3_h", "Customize", kit.text_side_muted)
+                            // Group 3 — Account & Settings
+                            v.text("cm_g3_h", "Account & Settings", kit.text_side_muted)
                             v.col("cm_g3", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                let li_det = match s.lichess_auth {
+                                    LichessAuthState.Connected { username } => "@${username} ›",
+                                    LichessAuthState.Authorizing => "Signing in... ›",
+                                    LichessAuthState.SignedOut => "Sign in ›",
+                                }
+                                draw_menu_row(mut v, kit, "cm_li", "Lichess & Cloud Eval", li_det, false, Msg.OpenSheet { kind: SheetKind.Settings })
+                                draw_hairline(mut v, kit, "cm_h8a")
                                 draw_menu_row(mut v, kit, "cm_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.OpenSheet { kind: SheetKind.Appearance })
                                 draw_hairline(mut v, kit, "cm_h8")
                                 draw_menu_row(mut v, kit, "cm_set", "Settings", "›", false, Msg.OpenSheet { kind: SheetKind.Settings })

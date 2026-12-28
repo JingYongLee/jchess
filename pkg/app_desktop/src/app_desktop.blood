@@ -364,6 +364,14 @@ priv fn tick_desktop_frame(
     if s.tick_sheet_settle(dt_ms) {
         dirty = true
     }
+    if s.tick_downloads(dt_ms) {
+        dirty = true
+    }
+    if s.maia2_dl.is_active() || s.lc0_dl.is_active() {
+        if poll_desktop_downloads(mut s) {
+            dirty = true
+        }
+    }
     if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
         if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
             s.play.result = flag_res
@@ -439,6 +447,13 @@ priv fn run_desktop_with_engine(
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
+                    if r.take_shell_then_step() {
+                        let sp = r.begin_step()
+                        if !(sp is .Done) {
+                            pump = move sp
+                            continue
+                        }
+                    }
                     if r.check_quit_after_step() {
                         want_quit = true
                         break
@@ -470,11 +485,13 @@ priv fn run_desktop_with_engine(
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { slot: _, info } => {
+                .ShellChange { slot, info } => {
                     if sync_desktop_viewport(mut s, info) {
                         invalidate_main_slot(mut r)
                     }
-                    pump = .Done
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
+                    pump = r.finish_shell_change(slot, info)
                 }
             }
         }
@@ -537,6 +554,13 @@ priv fn run_desktop_no_engine(
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
+                    if r.take_shell_then_step() {
+                        let sp = r.begin_step()
+                        if !(sp is .Done) {
+                            pump = move sp
+                            continue
+                        }
+                    }
                     if r.check_quit_after_step() {
                         want_quit = true
                         break
@@ -568,11 +592,13 @@ priv fn run_desktop_no_engine(
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { slot: _, info } => {
+                .ShellChange { slot, info } => {
                     if sync_desktop_viewport(mut s, info) {
                         invalidate_main_slot(mut r)
                     }
-                    pump = .Done
+                    r.sh.begin_change_probe(r.slot_id(slot), info)
+                    r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
+                    pump = r.finish_shell_change(slot, info)
                 }
             }
         }
@@ -651,7 +677,22 @@ pub fn main() -> u8 {
             engine.TransportError { .. } => .None
         }
         match move spawned {
-            .Some(eng) => run_desktop_with_engine(move app, move eng, assets_dir),
+            .Some(eng) => {
+                let (running_id, running_lbl) = if engine_bin.contains("lc0") {
+                    ("lc0", "Leela (Lc0)")
+                } else if engine_bin.contains("patricia") {
+                    ("patricia", "Patricia")
+                } else if engine_bin.contains("berserk") {
+                    ("berserk", "Berserk")
+                } else if engine_bin.contains("plenty") {
+                    ("plentychess", "PlentyChess")
+                } else {
+                    ("stockfish", "Stockfish 19")
+                }
+                app.running_engine_name = running_lbl
+                app.active_engine_id = running_id
+                run_desktop_with_engine(move app, move eng, assets_dir)
+            },
             .None => run_desktop_no_engine(move app, assets_dir),
         }
     }

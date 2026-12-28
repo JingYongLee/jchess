@@ -921,3 +921,38 @@ test "desktop_responsive_workbench_tiers_and_toggles" {
     app.update(Msg.SelectDesktopTopTab { tab: 2u8 })
     assert app.desktop_top_tab == 2u8 && app.active_tab == PanelTab.Report
 }
+
+test "running_engine_label_download_lifecycle_and_lichess_settings_deeplink" {
+    let app = BoardApp.new()
+    app.active_engine_id = "lc0"
+    assert app.running_engine_label() == "Leela (Lc0)"
+    // When Desktop host reports the real running binary, never mislabel it as Lc0
+    app.running_engine_name = "Stockfish 19"
+    assert app.running_engine_label() == "Stockfish 19"
+
+    // Download progress lifecycle: Request -> Connecting -> Downloading -> Verifying -> Ready, and Cancel
+    app.update(Msg.RequestMaia2Download)
+    assert app.maia2_dl.is_active()
+    assert app.tick_downloads(33i64)
+    assert app.apply_download_status("maia2", "DOWNLOADING|10485760|44040192|4194304|")
+    assert app.maia2_dl.is_active()
+    assert app.apply_download_status("maia2", "VERIFYING|44040192|44040192|0|")
+    assert app.maia2_dl.is_active()
+    assert app.apply_download_status("maia2", "READY|/tmp/maia2_rapid.onnx|44040192|0|")
+    assert app.maia2_dl.is_installed()
+    assert app.maia2.is_ready()
+
+    app.update(Msg.RequestLc0WeightDownload)
+    assert app.lc0_dl.is_active()
+    app.update(Msg.CancelWeightDownload { kind: 1u8 })
+    assert !app.lc0_dl.is_active()
+    assert !app.lc0_downloading
+
+    // Unified Lichess Settings -> Explorer deep-link
+    app.update(Msg.OpenSheet { kind: SheetKind.Settings })
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    app.update(Msg.OpenExplorerFromSettings)
+    assert app.sheet == SheetState.Closed
+    assert app.active_tab == PanelTab.Masters
+    assert app.desktop_top_tab == 1u8
+}

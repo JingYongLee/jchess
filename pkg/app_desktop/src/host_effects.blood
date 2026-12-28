@@ -141,7 +141,25 @@ pub fn drain_desktop_host_effects(
                     changed = true
                 }
             },
-            ui_chess.HostEffect.Maia2Download | ui_chess.HostEffect.Lc0WeightDownload | ui_chess.HostEffect.RequestStaticEval => {},
+            ui_chess.HostEffect.Maia2Download => {
+                let st = run_helper(["download_start", "maia2"])
+                if app.apply_download_status("maia2", st) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.Lc0WeightDownload => {
+                let st = run_helper(["download_start", "lc0"])
+                if app.apply_download_status("lc0", st) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.CancelDownload { id } => {
+                let st = run_helper(["download_cancel", id.clone()])
+                if app.apply_download_status(id, st) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.RequestStaticEval => {},
             ui_chess.HostEffect.PlaySfx { name } => {
                 if app.sound_enabled {
                     let _ = run_helper(["sfx", name])
@@ -192,4 +210,26 @@ pub fn init_desktop_lichess_auth(mut app: ui_chess.BoardApp) needs { std.sys.Pro
     if !status.is_empty() {
         app.apply_masters_payload(status)
     }
+    let m_st = run_helper(["download_status", "maia2"])
+    let _ = app.apply_download_status("maia2", m_st)
+    let l_st = run_helper(["download_status", "lc0"])
+    let _ = app.apply_download_status("lc0", l_st)
+}
+
+/// Polls active background weight downloads on Desktop without blocking the UI loop.
+pub fn poll_desktop_downloads(mut app: ui_chess.BoardApp) -> bool needs { std.sys.Process } {
+    let dirty = false
+    if app.maia2_dl.is_active() {
+        let st = run_helper(["download_status", "maia2"])
+        if app.apply_download_status("maia2", st) {
+            dirty = true
+        }
+    }
+    if app.lc0_dl.is_active() {
+        let st = run_helper(["download_status", "lc0"])
+        if app.apply_download_status("lc0", st) {
+            dirty = true
+        }
+    }
+    dirty
 }
