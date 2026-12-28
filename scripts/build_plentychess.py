@@ -47,15 +47,28 @@ def main() -> None:
     download(net_url, net_file)
 
     toolchain = args.ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+    host_cxx = shutil.which("clang++") or shutil.which("g++") or "c++"
     for abi in (args.abi or ["arm64-v8a"]):
         triple = "aarch64-linux-android28" if abi == "arm64-v8a" else "x86_64-linux-android28"
         cxx = toolchain / f"{triple}-clang++"
         cc = toolchain / f"{triple}-clang"
-        arch_flags = ["-march=armv8-a+simd"] if abi == "arm64-v8a" else ["-march=x86-64-v2"]
+        arch_define = "-DARCH_ARM" if abi == "arm64-v8a" else "-DARCH_X86"
+        arch_flags = [arch_define, "-march=armv8-a+simd"] if abi == "arm64-v8a" else [arch_define, "-march=x86-64-v2"]
         out_dir = args.output.resolve() / "jniLibs" / abi
         out_dir.mkdir(parents=True, exist_ok=True)
         out_bin = out_dir / "libplentychess.so"
         tb_obj = cache / f"tbprobe-{abi}.o"
+        proc_bin = cache / f"process_net-{abi}"
+        proc_net = src_root / f"processed-{abi}.bin"
+
+        # PlentyChess requires permuting/packing the NNUE weights for the target SIMD architecture
+        print(f"Processing PlentyChess network {net_id} for {abi} ({arch_define})...", flush=True)
+        subprocess.run(
+            [host_cxx, "-O3", "-std=c++17", arch_define, "tools/process_net.cpp", "-o", str(proc_bin)],
+            cwd=src_root,
+            check=True,
+        )
+        subprocess.run([str(proc_bin), "false", str(net_file), str(proc_net)], cwd=src_root, check=True)
 
         print(f"Building PlentyChess {VERSION} (net {net_id}) for {abi} -> {out_bin}", flush=True)
         subprocess.run(
@@ -67,7 +80,7 @@ def main() -> None:
         subprocess.run(
             [
                 str(cxx), "-O3", "-std=c++17", "-DNDEBUG",
-                f'-DEVALFILE="{net_file.name}"',
+                f'-DEVALFILE="{proc_net.name}"',
                 *arch_flags, "-fPIE", "-pie", "-static-libstdc++",
                 "-Wl,-z,max-page-size=16384",
                 *cpp_files, str(tb_obj), "-lm", "-o", str(out_bin),
