@@ -12,18 +12,20 @@ priv fn step_live_engine(
     mut app: ui_chess.BoardApp,
     mut last_gen: Option<u64>,
     mut synced_paused: bool,
-) {
+) -> bool {
+    let dirty = false
     if app.engine_paused != synced_paused {
         synced_paused = app.engine_paused
         if synced_paused {
             let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
-            return
+            return true
         } else {
             last_gen = .None
+            dirty = true
         }
     }
     if synced_paused {
-        return
+        return false
     }
     // Full-game review queue or normal live / AI search
     let want_gen = app.analysis_inbox.focus_gen
@@ -37,6 +39,7 @@ priv fn step_live_engine(
         }
         if ok {
             last_gen = .Some(want_gen)
+            dirty = true
         }
     }
 
@@ -49,18 +52,90 @@ priv fn step_live_engine(
         let snap = eng.session.snapshot.duplicate()
         let _ = app.analysis_inbox.post_snapshot(move snap)
         let _ = app.pump_analysis()
+        dirty = true
     }
     if eng.session.snapshot.bestmove is .Some(bm) {
         if app.play.is_ai_turn(app.current_position().side) && !app.play.pending_ai_move.is_some() {
             let _ = app.enqueue_ai_move(bm)
+            dirty = true
         }
+    }
+    dirty
+}
+
+priv fn sync_desktop_viewport(mut s: ui_chess.BoardApp, info: ui.WindowInfo) -> bool {
+    if info.w <= 0.0 || info.h <= 0.0 {
+        return false
+    }
+    let next_mode = if info.w >= 960.0 {
+        ui_chess.LayoutMode.Desktop
+    } else if info.w > info.h {
+        ui_chess.LayoutMode.Landscape
+    } else {
+        ui_chess.LayoutMode.Portrait
+    }
+    let dw = if s.viewport_w > info.w { s.viewport_w - info.w } else { info.w - s.viewport_w }
+    let dh = if s.viewport_h > info.h { s.viewport_h - info.h } else { info.h - s.viewport_h }
+    if dw > 0.5 || dh > 0.5 || s.layout_mode != next_mode {
+        s.viewport_w = info.w
+        s.viewport_h = info.h
+        s.layout_mode = next_mode
+        s.arrow_overlay_key = ""
+        return true
+    }
+    false
+}
+
+priv fn sync_desktop_assets(
+    mut s: ui_chess.BoardApp,
+    mut win: ui.Window,
+    assets_dir: str,
+) needs { ui.WindowHost, std.sys.Fs } {
+    let handle = win.host_handle()
+    if handle == 0u64 {
+        return
+    }
+    let want_light = s.surface_mode == ui_chess.SurfaceMode.Light
+        || s.board_theme == ui_chess.BoardTheme.BloodLight
+    let _ = win.set_theme(if want_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+    let had_atlas = s.piece_atlas.ids[0u64].is_some()
+        && s.piece_atlas.theme == s.piece_theme
+    if !had_atlas {
+        let _ = try {
+            s.upload_piece_atlas_to_host(handle, assets_dir, 128u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+        }
+    }
+    if s.icon_atlas.ids[0u64].is_none() || s.icon_atlas.is_light != want_light {
+        let _ = try {
+            s.upload_icon_atlas_to_host(handle, 48u64)?
+            true
+        } catch {
+            svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+        }
+    }
+    let _ = try {
+        s.sync_arrow_overlay_to_host(handle, 512u64)?
+    } catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+    }
+}
+
+priv fn invalidate_main_slot(mut r: ui.app.Runner<ui.app.Main, ui_chess.Msg>) {
+    let leased = r.take_slot(0u64)
+    if move leased is .Some(lw) {
+        lw.session.scene.invalidate()
+        r.restore_slot(0u64, move lw)
     }
 }
 
 priv fn tick_desktop_frame(
     mut s: ui_chess.BoardApp,
     assets_dir: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dirty = false
     let now_ns = std.sys.Clock.now()
     let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
         ((now_ns - s.last_tick_ns) / 1_000_000u64).to_i64()
@@ -68,13 +143,20 @@ priv fn tick_desktop_frame(
         0i64
     }
     s.last_tick_ns = now_ns
-    let _ = s.play.tick_resign_timeout(dt_ms)
+    if s.play.tick_resign_timeout(dt_ms) {
+        dirty = true
+    }
     if s.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
         let rem = s.play.ble_vs_splash_ms - dt_ms.to_i32()
         s.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
+        dirty = true
     }
-    let _ = s.tick_pending_ai_move(dt_ms)
-    let _ = s.tick_sheet_settle(dt_ms)
+    if s.tick_pending_ai_move(dt_ms) {
+        dirty = true
+    }
+    if s.tick_sheet_settle(dt_ms) {
+        dirty = true
+    }
     if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
         if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
             s.play.result = flag_res
@@ -82,8 +164,12 @@ priv fn tick_desktop_frame(
         } else if s.play.clock.just_crossed_low {
             s.push_effect(ui_chess.HostEffect.PlaySfx { name: "low_time" })
         }
+        dirty = true
     }
-    let _ = drain_desktop_host_effects(mut s, assets_dir)
+    if drain_desktop_host_effects(mut s, assets_dir) {
+        dirty = true
+    }
+    dirty
 }
 
 priv fn run_desktop_with_engine(
@@ -93,6 +179,7 @@ priv fn run_desktop_with_engine(
 ) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
+    r.set_idle_wait_ms(33u64)
     let s = move state
     let eng = move engine_proc
     let opened = false
@@ -116,8 +203,21 @@ priv fn run_desktop_with_engine(
             opened = true
         }
 
-        tick_desktop_frame(mut s, assets_dir)
-        step_live_engine(mut eng, mut s, mut last_engine_gen, mut synced_paused)
+        let dirty = false
+        if r.window(ui.app.MAIN) is .Some(info) {
+            if sync_desktop_viewport(mut s, info) {
+                dirty = true
+            }
+        }
+        if tick_desktop_frame(mut s, assets_dir) {
+            dirty = true
+        }
+        if step_live_engine(mut eng, mut s, mut last_engine_gen, mut synced_paused) {
+            dirty = true
+        }
+        if dirty {
+            invalidate_main_slot(mut r)
+        }
 
         let pump = r.begin_pre_shell()
         let want_quit = false
@@ -139,9 +239,13 @@ priv fn run_desktop_with_engine(
                     pump = r.poll_and_begin_route()
                 }
                 .Draw { slot } => {
+                    if r.window(ui.app.MAIN) is .Some(info) {
+                        let _ = sync_desktop_viewport(mut s, info)
+                    }
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        sync_desktop_assets(mut s, mut lw.sh, assets_dir)
                         ui_chess.draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
@@ -153,7 +257,10 @@ priv fn run_desktop_with_engine(
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { .. } => {
+                .ShellChange { slot: _, info } => {
+                    if sync_desktop_viewport(mut s, info) {
+                        invalidate_main_slot(mut r)
+                    }
                     pump = .Done
                 }
             }
@@ -175,6 +282,7 @@ priv fn run_desktop_no_engine(
 ) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
+    r.set_idle_wait_ms(33u64)
     let s = move state
     let opened = false
     let clean = true
@@ -195,7 +303,18 @@ priv fn run_desktop_no_engine(
             opened = true
         }
 
-        tick_desktop_frame(mut s, assets_dir)
+        let dirty = false
+        if r.window(ui.app.MAIN) is .Some(info) {
+            if sync_desktop_viewport(mut s, info) {
+                dirty = true
+            }
+        }
+        if tick_desktop_frame(mut s, assets_dir) {
+            dirty = true
+        }
+        if dirty {
+            invalidate_main_slot(mut r)
+        }
 
         let pump = r.begin_pre_shell()
         let want_quit = false
@@ -217,9 +336,13 @@ priv fn run_desktop_no_engine(
                     pump = r.poll_and_begin_route()
                 }
                 .Draw { slot } => {
+                    if r.window(ui.app.MAIN) is .Some(info) {
+                        let _ = sync_desktop_viewport(mut s, info)
+                    }
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        sync_desktop_assets(mut s, mut lw.sh, assets_dir)
                         ui_chess.draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
@@ -231,7 +354,10 @@ priv fn run_desktop_no_engine(
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { .. } => {
+                .ShellChange { slot: _, info } => {
+                    if sync_desktop_viewport(mut s, info) {
+                        invalidate_main_slot(mut r)
+                    }
                     pump = .Done
                 }
             }
