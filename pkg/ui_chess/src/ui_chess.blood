@@ -2795,30 +2795,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let threat_tint_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xE11D48u32, 0.28)),
     })
-    let sq_light_rgb = s.board_theme.light_rgb()
-    let sq_dark_rgb = s.board_theme.dark_rgb()
-    let coord_on_light = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(sq_dark_rgb, 0.85)),
-        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 9.5, explicit_face: true },
-        text_trim: ui.TextTrim.Cap,
-    })
-    let coord_on_dark = v.style(ui.Style {
-        color: .Some(ui.Color.from_rgb(sq_light_rgb, 0.85)),
-        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 9.5, explicit_face: true },
-        text_trim: ui.TextTrim.Cap,
-    })
-    let file_chars: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
-    let rank_chars: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
-
     let is_landscape = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
-    let is_compact = s.viewport_w < 340.0
+    let is_compact = s.viewport_w < 340.0 || (!is_landscape && s.viewport_h < 640.0)
     let pad_l: f32 = s.inset_left + if is_compact { 8.0 } else { 12.0 }
     let pad_r: f32 = s.inset_right + if is_compact { 8.0 } else { 12.0 }
     let pad_t: f32 = s.inset_top + 6.0
     let pad_b: f32 = s.inset_bottom + 10.0
     let root_pad = ui.Insets { top: pad_t, right: pad_r, bottom: pad_b, left: pad_l }
 
-    // Dynamic resizable board sizing with guaranteed paneMinimum floor (DroidChess-inspired)
+    // Dynamic resizable board sizing with guaranteed workspace floor on Compact (320x568) & short phones
     let eval_w: f32 = 8.0
     let eval_gap: f32 = 6.0
     let side_row_h: f32 = 20.0
@@ -2829,16 +2814,32 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         cap / 8.0
     } else {
         let avail_w = s.viewport_w - pad_l - pad_r - eval_w - eval_gap
-        // Guarantee at least ~185dp for the unified Moves/Masters + Engine Strip panel on short screens
-        let max_board_h = s.viewport_h - pad_t - pad_b - 48.0 - (side_row_h * 2.0) - 14.0 - 44.0 - 185.0
-        let cap = if max_board_h > 220.0 && max_board_h < avail_w { max_board_h } else { avail_w }
+        let min_ws_h: f32 = if is_compact { 132.0 } else { 185.0 }
+        // Budget header(44) + 2*side_row(40) + resize(14) + dock(44) + gaps(36) + min workspace
+        let max_board_h = s.viewport_h - pad_t - pad_b - 44.0 - (side_row_h * 2.0) - 14.0 - 44.0 - 36.0 - min_ws_h
+        let cap = if max_board_h < avail_w { max_board_h } else { avail_w }
         cap / 8.0
     }
     let scale = if is_landscape { s.landscape_board_scale } else { s.portrait_board_scale }
     let raw_sq: f32 = max_sq * scale
-    let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), 28i64, 80i64).to_f32()
+    let min_sq_i: i64 = if is_compact { 20i64 } else { 28i64 }
+    let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), min_sq_i, 80i64).to_f32()
     let board_px: f32 = sq_px * 8.0
     let piece_px: f32 = (sq_px * 0.86).to_i64().to_f32()
+
+    let coord_pt: f32 = std.num.clamp((sq_px * 0.21).to_i64(), 9i64, 13i64).to_f32()
+    let coord_on_light = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x1E293Bu32, 0.92)),
+        font: ui.Font { face: ui.FACE_BOLD, size_pt: coord_pt, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    let coord_on_dark = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 0.95)),
+        font: ui.Font { face: ui.FACE_BOLD, size_pt: coord_pt, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    let file_chars: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    let rank_chars: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
     let top_side = if s.flipped { chess.Side.White } else { chess.Side.Black }
     let bot_side = if s.flipped { chess.Side.Black } else { chess.Side.White }
     let (top_left_lbl, top_cast_lbl) = side_row_labels(pos, top_side)
@@ -2854,7 +2855,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let white_frac: f32 = std.num.clamp(s.live_analysis.white_win_pct / 100.0, 0.04, 0.96).to_f32()
     let white_h: f32 = board_px * white_frac
     let black_h: f32 = board_px - white_h
-    let eval_white_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_white_rgb, 1.0)) })
+    let eval_white_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.eval_white_rgb, 1.0)),
+        border_w: if pal.is_light { 1.0 } else { 0.0 },
+        border: if pal.is_light { .Some(ui.Color.from_rgb(0x94A3B8u32, 0.70)) } else { .None },
+    })
     let eval_black_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_black_rgb, 1.0)) })
     let eval_seam_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.eval_meniscus_rgb, 1.0)) })
 
@@ -4322,9 +4327,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 text_trim: ui.TextTrim.Cap,
             })
             let vs_tag_tx = v.style(ui.Style {
-                color: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
-                font: ui.Font { face: ui.FACE_BOLD, size_pt: 11.0, explicit_face: true },
+                color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
+                font: ui.Font { face: ui.FACE_BOLD, size_pt: 11.5, explicit_face: true },
                 text_trim: ui.TextTrim.Cap,
+            })
+            let vs_bk_badge = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0xCBD5E1u32, 1.0)),
+                corners: ui.CornerShape.Circle,
             })
             let w_king = chess.Piece { side: chess.Side.White, kind: chess.PieceKind.King }
             let b_king = chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.King }
@@ -4345,7 +4354,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         v.col("vs_b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
                             if s.piece_atlas.get(b_king) is .Some(bk_id) {
-                                v.image("vs_bk", ui.Size { w: 42.0, h: 42.0 }, bk_id)
+                                v.row("vs_bk_bg", ui.Box { w: .Fixed(48.0), h: .Fixed(48.0), align: .Center, justify: .Center, style: vs_bk_badge }) { mut v =>
+                                    v.image("vs_bk", ui.Size { w: 40.0, h: 40.0 }, bk_id)
+                                }
                             }
                             v.text("vs_bn", black_name, kit.text_heading)
                             v.text("vs_bs", "Black", kit.text_side_muted)
