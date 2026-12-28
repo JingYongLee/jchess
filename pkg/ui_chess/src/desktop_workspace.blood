@@ -35,7 +35,7 @@ pub fn classify_window_size(w: f32, h: f32) -> WindowSizeClass {
 }
 
 /// Computes pane visibility, left-chrome reservation, minimum right-panel width,
-/// and board square ceiling for the given viewport and sidebar toggle state.
+/// and viewport-derived board square ceiling for the given viewport and sidebar state.
 pub fn compute_desktop_layout_budget(
     w: f32,
     h: f32,
@@ -48,19 +48,25 @@ pub fn compute_desktop_layout_budget(
     let show_drawer = show_rail && sidebar_open && w >= 1280.0
     let use_split_workbench = show_rail && h >= 620.0
     let left_chrome_w: f32 = if show_drawer {
-        54.0 + 260.0 + 20.0
+        52.0 + 260.0 + 2.0
     } else if show_rail {
-        54.0 + 10.0
+        52.0 + 1.0
     } else {
         0.0
     }
     let min_right_w: f32 = match sc {
         WindowSizeClass.StackedNarrow => 0.0,
         WindowSizeClass.CompactSplit => 360.0,
-        WindowSizeClass.StandardDesktop => 380.0,
-        WindowSizeClass.WideDesktop => 400.0,
+        WindowSizeClass.StandardDesktop => 400.0,
+        WindowSizeClass.WideDesktop => 460.0,
     }
-    let max_sq_clamp: i64 = if is_desktop_ctx && w >= 1200.0 && h >= 820.0 { 96i64 } else { 80i64 }
+    let max_sq_clamp: i64 = if is_desktop_ctx && w >= 1440.0 && h >= 880.0 {
+        102i64
+    } else if is_desktop_ctx && w >= 1200.0 && h >= 820.0 {
+        96i64
+    } else {
+        80i64
+    }
     DesktopLayoutBudget {
         size_class: sc,
         show_rail,
@@ -120,25 +126,150 @@ pub struct BroadcastRoundRow {
     pub round_name: str
 }
 
-/// Renders the slim 32dp Top Multi-Tab Bar on Desktop (`>= 1000dp` or `LayoutMode.Desktop`).
-pub fn draw_desktop_tab_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
-    v.row("desk_tabs", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
-        let ti = 0u64
-        let max_t = std.num.min(s.game_tabs.len(), 6u64)
-        while ti < max_t {
-            let tab = s.game_tabs[ti]
-            let is_act = ti == s.active_game_tab
-            let t_lbl = if tab.title.is_empty() { "Game ${ti + 1u64}" } else { tab.title }
-            v.row_at("gtab", ti, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 4.0, align: .Center, style: if is_act { kit.tape_active } else { kit.tape_chip } }) { mut v =>
-                v.on_click(Msg.SwitchGameTab { index: ti })
-                v.text("gt_l", t_lbl, if is_act { kit.text_on_accent } else { kit.text_primary })
-                if s.game_tabs.len() > 1u64 {
-                    v.button_styled("gt_x_${ti}", "×", kit.tab_idle, Msg.CloseGameTab { index: ti })
-                }
+/// Formats a UCI score to two decimal places (`+0.24`, `-1.35`, `M3`, `-M2`) for Desktop tabular columns.
+pub fn format_desktop_eval_2dp(score: engine.Score) -> str {
+    match score {
+        engine.Score.Mate { white_mate } => {
+            if white_mate > 0i32 { "M${white_mate}" } else { "-M${0i32 - white_mate}" }
+        },
+        engine.Score.Cp { white_cp } => {
+            let neg = white_cp < 0i32
+            let abs_cp = if neg { 0i32 - white_cp } else { white_cp }
+            let whole = abs_cp / 100i32
+            let frac = abs_cp % 100i32
+            let frac_s = if frac < 10i32 { "0${frac}" } else { "${frac}" }
+            let sign = if neg { "-" } else if white_cp > 0i32 { "+" } else { "" }
+            "${sign}${whole}.${frac_s}"
+        },
+    }
+}
+
+/// Formats a numbered SAN continuation up to `max_plies` (e.g. `1. e4 e5 2. Nf3 Nc6 3. Bb5 a6`).
+pub fn format_numbered_pv(pos: chess.Position, pv_uci: [str], max_plies: u64) -> str {
+    let cur = pos.clone()
+    let out = ""
+    let lim = std.num.min(pv_uci.len(), max_plies)
+    let i = 0u64
+    while i < lim {
+        let u = pv_uci[i]
+        let legals = chess.legal_moves(cur)
+        let matched: Option<chess.Move> = .None
+        for lm in legals {
+            if lm.to_uci(cur.chess960) == u {
+                matched = .Some(lm)
+                break
             }
-            ti = ti + 1u64
         }
-        v.button_styled("gt_add", "+", kit.tape_chip, Msg.NewGameTab)
+        match matched {
+            .Some(mv) => {
+                let san = chess.move_to_san(cur, mv)
+                let prefix = if cur.side == chess.Side.White {
+                    "${cur.fullmove}."
+                } else if i == 0u64 {
+                    "${cur.fullmove}..."
+                } else {
+                    ""
+                }
+                let tok = if prefix.is_empty() { san } else { "${prefix} ${san}" }
+                out = if out.is_empty() { tok } else { "${out} ${tok}" }
+                cur = chess.apply_move_unchecked(cur, mv)
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Renders the flat, integrated 40dp Desktop Top Document Bar (En Croissant / Linear style).
+pub fn draw_desktop_tab_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.col("desk_doc_wrap", ui.Box { w: .Fill, h: .Fixed(41.0), gap: 0.0 }) { mut v =>
+        v.row("desk_tabs", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 4.0, align: .Center, style: kit.desk_docbar }) { mut v =>
+            let ti = 0u64
+            let max_t = std.num.min(s.game_tabs.len(), 6u64)
+            while ti < max_t {
+                let tab = s.game_tabs[ti]
+                let is_act = ti == s.active_game_tab
+                let t_lbl = if tab.title.is_empty() { "Game ${ti + 1u64}" } else { tab.title }
+                v.row_at("gtab", ti, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: if is_act { kit.desk_tab_active } else { kit.desk_tab_idle } }) { mut v =>
+                    v.on_click(Msg.SwitchGameTab { index: ti })
+                    v.text("gt_l", t_lbl, if is_act { kit.text_primary } else { kit.text_side_muted })
+                    if s.game_tabs.len() > 1u64 {
+                        v.button_styled("gt_x_${ti}", "×", kit.desk_tab_idle, Msg.CloseGameTab { index: ti })
+                    }
+                }
+                ti = ti + 1u64
+            }
+            v.button_box("gt_add", "+", .Fixed(28.0), .Fixed(28.0), kit.desk_icon_btn, Msg.NewGameTab)
+            v.row("doc_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+            // Single global command menu & shortcuts trigger in the document header
+            v.button_box("doc_help", "?", .Fixed(30.0), .Fixed(28.0), kit.desk_icon_btn, Msg.OpenSheet { kind: SheetKind.BoardActions })
+            if s.icon_atlas.get(5u64) is .Some(m_id) {
+                v.row("doc_menu", ui.Box { w: .Fixed(32.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: kit.desk_icon_btn }) { mut v =>
+                    v.on_click(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+                    v.describe_click_label("Command menu")
+                    v.image("doc_m_ic", ui.Size { w: 17.0, h: 17.0 }, m_id)
+                }
+            } else {
+                v.button_box("doc_menu", "Menu", .Fixed(48.0), .Fixed(28.0), kit.desk_icon_btn, Msg.OpenSheet { kind: SheetKind.CommandMenu })
+            }
+        }
+        v.rect("doc_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+    }
+}
+
+/// Renders one pure-SVG item in the 52dp flat activity rail with fixed leading indicator reservation
+/// so active state NEVER shifts the icon horizontally.
+priv fn draw_rail_svg_item(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    atlas: IconAtlas,
+    id: str,
+    icon_slot: u64,
+    fallback: str,
+    a11y_label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    v.row(id, ui.Box { w: .Fixed(52.0), h: .Fixed(40.0), gap: 3.0, align: .Center }) { mut v =>
+        if active {
+            v.rect("${id}_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0), style: kit.desk_accent_bar })
+        } else {
+            v.rect("${id}_sp", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0) })
+        }
+        v.row("${id}_hit", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: if active { kit.desk_icon_btn_active } else { kit.desk_icon_btn } }) { mut v =>
+            v.on_click(move msg)
+            v.describe_click_label(a11y_label)
+            if atlas.get(icon_slot) is .Some(ic_id) {
+                v.image("${id}_ic", ui.Size { w: 20.0, h: 20.0 }, ic_id)
+            } else {
+                v.text("${id}_fb", fallback, if active { kit.text_side_active } else { kit.text_side_muted })
+            }
+        }
+    }
+}
+
+/// Renders the flat, flush, full-height 52dp Pure-SVG Activity Rail (En Croissant / Linear style).
+pub fn draw_desktop_icon_rail(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, can_show_drawer: bool) {
+    v.row("desk_rail_wrap", ui.Box { w: .Fixed(53.0), h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("desk_rail", ui.Box { w: .Fixed(52.0), h: .Fill, gap: 4.0, align: .Center, style: kit.desk_rail }) { mut v =>
+            let drawer_vis = can_show_drawer && s.desktop_sidebar_open
+            let board_act = !drawer_vis
+            let rep_act = drawer_vis && s.desktop_sidebar_tab == 1u8
+            let db_act = drawer_vis && s.desktop_sidebar_tab == 0u8
+            let bc_act = drawer_vis && s.desktop_sidebar_tab == 2u8
+
+            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_board", 9u64, "B", "Analysis board", board_act, Msg.CloseDesktopSidebar)
+            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_play", 10u64, "P", "Play a game", false, Msg.OpenSheet { kind: SheetKind.PlaySetup })
+            if can_show_drawer {
+                draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_rep", 12u64, "R", "Repertoire trainer", rep_act, Msg.SelectDesktopSidebar { tab: 1u8 })
+                draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_db", 11u64, "D", "Game database", db_act, Msg.SelectDesktopSidebar { tab: 0u8 })
+                draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_bc", 13u64, "L", "Live broadcasts", bc_act, Msg.SelectDesktopSidebar { tab: 2u8 })
+            }
+            v.col("rail_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
+            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_set", 6u64, "S", "Settings", false, Msg.OpenSheet { kind: SheetKind.Settings })
+        }
+        v.rect("rail_sep", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
     }
 }
 
@@ -155,7 +286,7 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
     } else {
         .None
     }
-    v.col("kib_dock", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+    v.col("kib_dock", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
         let ki = 0u64
         while ki < s.kibitzers.len() {
             let k = s.kibitzers[ki]
@@ -167,15 +298,13 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
                     },
                     .None => false,
                 }
-                v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
-                    v.text("k_nm", "${k.label} · d${k.depth}", kit.text_side_active)
-                    draw_eval_pill(mut v, kit, "k_ev_${ki}", engine.Score.Cp { white_cp: k.eval_cp })
+                v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
+                    v.text("k_nm", "${k.label} · d${k.depth}", kit.desk_move_num)
+                    let ev_s = format_desktop_eval_2dp(engine.Score.Cp { white_cp: k.eval_cp })
+                    v.text("k_ev", ev_s, kit.desk_eval_col)
                     v.row("k_pv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         let pv_t = if !k.pv_san.is_empty() { k.pv_san } else { "Analyzing..." }
                         v.text("k_pvt", pv_t, kit.text_primary)
-                    }
-                    if !k.wdl_text.is_empty() {
-                        v.text("k_wdl", k.wdl_text, kit.text_side_muted)
                     }
                     if disagree {
                         v.text("k_dis", "Diff", kit.text_destructive)
@@ -187,101 +316,66 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
     }
 }
 
-/// Renders the slim 54dp Left Activity Icon Rail on Standard & Wide Desktop (`>= 1100dp`).
-pub fn draw_desktop_icon_rail(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
-    v.col("desk_rail", ui.Box { w: .Fixed(54.0), h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0), style: kit.card }) { mut v =>
-        let db_act = s.desktop_sidebar_open && s.desktop_sidebar_tab == 0u8
-        let rep_act = s.desktop_sidebar_open && s.desktop_sidebar_tab == 1u8
-        let bc_act = s.desktop_sidebar_open && s.desktop_sidebar_tab == 2u8
-        v.button_box("rail_play", "Play", .Fixed(44.0), .Fixed(34.0), kit.rail_btn, Msg.OpenSheet { kind: SheetKind.PlaySetup })
-        v.row("rail_db_w", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 2.0, align: .Center }) { mut v =>
-            if db_act {
-                v.rect("rail_db_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: kit.turn_dot_active })
-            }
-            v.button_box("rail_db", "DB", .Fixed(if db_act { 40.0 } else { 44.0 }), .Fixed(34.0), if db_act { kit.rail_btn_active } else { kit.rail_btn }, Msg.SelectDesktopSidebar { tab: 0u8 })
-        }
-        v.row("rail_rep_w", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 2.0, align: .Center }) { mut v =>
-            if rep_act {
-                v.rect("rail_rep_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: kit.turn_dot_active })
-            }
-            v.button_box("rail_rep", "Rep", .Fixed(if rep_act { 40.0 } else { 44.0 }), .Fixed(34.0), if rep_act { kit.rail_btn_active } else { kit.rail_btn }, Msg.SelectDesktopSidebar { tab: 1u8 })
-        }
-        v.row("rail_bc_w", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 2.0, align: .Center }) { mut v =>
-            if bc_act {
-                v.rect("rail_bc_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: kit.turn_dot_active })
-            }
-            v.button_box("rail_bc", "Live", .Fixed(if bc_act { 40.0 } else { 44.0 }), .Fixed(34.0), if bc_act { kit.rail_btn_active } else { kit.rail_btn }, Msg.SelectDesktopSidebar { tab: 2u8 })
-        }
-        v.button_box("rail_eng", "Eng", .Fixed(44.0), .Fixed(34.0), kit.rail_btn, Msg.OpenSheet { kind: SheetKind.Engines })
-        v.col("rail_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-        v.button_box("rail_app", "Look", .Fixed(44.0), .Fixed(34.0), kit.rail_btn, Msg.OpenSheet { kind: SheetKind.Appearance })
-        v.button_box("rail_set", "Cfg", .Fixed(44.0), .Fixed(34.0), kit.rail_btn, Msg.OpenSheet { kind: SheetKind.Settings })
-        if s.icon_atlas.ids[7u64] is .Some(m_id) {
-            v.row("rail_menu", ui.Box { w: .Fixed(44.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: kit.rail_btn }) { mut v =>
-                v.on_click(Msg.OpenSheet { kind: SheetKind.CommandMenu })
-                v.image("rail_m_ic", ui.Size { w: 18.0, h: 18.0 }, m_id)
-            }
-        } else {
-            v.button_box("rail_menu", "Menu", .Fixed(44.0), .Fixed(34.0), kit.rail_btn, Msg.OpenSheet { kind: SheetKind.CommandMenu })
-        }
-    }
-}
-
-/// Renders the Collapsible 260dp Left Drawer (`Ctrl+B` or clicking Rail tabs) on `>= 1280dp` Desktop windows.
+/// Renders the flat 260dp Collapsible Left Drawer (`Ctrl+B` or clicking Rail icons) on `>= 1280dp` Desktop windows.
 pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
-    v.col("desk_left", ui.Box { w: .Fixed(260.0), h: .Fill, gap: 8.0, style: kit.card }) { mut v =>
-        v.row("dl_tabs", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center, style: kit.seg_track }) { mut v =>
-            v.button_styled("dl_db", "DB", if s.desktop_sidebar_tab == 0u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopSidebar { tab: 0u8 })
-            v.button_styled("dl_rep", "Repertoire", if s.desktop_sidebar_tab == 1u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopSidebar { tab: 1u8 })
-            v.button_styled("dl_bc", "Live", if s.desktop_sidebar_tab == 2u8 { kit.tab_active } else { kit.tab_idle }, Msg.SelectDesktopSidebar { tab: 2u8 })
-        }
-        v.scroll("dl_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-            if s.desktop_sidebar_tab == 0u8 {
-                v.text("db_hdr", "Local Reference DB", kit.text_side_muted)
-                if s.ref_db_games.is_empty() {
-                    v.text("db_emp", "No local PGN games yet.", kit.text_muted)
-                } else {
-                    v.col("db_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+    v.row("desk_left_wrap", ui.Box { w: .Fixed(261.0), h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("desk_left", ui.Box { w: .Fixed(260.0), h: .Fill, gap: 10.0, pad: ui.Insets.xy(14.0, 14.0), style: kit.desk_rail }) { mut v =>
+            let title = if s.desktop_sidebar_tab == 0u8 {
+                "Game Database"
+            } else if s.desktop_sidebar_tab == 1u8 {
+                "Repertoire Trainer"
+            } else {
+                "Live Broadcasts"
+            }
+            v.row("dl_hdr", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
+                v.row("dl_hg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("dl_t", title, kit.text_heading)
+                }
+                v.button_box("dl_x", "×", .Fixed(26.0), .Fixed(26.0), kit.desk_icon_btn, Msg.CloseDesktopSidebar)
+            }
+            v.rect("dl_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+            v.scroll("dl_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                if s.desktop_sidebar_tab == 0u8 {
+                    if s.ref_db_games.is_empty() {
+                        v.text("db_emp", "No local PGN games indexed yet.", kit.text_muted)
+                        v.button_styled("db_imp", "Paste PGN / FEN", kit.btn_default, Msg.RequestClipboardImport)
+                    } else {
                         let i = 0u64
-                        let lim = std.num.min(s.ref_db_games.len(), 10u64)
+                        let lim = std.num.min(s.ref_db_games.len(), 12u64)
                         while i < lim {
                             let g = s.ref_db_games[i]
-                            if i > 0u64 { draw_hairline(mut v, kit, "db_h_${i}") }
+                            if i > 0u64 { v.rect("db_h_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep }) }
                             draw_menu_row(mut v, kit, "db_g_${i}", "${g.white} vs ${g.black}", "${g.eco} · ${g.result}", false, Msg.LoadRefDbGame { index: i })
                             i = i + 1u64
                         }
                     }
-                }
-            } else if s.desktop_sidebar_tab == 1u8 {
-                v.text("rep_hdr", "Repertoire SRS Trainer", kit.text_side_muted)
-                if s.repertoire_cards.is_empty() {
-                    v.text("rep_emp", "Save current line to start spaced repetition.", kit.text_muted)
-                } else {
-                    let ri = 0u64
-                    let lim = std.num.min(s.repertoire_cards.len(), 8u64)
-                    while ri < lim {
-                        let card = s.repertoire_cards[ri]
-                        v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
-                            v.on_click(Msg.PracticeRepertoireCard { index: ri })
-                            v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.text("rc_t", "${card.line_name} · ${card.expected_san}", kit.text_primary)
+                } else if s.desktop_sidebar_tab == 1u8 {
+                    if s.repertoire_cards.is_empty() {
+                        v.text("rep_emp", "Save lines to practice with spaced repetition.", kit.text_muted)
+                    } else {
+                        let ri = 0u64
+                        let lim = std.num.min(s.repertoire_cards.len(), 10u64)
+                        while ri < lim {
+                            let card = s.repertoire_cards[ri]
+                            v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
+                                v.on_click(Msg.PracticeRepertoireCard { index: ri })
+                                v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("rc_t", "${card.line_name} · ${card.expected_san}", kit.text_primary)
+                                }
+                                v.text("rc_lv", "Lv.${card.srs_level}", kit.desk_eval_col)
                             }
-                            v.text("rc_lv", "Lv.${card.srs_level}", kit.text_side_active)
+                            ri = ri + 1u64
                         }
-                        ri = ri + 1u64
                     }
-                }
-                v.button_styled("rep_add", "+ Add current move", kit.tape_active, Msg.AddCurrentToRepertoire)
-            } else {
-                v.text("bc_hdr", "Live GM Broadcasts", kit.text_side_muted)
-                if s.broadcast_rounds.is_empty() {
-                    v.text("bc_emp", "No live tournament broadcasts loaded.", kit.text_muted)
+                    v.button_styled("rep_add", "+ Save current move", kit.btn_default, Msg.AddCurrentToRepertoire)
                 } else {
-                    v.col("bc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                    if s.broadcast_rounds.is_empty() {
+                        v.text("bc_emp", "No live tournament broadcasts loaded.", kit.text_muted)
+                    } else {
                         let bi = 0u64
                         while bi < s.broadcast_rounds.len() {
                             let br = s.broadcast_rounds[bi]
-                            if bi > 0u64 { draw_hairline(mut v, kit, "bc_h_${bi}") }
+                            if bi > 0u64 { v.rect("bc_h_${bi}", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep }) }
                             draw_menu_row(mut v, kit, "bc_r_${bi}", br.title, br.status, false, Msg.OpenBroadcastRound { index: bi })
                             bi = bi + 1u64
                         }
@@ -289,14 +383,16 @@ pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 }
             }
         }
+        v.rect("dl_rsep", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
     }
 }
 
-/// Renders inline NAG chips, quick study notes, and board arrow drawing inside the Desktop Top Workbench.
+/// Renders inline NAG chips, quick study notes (fixed 1..6 preset indices!), and board arrow drawing
+/// inside the Desktop Inspector without obstructing the chessboard.
 pub fn draw_desktop_inline_annotate(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     let nid = s.tree.cursor
     let nd = s.tree.nodes[nid]
-    v.scroll("d_ann_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+    v.scroll("d_ann_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
         v.text("da_nag_h", "Move & Position Glyphs", kit.text_side_muted)
         v.row("da_nag_m", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             let m_nags: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
@@ -304,43 +400,198 @@ pub fn draw_desktop_inline_annotate(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
             let i = 0u64
             while i < 6u64 {
                 let act = nd.nags.contains(m_nags[i])
-                v.button_styled("da_nm_${i}", m_lbls[i], if act { kit.tape_active } else { kit.tape_chip }, Msg.ToggleMoveNag { node_id: nid, nag: m_nags[i] })
+                v.button_styled("da_nm_${i}", m_lbls[i], if act { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleMoveNag { node_id: nid, nag: m_nags[i] })
                 i = i + 1u64
             }
-        }
-        v.row("da_nag_p", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.row("da_ng_sp", ui.Box { w: .Fixed(8.0), h: .Hug }) { mut _v => }
             let p_nags: [u8; 5] = [10u8, 14u8, 15u8, 18u8, 19u8]
             let p_lbls: [str; 5] = ["=", "+=", "=+", "+-", "-+"]
-            let i = 0u64
-            while i < 5u64 {
-                let act = nd.nags.contains(p_nags[i])
-                v.button_styled("da_np_${i}", p_lbls[i], if act { kit.tape_active } else { kit.tape_chip }, Msg.ToggleMoveNag { node_id: nid, nag: p_nags[i] })
-                i = i + 1u64
+            let j = 0u64
+            while j < 5u64 {
+                let act = nd.nags.contains(p_nags[j])
+                v.button_styled("da_np_${j}", p_lbls[j], if act { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleMoveNag { node_id: nid, nag: p_nags[j] })
+                j = j + 1u64
             }
         }
-        v.text("da_note_h", "Quick Study Note", kit.text_side_muted)
-        v.row("da_note_box", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 8.0), style: kit.metric_tile }) { mut v =>
-            let preview = if nd.comment.is_empty() { "No note yet — click a quick tag below." } else { nd.comment }
+        v.text("da_note_h", "Study Note", kit.text_side_muted)
+        v.row("da_note_box", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 8.0), style: kit.desk_pv_best }) { mut v =>
+            let preview = if nd.comment.is_empty() { "No note yet — pick a quick tag below." } else { nd.comment }
             v.text("da_note_t", preview, if nd.comment.is_empty() { kit.text_muted } else { kit.text_primary })
         }
         v.row("da_pr1", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.button_styled("da_p0", "Key idea", kit.tape_chip, Msg.SetMoveCommentPreset { node_id: nid, preset: 0u8 })
-            v.button_styled("da_p1", "Critical", kit.tape_chip, Msg.SetMoveCommentPreset { node_id: nid, preset: 1u8 })
-            v.button_styled("da_p2", "Novelty", kit.tape_chip, Msg.SetMoveCommentPreset { node_id: nid, preset: 2u8 })
+            v.button_styled("da_p1", "Key idea", kit.desk_tab_idle, Msg.SetMoveCommentPreset { node_id: nid, preset: 1u8 })
+            v.button_styled("da_p2", "Critical", kit.desk_tab_idle, Msg.SetMoveCommentPreset { node_id: nid, preset: 2u8 })
+            v.button_styled("da_p3", "Novelty", kit.desk_tab_idle, Msg.SetMoveCommentPreset { node_id: nid, preset: 3u8 })
+            v.button_styled("da_p4", "Forced", kit.desk_tab_idle, Msg.SetMoveCommentPreset { node_id: nid, preset: 4u8 })
+            v.button_styled("da_p5", "Tactic", kit.desk_tab_idle, Msg.SetMoveCommentPreset { node_id: nid, preset: 5u8 })
+            v.button_styled("da_p6", "Endgame", kit.desk_tab_idle, Msg.SetMoveCommentPreset { node_id: nid, preset: 6u8 })
         }
-        v.row("da_pr2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.button_styled("da_p3", "Forced", kit.tape_chip, Msg.SetMoveCommentPreset { node_id: nid, preset: 3u8 })
-            v.button_styled("da_p4", "Tactic", kit.tape_chip, Msg.SetMoveCommentPreset { node_id: nid, preset: 4u8 })
-            v.button_styled("da_p5", "Endgame", kit.tape_chip, Msg.SetMoveCommentPreset { node_id: nid, preset: 5u8 })
-        }
-        draw_toggle_row(mut v, kit, "da_draw_t", "Draw arrows & squares", s.annot_draw_mode, Msg.ToggleAnnotDrawMode)
+        draw_toggle_row(mut v, kit, "da_draw_t", "Draw arrows & squares on board", s.annot_draw_mode, Msg.ToggleAnnotDrawMode)
         v.row("da_col_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.button_styled("da_cg", "Green", if s.annot_color == chess.AnnotColor.Green { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Green })
-            v.button_styled("da_cr", "Red", if s.annot_color == chess.AnnotColor.Red { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Red })
-            v.button_styled("da_cy", "Yellow", if s.annot_color == chess.AnnotColor.Yellow { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Yellow })
-            v.button_styled("da_cb", "Blue", if s.annot_color == chess.AnnotColor.Blue { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Blue })
+            v.button_styled("da_cg", "Green", if s.annot_color == chess.AnnotColor.Green { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SetAnnotColor { color: chess.AnnotColor.Green })
+            v.button_styled("da_cr", "Red", if s.annot_color == chess.AnnotColor.Red { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SetAnnotColor { color: chess.AnnotColor.Red })
+            v.button_styled("da_cy", "Yellow", if s.annot_color == chess.AnnotColor.Yellow { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SetAnnotColor { color: chess.AnnotColor.Yellow })
+            v.button_styled("da_cb", "Blue", if s.annot_color == chess.AnnotColor.Blue { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SetAnnotColor { color: chess.AnnotColor.Blue })
             v.row("da_csp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
-            v.button_styled("da_clr", "Clear", kit.btn_destructive, Msg.ClearMoveAnnotations { node_id: nid })
+            v.button_styled("da_clr", "Clear", kit.desk_tab_idle, Msg.ClearMoveAnnotations { node_id: nid })
+        }
+    }
+}
+
+priv fn draw_shortcut_row(mut v: ui.View<Msg>, kit: UiKit, id: str, label: str, keycap: str) {
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("${id}_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("${id}_lt", label, kit.text_primary)
+        }
+        v.row("${id}_k", ui.Box { w: .Hug, h: .Hug, align: .Center, style: kit.desk_keycap }) { mut v =>
+            v.text("${id}_kt", keycap, kit.desk_move_num)
+        }
+    }
+}
+
+/// Renders a true Keyboard Shortcuts reference with right-aligned keycaps (shown on `?`).
+pub fn draw_desktop_shortcuts_content(mut v: ui.View<Msg>, kit: UiKit) {
+    v.col("ks_wrap", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("ks_g1", "Navigation", kit.text_side_muted)
+        draw_shortcut_row(mut v, kit, "ks_1", "Step backward / forward", "Left / Right")
+        draw_shortcut_row(mut v, kit, "ks_2", "Jump to start / end", "Home / End")
+        draw_shortcut_row(mut v, kit, "ks_3", "Step back (undo view)", "Ctrl+Z")
+        v.rect("ks_s1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+        v.text("ks_g2", "Board & Analysis", kit.text_side_muted)
+        draw_shortcut_row(mut v, kit, "ks_4", "Flip board", "F")
+        draw_shortcut_row(mut v, kit, "ks_5", "Pause / resume engine", "Space")
+        draw_shortcut_row(mut v, kit, "ks_6", "Copy FEN", "Ctrl+C")
+        draw_shortcut_row(mut v, kit, "ks_7", "Paste PGN / FEN", "Ctrl+V")
+        v.rect("ks_s2", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+        v.text("ks_g3", "Annotation & Workspace", kit.text_side_muted)
+        draw_shortcut_row(mut v, kit, "ks_8", "Open move notes", "N")
+        draw_shortcut_row(mut v, kit, "ks_9", "Toggle arrow drawing", "A")
+        draw_shortcut_row(mut v, kit, "ks_10", "Toggle left drawer", "Ctrl+B")
+        draw_shortcut_row(mut v, kit, "ks_11", "Close dialog", "Esc")
+    }
+}
+
+priv fn format_nags_inline(nags: [u8]) -> str {
+    let out = ""
+    for n in nags {
+        let g = chess.nag_glyph(n)
+        if !g.is_empty() {
+            out = "${out}${g}"
+        }
+    }
+    out
+}
+
+/// Traditional 2-column algebraic move table for Desktop (`1.   e4      e5`) with indented
+/// variation sub-rows, muted move numbers, inline notes/clocks, and crisp current-move highlight.
+pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    // Walk mainline pairs from root (node 0)
+    let cur_id = s.tree.cursor
+    let cur_nd = s.tree.nodes[cur_id]
+    if !cur_nd.comment.is_empty() || !cur_nd.clk.is_empty() {
+        let note_preview = if !cur_nd.comment.is_empty() && !cur_nd.clk.is_empty() {
+            "${cur_nd.comment} · ${cur_nd.clk}"
+        } else if !cur_nd.comment.is_empty() {
+            cur_nd.comment.clone()
+        } else {
+            "Clock: ${cur_nd.clk}"
+        }
+        v.row("mv_note_prev", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
+            v.on_click(Msg.SelectDesktopTopTab { tab: 3u8 })
+            v.text("mv_np_t", note_preview, kit.text_side_muted)
+        }
+    }
+
+    // Collect mainline node IDs (children[0] spine)
+    let main_ids = Vec.new<u64>()
+    let walk = 0u64
+    let guard = 0u64
+    while guard < 400u64 {
+        let kids = s.tree.nodes[walk].children
+        if kids.is_empty() {
+            break
+        }
+        walk = kids[0u64]
+        main_ids.push(walk)
+        guard = guard + 1u64
+    }
+
+    let idx = 0u64
+    let row_i = 0u64
+    while idx < main_ids.len() {
+        let wid = main_ids[idx]
+        let w_nd = s.tree.nodes[wid]
+        let move_num = (idx / 2u64) + 1u64
+        let has_b = idx + 1u64 < main_ids.len()
+        let bid = if has_b { main_ids[idx + 1u64] } else { 0u64 }
+
+        v.row_at("mt_row", row_i, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+            v.row("mt_n", ui.Box { w: .Fixed(34.0), h: .Hug, justify: .End, align: .Center }) { mut v =>
+                v.text("mt_nt", "${move_num}.", kit.desk_move_num)
+            }
+            let w_cur = wid == cur_id
+            let w_lbl = "${w_nd.san}${format_nags_inline(w_nd.nags.view_of())}"
+            v.row("mt_w", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: if w_cur { kit.desk_move_cur } else { kit.desk_move_san } }) { mut v =>
+                v.on_click(if w_cur { Msg.OpenMoveContext { node_id: wid } } else { Msg.SelectNode { node_id: wid } })
+                v.text("mt_wt", w_lbl, if w_cur { kit.desk_move_cur } else { kit.desk_move_san })
+            }
+            if has_b {
+                let b_nd = s.tree.nodes[bid]
+                let b_cur = bid == cur_id
+                let b_lbl = "${b_nd.san}${format_nags_inline(b_nd.nags.view_of())}"
+                v.row("mt_b", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: if b_cur { kit.desk_move_cur } else { kit.desk_move_san } }) { mut v =>
+                    v.on_click(if b_cur { Msg.OpenMoveContext { node_id: bid } } else { Msg.SelectNode { node_id: bid } })
+                    v.text("mt_bt", b_lbl, if b_cur { kit.desk_move_cur } else { kit.desk_move_san })
+                }
+            } else {
+                v.row("mt_be", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+            }
+        }
+
+        // Render any side variations branching off White's or Black's parent
+        let w_parent = s.tree.nodes[wid].parent ?? 0u64
+        let wp_kids = s.tree.nodes[w_parent].children
+        if wp_kids.len() > 1u64 {
+            let vi = 1u64
+            while vi < wp_kids.len() {
+                let v_root = wp_kids[vi]
+                draw_desktop_variation_line(mut v, kit, s, v_root, row_i * 10u64 + vi)
+                vi = vi + 1u64
+            }
+        }
+        if has_b {
+            let b_parent = s.tree.nodes[bid].parent ?? 0u64
+            let bp_kids = s.tree.nodes[b_parent].children
+            if bp_kids.len() > 1u64 {
+                let vi = 1u64
+                while vi < bp_kids.len() {
+                    let v_root = bp_kids[vi]
+                    draw_desktop_variation_line(mut v, kit, s, v_root, row_i * 10u64 + 5u64 + vi)
+                    vi = vi + 1u64
+                }
+            }
+        }
+
+        idx = idx + 2u64
+        row_i = row_i + 1u64
+    }
+}
+
+priv fn draw_desktop_variation_line(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, start_id: u64, key_idx: u64) {
+    v.row_at("mt_var", key_idx, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 4.0, align: .Center, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: 38.0 } }) { mut v =>
+        v.rect("mv_guide", ui.Box { w: .Fixed(2.0), h: .Fixed(14.0), style: kit.desk_sep })
+        let cur = start_id
+        let shown = 0u64
+        while shown < 6u64 {
+            let nd = s.tree.nodes[cur]
+            let is_cur = cur == s.tree.cursor
+            let lbl = "${nd.san}${format_nags_inline(nd.nags.view_of())}"
+            v.button_styled("mvv_${cur}", lbl, if is_cur { kit.desk_move_cur } else { kit.desk_move_num }, Msg.SelectNode { node_id: cur })
+            if nd.children.is_empty() {
+                break
+            }
+            cur = nd.children[0u64]
+            shown = shown + 1u64
         }
     }
 }
