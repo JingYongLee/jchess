@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothGattServer
 import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
@@ -26,7 +27,8 @@ import java.util.UUID
 
 /**
  * Offline peer-to-peer BLE GATT transport for 2-player chess (zero Wi-Fi, zero internet).
- * Compatible with Android <-> Android today and Android <-> iOS (CoreBluetooth) using the same UUIDs.
+ * Supports rich challenge metadata (`CHALLENGE_CHAR_UUID`), CCCD (`0x2902`) notification setup,
+ * explicit Accept/Decline handshake before match start, and versioned move/clock/draw/rematch packets.
  */
 @SuppressLint("MissingPermission")
 class BleChessTransport(
@@ -36,6 +38,8 @@ class BleChessTransport(
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("9b2d0001-6a63-6865-7373-626c65676174")
         val MOVE_CHAR_UUID: UUID = UUID.fromString("9b2d0002-6a63-6865-7373-626c65676174")
+        val CHALLENGE_CHAR_UUID: UUID = UUID.fromString("9b2d0003-6a63-6865-7373-626c65676174")
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 
     private val btManager: BluetoothManager? =
@@ -44,6 +48,7 @@ class BleChessTransport(
 
     private var gattServer: BluetoothGattServer? = null
     private var serverChar: BluetoothGattCharacteristic? = null
+    private var hostChallengeInfo: String = "Player|5+0|std|white"
     private var connectedGuest: BluetoothDevice? = null
     private var clientGatt: BluetoothGatt? = null
     private var clientChar: BluetoothGattCharacteristic? = null
@@ -54,7 +59,7 @@ class BleChessTransport(
     private val advertiseCb = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             advertising = true
-            onEvent("BLE_STATUS|Hosting · Waiting for peer")
+            onEvent("BLE_STATUS|Hosting · Waiting for challenger")
         }
 
         override fun onStartFailure(errorCode: Int) {
@@ -68,7 +73,7 @@ class BleChessTransport(
             val dev = result?.device ?: return
             if (discoveredDevices.none { it.address == dev.address }) {
                 discoveredDevices.add(dev)
-                val name = dev.name ?: "Nearby Player (${dev.address.takeLast(5)})"
+                val name = result.scanRecord?.deviceName ?: dev.name ?: "Nearby Table (${dev.address.takeLast(5)})"
                 onEvent("BLE_PEER|$name")
             }
         }
@@ -79,33 +84,75 @@ class BleChessTransport(
         }
     }
 
-    fun startHost(tcLabel: String) {
+    fun startHost(challengeInfo: String) {
         stop()
         val ad = adapter
         if (ad == null || !ad.isEnabled) {
             onEvent("BLE_STATUS|Turn on Bluetooth first")
             return
         }
+        hostChallengeInfo = challengeInfo.ifBlank { "Player|5+0|std|white" }
         val mgr = btManager ?: return
-        val ch = BluetoothGattCharacteristic(
+        val moveCh = BluetoothGattCharacteristic(
             MOVE_CHAR_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ or
                 BluetoothGattCharacteristic.PROPERTY_WRITE or
                 BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE,
         )
-        serverChar = ch
+        moveCh.addDescriptor(
+            BluetoothGattDescriptor(
+                CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+            ),
+        )
+        val challengeCh = BluetoothGattCharacteristic(
+            CHALLENGE_CHAR_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ,
+        )
+        serverChar = moveCh
         val svc = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY).apply {
-            addCharacteristic(ch)
+            addCharacteristic(moveCh)
+            addCharacteristic(challengeCh)
         }
         gattServer = mgr.openGattServer(context, object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     connectedGuest = device
-                    onEvent("BLE_START|white")
+                    onEvent("BLE_STATUS|Challenger connected · Waiting for accept")
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     connectedGuest = null
                     onEvent("BLE_STATUS|Peer disconnected")
+                }
+            }
+
+            override fun onCharacteristicReadRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                offset: Int,
+                characteristic: BluetoothGattCharacteristic,
+            ) {
+                val payload = if (characteristic.uuid == CHALLENGE_CHAR_UUID) {
+                    hostChallengeInfo.toByteArray(StandardCharsets.UTF_8)
+                } else {
+                    ByteArray(0)
+                }
+                val slice = if (offset < payload.size) payload.copyOfRange(offset, payload.size) else ByteArray(0)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
+            }
+
+            override fun onDescriptorWriteRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                descriptor: BluetoothGattDescriptor,
+                preparedWrite: Boolean,
+                responseNeeded: Boolean,
+                offset: Int,
+                value: ByteArray?,
+            ) {
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                 }
             }
 
@@ -136,11 +183,14 @@ class BleChessTransport(
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setConnectable(true)
             .build()
-        val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+        val advData = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
-        adv.startAdvertising(settings, data, advertiseCb)
+        val scanResp = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .build()
+        adv.startAdvertising(settings, advData, scanResp, advertiseCb)
+        val tcLabel = hostChallengeInfo.split("|").getOrNull(1) ?: "5+0"
         onEvent("BLE_STATUS|Hosting ($tcLabel)...")
     }
 
@@ -179,13 +229,56 @@ class BleChessTransport(
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                val ch = gatt.getService(SERVICE_UUID)?.getCharacteristic(MOVE_CHAR_UUID)
-                if (ch != null) {
-                    clientChar = ch
-                    gatt.setCharacteristicNotification(ch, true)
-                    onEvent("BLE_START|black")
+                val svc = gatt.getService(SERVICE_UUID)
+                val moveCh = svc?.getCharacteristic(MOVE_CHAR_UUID)
+                val chalCh = svc?.getCharacteristic(CHALLENGE_CHAR_UUID)
+                if (moveCh != null) {
+                    clientChar = moveCh
+                    gatt.setCharacteristicNotification(moveCh, true)
+                    val cccd = moveCh.getDescriptor(CCCD_UUID)
+                    if (cccd != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            @Suppress("DEPRECATION")
+                            gatt.writeDescriptor(cccd)
+                        }
+                    }
+                    if (chalCh != null) {
+                        gatt.readCharacteristic(chalCh)
+                    } else {
+                        onEvent("BLE_CHALLENGE|Nearby Host|5+0|std|white")
+                    }
                 } else {
                     onEvent("BLE_STATUS|Chess service not found")
+                }
+            }
+
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
+                status: Int,
+            ) {
+                if (characteristic.uuid == CHALLENGE_CHAR_UUID && status == BluetoothGatt.GATT_SUCCESS) {
+                    val info = value.toString(StandardCharsets.UTF_8).trim()
+                    onEvent("BLE_CHALLENGE|${info.ifEmpty { "Nearby Host|5+0|std|white" }}")
+                }
+            }
+
+            @Deprecated("Deprecated in API 33")
+            @Suppress("DEPRECATION")
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int,
+            ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+                if (characteristic.uuid == CHALLENGE_CHAR_UUID && status == BluetoothGatt.GATT_SUCCESS) {
+                    val info = characteristic.value?.toString(StandardCharsets.UTF_8)?.trim().orEmpty()
+                    onEvent("BLE_CHALLENGE|${info.ifEmpty { "Nearby Host|5+0|std|white" }}")
                 }
             }
 

@@ -39,6 +39,8 @@ pub struct Session {
     pub synced_lc0_vms: bool = true
     pub synced_lc0_weights: str = ""
     pub review_multipv_overridden: bool = false
+    pub review_active_gen: u64 = 0u64
+    pub review_sent_ns: u64 = 0u64
     pub synced_icon_key: str = ""
     pub synced_keep_screen: bool = false
     pub last_tick_ns: u64 = 0u64
@@ -163,12 +165,13 @@ priv fn sync_android_engine_focus(mut s: Session) {
         s.last_engine_gen = .None
     }
 
-    // 1b. Fast on-demand Game Review pass (`MultiPV 1`, skip cached nodes, `go nodes 15000`)
+    // 1b. Fast on-demand Game Review pass (`MultiPV 1`, skip cached nodes, `go nodes 15000` via engine.Session)
     match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
         ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
             if !s.review_multipv_overridden {
                 s.review_multipv_overridden = true
-                s.pending_uci_cmds.push("stop")
+                let stop_cmds = s.engine_session.request_stop()
+                enqueue_uci_cmds(mut s, move stop_cmds)
                 s.pending_uci_cmds.push("setoption name MultiPV value 1")
             }
             // Skip any nodes that already have a cached live engine eval!
@@ -181,37 +184,60 @@ priv fn sync_android_engine_focus(mut s: Session) {
                     s.review_multipv_overridden = false
                     s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
                 }
+                s.review_active_gen = 0u64
+                s.review_sent_ns = 0u64
                 s.app.run_game_review()
                 s.last_engine_gen = .None
                 s.dirty = true
-            } else if sent_idx != .Some(cur_idx) {
-                let nid = queue[cur_idx]
-                if nid < s.app.tree.nodes.len() {
-                    let fen = s.app.tree.nodes[nid].pos.to_fen()
-                    s.pending_uci_cmds.push("stop")
-                    s.pending_uci_cmds.push("position fen ${fen}")
-                    s.pending_uci_cmds.push("go nodes 15000")
-                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
-                    s.dirty = true
-                } else {
-                    if s.review_multipv_overridden {
-                        s.review_multipv_overridden = false
-                        s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
-                    }
-                    s.app.run_game_review()
-                }
-                return
             } else {
-                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
-                return
+                let timed_out = sent_idx == .Some(cur_idx)
+                    && s.review_sent_ns > 0u64
+                    && s.last_tick_ns > s.review_sent_ns
+                    && (s.last_tick_ns - s.review_sent_ns) > 4_000_000_000u64
+                if sent_idx != .Some(cur_idx) || timed_out {
+                    let nid = queue[cur_idx]
+                    if nid < s.app.tree.nodes.len() {
+                        let node_pos = s.app.tree.nodes[nid].pos
+                        let fen = node_pos.to_fen()
+                        let next_gen = s.engine_session.focus_gen + 1u64
+                        s.review_active_gen = next_gen
+                        s.review_sent_ns = s.last_tick_ns
+                        let req = engine.SearchRequest {
+                            gen: next_gen,
+                            root_fen: fen,
+                            moves_uci: Vec.new<str>(),
+                            side_to_move: node_pos.side,
+                            movetime_ms: .None,
+                            nodes: .Some(15000u64),
+                        }
+                        let cmds = s.engine_session.request_search(move req)
+                        enqueue_uci_cmds(mut s, move cmds)
+                        s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
+                        s.dirty = true
+                    } else {
+                        if s.review_multipv_overridden {
+                            s.review_multipv_overridden = false
+                            s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                        }
+                        s.review_active_gen = 0u64
+                        s.review_sent_ns = 0u64
+                        s.app.run_game_review()
+                    }
+                } else {
+                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
+                }
             }
+            return
         },
         other => {
             s.app.review_state = move other
             if s.review_multipv_overridden {
                 s.review_multipv_overridden = false
-                s.pending_uci_cmds.push("stop")
+                let stop_cmds = s.engine_session.request_stop()
+                enqueue_uci_cmds(mut s, move stop_cmds)
                 s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                s.review_active_gen = 0u64
+                s.review_sent_ns = 0u64
                 s.last_engine_gen = .None
             }
         },
@@ -265,9 +291,10 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 s.app.static_eval_summary = line.trim()
                 s.dirty = true
             }
+            let was_review_gen = s.review_active_gen > 0u64 && s.engine_session.snapshot.gen == s.review_active_gen
             let follow_up = s.engine_session.on_line(line)
             enqueue_uci_cmds(mut s, move follow_up)
-            if s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
+            if was_review_gen && s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
                 match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
                     ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
                         if idx < queue.len() {
@@ -277,6 +304,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                             if !s.engine_session.snapshot.pvs.is_empty() {
                                 let sc = s.engine_session.snapshot.pvs[0u64].score
                                 s.app.record_node_eval(nid, sc, bm)
+                            } else {
+                                s.app.record_node_eval(nid, engine.Score.Cp { white_cp: 0i32 }, bm)
                             }
                             let next_idx = idx + 1u64
                             if next_idx >= queue.len() {
@@ -284,6 +313,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                                     s.review_multipv_overridden = false
                                     s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
                                 }
+                                s.review_active_gen = 0u64
+                                s.review_sent_ns = 0u64
                                 s.app.run_game_review()
                                 s.last_engine_gen = .None
                             } else {
@@ -401,7 +432,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 s.last_engine_gen = .None
             },
             ui_chess.HostEffect.PlaySfx { name } => {
-                let _ = Bridge.clip_push_req(std.bytes.of_str("SFX:${name}").view_of())
+                let snd = if s.app.sound_enabled { "1" } else { "0" }
+                let _ = Bridge.clip_push_req(std.bytes.of_str("SFX:${name}:${snd}").view_of())
             },
             ui_chess.HostEffect.SaveCurrentGame => {
                 let _ = s.app.persist_latest_saved_game()
@@ -426,8 +458,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             },
         }
     }
-    // Auto-fetch Lichess Masters when connected and viewing the Masters tab
-    if s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { .. } {
+    // Auto-fetch Lichess Masters when opted-in, connected, and viewing the Masters tab
+    if s.app.masters_opt_in && s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { .. } {
         let cur_fen = s.app.current_position().to_fen()
         if cur_fen != s.last_masters_fen {
             s.last_masters_fen = cur_fen.clone()
@@ -438,30 +470,36 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         }
     }
     if s.app.maia2.is_ready() {
+        let pos = s.app.current_position()
+        let fen_now = pos.to_fen()
         let tc_s = if s.app.maia_blitz { "blitz" } else { "rapid" }
-        let m_key = "${s.app.tree.cursor}|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}"
+        let m_key = "${fen_now}|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${s.app.analysis_inbox.focus_gen}"
         if m_key != s.last_maia2_key {
             s.last_maia2_key = m_key
-            let pos = s.app.current_position()
             let legals = chess.legal_moves(pos)
             let ucis = Vec.with_capacity<str>(legals.len())
             for lm in legals {
                 ucis.push(lm.to_uci(pos.chess960))
             }
             let csv = std.text.join(ucis, ",")
-            let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${pos.to_fen()}|${csv}"
+            let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${fen_now}|${csv}"
             let _ = Bridge.clip_push_req(std.bytes.of_str(pred_req).view_of())
         }
     }
-    let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
-    if clip_n > 0u64 {
+    let clip_drained = 0u64
+    while clip_drained < 8u64 {
+        let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
+        if clip_n == 0u64 {
+            break
+        }
+        clip_drained = clip_drained + 1u64
         let clip_text = try {
             std.text.from_utf8_slice(scratch.slice(0u64, clip_n))?
         } catch {
             std.Malformed { .. } => {
                 s.app.banner = ui_chess.StatusBanner.ImportError
                 s.dirty = true
-                return
+                continue
             }
         }
         if !clip_text.is_empty() {
@@ -706,6 +744,7 @@ pub fn blood_android_event(
                 0i64
             }
             s.last_tick_ns = now_ns
+            s.app.last_tick_ns = now_ns
             if s.app.play.tick_resign_timeout(dt_ms) {
                 s.dirty = true
             }
@@ -788,8 +827,9 @@ pub fn blood_android_event(
             && (s.engine_session.state == engine.State.Starting
                 || s.engine_session.state is engine.State.Searching { .. }
                 || s.engine_session.state is engine.State.Stopping { .. })
+        let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. }
         let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-        if engine_active || clock_active || s.app.play.resign_armed {
+        if engine_active || review_active || clock_active || s.app.play.resign_armed {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         // Request predictive Back when a confirmation dialog, modal sheet, or promotion picker is open

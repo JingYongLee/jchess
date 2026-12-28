@@ -9,6 +9,8 @@ pub struct SessionSnapshot {
     pub engine_id: str = "stockfish"
     pub multipv: u32 = 3u32
     pub aids_enabled: bool = true
+    pub sound_enabled: bool = true
+    pub player_handle: str = "Player"
 }
 
 pub struct NetManifestRow {
@@ -57,6 +59,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec("CREATE TABLE IF NOT EXISTS session_state (id INTEGER PRIMARY KEY CHECK (id = 1), pgn TEXT NOT NULL, cursor_node INTEGER NOT NULL, board_theme TEXT NOT NULL, piece_theme TEXT NOT NULL, flipped INTEGER NOT NULL, engine_id TEXT NOT NULL, multipv INTEGER NOT NULL, aids_enabled INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS net_manifest (id TEXT PRIMARY KEY, engine_id TEXT NOT NULL, sha256 TEXT NOT NULL, local_path TEXT NOT NULL, size_bytes INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS saved_games (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, pgn TEXT NOT NULL, ply_count INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS app_prefs (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
 }
 
 pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -73,6 +76,14 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     params.push(bsqlite.OwnedVal.Int(snap.multipv.to_i64()))
     params.push(bsqlite.OwnedVal.Int(if snap.aids_enabled { 1i64 } else { 0i64 }))
     let _ = db.exec_params("INSERT OR REPLACE INTO session_state (id, pgn, cursor_node, board_theme, piece_theme, flipped, engine_id, multipv, aids_enabled) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
+    let p_snd = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+    p_snd.push(text_param("sound_enabled"))
+    p_snd.push(text_param(if snap.sound_enabled { "1" } else { "0" }))
+    let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_snd.view_of())?
+    let p_hdl = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+    p_hdl.push(text_param("player_handle"))
+    p_hdl.push(text_param(snap.player_handle))
+    let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_hdl.view_of())?
 }
 
 pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -83,6 +94,20 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     if rows.is_empty() {
         return .None
     }
+    let sound_enabled = true
+    let player_handle = "Player"
+    let pref_rows = db.query("SELECT k, v FROM app_prefs")?
+    let pr = 0u64
+    while pr < pref_rows.len() {
+        let pk = cell_text(pref_rows, pr, 0u64)
+        let pv = cell_text(pref_rows, pr, 1u64)
+        if pk == "sound_enabled" {
+            sound_enabled = pv != "0"
+        } else if pk == "player_handle" && !pv.is_empty() {
+            player_handle = pv
+        }
+        pr = pr + 1u64
+    }
     .Some(SessionSnapshot {
         pgn: cell_text(rows, 0u64, 0u64),
         cursor_node: std.num.max(cell_i64(rows, 0u64, 1u64), 0i64).to_u64(),
@@ -92,6 +117,8 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         engine_id: cell_text(rows, 0u64, 5u64),
         multipv: std.num.clamp(cell_i64(rows, 0u64, 6u64), 1i64, 5i64).to_u32(),
         aids_enabled: cell_i64(rows, 0u64, 7u64) != 0i64,
+        sound_enabled,
+        player_handle,
     })
 }
 

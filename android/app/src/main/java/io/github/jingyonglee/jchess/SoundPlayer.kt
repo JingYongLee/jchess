@@ -1,35 +1,106 @@
 package io.github.jingyonglee.jchess
 
+import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
+import android.media.SoundPool
+import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Zero-asset procedural chess sound synthesizer (quiet wood click, capture thud, check ping, castle double-tap).
- * Runs on a background daemon thread so audio never blocks Choreographer or Vulkan.
+ * Low-latency lifecycle-bound chess SFX engine backed by Android `SoundPool`.
+ * Preloads procedurally synthesized 48 kHz mono PCM16 WAV clips into `cacheDir/sfx/`
+ * so playback is instant, polyphonic, and reliable on Pixel Tensor / Android 14+ mixers.
  */
 object SoundPlayer {
-    private const val SAMPLE_RATE = 22050
+    private const val TAG = "jchess_sfx"
+    private const val SAMPLE_RATE = 48000
+
+    private var pool: SoundPool? = null
+    private val soundIds = ConcurrentHashMap<String, Int>()
+    private val loadedIds = ConcurrentHashMap.newKeySet<Int>()
+    private val initialized = AtomicBoolean(false)
+
+    @Synchronized
+    fun init(context: Context) {
+        if (initialized.getAndSet(true)) return
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val sp = SoundPool.Builder()
+            .setMaxStreams(4)
+            .setAudioAttributes(attrs)
+            .build()
+        sp.setOnLoadCompleteListener { _, sampleId, status ->
+            if (status == 0) {
+                loadedIds.add(sampleId)
+            } else {
+                Log.w(TAG, "SoundPool load failed for sampleId=$sampleId status=$status")
+            }
+        }
+        pool = sp
+
+        val sfxDir = File(context.cacheDir, "sfx").apply { mkdirs() }
+        val clips = mapOf(
+            "move" to synthWoodClick(durationMs = 34, freqHz = 310.0, decay = 95.0, amp = 0.62),
+            "capture" to synthWoodClick(durationMs = 52, freqHz = 195.0, decay = 65.0, amp = 0.78),
+            "check" to synthTone(durationMs = 85, freqHz = 880.0, decay = 30.0, amp = 0.55),
+            "castle" to synthDoubleTap(),
+            "low_time" to synthTone(durationMs = 70, freqHz = 1046.5, decay = 36.0, amp = 0.52),
+            "flag_fall" to synthFlagFall(),
+        )
+        for ((name, pcm) in clips) {
+            try {
+                val wavFile = File(sfxDir, "$name.wav")
+                writeWavPcm16Mono(wavFile, pcm)
+                val id = sp.load(wavFile.absolutePath, 1)
+                if (id != 0) {
+                    soundIds[name] = id
+                } else {
+                    Log.w(TAG, "SoundPool.load returned 0 for $name")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to prepare SFX clip '$name'", e)
+            }
+        }
+    }
 
     fun play(kind: String) {
-        Thread({
-            try {
-                val pcm = when (kind) {
-                    "capture" -> synthWoodClick(durationMs = 42, freqHz = 210.0, decay = 75.0, amp = 0.55)
-                    "check" -> synthTone(durationMs = 65, freqHz = 880.0, decay = 38.0, amp = 0.38)
-                    "castle" -> synthDoubleTap()
-                    else -> synthWoodClick(durationMs = 28, freqHz = 320.0, decay = 110.0, amp = 0.42)
-                }
-                playPcm(pcm)
-            } catch (_: Exception) {
-            }
-        }, "jchess-sfx").apply {
-            isDaemon = true
-            start()
+        val sp = pool ?: run {
+            Log.w(TAG, "play($kind) skipped: SoundPool not initialized")
+            return
         }
+        val key = if (soundIds.containsKey(kind)) kind else "move"
+        val id = soundIds[key] ?: return
+        if (!loadedIds.contains(id)) {
+            Log.w(TAG, "play($key) skipped: sampleId=$id not yet loaded")
+            return
+        }
+        val stream = sp.play(id, 1.0f, 1.0f, 1, 0, 1.0f)
+        if (stream == 0) {
+            Log.w(TAG, "SoundPool.play returned 0 for '$key' (sampleId=$id)")
+        }
+    }
+
+    @Synchronized
+    fun release() {
+        try {
+            pool?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error releasing SoundPool", e)
+        }
+        pool = null
+        soundIds.clear()
+        loadedIds.clear()
+        initialized.set(false)
     }
 
     private fun synthWoodClick(durationMs: Int, freqHz: Double, decay: Double, amp: Double): ShortArray {
@@ -37,8 +108,11 @@ object SoundPlayer {
         val out = ShortArray(n)
         for (i in 0 until n) {
             val t = i.toDouble() / SAMPLE_RATE
-            val env = exp(-decay * t)
-            val wave = sin(2.0 * PI * freqHz * t) * 0.7 + sin(2.0 * PI * freqHz * 2.3 * t) * 0.3
+            val attack = (i / (SAMPLE_RATE * 0.0015)).coerceAtMost(1.0)
+            val env = attack * exp(-decay * t)
+            val wave = sin(2.0 * PI * freqHz * t) * 0.65 +
+                sin(2.0 * PI * freqHz * 2.18 * t) * 0.25 +
+                sin(2.0 * PI * freqHz * 3.7 * t) * 0.10
             out[i] = (wave * env * amp * Short.MAX_VALUE).toInt().coerceIn(-32767, 32767).toShort()
         }
         return out
@@ -49,54 +123,50 @@ object SoundPlayer {
         val out = ShortArray(n)
         for (i in 0 until n) {
             val t = i.toDouble() / SAMPLE_RATE
-            val env = exp(-decay * t)
-            val wave = sin(2.0 * PI * freqHz * t)
+            val attack = (i / (SAMPLE_RATE * 0.002)).coerceAtMost(1.0)
+            val env = attack * exp(-decay * t)
+            val wave = sin(2.0 * PI * freqHz * t) * 0.8 + sin(2.0 * PI * freqHz * 1.5 * t) * 0.2
             out[i] = (wave * env * amp * Short.MAX_VALUE).toInt().coerceIn(-32767, 32767).toShort()
         }
         return out
     }
 
     private fun synthDoubleTap(): ShortArray {
-        val a = synthWoodClick(24, 300.0, 115.0, 0.38)
-        val gap = ShortArray((SAMPLE_RATE * 32) / 1000)
-        val b = synthWoodClick(28, 360.0, 105.0, 0.42)
+        val a = synthWoodClick(28, 290.0, 105.0, 0.56)
+        val gap = ShortArray((SAMPLE_RATE * 38) / 1000)
+        val b = synthWoodClick(34, 350.0, 95.0, 0.64)
         return a + gap + b
     }
 
-    private fun playPcm(pcm: ShortArray) {
-        val minBuf = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        val bufBytes = maxOf(minBuf, pcm.size * 2)
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build(),
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build(),
-            )
-            .setBufferSizeInBytes(bufBytes)
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .build()
-        try {
-            track.write(pcm, 0, pcm.size)
-            track.play()
-            Thread.sleep((pcm.size * 1000L / SAMPLE_RATE) + 25L)
-        } finally {
-            try {
-                track.stop()
-            } catch (_: Exception) {
-            }
-            track.release()
+    private fun synthFlagFall(): ShortArray {
+        val a = synthTone(90, 523.25, 24.0, 0.58)
+        val gap = ShortArray((SAMPLE_RATE * 30) / 1000)
+        val b = synthTone(160, 392.0, 16.0, 0.62)
+        return a + gap + b
+    }
+
+    private fun writeWavPcm16Mono(file: File, pcm: ShortArray) {
+        val dataBytes = pcm.size * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataBytes)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM fmt chunk size
+            putShort(1) // AudioFormat = PCM
+            putShort(1) // NumChannels = 1 (mono)
+            putInt(SAMPLE_RATE)
+            putInt(SAMPLE_RATE * 2) // ByteRate
+            putShort(2) // BlockAlign
+            putShort(16) // BitsPerSample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataBytes)
+        }.array()
+        val body = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (s in pcm) body.putShort(s)
+        FileOutputStream(file).use { fos ->
+            fos.write(header)
+            fos.write(body.array())
         }
     }
 }

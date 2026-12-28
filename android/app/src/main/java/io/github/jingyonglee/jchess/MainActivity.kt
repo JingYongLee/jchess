@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.system.Os
@@ -91,6 +92,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        SoundPlayer.init(this)
 
         val dbPath = File(filesDir, "jchess.db").absolutePath
         val openingsFile = extractAssetIfMissing("openings/names.tsv", File(filesDir, "openings/names.tsv"))
@@ -281,9 +284,14 @@ class MainActivity : ComponentActivity() {
                 runMaia2PredictAsync(elo, elo, fen, legals)
             }
         } else if (req.startsWith("SFX:")) {
-            val sfx = req.removePrefix("SFX:")
-            SoundPlayer.play(sfx)
-            val haptic = if (sfx == "capture" || sfx == "check" || sfx == "castle") {
+            val raw = req.removePrefix("SFX:")
+            val sfxParts = raw.split(":", limit = 2)
+            val sfx = sfxParts[0]
+            val soundOn = sfxParts.getOrNull(1) != "0"
+            if (soundOn) {
+                SoundPlayer.play(sfx)
+            }
+            val haptic = if (sfx == "capture" || sfx == "check" || sfx == "castle" || sfx == "flag_fall") {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
             } else {
                 HapticFeedbackConstants.CLOCK_TICK
@@ -343,9 +351,17 @@ class MainActivity : ComponentActivity() {
             cmd.startsWith("HOST:") -> ble.startHost(cmd.removePrefix("HOST:"))
             cmd == "SCAN" -> ble.startScan()
             cmd.startsWith("CONNECT:") -> ble.connectPeer(cmd.removePrefix("CONNECT:").toIntOrNull() ?: 0)
+            cmd.startsWith("ACCEPT:") -> ble.sendPacket("BLE_ACCEPT|${cmd.removePrefix("ACCEPT:")}")
+            cmd == "DECLINE" -> {
+                ble.sendPacket("BLE_DECLINE")
+                ble.stop()
+            }
+            cmd.startsWith("READY:") -> ble.sendPacket("BLE_READY|${cmd.removePrefix("READY:")}")
             cmd == "DRAW_OFFER" -> ble.sendPacket("BLE_DRAW_OFFER")
             cmd == "DRAW_ACCEPT" -> ble.sendPacket("BLE_DRAW_ACCEPT")
             cmd == "DRAW_DECLINE" -> ble.sendPacket("BLE_DRAW_DECLINE")
+            cmd == "TAKEBACK_REQ" -> ble.sendPacket("BLE_TAKEBACK_REQ")
+            cmd == "TAKEBACK_ACCEPT" -> ble.sendPacket("BLE_TAKEBACK_ACCEPT")
             cmd == "RESIGN" -> ble.sendPacket("BLE_RESIGN")
             cmd == "REMATCH" -> ble.sendPacket("BLE_REMATCH")
             cmd == "DISCONNECT" -> ble.stop()
@@ -623,6 +639,7 @@ class MainActivity : ComponentActivity() {
         engineHost = null
         maia2Engine?.close()
         maia2Engine = null
+        SoundPlayer.release()
         maia2Executor.shutdownNow()
         super.onDestroy()
     }

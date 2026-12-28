@@ -9,6 +9,7 @@ pub struct UiKit {
     pub hairline_sep: ui.StyleId
     pub btn_default: ui.StyleId
     pub btn_active: ui.StyleId
+    pub btn_destructive: ui.StyleId
     pub tab_idle: ui.StyleId
     pub tab_active: ui.StyleId
     pub tape_chip: ui.StyleId
@@ -96,6 +97,19 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
             pressed_bg: .Some(ui.Color.from_rgb(pal.accent_pressed, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+            color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+            font: font_body(),
+            text_trim: ui.TextTrim.Cap,
+            corners: ui.CornerShape.Squircle,
+            radius: 10.0,
+            pad: ui.Insets.xy(12.0, 9.0),
+        }),
+        btn_destructive: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(0xDC2626u32, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(0xB91C1Cu32, 1.0)),
+            pressed_bg: .Some(ui.Color.from_rgb(0x991B1Bu32, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(0xDC2626u32, 1.0)),
             color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
             font: font_body(),
             text_trim: ui.TextTrim.Cap,
@@ -372,14 +386,28 @@ pub fn draw_clock_pill(
         font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
-    let display = if is_active && delay_ms > 0i64 {
-        let ds = (delay_ms + 999i64) / 1000i64
-        "d${ds}s ${txt}"
-    } else {
-        txt
-    }
-    v.row(id, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
-        v.text("clk_t", display, tx_st)
+    let delay_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xD97706u32, 0.22)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(0xD97706u32, 0.65)),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(5.0, 1.0),
+    })
+    let delay_tx = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF59E0Bu32, 1.0)),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 10.0, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
+    v.row(id, ui.Box { w: .Hug, h: .Fixed(20.0), gap: 4.0, align: .Center }) { mut v =>
+        if is_active && delay_ms > 0i64 {
+            let ds = (delay_ms + 999i64) / 1000i64
+            v.row("${id}_d", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, justify: .Center, style: delay_st }) { mut v =>
+                v.text("${id}_dt", "+${ds}s", delay_tx)
+            }
+        }
+        v.row("${id}_p", ui.Box { w: .Fixed(64.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            v.text("clk_t", txt, tx_st)
+        }
     }
 }
 
@@ -390,15 +418,17 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
         v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 2.0, align: .Center, style: kit.dock_capsule }) { mut v =>
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
-                v.row("pb_tb", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
-                    v.on_click(Msg.PlayTakeback)
-                    v.text("t_tb", "Undo", kit.text_primary)
+                if s.play.opponent != PlayOpponent.BluetoothPeer {
+                    v.row("pb_tb", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
+                        v.on_click(Msg.PlayTakeback)
+                        v.text("t_tb", "Undo", kit.text_primary)
+                    }
                 }
                 v.row("pb_dr", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.PlayOfferDraw)
                     v.text("t_dr", "Draw", kit.text_primary)
                 }
-                v.row("pb_rs", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: if s.play.resign_armed { kit.btn_active } else { kit.dock_icon_hit } }) { mut v =>
+                v.row("pb_rs", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .Center, style: if s.play.resign_armed { kit.btn_destructive } else { kit.dock_icon_hit } }) { mut v =>
                     v.on_click(Msg.PlayResignTap)
                     v.text("t_rs", if s.play.resign_armed { "Confirm?" } else { "Resign" }, kit.text_primary)
                 }
@@ -797,32 +827,32 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             draw_phase_bar_row(mut v, kit, "ph_open", "Opening", rev.white.opening_moves, rev.black.opening_moves, rev.white.opening_accuracy_pct, rev.black.opening_accuracy_pct, bar_w)
             draw_phase_bar_row(mut v, kit, "ph_mid", "Middlegame", rev.white.middlegame_moves, rev.black.middlegame_moves, rev.white.middlegame_accuracy_pct, rev.black.middlegame_accuracy_pct, bar_w)
             draw_phase_bar_row(mut v, kit, "ph_end", "Endgame", rev.white.endgame_moves, rev.black.endgame_moves, rev.white.endgame_accuracy_pct, rev.black.endgame_accuracy_pct, bar_w)
-            v.row("rp_qual", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
-                v.row("rq_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("rq_wt", "W: !! ${rev.white.brilliant_count}  ? ${rev.white.mistake_count}  ?? ${rev.white.blunder_count}", kit.text_side_muted)
-                }
-                v.row("rq_b", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("rq_bt", "B: !! ${rev.black.brilliant_count}  ? ${rev.black.mistake_count}  ?? ${rev.black.blunder_count}", kit.text_side_muted)
-                }
+            draw_move_quality_table(mut v, kit, rev)
+        } else if s.review_state is ReviewState.Running { queue, idx, .. } {
+            let total = if queue.is_empty() { 1u64 } else { queue.len() }
+            let frac = idx.to_f32() / total.to_f32()
+            v.row("rp_spin_r", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+                draw_loading_spinner(mut v, pal, "rp_spn", s.reduced_motion)
+                v.text("rp_sp_t", "Analyzing position ${idx} of ${total}…", kit.text_primary)
             }
+            draw_progress_bar(mut v, pal, "rp_pbar", frac)
         } else {
             v.text("rp_empty", "Analyze your game for White vs. Black accuracy.", kit.text_muted)
         }
         v.col("rp_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
-        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
             match s.review_state {
-                ReviewState.Running { queue, idx, .. } => {
-                    v.row("rp_prog", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        v.text("rp_pt", "Reviewing ${idx}/${queue.len()}...", kit.text_side_active)
-                    }
+                ReviewState.Running { .. } => {
                     v.button_styled("rp_cancel", "Cancel", kit.btn_default, Msg.CancelGameReview)
                 },
                 _ => {
                     v.button_styled("rp_run", "Analyze Game", kit.btn_active, Msg.RunGameReview)
-                    if s.review_state is ReviewState.Complete { summary: rev, .. } {
+                    if s.review_state is ReviewState.Complete { summary: rev, active_key_moment } {
                         if !rev.key_moments.is_empty() {
-                            v.button_styled("km_p", "< Key", kit.tape_chip, Msg.PrevKeyMoment)
-                            v.button_styled("km_n", "Key >", kit.tape_chip, Msg.NextKeyMoment)
+                            let cur_k = active_key_moment + 1u64
+                            v.button_styled("km_p", "‹", kit.tape_chip, Msg.PrevKeyMoment)
+                            v.text("km_cnt", "Key ${cur_k}/${rev.key_moments.len()}", kit.text_side_muted)
+                            v.button_styled("km_n", "›", kit.tape_chip, Msg.NextKeyMoment)
                         }
                     }
                 },
@@ -918,6 +948,130 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                     v.button_styled("ms_disc", "Disconnect", kit.tape_chip, Msg.RequestLichessDisconnect)
                 }
             },
+        }
+    }
+}
+
+/// Shared 18dp partial-arc loading spinner (honors `reduced_motion`).
+pub fn draw_loading_spinner(mut v: ui.View<Msg>, pal: Palette, id: str, reduced_motion: bool) {
+    let sp_accent = ui.Color.from_rgb(pal.accent, 1.0)
+    let sp_track = ui.Color.from_rgb(pal.border_rgb, 0.35)
+    let _ = reduced_motion
+    v.canvas_static(id, ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+        let cx: f32 = 9.0
+        let cy: f32 = 9.0
+        let rad: f32 = 6.5
+        let k = 0u64
+        while k < 8u64 {
+            let a0: f32 = k.to_f32() * 0.785398
+            let a1: f32 = (k + 1u64).to_f32() * 0.785398
+            c.line(
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a0), y: cy + rad * std.f32.sin(a0) },
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a1), y: cy + rad * std.f32.sin(a1) },
+                ui.canvas.StrokeStyle { width: 1.8, ink: sp_track },
+            )
+            k = k + 1u64
+        }
+        let s = 0u64
+        while s < 3u64 {
+            let a0: f32 = s.to_f32() * 0.785398
+            let a1: f32 = (s + 1u64).to_f32() * 0.785398
+            c.line(
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a0), y: cy + rad * std.f32.sin(a0) },
+                ui.canvas.Pt { x: cx + rad * std.f32.cos(a1), y: cy + rad * std.f32.sin(a1) },
+                ui.canvas.StrokeStyle { width: 2.2, ink: sp_accent },
+            )
+            s = s + 1u64
+        }
+    }
+}
+
+/// Slim determinate 5dp rounded progress bar (`frac` in `0.0..=1.0`).
+pub fn draw_progress_bar(mut v: ui.View<Msg>, pal: Palette, id: str, frac: f32) {
+    let clamped = std.num.clamp(frac, 0.0f32, 1.0f32)
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
+        corners: ui.CornerShape.Capsule,
+        radius: 3.0,
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+        corners: ui.CornerShape.Capsule,
+        radius: 3.0,
+    })
+    let fill_w = clamped * 280.0
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(5.0), style: track_st }) { mut v =>
+        if fill_w > 1.0 {
+            v.rect("${id}_f", ui.Box { w: .Fixed(fill_w), h: .Fixed(5.0), style: fill_st })
+        }
+    }
+}
+
+/// Maps raw Lichess Tablebase category IDs into crisp human-readable labels.
+pub fn tablebase_category_label(cat: str) -> str {
+    if cat == "win" { return "Win" }
+    if cat == "cursed-win" { return "Cursed Win" }
+    if cat == "draw" { return "Draw" }
+    if cat == "blessed-loss" { return "Blessed Loss" }
+    if cat == "loss" { return "Loss" }
+    if cat == "maybe-win" { return "Maybe Win" }
+    if cat == "maybe-loss" { return "Maybe Loss" }
+    cat.clone()
+}
+
+/// Inline Chess960 stepper row with Dice shuffle button (`Position #  [ - ] #518 [ + ] [ 🎲 ]`).
+pub fn draw_dice_stepper_row(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    id: str,
+    label: str,
+    value_text: str,
+    on_dec: Msg,
+    on_inc: Msg,
+    on_random: Msg,
+) {
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0, align: .Center }) { mut v =>
+        v.row("${id}_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("${id}_t", label, kit.text_primary)
+        }
+        v.button_box("${id}_dec", "−", .Fixed(34.0), .Fixed(32.0), kit.tape_chip, on_dec)
+        v.row("${id}_vc", ui.Box { w: .Fixed(52.0), h: .Hug, justify: .Center, align: .Center }) { mut v =>
+            v.text("${id}_v", value_text, kit.text_primary)
+        }
+        v.button_box("${id}_inc", "+", .Fixed(34.0), .Fixed(32.0), kit.tape_chip, on_inc)
+        v.button_box("${id}_rnd", "🎲", .Fixed(36.0), .Fixed(32.0), kit.tape_chip, on_random)
+    }
+}
+
+/// Chesslume-style mirrored White vs. Black Move-Quality count table.
+pub fn draw_move_quality_table(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    rep: analysis.GameReviewSummary,
+) {
+    v.col("mq_tbl", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+        v.row("mq_r1", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+            v.row("mq_w1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w1", "${rep.white.brilliant_count}", kit.text_primary) }
+            v.row("mq_c1", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c1", "!! Brilliant", kit.text_side_active) }
+            v.row("mq_b1", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b1", "${rep.black.brilliant_count}", kit.text_primary) }
+        }
+        draw_hairline(mut v, kit, "mq_h1")
+        v.row("mq_r2", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+            v.row("mq_w2", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w2", "${rep.white.best_count}", kit.text_primary) }
+            v.row("mq_c2", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c2", "Best", kit.text_muted) }
+            v.row("mq_b2", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b2", "${rep.black.best_count}", kit.text_primary) }
+        }
+        draw_hairline(mut v, kit, "mq_h2")
+        v.row("mq_r3", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+            v.row("mq_w3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w3", "${rep.white.mistake_count}", kit.text_primary) }
+            v.row("mq_c3", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c3", "? Mistake", kit.text_muted) }
+            v.row("mq_b3", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b3", "${rep.black.mistake_count}", kit.text_primary) }
+        }
+        draw_hairline(mut v, kit, "mq_h3")
+        v.row("mq_r4", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+            v.row("mq_w4", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("w4", "${rep.white.blunder_count}", kit.text_primary) }
+            v.row("mq_c4", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v => v.text("c4", "?? Blunder", kit.text_destructive) }
+            v.row("mq_b4", ui.Box { w: .Fixed(42.0), h: .Hug, justify: .Center }) { mut v => v.text("b4", "${rep.black.blunder_count}", kit.text_primary) }
         }
     }
 }
