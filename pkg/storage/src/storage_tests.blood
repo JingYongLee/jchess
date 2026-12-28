@@ -64,5 +64,29 @@ test "sqlite_session_and_net_manifest_roundtrip" {
         assert nets.len() == 1u64
         assert nets[0u64].id == "maia2-rapid-fp16"
         assert nets[0u64].size_bytes == 44040192u64
+
+        // Local Reference DB exact-position index + Repertoire SRS round-trip
+        let ref_db = dir.join("jchess_db.sqlite")?
+        let sample_pgn = "[Event \"Candidates\"]\n[White \"Carlsen, M\"]\n[Black \"Caruana, F\"]\n[WhiteElo \"2840\"]\n[BlackElo \"2810\"]\n[ECO \"C65\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 1-0"
+        assert index_pgn_into_ref_db(ref_db, sample_pgn)?
+        let target_epd = chess.parse_pgn("1. e4 e5 2. Nf3 Nc6 *")?.tree.nodes[4u64].pos.to_epd()
+        let hits = query_ref_db_by_epd(ref_db, target_epd)?
+        assert hits.len() == 1u64
+        assert hits[0u64].white == "Carlsen, M"
+        assert hits[0u64].eco == "C65"
+
+        save_srs_card(ref_db, SrsCardRow {
+            id: 0i64,
+            fen: chess.Position.startpos().to_fen(),
+            expected_uci: "e2e4",
+            expected_san: "e4",
+            line_name: "King's Pawn",
+            for_white: true,
+            srs_level: 2u32,
+        })?
+        let cards = list_srs_cards(ref_db)?
+        assert cards.len() == 1u64
+        assert cards[0u64].expected_san == "e4"
+        assert cards[0u64].srs_level == 2u32
     }
 }

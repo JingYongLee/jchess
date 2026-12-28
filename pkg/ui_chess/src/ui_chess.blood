@@ -128,6 +128,15 @@ pub enum Msg {
     ClearMoveAnnotations { node_id: u64 }
     ToggleAnnotDrawMode
     SetAnnotColor { color: chess.AnnotColor }
+    SwitchGameTab { index: u64 }
+    NewGameTab
+    CloseGameTab { index: u64 }
+    ToggleKibitzer { index: u64 }
+    SelectDesktopSidebar { tab: u8 }
+    LoadRefDbGame { index: u64 }
+    PracticeRepertoireCard { index: u64 }
+    AddCurrentToRepertoire
+    OpenBroadcastRound { index: u64 }
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
@@ -245,6 +254,13 @@ pub struct BoardApp {
     pub annot_draw_mode: bool = false
     pub annot_color: chess.AnnotColor = chess.AnnotColor.Green
     pub annot_drag_from: Option<chess.Square> = .None
+    pub game_tabs: Vec<GameTab> = Vec.new<GameTab>()
+    pub active_game_tab: u64 = 0u64
+    pub kibitzers: Vec<KibitzerSlot> = Vec.new<KibitzerSlot>()
+    pub desktop_sidebar_tab: u8 = 0u8
+    pub ref_db_games: Vec<RefDbGameRow> = Vec.new<RefDbGameRow>()
+    pub repertoire_cards: Vec<RepertoireCard> = Vec.new<RepertoireCard>()
+    pub broadcast_rounds: Vec<BroadcastRoundRow> = Vec.new<BroadcastRoundRow>()
     pub flipped: bool = false
     pub layout_mode: LayoutMode = LayoutMode.Portrait
     pub active_tab: PanelTab = PanelTab.Moves
@@ -1923,6 +1939,114 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.SetAnnotColor { color } => {
             s.annot_color = color
+        },
+        Msg.SwitchGameTab { index } => {
+            if index < s.game_tabs.len() && index != s.active_game_tab {
+                if s.active_game_tab < s.game_tabs.len() {
+                    s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                    s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                    s.game_tabs[s.active_game_tab].title = if s.opening_name.is_empty() { "Game ${s.active_game_tab + 1u64}" } else { s.opening_name.clone() }
+                }
+                s.active_game_tab = index
+                let target_pgn = s.game_tabs[index].pgn.clone()
+                let target_cur = s.game_tabs[index].cursor
+                if !target_pgn.is_empty() {
+                    let _ = s.import_pgn(target_pgn)
+                    let _ = s.tree.go_to(target_cur)
+                    s.on_position_changed()
+                }
+            }
+        },
+        Msg.NewGameTab => {
+            if s.game_tabs.is_empty() {
+                s.game_tabs.push(GameTab {
+                    title: if s.opening_name.is_empty() { "Game 1" } else { s.opening_name.clone() },
+                    pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+                    cursor: s.tree.cursor,
+                })
+                s.active_game_tab = 0u64
+            } else if s.active_game_tab < s.game_tabs.len() {
+                s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+            }
+            if s.game_tabs.len() < 6u64 {
+                let next_n = s.game_tabs.len() + 1u64
+                s.game_tabs.push(GameTab { title: "Game ${next_n}", pgn: "*", cursor: 0u64 })
+                s.active_game_tab = s.game_tabs.len() - 1u64
+                s.tree = chess.MoveTree.startpos()
+                s.pgn_headers = Map.new<str, str>()
+                s.on_position_changed()
+            }
+        },
+        Msg.CloseGameTab { index } => {
+            if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() {
+                let kept = Vec.with_capacity<GameTab>(s.game_tabs.len() - 1u64)
+                let i = 0u64
+                while i < s.game_tabs.len() {
+                    if i != index {
+                        let gt = s.game_tabs[i]
+                        kept.push(GameTab { title: gt.title.clone(), pgn: gt.pgn.clone(), cursor: gt.cursor })
+                    }
+                    i = i + 1u64
+                }
+                s.game_tabs = kept
+                if s.active_game_tab >= s.game_tabs.len() {
+                    s.active_game_tab = s.game_tabs.len() - 1u64
+                }
+                let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
+                let cur = s.game_tabs[s.active_game_tab].cursor
+                if !pgn.is_empty() {
+                    let _ = s.import_pgn(pgn)
+                    let _ = s.tree.go_to(cur)
+                    s.on_position_changed()
+                }
+            }
+        },
+        Msg.ToggleKibitzer { index } => {
+            if index < s.kibitzers.len() {
+                s.kibitzers[index].enabled = !s.kibitzers[index].enabled
+            }
+        },
+        Msg.SelectDesktopSidebar { tab } => {
+            s.desktop_sidebar_tab = tab
+        },
+        Msg.LoadRefDbGame { index } => {
+            if index < s.ref_db_games.len() {
+                let pgn = s.ref_db_games[index].pgn.clone()
+                if !pgn.is_empty() {
+                    let _ = s.import_pgn(pgn)
+                }
+            }
+        },
+        Msg.PracticeRepertoireCard { index } => {
+            if index < s.repertoire_cards.len() {
+                let fen = s.repertoire_cards[index].fen.clone()
+                let _ = s.import_fen(fen)
+            }
+        },
+        Msg.AddCurrentToRepertoire => {
+            if s.tree.cursor > 0u64 && s.tree.cursor < s.tree.nodes.len() {
+                let nd = s.tree.nodes[s.tree.cursor]
+                if nd.parent is .Some(pid) && nd.mv is .Some(mv) {
+                    let p_pos = s.tree.nodes[pid].pos
+                    s.repertoire_cards.push(RepertoireCard {
+                        fen: p_pos.to_fen(),
+                        expected_uci: mv.to_uci(p_pos.chess960),
+                        expected_san: nd.san.clone(),
+                        line_name: if s.opening_name.is_empty() { "Custom Line" } else { s.opening_name.clone() },
+                        for_white: p_pos.side == chess.Side.White,
+                        srs_level: 1u32,
+                    })
+                }
+            }
+        },
+        Msg.OpenBroadcastRound { index } => {
+            if index < s.broadcast_rounds.len() {
+                let gid = s.broadcast_rounds[index].id.clone()
+                if !gid.is_empty() {
+                    s.push_effect(HostEffect.LoadMasterGame { id: gid })
+                }
+            }
         },
         Msg.RequestTablebaseQuery => {
             let fen = s.current_position().to_fen()
@@ -3715,14 +3839,31 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         if s.sheet == SheetState.Closed && s.confirm_dialog == ConfirmDialogState.None {
             v.on_key(.Left, ui.Mods {}, Msg.StepBack)
             v.on_key(.Right, ui.Mods {}, Msg.StepForward)
+            v.on_key(.Up, ui.Mods {}, Msg.StepBack)
+            v.on_key(.Down, ui.Mods {}, Msg.StepForward)
             v.on_key(.Home, ui.Mods {}, Msg.StepStart)
             v.on_key(.End, ui.Mods {}, Msg.StepEnd)
             v.on_key(.Char('f'), ui.Mods {}, Msg.FlipBoard)
             v.on_key(.Char(' '), ui.Mods {}, Msg.ToggleEnginePause)
+            v.on_key(.Char('a'), ui.Mods {}, Msg.ToggleAnnotDrawMode)
+            v.on_key(.Char('n'), ui.Mods {}, Msg.OpenMoveNote { node_id: s.tree.cursor })
+            v.on_key(.Char('?'), ui.Mods {}, Msg.OpenSheet { kind: SheetKind.BoardActions })
+            v.on_key(.Char('c'), ui.Mods { ctrl: true }, Msg.RequestClipboardCopyFen)
+            v.on_key(.Char('v'), ui.Mods { ctrl: true }, Msg.RequestClipboardImport)
+            v.on_key(.Char('z'), ui.Mods { ctrl: true }, Msg.StepBack)
         }
         if is_landscape {
-            // LANDSCAPE: Top/Bottom Side Rows + Board + Eval Bar LEFT, Header + Inline Tabbed Workspace + Pinned Dock RIGHT
-            v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: root_pad }) { mut v =>
+            let show_desktop_chrome = s.layout_mode == LayoutMode.Desktop || s.viewport_w >= 1000.0
+            let show_wide_3col = show_desktop_chrome && s.viewport_w >= 1440.0
+            v.col("desk_shell", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: root_pad }) { mut v =>
+            if show_desktop_chrome && !s.game_tabs.is_empty() {
+                draw_desktop_tab_bar(mut v, kit, s)
+            }
+            // LANDSCAPE / DESKTOP: Optional Left Power Sidebar (>=1440dp) + Board/Eval + Tabbed Inspector & Kibitzer Dock
+            v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                if show_wide_3col {
+                    draw_desktop_left_sidebar(mut v, kit, s)
+                }
                 // Left: Slim Top Side Row + Board + Eval Bar + Slim Bottom Side Row
                 v.col("board_col", ui.Box { w: .Hug, h: .Fill, gap: 4.0, justify: .Center }) { mut v =>
                     v.row("top_side", ui.Box { w: .Fixed(board_px), h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
@@ -3941,7 +4082,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     draw_header_bar(mut v, kit, s, pos)
                     draw_floating_dock(mut v, kit, s)
                     draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                    if show_desktop_chrome {
+                        draw_desktop_kibitzer_dock(mut v, kit, s)
+                    }
                 }
+            }
             }
         } else {
             // PORTRAIT: Borderless Floating Header -> Side Row -> Rounded Board + Eval -> Side Row -> L1 Tabbed Workspace -> Sculpted Capsule Dock

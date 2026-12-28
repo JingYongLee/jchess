@@ -1,0 +1,143 @@
+namespace storage
+
+/// Indexed game row in the Local Reference Database (`jchess_db.sqlite`).
+pub struct RefGameRow {
+    pub id: i64
+    pub white: str
+    pub black: str
+    pub white_elo: u32 = 0u32
+    pub black_elo: u32 = 0u32
+    pub eco: str = ""
+    pub result: str = "*"
+    pub pgn: str = ""
+}
+
+/// Persisted Spaced-Repetition System (SRS) Repertoire card.
+pub struct SrsCardRow {
+    pub id: i64
+    pub fen: str
+    pub expected_uci: str
+    pub expected_san: str
+    pub line_name: str
+    pub for_white: bool = true
+    pub srs_level: u32 = 1u32
+}
+
+/// Initializes the Local Reference DB (with exact EPD/position index) and Repertoire SRS schema.
+pub fn init_ref_db_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ref_games (id INTEGER PRIMARY KEY AUTOINCREMENT, white TEXT NOT NULL, black TEXT NOT NULL, white_elo INTEGER NOT NULL, black_elo INTEGER NOT NULL, eco TEXT NOT NULL, result TEXT NOT NULL, pgn TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ref_positions (epd TEXT NOT NULL, game_id INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_ref_positions_epd ON ref_positions(epd)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS repertoire_srs (id INTEGER PRIMARY KEY AUTOINCREMENT, fen TEXT NOT NULL, expected_uci TEXT NOT NULL, expected_san TEXT NOT NULL, line_name TEXT NOT NULL, for_white INTEGER NOT NULL, srs_level INTEGER NOT NULL)")?
+}
+
+/// Imports one PGN game into `jchess_db.sqlite` and indexes every mainline position EPD for instant lookup.
+pub fn index_pgn_into_ref_db(path: str, pgn: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parsed = try {
+        chess.parse_pgn(pgn)?
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => return false
+    }
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_ref_db_schema(mut db)?
+
+    let w = parsed.headers.get_view("White") ?? "White"
+    let b = parsed.headers.get_view("Black") ?? "Black"
+    let w_elo = std.num.parse_u32(parsed.headers.get_view("WhiteElo") ?? "0") ?? 0u32
+    let b_elo = std.num.parse_u32(parsed.headers.get_view("BlackElo") ?? "0") ?? 0u32
+    let eco = parsed.headers.get_view("ECO") ?? ""
+    let res = if parsed.result.is_empty() { "*" } else { parsed.result }
+
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(7u64)
+    params.push(text_param(w))
+    params.push(text_param(b))
+    params.push(bsqlite.OwnedVal.Int(w_elo.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(b_elo.to_i64()))
+    params.push(text_param(eco))
+    params.push(text_param(res))
+    params.push(text_param(pgn))
+    let _ = db.exec_params("INSERT INTO ref_games (white, black, white_elo, black_elo, eco, result, pgn) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params.view_of())?
+
+    let id_rows = db.query("SELECT MAX(id) FROM ref_games")?
+    let gid = if !id_rows.is_empty() { cell_i64(id_rows, 0u64, 0u64) } else { 0i64 }
+    if gid <= 0i64 {
+        return false
+    }
+
+    // Index every reachable node EPD in the game tree for instant exact-position lookup
+    let ni = 0u64
+    while ni < parsed.tree.nodes.len() {
+        let epd = parsed.tree.nodes[ni].pos.to_epd()
+        let pp = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+        pp.push(text_param(epd))
+        pp.push(bsqlite.OwnedVal.Int(gid))
+        let _ = db.exec_params("INSERT INTO ref_positions (epd, game_id) VALUES (?1, ?2)", pp.view_of())?
+        ni = ni + 1u64
+    }
+    true
+}
+
+/// Instant exact-position lookup in the Local Reference Database by EPD.
+pub fn query_ref_db_by_epd(path: str, epd: str) -> Vec<RefGameRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_ref_db_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    params.push(text_param(epd))
+    let rows = db.query_params("SELECT DISTINCT g.id, g.white, g.black, g.white_elo, g.black_elo, g.eco, g.result, g.pgn FROM ref_games g INNER JOIN ref_positions p ON g.id = p.game_id WHERE p.epd = ?1 ORDER BY g.white_elo DESC LIMIT 20", params.view_of())?
+    let out = Vec.with_capacity<RefGameRow>(rows.len())
+    let i = 0u64
+    while i < rows.len() {
+        out.push(RefGameRow {
+            id: cell_i64(rows, i, 0u64),
+            white: cell_text(rows, i, 1u64),
+            black: cell_text(rows, i, 2u64),
+            white_elo: std.num.max(cell_i64(rows, i, 3u64), 0i64).to_u32(),
+            black_elo: std.num.max(cell_i64(rows, i, 4u64), 0i64).to_u32(),
+            eco: cell_text(rows, i, 5u64),
+            result: cell_text(rows, i, 6u64),
+            pgn: cell_text(rows, i, 7u64),
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+/// Persists a Repertoire SRS card (Chessable-style level-based spaced repetition).
+pub fn save_srs_card(path: str, card: SrsCardRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_ref_db_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(6u64)
+    params.push(text_param(card.fen))
+    params.push(text_param(card.expected_uci))
+    params.push(text_param(card.expected_san))
+    params.push(text_param(card.line_name))
+    params.push(bsqlite.OwnedVal.Int(if card.for_white { 1i64 } else { 0i64 }))
+    params.push(bsqlite.OwnedVal.Int(card.srs_level.to_i64()))
+    let _ = db.exec_params("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params.view_of())?
+}
+
+/// Lists saved Repertoire SRS cards ordered by lowest mastery level first.
+pub fn list_srs_cards(path: str) -> Vec<SrsCardRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_ref_db_schema(mut db)?
+    let rows = db.query("SELECT id, fen, expected_uci, expected_san, line_name, for_white, srs_level FROM repertoire_srs ORDER BY srs_level ASC, id ASC LIMIT 50")?
+    let out = Vec.with_capacity<SrsCardRow>(rows.len())
+    let i = 0u64
+    while i < rows.len() {
+        out.push(SrsCardRow {
+            id: cell_i64(rows, i, 0u64),
+            fen: cell_text(rows, i, 1u64),
+            expected_uci: cell_text(rows, i, 2u64),
+            expected_san: cell_text(rows, i, 3u64),
+            line_name: cell_text(rows, i, 4u64),
+            for_white: cell_i64(rows, i, 5u64) != 0i64,
+            srs_level: std.num.max(cell_i64(rows, i, 6u64), 1i64).to_u32(),
+        })
+        i = i + 1u64
+    }
+    out
+}

@@ -1,0 +1,181 @@
+namespace ui_chess
+
+/// One open game or study tab in the Desktop multi-tab bar (En Croissant-inspired).
+pub struct GameTab {
+    pub title: str
+    pub pgn: str
+    pub cursor: u64 = 0u64
+}
+
+/// Concurrent secondary/tertiary engine kibitzer slot on Desktop (ChessBase / Nibbler-inspired).
+pub struct KibitzerSlot {
+    pub engine_id: str
+    pub label: str
+    pub depth: u32 = 0u32
+    pub eval_cp: i32 = 0i32
+    pub pv_san: str = ""
+    pub wdl_text: str = ""
+    pub enabled: bool = false
+}
+
+/// Entry in the Local Reference Database (`jchess_db.sqlite` Zobrist exact-position lookup).
+pub struct RefDbGameRow {
+    pub id: i64
+    pub white: str
+    pub black: str
+    pub white_elo: u32 = 0u32
+    pub black_elo: u32 = 0u32
+    pub eco: str = ""
+    pub result: str = "*"
+    pub pgn: str = ""
+}
+
+/// Spaced-Repetition System (SRS) Repertoire Trainer card (Chessable MoveTrainer-inspired).
+pub struct RepertoireCard {
+    pub fen: str
+    pub expected_uci: str
+    pub expected_san: str
+    pub line_name: str
+    pub for_white: bool = true
+    pub srs_level: u32 = 1u32
+}
+
+/// Live GM Broadcast tournament round entry (Lichess Broadcast API).
+pub struct BroadcastRoundRow {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub round_name: str
+}
+
+/// Renders the slim 32dp Top Multi-Tab Bar on Desktop (`>= 1000dp` or `LayoutMode.Desktop`).
+pub fn draw_desktop_tab_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.row("desk_tabs", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+        let ti = 0u64
+        let max_t = std.num.min(s.game_tabs.len(), 6u64)
+        while ti < max_t {
+            let tab = s.game_tabs[ti]
+            let is_act = ti == s.active_game_tab
+            let t_lbl = if tab.title.is_empty() { "Game ${ti + 1u64}" } else { tab.title }
+            v.row_at("gtab", ti, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 4.0, align: .Center, style: if is_act { kit.tape_active } else { kit.tape_chip } }) { mut v =>
+                v.on_click(Msg.SwitchGameTab { index: ti })
+                v.text("gt_l", t_lbl, if is_act { kit.text_on_accent } else { kit.text_primary })
+                if s.game_tabs.len() > 1u64 {
+                    v.button_styled("gt_x_${ti}", "×", kit.tab_idle, Msg.CloseGameTab { index: ti })
+                }
+            }
+            ti = ti + 1u64
+        }
+        v.button_styled("gt_add", "+", kit.tape_chip, Msg.NewGameTab)
+    }
+}
+
+/// Renders concurrent secondary/tertiary engine kibitzers with disagreement highlights on Desktop.
+pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if s.kibitzers.is_empty() {
+        return
+    }
+    let primary_cp: Option<i32> = if !s.live_analysis.pvs.is_empty() {
+        match s.live_analysis.pvs[0u64].score {
+            engine.Score.Cp { white_cp } => .Some(white_cp),
+            engine.Score.Mate { white_mate } => .Some(if white_mate > 0i32 { 9999i32 } else { -9999i32 }),
+        }
+    } else {
+        .None
+    }
+    v.col("kib_dock", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        let ki = 0u64
+        while ki < s.kibitzers.len() {
+            let k = s.kibitzers[ki]
+            if k.enabled {
+                let disagree = match primary_cp {
+                    .Some(pcp) => {
+                        let diff = if pcp >= k.eval_cp { pcp - k.eval_cp } else { k.eval_cp - pcp }
+                        diff >= 100i32 && k.depth > 0u32
+                    },
+                    .None => false,
+                }
+                v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                    v.text("k_nm", "${k.label} · d${k.depth}", kit.text_side_active)
+                    draw_eval_pill(mut v, kit, "k_ev_${ki}", engine.Score.Cp { white_cp: k.eval_cp })
+                    v.row("k_pv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        let pv_t = if !k.pv_san.is_empty() { k.pv_san } else { "Analyzing..." }
+                        v.text("k_pvt", pv_t, kit.text_primary)
+                    }
+                    if !k.wdl_text.is_empty() {
+                        v.text("k_wdl", k.wdl_text, kit.text_side_muted)
+                    }
+                    if disagree {
+                        v.text("k_dis", "Diff", kit.text_destructive)
+                    }
+                }
+            }
+            ki = ki + 1u64
+        }
+    }
+}
+
+/// Renders the Left Power Sidebar on `>= 1440dp` wide Desktop monitors (Local Reference DB, Repertoire SRS, Live GM Broadcasts).
+pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.col("desk_left", ui.Box { w: .Fixed(276.0), h: .Fill, gap: 8.0, style: kit.card }) { mut v =>
+        v.row("dl_tabs", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 4.0, align: .Center }) { mut v =>
+            v.button_styled("dl_db", "DB", if s.desktop_sidebar_tab == 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectDesktopSidebar { tab: 0u8 })
+            v.button_styled("dl_rep", "Repertoire", if s.desktop_sidebar_tab == 1u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectDesktopSidebar { tab: 1u8 })
+            v.button_styled("dl_bc", "Broadcast", if s.desktop_sidebar_tab == 2u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectDesktopSidebar { tab: 2u8 })
+        }
+        v.scroll("dl_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if s.desktop_sidebar_tab == 0u8 {
+                v.text("db_hdr", "Local Reference DB", kit.text_side_muted)
+                if s.ref_db_games.is_empty() {
+                    v.text("db_emp", "Import PGN collections into jchess_db.sqlite for exact-position lookup.", kit.text_muted)
+                } else {
+                    v.col("db_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                        let i = 0u64
+                        let lim = std.num.min(s.ref_db_games.len(), 10u64)
+                        while i < lim {
+                            let g = s.ref_db_games[i]
+                            if i > 0u64 { draw_hairline(mut v, kit, "db_h_${i}") }
+                            draw_menu_row(mut v, kit, "db_g_${i}", "${g.white} vs ${g.black}", "${g.eco} · ${g.result}", false, Msg.LoadRefDbGame { index: i })
+                            i = i + 1u64
+                        }
+                    }
+                }
+            } else if s.desktop_sidebar_tab == 1u8 {
+                v.text("rep_hdr", "Repertoire SRS Trainer", kit.text_side_muted)
+                if s.repertoire_cards.is_empty() {
+                    v.text("rep_emp", "Save current line to start Chessable-style spaced repetition.", kit.text_muted)
+                } else {
+                    let ri = 0u64
+                    let lim = std.num.min(s.repertoire_cards.len(), 8u64)
+                    while ri < lim {
+                        let card = s.repertoire_cards[ri]
+                        v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                            v.on_click(Msg.PracticeRepertoireCard { index: ri })
+                            v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.text("rc_t", "${card.line_name} · ${card.expected_san}", kit.text_primary)
+                            }
+                            v.text("rc_lv", "Lv.${card.srs_level}", kit.text_side_active)
+                        }
+                        ri = ri + 1u64
+                    }
+                }
+                v.button_styled("rep_add", "+ Add current move", kit.tape_active, Msg.AddCurrentToRepertoire)
+            } else {
+                v.text("bc_hdr", "Live GM Broadcasts", kit.text_side_muted)
+                if s.broadcast_rounds.is_empty() {
+                    v.text("bc_emp", "No live tournament broadcasts loaded.", kit.text_muted)
+                } else {
+                    v.col("bc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                        let bi = 0u64
+                        while bi < s.broadcast_rounds.len() {
+                            let br = s.broadcast_rounds[bi]
+                            if bi > 0u64 { draw_hairline(mut v, kit, "bc_h_${bi}") }
+                            draw_menu_row(mut v, kit, "bc_r_${bi}", br.title, br.status, false, Msg.OpenBroadcastRound { index: bi })
+                            bi = bi + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

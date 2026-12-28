@@ -25,6 +25,7 @@ priv fn step_live_engine(
     if synced_paused {
         return
     }
+    // Full-game review queue or normal live / AI search
     let want_gen = app.analysis_inbox.focus_gen
     if last_gen != .Some(want_gen) {
         let req = app.current_search_request()
@@ -49,12 +50,46 @@ priv fn step_live_engine(
         let _ = app.analysis_inbox.post_snapshot(move snap)
         let _ = app.pump_analysis()
     }
+    if eng.session.snapshot.bestmove is .Some(bm) {
+        if app.play.is_ai_turn(app.current_position().side) && !app.play.pending_ai_move.is_some() {
+            let _ = app.enqueue_ai_move(bm)
+        }
+    }
+}
+
+priv fn tick_desktop_frame(
+    mut s: ui_chess.BoardApp,
+    assets_dir: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
+        ((now_ns - s.last_tick_ns) / 1_000_000u64).to_i64()
+    } else {
+        0i64
+    }
+    s.last_tick_ns = now_ns
+    let _ = s.play.tick_resign_timeout(dt_ms)
+    if s.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
+        let rem = s.play.ble_vs_splash_ms - dt_ms.to_i32()
+        s.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
+    }
+    let _ = s.tick_pending_ai_move(dt_ms)
+    if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
+        if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
+            s.play.result = flag_res
+            s.push_effect(ui_chess.HostEffect.PlaySfx { name: "flag_fall" })
+        } else if s.play.clock.just_crossed_low {
+            s.push_effect(ui_chess.HostEffect.PlaySfx { name: "low_time" })
+        }
+    }
+    let _ = drain_desktop_host_effects(mut s, assets_dir)
 }
 
 priv fn run_desktop_with_engine(
     move state: ui_chess.BoardApp,
     move engine_proc: engine.SubprocessEngine,
-) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    assets_dir: str,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
     let s = move state
@@ -80,6 +115,7 @@ priv fn run_desktop_with_engine(
             opened = true
         }
 
+        tick_desktop_frame(mut s, assets_dir)
         step_live_engine(mut eng, mut s, mut last_engine_gen, mut synced_paused)
 
         let pump = r.begin_pre_shell()
@@ -112,6 +148,7 @@ priv fn run_desktop_with_engine(
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
                     ui_chess.on(mut s, move msg, mut sink)
+                    let _ = drain_desktop_host_effects(mut s, assets_dir)
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
@@ -131,11 +168,89 @@ priv fn run_desktop_with_engine(
     exit_code
 }
 
+priv fn run_desktop_no_engine(
+    move state: ui_chess.BoardApp,
+    assets_dir: str,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    let exit_code = 0u8
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                exit_code = 2u8
+                break
+            }
+            opened = true
+        }
+
+        tick_desktop_frame(mut s, assets_dir)
+
+        let pump = r.begin_pre_shell()
+        let want_quit = false
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() {
+                        want_quit = true
+                        break
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        ui_chess.draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    ui_chess.on(mut s, move msg, mut sink)
+                    let _ = drain_desktop_host_effects(mut s, assets_dir)
+                    let _ = s.flush_auto_save()
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+        if want_quit {
+            break
+        }
+    }
+
+    let _ = s.flush_auto_save()
+    exit_code
+}
+
 pub fn main() -> u8 {
-    let (db_path, openings_path, engine_bin, syzygy_path) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, engine_bin, syzygy_path) = provide { std.sys.SystemEnv } {
         (
             env_or_default("JCHESS_DB_PATH", "jchess_state.db"),
             env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv"),
+            env_or_default("JCHESS_ASSETS_DIR", "assets"),
             env_or_default("JCHESS_ENGINE_PATH", "stockfish"),
             env_or_default("JCHESS_SYZYGY_PATH", ""),
         )
@@ -147,10 +262,10 @@ pub fn main() -> u8 {
     app.viewport_h = 720.0
     app.inset_top = 8.0
     app.inset_bottom = 8.0
-    app.layout_mode = ui_chess.LayoutMode.Landscape
+    app.layout_mode = ui_chess.LayoutMode.Desktop
     app.syzygy_path = syzygy_path.clone()
     let cfg = engine.Config {
-        hash_mb: 128u32,
+        hash_mb: 256u32,
         threads: 4u32,
         multipv: app.multipv,
         mobile_profile: false,
@@ -167,7 +282,8 @@ pub fn main() -> u8 {
             }
         }
     }
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        init_desktop_lichess_auth(mut app)
         let spawned: Option<engine.SubprocessEngine> = try {
             let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
             let started = try {
@@ -186,8 +302,8 @@ pub fn main() -> u8 {
             engine.TransportError { .. } => .None
         }
         match move spawned {
-            .Some(eng) => run_desktop_with_engine(move app, move eng),
-            .None => ui.app.run("jchess", 1120.0, 720.0, move app, ui_chess.draw, ui_chess.on),
+            .Some(eng) => run_desktop_with_engine(move app, move eng, assets_dir),
+            .None => run_desktop_no_engine(move app, assets_dir),
         }
     }
 }

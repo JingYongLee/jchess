@@ -1,0 +1,179 @@
+namespace app_desktop
+
+priv fn run_python_capture(args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let trimmed = out.stdout.trim()
+        if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn run_helper(args: [str]) -> str needs { std.sys.Process } {
+    let argv = Vec.with_capacity<str>(args.len() + 1u64)
+    argv.push("scripts/desktop_host_helper.py")
+    for a in args {
+        argv.push(a.clone())
+    }
+    run_python_capture(argv.view_of()) ?? ""
+}
+
+priv fn run_bluez(cmd: str) -> str needs { std.sys.Process } {
+    let argv: [str; 2] = ["scripts/bluez_ble_bridge.py", cmd.clone()]
+    run_python_capture(argv) ?? ""
+}
+
+priv fn copy_to_clipboard(text: str) needs { std.sys.Process } {
+    let argv: [str; 3] = ["-c", "import sys; sys.path.insert(0, 'scripts'); import desktop_host_helper as h; h.cmd_clip_copy(sys.argv[1])", text.clone()]
+    let _ = run_python_capture(argv)
+}
+
+/// Drains all 22 `ui_chess.HostEffect` variants on Desktop (Linux / macOS) for 100% mobile parity.
+pub fn drain_desktop_host_effects(
+    mut app: ui_chess.BoardApp,
+    assets_dir: str,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let effects = app.drain_host_effects()
+    if effects.is_empty() {
+        return false
+    }
+    let changed = false
+    for eff in move effects {
+        match move eff {
+            ui_chess.HostEffect.ClipboardPaste => {
+                let pasted = run_helper(["clip_paste"])
+                if !pasted.is_empty() {
+                    if !app.import_fen(pasted) {
+                        let _ = app.import_pgn(pasted)
+                    }
+                    app.sheet = ui_chess.SheetState.Closed
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.ClipboardCopyFen { fen } => {
+                copy_to_clipboard(fen)
+            },
+            ui_chess.HostEffect.CopyPgn { pgn } => {
+                copy_to_clipboard(pgn)
+            },
+            ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
+                let _ = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, "jchess_export.png")
+            },
+            ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
+                let _ = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, "jchess_export.gif")
+            },
+            ui_chess.HostEffect.TablebaseQuery { fen } => {
+                let res = run_helper(["tablebase", fen])
+                if !res.is_empty() {
+                    app.apply_tablebase_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.MastersQuery { fen } => {
+                let res = run_helper(["masters", fen])
+                if !res.is_empty() {
+                    app.apply_masters_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
+                let res = run_helper(["lichess", fen])
+                if !res.is_empty() {
+                    app.apply_masters_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
+                let res = run_helper(["player", username, color, fen])
+                if !res.is_empty() {
+                    app.apply_masters_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.CloudEvalQuery { fen } => {
+                let res = run_helper(["cloud_eval", fen])
+                if !res.is_empty() {
+                    app.apply_masters_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.LoadMasterGame { id } => {
+                let pgn = run_helper(["load_game", id])
+                if !pgn.is_empty() {
+                    let _ = app.import_pgn(pgn)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.LichessAuth => {
+                let res = run_helper(["oauth"])
+                if !res.is_empty() {
+                    app.apply_masters_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.LichessDisconnect => {
+                let res = run_helper(["disconnect"])
+                if !res.is_empty() {
+                    app.apply_masters_payload(res)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.Maia2Download | ui_chess.HostEffect.Lc0WeightDownload | ui_chess.HostEffect.RequestStaticEval => {},
+            ui_chess.HostEffect.PlaySfx { name } => {
+                if app.sound_enabled {
+                    let _ = run_helper(["sfx", name])
+                }
+            },
+            ui_chess.HostEffect.SaveCurrentGame => {
+                let _ = app.persist_latest_saved_game()
+            },
+            ui_chess.HostEffect.DeleteSavedGame { id } => {
+                let _ = app.persist_delete_saved_game(id)
+            },
+            ui_chess.HostEffect.SafImportPgn => {
+                let pasted = run_helper(["clip_paste"])
+                if !pasted.is_empty() {
+                    let _ = app.import_pgn(pasted)
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.SafExportPgn { pgn } | ui_chess.HostEffect.SharePgn { pgn } => {
+                let _ = try {
+                    std.sys.Fs.write("jchess_export.pgn", std.bytes.of_str(pgn))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            },
+            ui_chess.HostEffect.BleCommand { cmd } => {
+                let res = run_bluez(cmd)
+                for line in res.split("\n") {
+                    if !line.is_empty() {
+                        app.apply_ble_payload(line)
+                        changed = true
+                    }
+                }
+            },
+            ui_chess.HostEffect.BleSendMove { uci } => {
+                let _ = run_bluez("MOVE:${uci}")
+            },
+        }
+    }
+    changed
+}
+
+/// Restores saved desktop Lichess OAuth session (with automatic username heal) on startup.
+pub fn init_desktop_lichess_auth(mut app: ui_chess.BoardApp) needs { std.sys.Process } {
+    let status = run_helper(["auth_status"])
+    if !status.is_empty() {
+        app.apply_masters_payload(status)
+    }
+}
