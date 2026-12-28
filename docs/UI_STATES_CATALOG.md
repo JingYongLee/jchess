@@ -1,6 +1,6 @@
 # jchess Exhaustive UI States Catalog
 
-This catalog documents every deterministic UI state rendered by [`pkg/ui_harness`](../pkg/ui_harness/src/states.blood) (56 GPU-rendered states across 4 viewport presets) and the live physical-hardware capture matrix (Pixel 11 + Nothing Phone 2a).
+This catalog documents every deterministic UI state rendered by [`pkg/ui_harness`](../pkg/ui_harness/src/states.blood) (96 GPU-rendered states across 4 viewport presets: 48 Portrait, 8 Compact, 18 Landscape, and 22 Desktop) and the live physical-hardware capture matrix (Pixel 11 + Nothing Phone 2a).
 
 ## Viewport Presets
 
@@ -15,10 +15,11 @@ This catalog documents every deterministic UI state rendered by [`pkg/ui_harness
 
 All deterministic GPU VRT renders and clean notification-free physical hardware captures are checked into the repository under [`docs/ui_states/`](ui_states/):
 
-- **GPU VRT Contact Sheets (56 states):**
+- **GPU VRT Contact Sheets (96 states):**
   - [`docs/ui_states/vrt/grid_portrait.png`](ui_states/vrt/grid_portrait.png) — Portrait & Compact contact sheet
   - [`docs/ui_states/vrt/grid_wide.png`](ui_states/vrt/grid_wide.png) — Landscape & Desktop (`1120 × 720`) contact sheet
-- **Individual GPU VRT States (56 PNGs):** [`docs/ui_states/vrt/`](ui_states/vrt/) (`01_portrait_start_dark.png` … `56_desktop_light_lines.png`)
+- **Individual GPU VRT States (96 PNGs):** [`docs/ui_states/vrt/`](ui_states/vrt/) (`01_portrait_empty_dark.png` … `96_desktop_full_pv_modal.png`)
+- **Motion Evidence GIF:** [`docs/ui_states/motion/workspace_tabs_and_report.gif`](ui_states/motion/workspace_tabs_and_report.gif)
 - **Live Physical Hardware Captures (24 PNGs, System UI Demo Mode — zero notification icons):**
   - **Google Pixel 11 (`1080 × 2424`):** [`docs/ui_states/hardware/pixel11/`](ui_states/hardware/pixel11/) (`01_portrait_main.png` … `12_landscape_engines.png`)
   - **Nothing Phone (2a) (`1084 × 2412`):** [`docs/ui_states/hardware/nothing2a/`](ui_states/hardware/nothing2a/) (`01_portrait_main.png` … `12_landscape_engines.png`)
@@ -135,6 +136,16 @@ All deterministic GPU VRT renders and clean notification-free physical hardware 
 | 54 | `54_desktop_game_over_checkmate` | Desktop | Tournament Green (Dark) | Game Over Checkmate | Desktop centered Game Over card |
 | 55 | `55_desktop_confirm_dialog` | Desktop | Tournament Green (Dark) | `ConfirmDiscardDialog` | Desktop modal confirmation dialog |
 | 56 | `56_desktop_light_lines` | Desktop | Porcelain Light | Sicilian Live MultiPV | Desktop Porcelain Light mode live analysis |
+
+### Group 8–12 — Storybook, Preflight, Explorer, Retry Drill, Compact, Landscape & Desktop Expansion (`57–96`)
+
+| Range | Viewport | Count | Key States Covered |
+|---|---|---:|---|
+| `57–58` | Portrait (`412 × 915`) | 2 | Atomic `pkg/ui_kit` Storybook Specimens (Dark & Porcelain Light) |
+| `59–70` | Portrait (`412 × 915`) | 12 | Play Setup Step 2 + `(i)` Disclosure, Untimed `Off`, Pass & Play, Nearby BT Off & Permission Preflight, Explorer Masters + Top Games, Explorer My Games, Docked Report v3 + Retry Mistakes Drill, Expanded Engine Strip + Cloud Eval, Single Premove Tint, Lc0 Capabilities, Harmonized Obsidian Ruby Rose |
+| `71–76` | Compact (`320 × 568`) | 6 | Active Play + Clocks, Play Setup Step 2, Docked Report Tab, Command Menu, Engines, Board Editor |
+| `77–88` | Landscape (`915 × 412`) | 12 | Active Play, Low-Time + `Resign?`, Game Over, Promotion Picker, Confirm Dialog, VS Splash, Draw Offer, Explorer Loaded + Top Games, Retry Mistakes Drill, Play Setup Step 2 + Disclosure, Command Menu, Board Editor |
+| `89–96` | Desktop (`1120 × 720`) | 8 | Centered Play Setup Step 2 + Disclosure, Nearby Preflight, Explorer Loaded + Top Games, Retry Mistakes Drill, Expanded Engine Strip + Cloud Eval, Promotion Picker, VS Splash, Centered Full Lines Modal |
 
 ---
 
