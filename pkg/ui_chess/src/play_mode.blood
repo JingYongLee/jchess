@@ -34,13 +34,39 @@ pub fn TimeControl.label(tc: TimeControl) -> str {
     if tc.base_ms <= 0i64 {
         return "Untimed"
     }
-    let mins = tc.base_ms / 60_000i64
+    let base_s = if tc.base_ms < 60_000i64 {
+        "${tc.base_ms / 1000i64}s"
+    } else {
+        "${tc.base_ms / 60_000i64}"
+    }
     let secs = tc.bonus_ms / 1000i64
     match tc.bonus_mode {
-        BonusMode.Fischer => "${mins}+${secs}",
-        BonusMode.SimpleDelay => "${mins} d${secs}",
-        BonusMode.Bronstein => "${mins} b${secs}",
+        BonusMode.Fischer => "${base_s}+${secs}",
+        BonusMode.SimpleDelay => "${base_s} d${secs}",
+        BonusMode.Bronstein => "${base_s} b${secs}",
     }
+}
+
+/// Lichess-style animation duration scaled by time control:
+/// Bullet (`<=2m`) -> 60ms, Blitz (`<=5m`) -> 110ms, Rapid (`<=15m`) -> 160ms, Classical/Untimed -> 200ms.
+pub fn TimeControl.anim_duration_ms(tc: TimeControl, reduced_motion: bool) -> u32 {
+    if reduced_motion {
+        return 0u32
+    }
+    if tc.base_ms <= 0i64 {
+        return 180u32
+    }
+    let est_ms = tc.base_ms + tc.bonus_ms * 40i64
+    if est_ms <= 160_000i64 {
+        return 60u32
+    }
+    if est_ms <= 420_000i64 {
+        return 110u32
+    }
+    if est_ms <= 1_200_000i64 {
+        return 160u32
+    }
+    200u32
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -98,6 +124,12 @@ pub struct ClockState {
     pub delay_remaining_ms: i64 = 0i64
     pub turn_spent_ms: i64 = 0i64
     pub last_tick_ns: u64 = 0u64
+    pub white_replenish_ms: i32 = 0i32
+    pub black_replenish_ms: i32 = 0i32
+    pub replenish_ttl_ms: i32 = 0i32
+    pub white_low_warned: bool = false
+    pub black_low_warned: bool = false
+    pub just_crossed_low: bool = false
 }
 
 pub fn ClockState.for_tc(tc: TimeControl) -> ClockState {
@@ -107,6 +139,12 @@ pub fn ClockState.for_tc(tc: TimeControl) -> ClockState {
         delay_remaining_ms: if tc.bonus_mode == BonusMode.SimpleDelay { tc.bonus_ms } else { 0i64 },
         turn_spent_ms: 0i64,
         last_tick_ns: 0u64,
+        white_replenish_ms: 0i32,
+        black_replenish_ms: 0i32,
+        replenish_ttl_ms: 0i32,
+        white_low_warned: false,
+        black_low_warned: false,
+        just_crossed_low: false,
     }
 }
 
@@ -126,6 +164,15 @@ pub fn ClockState.tick(mut c: ClockState, tc: TimeControl, side: chess.Side, now
         return .None
     }
 
+    c.just_crossed_low = false
+    if c.replenish_ttl_ms > 0i32 {
+        let next_ttl = c.replenish_ttl_ms - dt_ms.to_i32()
+        c.replenish_ttl_ms = if next_ttl > 0i32 { next_ttl } else { 0i32 }
+        if c.replenish_ttl_ms == 0i32 {
+            c.white_replenish_ms = 0i32
+            c.black_replenish_ms = 0i32
+        }
+    }
     let burn_ms = dt_ms
     if tc.bonus_mode == BonusMode.SimpleDelay && c.delay_remaining_ms > 0i64 {
         if c.delay_remaining_ms >= burn_ms {
@@ -141,12 +188,20 @@ pub fn ClockState.tick(mut c: ClockState, tc: TimeControl, side: chess.Side, now
     match side {
         chess.Side.White => {
             c.white_ms = std.num.max(0i64, c.white_ms - burn_ms)
+            if c.white_ms > 0i64 && c.white_ms < 10_000i64 && !c.white_low_warned {
+                c.white_low_warned = true
+                c.just_crossed_low = true
+            }
             if c.white_ms == 0i64 {
                 return .Some(GameResult.BlackWins { reason: 2u8 })
             }
         },
         chess.Side.Black => {
             c.black_ms = std.num.max(0i64, c.black_ms - burn_ms)
+            if c.black_ms > 0i64 && c.black_ms < 10_000i64 && !c.black_low_warned {
+                c.black_low_warned = true
+                c.just_crossed_low = true
+            }
             if c.black_ms == 0i64 {
                 return .Some(GameResult.WhiteWins { reason: 2u8 })
             }
@@ -160,21 +215,27 @@ pub fn ClockState.on_move_completed(mut c: ClockState, tc: TimeControl, mover: c
     if tc.base_ms <= 0i64 {
         return
     }
-    match tc.bonus_mode {
-        BonusMode.Fischer => {
-            match mover {
-                chess.Side.White => { c.white_ms = c.white_ms + tc.bonus_ms },
-                chess.Side.Black => { c.black_ms = c.black_ms + tc.bonus_ms },
-            }
-        },
-        BonusMode.Bronstein => {
-            let refund = std.num.min(c.turn_spent_ms, tc.bonus_ms)
-            match mover {
-                chess.Side.White => { c.white_ms = c.white_ms + refund },
-                chess.Side.Black => { c.black_ms = c.black_ms + refund },
-            }
-        },
-        BonusMode.SimpleDelay => {},
+    let added = match tc.bonus_mode {
+        BonusMode.Fischer => tc.bonus_ms,
+        BonusMode.Bronstein => std.num.min(c.turn_spent_ms, tc.bonus_ms),
+        BonusMode.SimpleDelay => 0i64,
+    }
+    if added > 0i64 {
+        match mover {
+            chess.Side.White => {
+                c.white_ms = c.white_ms + added
+                c.white_replenish_ms = added.to_i32()
+                c.black_replenish_ms = 0i32
+                if c.white_ms >= 10_000i64 { c.white_low_warned = false }
+            },
+            chess.Side.Black => {
+                c.black_ms = c.black_ms + added
+                c.black_replenish_ms = added.to_i32()
+                c.white_replenish_ms = 0i32
+                if c.black_ms >= 10_000i64 { c.black_low_warned = false }
+            },
+        }
+        c.replenish_ttl_ms = 900i32
     }
     c.turn_spent_ms = 0i64
     c.delay_remaining_ms = if tc.bonus_mode == BonusMode.SimpleDelay { tc.bonus_ms } else { 0i64 }

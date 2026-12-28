@@ -335,14 +335,6 @@ pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.
             v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if s.engine_paused { kit.eng_dot_paused } else { kit.eng_dot_live } })
             v.text("eng_t", eng_lbl, kit.text_primary)
         }
-        v.row("btn_gear", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: kit.gear_hit }) { mut v =>
-            v.on_click(Msg.OpenSheet { kind: SheetKind.Settings })
-            if s.icon_atlas.get(6u64) is .Some(gid) {
-                v.image("ic_gear", ui.Size { w: 18.0, h: 18.0 }, gid)
-            } else {
-                v.text("ic_gear_t", "S", kit.text_muted)
-            }
-        }
     }
 }
 
@@ -358,6 +350,7 @@ pub fn draw_clock_pill(
     ms: i64,
     is_active: bool,
     delay_ms: i64,
+    replenish_ms: i32,
 ) {
     let txt = format_clock_ms(ms)
     let is_crit = ms > 0i64 && ms < 10_000i64
@@ -398,14 +391,34 @@ pub fn draw_clock_pill(
         font: ui.Font { face: ui.FACE_MONO, size_pt: 10.0, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
+    let rep_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x059669u32, 0.28)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(0x10B981u32, 0.85)),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(5.0, 1.0),
+    })
+    let rep_tx = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x34D399u32, 1.0)),
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 10.0, explicit_face: true },
+        text_trim: ui.TextTrim.Cap,
+    })
     v.row(id, ui.Box { w: .Hug, h: .Fixed(20.0), gap: 4.0, align: .Center }) { mut v =>
+        if replenish_ms > 0i32 {
+            let rs = (replenish_ms.to_i64() + 500i64) / 1000i64
+            if rs > 0i64 {
+                v.row("${id}_r", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, justify: .Center, style: rep_st }) { mut v =>
+                    v.text("${id}_rt", "+${rs}s", rep_tx)
+                }
+            }
+        }
         if is_active && delay_ms > 0i64 {
             let ds = (delay_ms + 999i64) / 1000i64
             v.row("${id}_d", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, justify: .Center, style: delay_st }) { mut v =>
-                v.text("${id}_dt", "+${ds}s", delay_tx)
+                v.text("${id}_dt", "d${ds}s", delay_tx)
             }
         }
-        v.row("${id}_p", ui.Box { w: .Fixed(64.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.row("${id}_p", ui.Box { w: .Fixed(66.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
             v.text("clk_t", txt, tx_st)
         }
     }
@@ -450,10 +463,14 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                         v.text("lbl_fl", "Flip", kit.text_primary)
                     }
                 }
-                // Engine On/Off (decoupled from arrows per Lichess v2)
+                // Engine On/Off — DroidChess-inspired vector Brain icon
                 v.row("dock_eng", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: if s.engine_paused { kit.dock_icon_hit } else { kit.tab_active } }) { mut v =>
                     v.on_click(Msg.ToggleEnginePause)
-                    v.text("lbl_eng", if s.engine_paused { "Off" } else { "On" }, if s.engine_paused { kit.text_side_muted } else { kit.text_side_active })
+                    if s.icon_atlas.get(8u64) is .Some(bid) {
+                        v.image("ic_eng", ui.Size { w: 19.0, h: 19.0 }, bid)
+                    } else {
+                        v.text("lbl_eng", if s.engine_paused { "Off" } else { "On" }, if s.engine_paused { kit.text_side_muted } else { kit.text_side_active })
+                    }
                 }
                 let msgs: [Msg; 4] = [Msg.StepStart, Msg.StepBack, Msg.StepForward, Msg.StepEnd]
                 let lbls: [str; 4] = ["|<", "<", ">", ">|"]
@@ -1019,10 +1036,11 @@ pub fn tablebase_category_label(cat: str) -> str {
     cat.clone()
 }
 
-/// Inline Chess960 stepper row with Dice shuffle button (`Position #  [ - ] #518 [ + ] [ 🎲 ]`).
+/// Inline Chess960 stepper row with crisp SVG vector Dice shuffle icon (zero tofu boxes!).
 pub fn draw_dice_stepper_row(
     mut v: ui.View<Msg>,
     kit: UiKit,
+    icon_atlas: IconAtlas,
     id: str,
     label: str,
     value_text: str,
@@ -1034,12 +1052,19 @@ pub fn draw_dice_stepper_row(
         v.row("${id}_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.text("${id}_t", label, kit.text_primary)
         }
-        v.button_box("${id}_dec", "−", .Fixed(34.0), .Fixed(32.0), kit.tape_chip, on_dec)
+        v.button_box("${id}_dec", "-", .Fixed(34.0), .Fixed(32.0), kit.tape_chip, on_dec)
         v.row("${id}_vc", ui.Box { w: .Fixed(52.0), h: .Hug, justify: .Center, align: .Center }) { mut v =>
             v.text("${id}_v", value_text, kit.text_primary)
         }
         v.button_box("${id}_inc", "+", .Fixed(34.0), .Fixed(32.0), kit.tape_chip, on_inc)
-        v.button_box("${id}_rnd", "🎲", .Fixed(36.0), .Fixed(32.0), kit.tape_chip, on_random)
+        v.row("${id}_rnd", ui.Box { w: .Fixed(36.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: kit.tape_chip }) { mut v =>
+            v.on_click(on_random)
+            if icon_atlas.get(7u64) is .Some(did) {
+                v.image("${id}_dic", ui.Size { w: 18.0, h: 18.0 }, did)
+            } else {
+                v.text("${id}_dt", "Rnd", kit.text_primary)
+            }
+        }
     }
 }
 

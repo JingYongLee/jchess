@@ -141,8 +141,54 @@ def check_apk_16k_alignment() -> None:
     print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment")
 
 
+def check_ui_glyph_coverage() -> None:
+    import struct
+    ttf_path = ROOT / "assets/fonts/outfit_regular.ttf"
+    if not ttf_path.exists():
+        fail("missing assets/fonts/outfit_regular.ttf")
+        return
+    data = ttf_path.read_bytes()
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    cmap_off = None
+    for i in range(num_tables):
+        off = 12 + i * 16
+        tag, _, tbl_off, _ = struct.unpack(">4sIII", data[off : off + 16])
+        if tag == b"cmap":
+            cmap_off = tbl_off
+            break
+    if cmap_off is None:
+        fail("outfit_regular.ttf missing cmap table")
+        return
+    cps: set[int] = set()
+    n_sub = struct.unpack(">H", data[cmap_off + 2 : cmap_off + 4])[0]
+    for i in range(n_sub):
+        rec = cmap_off + 4 + i * 8
+        _, _, sub_off = struct.unpack(">HHI", data[rec : rec + 8])
+        st = cmap_off + sub_off
+        if struct.unpack(">H", data[st : st + 2])[0] == 4:
+            seg_cnt = struct.unpack(">H", data[st + 6 : st + 8])[0] // 2
+            end_codes = struct.unpack(f">{seg_cnt}H", data[st + 14 : st + 14 + 2 * seg_cnt])
+            start_codes = struct.unpack(f">{seg_cnt}H", data[st + 16 + 2 * seg_cnt : st + 16 + 4 * seg_cnt])
+            for s_cp, e_cp in zip(start_codes, end_codes):
+                if s_cp != 0xFFFF:
+                    cps.update(range(s_cp, e_cp + 1))
+    missing: list[str] = []
+    for p in sorted((ROOT / "pkg/ui_chess/src").glob("*.blood")):
+        for lineno, line in enumerate(p.read_text().splitlines(), 1):
+            if line.strip().startswith("//"):
+                continue
+            for ch in line:
+                if ord(ch) >= 128 and ord(ch) not in cps:
+                    missing.append(f"{p.name}:{lineno} U+{ord(ch):04X}")
+    if missing:
+        fail(f"UI text uses glyphs missing from Outfit TTF (renders as tofu box): {missing[:5]}")
+        return
+    print(f"OK: all UI glyphs in pkg/ui_chess covered by outfit_regular.ttf ({len(cps)} glyphs)")
+
+
 def main() -> None:
     check_font_face_bindings()
+    check_ui_glyph_coverage()
     check_r8_text_atlas_guard()
     check_icon_safe_zones()
     check_gear_icon_aspect_ratio()
