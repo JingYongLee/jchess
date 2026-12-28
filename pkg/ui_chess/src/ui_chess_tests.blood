@@ -793,36 +793,48 @@ test "mobile_sheet_swipe_down_to_dismiss" {
     let app = BoardApp.new()
     let r = ui.Rect { x: 0.0, y: 200.0, w: 412.0, h: 22.0 }
 
-    // 1. Tiny accidental downward drag (< 48dp) keeps sheet open
+    // 1. DragKind.Move tracks 1:1 (sheet_drag_dy) and NEVER closes mid-drag, even past 96dp
     app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
     assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
+    assert app.sheet_drag_dy == 0.0
     app.update(Msg.SheetHeaderDrag {
         ev: ui.DragEvent { kind: ui.DragKind.Start, x: 200.0, y: 210.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 0.0, rect: r },
     })
     assert app.sheet_dragging
     app.update(Msg.SheetHeaderDrag {
-        ev: ui.DragEvent { kind: ui.DragKind.End, x: 200.0, y: 230.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 20.0, rect: r },
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 200.0, y: 340.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 130.0, rect: r },
     })
-    assert !app.sheet_dragging
+    assert app.sheet_dragging
+    assert app.sheet_drag_dy == 130.0
     assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
 
-    // 2. Upward drag keeps sheet open
+    // 2. Pulling back up below 96dp before DragKind.End cancels dismiss and resets sheet_drag_dy to 0.0
+    app.update(Msg.SheetHeaderDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 200.0, y: 250.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 40.0, rect: r },
+    })
+    assert app.sheet_drag_dy == 40.0
+    app.update(Msg.SheetHeaderDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.End, x: 200.0, y: 250.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 40.0, rect: r },
+    })
+    assert !app.sheet_dragging
+    assert app.sheet_drag_dy == 0.0
+    assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
+
+    // 3. Upward drag clamps sheet_drag_dy to 0.0 and keeps sheet open
+    app.update(Msg.SheetHeaderDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 200.0, y: 120.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: -90.0, rect: r },
+    })
+    assert app.sheet_drag_dy == 0.0
     app.update(Msg.SheetHeaderDrag {
         ev: ui.DragEvent { kind: ui.DragKind.End, x: 200.0, y: 120.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: -90.0, rect: r },
     })
     assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
 
-    // 3. Downward drag >= 48dp on End dismisses sheet
+    // 4. Releasing at dy >= 96dp closes the sheet and resets sheet_drag_dy to 0.0
     app.update(Msg.SheetHeaderDrag {
-        ev: ui.DragEvent { kind: ui.DragKind.End, x: 200.0, y: 262.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 52.0, rect: r },
-    })
-    assert app.sheet == SheetState.Closed
-
-    // 4. Downward drag >= 64dp on Move dismisses sheet immediately
-    app.update(Msg.OpenSheet { kind: SheetKind.Settings })
-    app.update(Msg.SheetHeaderDrag {
-        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 200.0, y: 280.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 70.0, rect: r },
+        ev: ui.DragEvent { kind: ui.DragKind.End, x: 200.0, y: 310.0, start_x: 200.0, start_y: 210.0, dx: 0.0, dy: 100.0, rect: r },
     })
     assert !app.sheet_dragging
+    assert app.sheet_drag_dy == 0.0
     assert app.sheet == SheetState.Closed
 }

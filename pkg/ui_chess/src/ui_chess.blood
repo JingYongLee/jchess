@@ -272,6 +272,7 @@ pub struct BoardApp {
     pub resizing_board: bool = false
     pub resize_start_scale: f32 = 1.0
     pub sheet_dragging: bool = false
+    pub sheet_drag_dy: f32 = 0.0
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
@@ -1481,6 +1482,8 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.storage_dirty = true
         },
         Msg.OpenSheet { kind } => {
+            s.sheet_dragging = false
+            s.sheet_drag_dy = 0.0
             if kind == SheetKind.BoardEditor {
                 s.editor_pos = s.current_position().duplicate()
             } else if kind == SheetKind.PlaySetup || kind == SheetKind.BluetoothPlay {
@@ -1497,20 +1500,20 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         Msg.CloseSheet => {
             s.sheet = SheetState.Closed
             s.sheet_dragging = false
+            s.sheet_drag_dy = 0.0
         },
         Msg.SheetHeaderDrag { ev } => {
             let dy = ev.y - ev.start_y
             if ev.kind == ui.DragKind.Start {
                 s.sheet_dragging = true
+                s.sheet_drag_dy = 0.0
             } else if ev.kind == ui.DragKind.Move {
                 s.sheet_dragging = true
-                if dy >= 64.0 {
-                    s.sheet_dragging = false
-                    s.sheet = SheetState.Closed
-                }
+                s.sheet_drag_dy = if dy > 0.0 { dy } else { 0.0 }
             } else if ev.kind == ui.DragKind.End {
                 s.sheet_dragging = false
-                if dy >= 48.0 {
+                s.sheet_drag_dy = 0.0
+                if dy >= 96.0 {
                     s.sheet = SheetState.Closed
                 }
             }
@@ -4384,19 +4387,31 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         // Bottom Sheet (mobile) or Centered Floating Modal Card (Desktop >= 960dp)
         if s.sheet is SheetState.Open { kind } {
             let is_desktop_modal = s.layout_mode == LayoutMode.Desktop || s.viewport_w >= 960.0
+            let drag_dy: f32 = if is_desktop_modal || s.sheet_drag_dy <= 0.0 { 0.0 } else { s.sheet_drag_dy }
+            let scrim_frac_raw: f32 = 1.0 - (drag_dy / 300.0)
+            let scrim_frac: f32 = if scrim_frac_raw < 0.15 { 0.15 } else if scrim_frac_raw > 1.0 { 1.0 } else { scrim_frac_raw }
+            let scrim_alpha: f32 = if is_desktop_modal { 0.54 } else { 0.48 * scrim_frac }
             let scrim_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x000000u32, if is_desktop_modal { 0.54 } else { 0.48 })),
+                bg: .Some(ui.Color.from_rgb(0x000000u32, scrim_alpha)),
                 overlay: true,
+                clip_children: !is_desktop_modal,
+                fade_enter: true,
+                fade_exit: true,
             })
             let sheet_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
                 border_w: 1.0,
                 border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
                 corners: ui.CornerShape.Squircle,
-                radius: 20.0,
+                radius: if is_desktop_modal { 20.0 } else { 0.0 },
+                radii: if is_desktop_modal { .None } else { .Some(ui.CornerRadii.new(20.0, 20.0, 0.0, 0.0)) },
                 shadow_blur: 24.0,
                 shadow_dy: if is_desktop_modal { 8.0 } else { -4.0 },
                 shadow_alpha: if is_desktop_modal { 0.35 } else { 0.25 },
+                animate: !s.sheet_dragging,
+                fade_enter: true,
+                fade_exit: true,
+                enter_dy: if is_desktop_modal { 16.0 } else { 220.0 },
                 pad: if is_desktop_modal {
                     ui.Insets.all(18.0)
                 } else {
@@ -4404,13 +4419,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 },
             })
             let scrim_align = ui.Align.Center
-            let scrim_just = if is_desktop_modal { ui.Justify.Center } else { ui.Justify.End }
+            let scrim_just = if is_desktop_modal { ui.Justify.Center } else { ui.Justify.Start }
+            let track_h: f32 = if is_desktop_modal { s.viewport_h } else { s.viewport_h + drag_dy }
             v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, align: scrim_align, justify: scrim_just, style: scrim_style }) { mut v =>
                 v.on_key(.Escape, ui.Mods {}, Msg.CloseSheet)
+                if is_desktop_modal {
+                    v.on_click(Msg.CloseSheet)
+                }
+                v.col("sheet_track", ui.Box { w: .Fill, h: if is_desktop_modal { .Fill } else { .Fixed(track_h) }, align: .Center, justify: if is_desktop_modal { .Center } else { .End } }) { mut v =>
                 if !is_desktop_modal {
                     ui_kit.sheet_scrim_dismiss(mut v, Msg.CloseSheet)
-                } else {
-                    v.on_click(Msg.CloseSheet)
                 }
                 let max_sheet_h: f32 = if is_desktop_modal { s.viewport_h * 0.84 } else { s.viewport_h * 0.80 }
                 let panel_max_w: f32 = if is_desktop_modal {
@@ -5520,6 +5538,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                     }
+                }
                 }
             }
         }
