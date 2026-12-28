@@ -185,3 +185,46 @@ test "chess960_scharnagl_518_matches_standard_and_all_960_valid" {
         assert legal_moves(p).len() == 20u64
     }
 }
+
+test "pgn_full_annotations_headers_nags_cal_csl_clk_roundtrip" {
+    let raw = "[Event \"World Championship\"]\n[Site \"Reykjavik\"]\n[Date \"1972.07.23\"]\n[Round \"6\"]\n[White \"Fischer, Robert J.\"]\n[Black \"Spassky, Boris V.\"]\n[Result \"1-0\"]\n[ECO \"D59\"]\n[WhiteElo \"2785\"]\n[BlackElo \"2660\"]\n\n{Root study note [%csl Ge4]} 1. c4 $1 {Flexible opening [%cal Gc2c4,Rd7d5] [%clk 2:29:50]} 1... e6 2. Nf3 $14 (2. Nc3 $6 {Less precise}) 2... d5 1-0"
+    let game = parse_pgn(raw)?
+    assert game.headers.get_view("Event") == .Some("World Championship")
+    assert game.headers.get_view("White") == .Some("Fischer, Robert J.")
+    assert game.headers.get_view("ECO") == .Some("D59")
+    assert game.result == "1-0"
+    assert game.tree.nodes[0u64].comment == "Root study note"
+    assert game.tree.nodes[0u64].highlights.len() == 1u64
+    assert game.tree.nodes[1u64].comment == "Flexible opening"
+    assert game.tree.nodes[1u64].nags.len() == 1u64
+    assert game.tree.nodes[1u64].nags[0u64] == 1u8
+    assert nag_glyph(game.tree.nodes[1u64].nags[0u64]) == "!"
+    assert game.tree.nodes[1u64].arrows.len() == 2u64
+    assert game.tree.nodes[1u64].clk == "2:29:50"
+
+    let exported = export_pgn_with_headers(game.tree, game.headers, game.result)
+    assert exported.contains("[Event \"World Championship\"]")
+    assert exported.contains("$1")
+    assert exported.contains("[%cal Gc2c4,Rd7d5]")
+    assert exported.contains("[%csl Ge4]")
+    assert exported.contains("[%clk 2:29:50]")
+
+    let reparsed = parse_pgn(exported)?
+    assert reparsed.tree.nodes[0u64].comment == "Root study note"
+    assert reparsed.tree.nodes[0u64].highlights.len() == 1u64
+    assert reparsed.tree.nodes[1u64].comment == "Flexible opening"
+    assert reparsed.tree.nodes[1u64].nags.len() == 1u64
+    assert reparsed.tree.nodes[1u64].arrows.len() == 2u64
+    assert reparsed.tree.nodes[1u64].clk == "2:29:50"
+
+    // Mutators: toggle_nag, toggle_arrow, toggle_highlight, clear_annotations
+    reparsed.tree.toggle_nag(1u64, 3u8)
+    assert reparsed.tree.nodes[1u64].nags.len() == 1u64
+    assert reparsed.tree.nodes[1u64].nags[0u64] == 3u8
+    reparsed.tree.toggle_nag(1u64, 14u8)
+    assert reparsed.tree.nodes[1u64].nags.len() == 2u64
+    reparsed.tree.clear_annotations(1u64)
+    assert reparsed.tree.nodes[1u64].comment.is_empty()
+    assert reparsed.tree.nodes[1u64].nags.is_empty()
+    assert reparsed.tree.nodes[1u64].arrows.is_empty()
+}

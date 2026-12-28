@@ -1635,7 +1635,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             int slop = config.getScaledTouchSlop();
             double dist = Math.hypot(dx, dy);
             if (dist <= slop) return;
-            scrubbing = dragging && Math.abs(dx) >= Math.abs(dy);
+            scrubbing = dragging;
             if (dragging && !scrubbing) send(BLUR, 0, 0, 0, ns, null);
             if (!scrubbing) {
                 float shift = (float)(slop / dist);

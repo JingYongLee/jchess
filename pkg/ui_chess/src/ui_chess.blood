@@ -24,6 +24,7 @@ pub enum SheetKind {
     BluetoothPlay
     NewGame
     MoveContext { node_id: u64 }
+    MoveNote { node_id: u64 }
     BoardActions
     Tablebase
     SavedGames
@@ -121,6 +122,12 @@ pub enum Msg {
     BleDeclineChallenge
     CyclePlayerHandle
     OpenMoveContext { node_id: u64 }
+    OpenMoveNote { node_id: u64 }
+    ToggleMoveNag { node_id: u64, nag: u8 }
+    SetMoveCommentPreset { node_id: u64, preset: u8 }
+    ClearMoveAnnotations { node_id: u64 }
+    ToggleAnnotDrawMode
+    SetAnnotColor { color: chess.AnnotColor }
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
@@ -234,6 +241,10 @@ pub struct MastersGameRow {
 
 pub struct BoardApp {
     pub tree: chess.MoveTree
+    pub pgn_headers: Map<str, str> = Map.new<str, str>()
+    pub annot_draw_mode: bool = false
+    pub annot_color: chess.AnnotColor = chess.AnnotColor.Green
+    pub annot_drag_from: Option<chess.Square> = .None
     pub flipped: bool = false
     pub layout_mode: LayoutMode = LayoutMode.Portrait
     pub active_tab: PanelTab = PanelTab.Moves
@@ -242,6 +253,7 @@ pub struct BoardApp {
     pub portrait_board_scale: f32 = 1.0
     pub landscape_board_scale: f32 = 1.0
     pub resizing_board: bool = false
+    pub resize_start_scale: f32 = 1.0
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
@@ -1131,6 +1143,7 @@ pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
     let ok = try {
         let game = chess.parse_pgn(pgn)?
         s.chess960 = game.tree.nodes[0u64].pos.chess960
+        s.pgn_headers = game.headers
         s.tree = game.tree
         s.node_eval_ids.clear()
         s.node_eval_scores.clear()
@@ -1793,7 +1806,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.push_effect(HostEffect.ClipboardCopyFen { fen: s.current_position().to_fen() })
         },
         Msg.RequestCopyPgn => {
-            s.push_effect(HostEffect.CopyPgn { pgn: chess.export_pgn(s.tree, s.play.result.pgn_tag()) })
+            s.push_effect(HostEffect.CopyPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
             s.sheet = SheetState.Closed
         },
         Msg.RequestExportPng => {
@@ -1862,6 +1875,54 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 let _ = s.tree.go_to(node_id)
                 s.sheet = SheetState.Open { kind: SheetKind.MoveContext { node_id } }
             }
+        },
+        Msg.OpenMoveNote { node_id } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if node_id < s.tree.nodes.len() {
+                if s.tree.cursor != node_id {
+                    let _ = s.tree.go_to(node_id)
+                    s.on_position_changed()
+                }
+                s.sheet = SheetState.Open { kind: SheetKind.MoveNote { node_id } }
+            }
+        },
+        Msg.ToggleMoveNag { node_id, nag } => {
+            s.tree.toggle_nag(node_id, nag)
+            s.storage_dirty = true
+        },
+        Msg.SetMoveCommentPreset { node_id, preset } => {
+            if node_id < s.tree.nodes.len() {
+                s.tree.nodes[node_id].comment = if preset == 1u8 {
+                    "Key idea"
+                } else if preset == 2u8 {
+                    "Critical moment"
+                } else if preset == 3u8 {
+                    "Opening novelty"
+                } else if preset == 4u8 {
+                    "Only move / forced"
+                } else if preset == 5u8 {
+                    "Tactical resource"
+                } else if preset == 6u8 {
+                    "Endgame transition"
+                } else {
+                    ""
+                }
+                s.storage_dirty = true
+            }
+        },
+        Msg.ClearMoveAnnotations { node_id } => {
+            s.tree.clear_annotations(node_id)
+            s.storage_dirty = true
+        },
+        Msg.ToggleAnnotDrawMode => {
+            s.annot_draw_mode = !s.annot_draw_mode
+            s.annot_drag_from = .None
+            s.interaction = BoardInteraction.Idle
+        },
+        Msg.SetAnnotColor { color } => {
+            s.annot_color = color
         },
         Msg.RequestTablebaseQuery => {
             let fen = s.current_position().to_fen()
@@ -1973,27 +2034,25 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.show_move_actions = !s.show_move_actions
         },
         Msg.ResizeBoardDrag { ev } => {
+            let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
             if ev.kind == ui.DragKind.Start {
                 s.resizing_board = true
+                s.resize_start_scale = if is_land { s.landscape_board_scale } else { s.portrait_board_scale }
             } else if ev.kind == ui.DragKind.Move {
                 s.resizing_board = true
-                let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
                 if is_land {
-                    let delta = ev.dx / 240.0
-                    let next = s.landscape_board_scale + delta
+                    let max_b = if s.viewport_h > 380.0 { s.viewport_h - 140.0 } else { 240.0 }
+                    let delta = (ev.x - ev.start_x) / max_b
+                    let next = s.resize_start_scale + delta
                     s.landscape_board_scale = if next < 0.55 { 0.55 } else if next > 1.0 { 1.0 } else { next }
                 } else {
-                    let delta = ev.dy / 220.0
-                    let next = s.portrait_board_scale + delta
+                    let max_b = if s.viewport_w > 276.0 { s.viewport_w - 36.0 } else { 240.0 }
+                    let delta = (ev.y - ev.start_y) / max_b
+                    let next = s.resize_start_scale + delta
                     s.portrait_board_scale = if next < 0.55 { 0.55 } else if next > 1.0 { 1.0 } else { next }
                 }
             } else if ev.kind == ui.DragKind.End {
                 s.resizing_board = false
-                let total_dx = if ev.x >= ev.start_x { ev.x - ev.start_x } else { ev.start_x - ev.x }
-                let total_dy = if ev.y >= ev.start_y { ev.y - ev.start_y } else { ev.start_y - ev.y }
-                if total_dx < 8.0 && total_dy < 8.0 {
-                    s.update(Msg.SnapBoardSize)
-                }
                 s.storage_dirty = true
             }
         },
@@ -2171,7 +2230,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.storage_dirty = true
         },
         Msg.SaveCurrentGame => {
-            let pgn = chess.export_pgn(s.tree, s.play.result.pgn_tag())
+            let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
             let ply_count = (s.tree.branch_path().len() - 1u64).to_u32()
             let title = if !s.opening_name.is_empty() {
                 s.opening_name.clone()
@@ -2555,10 +2614,10 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.RequestSafExportPgn => {
-            s.push_effect(HostEffect.SafExportPgn { pgn: chess.export_pgn(s.tree, s.play.result.pgn_tag()) })
+            s.push_effect(HostEffect.SafExportPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
         },
         Msg.RequestSharePgn => {
-            s.push_effect(HostEffect.SharePgn { pgn: chess.export_pgn(s.tree, s.play.result.pgn_tag()) })
+            s.push_effect(HostEffect.SharePgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
         },
         Msg.BleSetLobbyTab { tab } => {
             s.ble_lobby_tab = tab
@@ -2714,6 +2773,11 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.TapSquare { sq } => {
+            if s.annot_draw_mode && !s.play.is_active() {
+                s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { color: s.annot_color, sq })
+                s.storage_dirty = true
+                return
+            }
             if s.interaction is BoardInteraction.Promoting { .. } {
                 s.interaction = BoardInteraction.Idle
                 return
@@ -2777,6 +2841,28 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.BoardDrag { ev } => {
+            if s.annot_draw_mode && !s.play.is_active() {
+                match ev.kind {
+                    ui.DragKind.Start => {
+                        s.annot_drag_from = screen_to_square(ev.x, ev.y, ev.rect, s.flipped)
+                    },
+                    ui.DragKind.End => {
+                        if s.annot_drag_from is .Some(fr) {
+                            if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(to) {
+                                if fr == to {
+                                    s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { color: s.annot_color, sq: fr })
+                                } else {
+                                    s.tree.toggle_arrow(s.tree.cursor, chess.BoardArrow { color: s.annot_color, from: fr, to })
+                                }
+                                s.storage_dirty = true
+                            }
+                        }
+                        s.annot_drag_from = .None
+                    },
+                    _ => {},
+                }
+                return
+            }
             if s.interaction is BoardInteraction.Promoting { .. } {
                 return
             }
@@ -3032,7 +3118,14 @@ pub fn collect_tree_rows(tree: chess.MoveTree, s: BoardApp) -> Vec<TreeRow> {
         let cur_p = ply
 
         loop {
-            let badge = if depth == 0u32 { review_badge_for_ply(s, cur_p) } else { "" }
+            let nag_str = ""
+            for ng in tree.nodes[cur_n].nags {
+                let g = chess.nag_glyph(ng)
+                if !g.is_empty() {
+                    nag_str = "${nag_str}${g}"
+                }
+            }
+            let badge = if !nag_str.is_empty() { nag_str } else if depth == 0u32 { review_badge_for_ply(s, cur_p) } else { "" }
             let base_lbl = format_ply_san(cur_p, tree.nodes[cur_n].san.clone(), first_in_row && force_first)
             let lbl = if badge.is_empty() { base_lbl } else { "${base_lbl}${badge}" }
             row_ids.push(cur_n)
@@ -3106,6 +3199,10 @@ priv fn draw_two_tab_workspace(
                 v.button_styled("tb_chip", "TB ${total_pieces}p", kit.tape_chip, Msg.RequestTablebaseQuery)
             } else if total_pieces <= 7u32 && !is_compact {
                 v.text("tb_chip", "TB ${total_pieces}p", kit.text_side_muted)
+            }
+            if is_moves {
+                let has_note = !s.tree.nodes[s.tree.cursor].comment.is_empty() || !s.tree.nodes[s.tree.cursor].nags.is_empty()
+                v.button_styled("btn_mv_note", "Note", if has_note { kit.tape_active } else { kit.tab_idle }, Msg.OpenMoveNote { node_id: s.tree.cursor })
             }
             if is_moves && s.tree.cursor != 0u64 {
                 v.button_styled("btn_mv_ctx", "•••", kit.tab_idle, Msg.OpenMoveContext { node_id: s.tree.cursor })
@@ -3183,6 +3280,20 @@ priv fn draw_two_tab_workspace(
                 }
             } else {
                 v.scroll("moves_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                    let cur_nd = s.tree.nodes[s.tree.cursor]
+                    if !cur_nd.comment.is_empty() || !cur_nd.clk.is_empty() {
+                        let note_preview = if !cur_nd.comment.is_empty() && !cur_nd.clk.is_empty() {
+                            "${cur_nd.comment} · ${cur_nd.clk}"
+                        } else if !cur_nd.comment.is_empty() {
+                            cur_nd.comment.clone()
+                        } else {
+                            "Clock: ${cur_nd.clk}"
+                        }
+                        v.row("mv_note_prev", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                            v.on_click(Msg.OpenMoveNote { node_id: s.tree.cursor })
+                            v.text("mv_np_t", note_preview, kit.text_side_muted)
+                        }
+                    }
                     let r_idx = 0u64
                     while r_idx < tree_rows.len() {
                         let tr = tree_rows[r_idx]
@@ -3724,6 +3835,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                             }
                         }
+                        draw_board_annotations(mut v, s.tree.nodes[s.tree.cursor], board_px, sq_px, s.flipped)
                         if !fx_callout_txt.is_empty() {
                             if last_dest_sq is .Some(dsq) {
                                 let dcol = if s.flipped { (7u8 - dsq.file).to_f32() } else { dsq.file.to_f32() }
@@ -3949,6 +4061,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                             }
                         }
+                        draw_board_annotations(mut v, s.tree.nodes[s.tree.cursor], board_px, sq_px, s.flipped)
                         if !fx_callout_txt.is_empty() {
                             if last_dest_sq is .Some(dsq) {
                                 let dcol = if s.flipped { (7u8 - dsq.file).to_f32() } else { dsq.file.to_f32() }
@@ -4160,6 +4273,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.About => "About & Credits",
                     SheetKind.NewGame => "New Game",
                     SheetKind.MoveContext { node_id } => if node_id < s.tree.nodes.len() { "Move: ${s.tree.nodes[node_id].san}" } else { "Move" },
+                    SheetKind.MoveNote { node_id } => if node_id == 0u64 { "Position Note & Annotations" } else if node_id < s.tree.nodes.len() { "Annotate: ${s.tree.nodes[node_id].san}" } else { "Annotate" },
                     SheetKind.BoardActions => "Board Shortcuts",
                     SheetKind.Tablebase => "Lichess 7-Piece Tablebase",
                     SheetKind.BluetoothPlay => "Bluetooth 2-Player",
@@ -5027,6 +5141,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     draw_menu_row(mut v, kit, "mc_prom", "Promote variation", "", false, Msg.PromoteVariation { node_id })
                                     draw_hairline(mut v, kit, "mc_h1")
                                 }
+                                draw_menu_row(mut v, kit, "mc_note", "Edit note & NAG", "", false, Msg.OpenMoveNote { node_id })
+                                draw_hairline(mut v, kit, "mc_hn")
                                 draw_menu_row(mut v, kit, "mc_fen", "Copy FEN at this move", "", false, Msg.RequestClipboardCopyFen)
                                 draw_hairline(mut v, kit, "mc_h2")
                                 draw_menu_row(mut v, kit, "mc_rpt", "Run Game Report", "", false, Msg.RunGameReview)
@@ -5034,8 +5150,53 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_menu_row(mut v, kit, "mc_del", "Delete from here", "", true, Msg.DeleteVariation { node_id })
                             }
                         },
+                        SheetKind.MoveNote { node_id } => {
+                            let nd = if node_id < s.tree.nodes.len() { s.tree.nodes[node_id] } else { s.tree.nodes[0u64] }
+                            v.text("mn_s1", "Move & Position Glyphs (NAG)", kit.text_side_muted)
+                            v.row("mn_nag1", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                                let nags_m: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+                                for ng in nags_m {
+                                    let active = nd.nags.contains(ng)
+                                    v.button_styled("nag_${ng}", chess.nag_glyph(ng), if active { kit.tape_active } else { kit.tape_chip }, Msg.ToggleMoveNag { node_id, nag: ng })
+                                }
+                            }
+                            v.row("mn_nag2", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                                let nags_p: [u8; 5] = [10u8, 14u8, 15u8, 18u8, 19u8]
+                                for ng in nags_p {
+                                    let active = nd.nags.contains(ng)
+                                    v.button_styled("nag_${ng}", chess.nag_glyph(ng), if active { kit.tape_active } else { kit.tape_chip }, Msg.ToggleMoveNag { node_id, nag: ng })
+                                }
+                            }
+                            v.text("mn_s2", "Study Note", kit.text_side_muted)
+                            v.row("mn_cur", ui.Box { w: .Fill, h: .Hug, style: kit.metric_tile }) { mut v =>
+                                v.text("mn_ct", if nd.comment.is_empty() { "No note yet — tap a quick note below." } else { nd.comment }, if nd.comment.is_empty() { kit.text_muted } else { kit.text_primary })
+                            }
+                            v.row("mn_q1", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.button_styled("mn_p1", "Key idea", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 1u8 })
+                                v.button_styled("mn_p2", "Critical", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 2u8 })
+                                v.button_styled("mn_p3", "Novelty", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 3u8 })
+                            }
+                            v.row("mn_q2", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.button_styled("mn_p4", "Forced", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 4u8 })
+                                v.button_styled("mn_p5", "Tactic", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 5u8 })
+                                v.button_styled("mn_p6", "Endgame", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 6u8 })
+                            }
+                            v.text("mn_s3", "Board Arrows & Square Highlights", kit.text_side_muted)
+                            draw_toggle_row(mut v, kit, "mn_drw", "Draw arrows & squares on board", s.annot_draw_mode, Msg.ToggleAnnotDrawMode)
+                            v.row("mn_cols", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.button_styled("mc_g", "Green", if s.annot_color == chess.AnnotColor.Green { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Green })
+                                v.button_styled("mc_r", "Red", if s.annot_color == chess.AnnotColor.Red { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Red })
+                                v.button_styled("mc_y", "Yellow", if s.annot_color == chess.AnnotColor.Yellow { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Yellow })
+                                v.button_styled("mc_b", "Blue", if s.annot_color == chess.AnnotColor.Blue { kit.tape_active } else { kit.tape_chip }, Msg.SetAnnotColor { color: chess.AnnotColor.Blue })
+                            }
+                            v.col("mn_clr_g", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_menu_row(mut v, kit, "mn_clr", "Clear annotations on this move", "", true, Msg.ClearMoveAnnotations { node_id })
+                            }
+                        },
                         SheetKind.BoardActions => {
                             v.col("ba_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_menu_row(mut v, kit, "ba_ann", if s.annot_draw_mode { "Stop drawing arrows & squares" } else { "Draw arrows & squares" }, if s.annot_draw_mode { "On" } else { "Off" }, false, Msg.ToggleAnnotDrawMode)
+                                draw_hairline(mut v, kit, "ba_h0")
                                 draw_menu_row(mut v, kit, "ba_ed", "Board Editor", "", false, Msg.OpenSheet { kind: SheetKind.BoardEditor })
                                 draw_hairline(mut v, kit, "ba_h1")
                                 draw_menu_row(mut v, kit, "ba_paste", "Paste PGN / FEN / Lichess URL", "", false, Msg.RequestClipboardImport)

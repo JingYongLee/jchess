@@ -451,11 +451,31 @@ test "uncapped_dfs_variation_tree_and_confirm_dialogs" {
     assert !app.show_move_actions
     app.update(Msg.ToggleMoveActions)
     assert app.show_move_actions
-    let r = ui.Rect { x: 0.0, y: 0.0, w: 390.0, h: 14.0 }
+    let r = ui.Rect { x: 0.0, y: 0.0, w: 390.0, h: 28.0 }
+    app.viewport_w = 390.0
+    app.viewport_h = 844.0
+    app.portrait_board_scale = 1.0
     app.update(Msg.ResizeBoardDrag {
-        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 195.0, y: 0.0, start_x: 195.0, start_y: 100.0, dx: 0.0, dy: -200.0, rect: r },
+        ev: ui.DragEvent { kind: ui.DragKind.Start, x: 195.0, y: 300.0, start_x: 195.0, start_y: 300.0, dx: 0.0, dy: 0.0, rect: r },
     })
-    assert app.portrait_board_scale >= 0.55 && app.portrait_board_scale < 1.0
+    // Multi-frame cumulative DragKind.Move events must track 1:1 from resize_start_scale without compounding
+    app.update(Msg.ResizeBoardDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 195.0, y: 250.0, start_x: 195.0, start_y: 300.0, dx: 0.0, dy: -50.0, rect: r },
+    })
+    let s1 = app.portrait_board_scale
+    app.update(Msg.ResizeBoardDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 195.0, y: 250.0, start_x: 195.0, start_y: 300.0, dx: 0.0, dy: -50.0, rect: r },
+    })
+    assert app.portrait_board_scale == s1
+    assert s1 > 0.80 && s1 < 0.90
+    app.update(Msg.ResizeBoardDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 195.0, y: 0.0, start_x: 195.0, start_y: 300.0, dx: 0.0, dy: -300.0, rect: r },
+    })
+    assert app.portrait_board_scale >= 0.55 && app.portrait_board_scale < 0.56
+    app.update(Msg.ResizeBoardDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.End, x: 195.0, y: 0.0, start_x: 195.0, start_y: 300.0, dx: 0.0, dy: -300.0, rect: r },
+    })
+    assert !app.resizing_board
 }
 
 test "chess960_new_game_move_context_tablebase_and_export_effects" {
@@ -720,4 +740,32 @@ test "masters_top_games_parse_and_load_effect" {
     app.apply_masters_payload("CLOUD_EVAL_OK|48|35|e2e4 e7e5 g1f3")
     assert app.cloud_eval_active
     assert app.live_analysis.depth == 48u32
+}
+
+test "pgn_annotations_notes_nags_and_draw_mode_ui" {
+    let app = BoardApp.new()
+    assert app.import_pgn("[Event \"Study\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n\n1. e4 $1 {Central control [%cal Ge2e4] [%csl Ye4]} 1... e5 *")
+    assert app.pgn_headers.get_view("Event") == .Some("Study")
+    assert app.tree.go_to(1u64)
+    assert app.tree.nodes[1u64].comment == "Central control"
+    assert app.tree.nodes[1u64].arrows.len() == 1u64
+    assert app.tree.nodes[1u64].highlights.len() == 1u64
+
+    app.update(Msg.OpenMoveNote { node_id: 1u64 })
+    assert app.sheet == SheetState.Open { kind: SheetKind.MoveNote { node_id: 1u64 } }
+    app.update(Msg.ToggleMoveNag { node_id: 1u64, nag: 3u8 })
+    assert app.tree.nodes[1u64].nags[0u64] == 3u8
+    app.update(Msg.SetMoveCommentPreset { node_id: 1u64, preset: 1u8 })
+    assert app.tree.nodes[1u64].comment == "Key idea"
+
+    // Annotation drawing mode: tap square toggles highlight
+    app.update(Msg.ToggleAnnotDrawMode)
+    assert app.annot_draw_mode
+    app.update(Msg.SetAnnotColor { color: chess.AnnotColor.Red })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 3u8 } }) // d4
+    assert app.tree.nodes[1u64].highlights.len() == 2u64
+    app.update(Msg.ClearMoveAnnotations { node_id: 1u64 })
+    assert app.tree.nodes[1u64].comment.is_empty()
+    assert app.tree.nodes[1u64].nags.is_empty()
+    assert app.tree.nodes[1u64].highlights.is_empty()
 }

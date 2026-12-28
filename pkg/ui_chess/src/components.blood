@@ -327,6 +327,76 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     }
 }
 
+/// Draws PGN / user `[%csl]` square highlights and `[%cal]` colored arrows on top of the board.
+pub fn draw_board_annotations(
+    mut v: ui.View<Msg>,
+    node: chess.MoveNode,
+    board_px: f32,
+    sq_px: f32,
+    flipped: bool,
+) {
+    if node.highlights.is_empty() && node.arrows.is_empty() {
+        return
+    }
+    let hls = node.highlights
+    let arrs = node.arrows
+    v.canvas("board_annots", ui.Size { w: board_px, h: board_px }) { mut c, _sz =>
+        for h in hls {
+            let col = if flipped { (7u8 - h.sq.file).to_f32() } else { h.sq.file.to_f32() }
+            let row = if flipped { h.sq.rank.to_f32() } else { (7u8 - h.sq.rank).to_f32() }
+            let x0 = col * sq_px + 3.0
+            let y0 = row * sq_px + 3.0
+            let x1 = (col + 1.0) * sq_px - 3.0
+            let y1 = (row + 1.0) * sq_px - 3.0
+            let ink = ui.Color.from_rgb(h.color.rgb(), 0.85)
+            let st = ui.canvas.StrokeStyle { width: 3.0, ink }
+            c.line(ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y0 }, st)
+            c.line(ui.canvas.Pt { x: x1, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, st)
+            c.line(ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x0, y: y1 }, st)
+            c.line(ui.canvas.Pt { x: x0, y: y1 }, ui.canvas.Pt { x: x0, y: y0 }, st)
+        }
+        for a in arrs {
+            let fc = if flipped { (7u8 - a.from.file).to_f32() } else { a.from.file.to_f32() }
+            let fr = if flipped { a.from.rank.to_f32() } else { (7u8 - a.from.rank).to_f32() }
+            let tc = if flipped { (7u8 - a.to.file).to_f32() } else { a.to.file.to_f32() }
+            let tr = if flipped { a.to.rank.to_f32() } else { (7u8 - a.to.rank).to_f32() }
+            let x0 = (fc + 0.5) * sq_px
+            let y0 = (fr + 0.5) * sq_px
+            let x1 = (tc + 0.5) * sq_px
+            let y1 = (tr + 0.5) * sq_px
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > 1.0 {
+                let ux = dx / d
+                let uy = dy / d
+                let px = -uy
+                let py = ux
+                let head_len = sq_px * 0.34
+                let head_w = sq_px * 0.22
+                let sx = x1 - ux * head_len
+                let sy = y1 - uy * head_len
+                let ink = ui.Color.from_rgb(a.color.rgb(), 0.82)
+                c.line(
+                    ui.canvas.Pt { x: x0, y: y0 },
+                    ui.canvas.Pt { x: sx, y: sy },
+                    ui.canvas.StrokeStyle { width: sq_px * 0.16, ink },
+                )
+                c.line(
+                    ui.canvas.Pt { x: sx + px * head_w, y: sy + py * head_w },
+                    ui.canvas.Pt { x: x1, y: y1 },
+                    ui.canvas.StrokeStyle { width: sq_px * 0.11, ink },
+                )
+                c.line(
+                    ui.canvas.Pt { x: sx - px * head_w, y: sy - py * head_w },
+                    ui.canvas.Pt { x: x1, y: y1 },
+                    ui.canvas.StrokeStyle { width: sq_px * 0.11, ink },
+                )
+            }
+        }
+    }
+}
+
 /// DroidChess-grade resizable board handle (`28dp` Portrait / `24dp` Landscape grab zone):
 /// smooth drag (`0.55..=1.00`) + tap-to-snap (`100%` <-> `72%` <-> `55%`), accent-tinted while dragging.
 pub fn draw_board_resize_handle(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, is_landscape: bool) {

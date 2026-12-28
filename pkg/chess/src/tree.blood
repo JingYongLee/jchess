@@ -1,5 +1,67 @@
 namespace chess
 
+@derive(Copy, Eq, Hash, Show)
+pub enum AnnotColor {
+    Green
+    Red
+    Yellow
+    Blue
+}
+
+pub fn AnnotColor.code(c: AnnotColor) -> str {
+    match c {
+        AnnotColor.Green => "G",
+        AnnotColor.Red => "R",
+        AnnotColor.Yellow => "Y",
+        AnnotColor.Blue => "B",
+    }
+}
+
+pub fn AnnotColor.from_byte(b: u8) -> Option<AnnotColor> {
+    if b == 71u8 || b == 103u8 { return .Some(AnnotColor.Green) }
+    if b == 82u8 || b == 114u8 { return .Some(AnnotColor.Red) }
+    if b == 89u8 || b == 121u8 { return .Some(AnnotColor.Yellow) }
+    if b == 66u8 || b == 98u8 { return .Some(AnnotColor.Blue) }
+    .None
+}
+
+pub fn AnnotColor.rgb(c: AnnotColor) -> u32 {
+    match c {
+        AnnotColor.Green => 0x22C55Eu32,
+        AnnotColor.Red => 0xEF4444u32,
+        AnnotColor.Yellow => 0xEAB308u32,
+        AnnotColor.Blue => 0x3B82F6u32,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BoardArrow {
+    pub color: AnnotColor
+    pub from: Square
+    pub to: Square
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SquareHighlight {
+    pub color: AnnotColor
+    pub sq: Square
+}
+
+pub fn nag_glyph(nag: u8) -> str {
+    if nag == 1u8 { return "!" }
+    if nag == 2u8 { return "?" }
+    if nag == 3u8 { return "!!" }
+    if nag == 4u8 { return "??" }
+    if nag == 5u8 { return "!?" }
+    if nag == 6u8 { return "?!" }
+    if nag == 10u8 { return "=" }
+    if nag == 14u8 { return "+=" }
+    if nag == 15u8 { return "=+" }
+    if nag == 18u8 { return "+-" }
+    if nag == 19u8 { return "-+" }
+    ""
+}
+
 pub struct MoveNode {
     pub id: u64
     pub parent: Option<u64>
@@ -7,6 +69,10 @@ pub struct MoveNode {
     pub san: str
     pub pos: Position
     pub comment: str = ""
+    pub nags: Vec<u8> = Vec.new<u8>()
+    pub arrows: Vec<BoardArrow> = Vec.new<BoardArrow>()
+    pub highlights: Vec<SquareHighlight> = Vec.new<SquareHighlight>()
+    pub clk: str = ""
     pub children: Vec<u64>
 }
 
@@ -98,6 +164,91 @@ pub fn MoveTree.go_to(mut t: MoveTree, node_id: u64) -> bool {
     }
     t.cursor = node_id
     true
+}
+
+/// Toggles a NAG on `node_id`. Replaces any existing NAG in the same group (1..=6 move quality or 10..=19 positional).
+pub fn MoveTree.toggle_nag(mut t: MoveTree, node_id: u64, nag: u8) {
+    if node_id >= t.nodes.len() || nag == 0u8 {
+        return
+    }
+    let is_mv = nag >= 1u8 && nag <= 6u8
+    let is_pos = nag >= 10u8 && nag <= 19u8
+    let had_exact = false
+    let kept = Vec.new<u8>()
+    for existing in t.nodes[node_id].nags {
+        if existing == nag {
+            had_exact = true
+            continue
+        }
+        if is_mv && existing >= 1u8 && existing <= 6u8 {
+            continue
+        }
+        if is_pos && existing >= 10u8 && existing <= 19u8 {
+            continue
+        }
+        kept.push(existing)
+    }
+    if !had_exact {
+        kept.push(nag)
+    }
+    t.nodes[node_id].nags = kept
+}
+
+/// Toggles a colored board arrow (`[%cal]`) on `node_id`.
+pub fn MoveTree.toggle_arrow(mut t: MoveTree, node_id: u64, arrow: BoardArrow) {
+    if node_id >= t.nodes.len() || arrow.from == arrow.to {
+        return
+    }
+    let removed = false
+    let kept = Vec.new<BoardArrow>()
+    for a in t.nodes[node_id].arrows {
+        if a.from == arrow.from && a.to == arrow.to {
+            removed = true
+            if a.color != arrow.color {
+                kept.push(arrow)
+            }
+        } else {
+            kept.push(a)
+        }
+    }
+    if !removed {
+        kept.push(arrow)
+    }
+    t.nodes[node_id].arrows = kept
+}
+
+/// Toggles a colored square highlight (`[%csl]`) on `node_id`.
+pub fn MoveTree.toggle_highlight(mut t: MoveTree, node_id: u64, hl: SquareHighlight) {
+    if node_id >= t.nodes.len() {
+        return
+    }
+    let removed = false
+    let kept = Vec.new<SquareHighlight>()
+    for h in t.nodes[node_id].highlights {
+        if h.sq == hl.sq {
+            removed = true
+            if h.color != hl.color {
+                kept.push(hl)
+            }
+        } else {
+            kept.push(h)
+        }
+    }
+    if !removed {
+        kept.push(hl)
+    }
+    t.nodes[node_id].highlights = kept
+}
+
+/// Clears prose comment, NAGs, arrows, and square highlights on `node_id`.
+pub fn MoveTree.clear_annotations(mut t: MoveTree, node_id: u64) {
+    if node_id >= t.nodes.len() {
+        return
+    }
+    t.nodes[node_id].comment = ""
+    t.nodes[node_id].nags.clear()
+    t.nodes[node_id].arrows.clear()
+    t.nodes[node_id].highlights.clear()
 }
 
 /// Promotes `node_id` to be the main line (index 0) among its parent's children.
@@ -250,6 +401,79 @@ pub struct PgnGame {
     pub result: str = "*"
 }
 
+priv fn sq_to_alg(sq: Square) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(97u8 + sq.file)
+    b.push_byte(49u8 + sq.rank)
+    try { b.to_str()? } catch { std.Malformed { .. } => "a1" }
+}
+
+priv fn sq_from_alg(s: str) -> Option<Square> {
+    if s.len() != 2u64 { return .None }
+    let fb = s.byte(0u64)
+    let rb = s.byte(1u64)
+    if fb < 97u8 || fb > 104u8 || rb < 49u8 || rb > 56u8 { return .None }
+    .Some(Square { file: fb - 97u8, rank: rb - 49u8 })
+}
+
+priv fn format_node_comment_block(node: MoveNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if !node.comment.is_empty() {
+        out.push_str(node.comment)
+    }
+    if !node.arrows.is_empty() {
+        if !out.is_empty() { out.push_byte(32u8) }
+        out.push_str("[%cal ")
+        let ai = 0u64
+        while ai < node.arrows.len() {
+            if ai > 0u64 { out.push_byte(44u8) }
+            let a = node.arrows[ai]
+            out.push_str(a.color.code())
+            out.push_str(sq_to_alg(a.from))
+            out.push_str(sq_to_alg(a.to))
+            ai = ai + 1u64
+        }
+        out.push_str("]")
+    }
+    if !node.highlights.is_empty() {
+        if !out.is_empty() { out.push_byte(32u8) }
+        out.push_str("[%csl ")
+        let hi = 0u64
+        while hi < node.highlights.len() {
+            if hi > 0u64 { out.push_byte(44u8) }
+            let h = node.highlights[hi]
+            out.push_str(h.color.code())
+            out.push_str(sq_to_alg(h.sq))
+            hi = hi + 1u64
+        }
+        out.push_str("]")
+    }
+    if !node.clk.is_empty() {
+        if !out.is_empty() { out.push_byte(32u8) }
+        out.push_str("[%clk ")
+        out.push_str(node.clk)
+        out.push_str("]")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn emit_node_annotations(node: MoveNode, mut out: std.bytes.Bytes) -> bool {
+    let emitted = false
+    for nag in node.nags {
+        out.push_str(" $")
+        out.push_u64(nag.to_u64())
+        emitted = true
+    }
+    let cblk = format_node_comment_block(node)
+    if !cblk.is_empty() {
+        out.push_str(" {")
+        out.push_str(cblk)
+        out.push_str("}")
+        emitted = true
+    }
+    emitted
+}
+
 priv fn export_node_pgn(t: MoveTree, node_id: u64, force_move_num: bool, mut out: std.bytes.Bytes) {
     let children = t.nodes[node_id].children
     if children.is_empty() {
@@ -275,11 +499,7 @@ priv fn export_node_pgn(t: MoveTree, node_id: u64, force_move_num: bool, mut out
         },
     }
     out.push_str(t.nodes[main_id].san)
-    if !t.nodes[main_id].comment.is_empty() {
-        out.push_str(" {")
-        out.push_str(t.nodes[main_id].comment)
-        out.push_str("}")
-    }
+    let main_has_ann = emit_node_annotations(t.nodes[main_id], mut out)
 
     // Export sidelines (variations) right after main move
     let vi = 1u64
@@ -297,30 +517,48 @@ priv fn export_node_pgn(t: MoveTree, node_id: u64, force_move_num: bool, mut out
             },
         }
         out.push_str(t.nodes[vid].san)
-        if !t.nodes[vid].comment.is_empty() {
-            out.push_str(" {")
-            out.push_str(t.nodes[vid].comment)
-            out.push_str("}")
-        }
+        let _ = emit_node_annotations(t.nodes[vid], mut out)
         export_node_pgn(t, vid, false, mut out)
         out.push_str(")")
         vi = vi + 1u64
     }
 
-    let next_force = children.len() > 1u64 || !t.nodes[main_id].comment.is_empty()
+    let next_force = children.len() > 1u64 || main_has_ann
     export_node_pgn(t, main_id, next_force, mut out)
 }
 
-pub fn export_pgn(tree: MoveTree, result: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(256u64)
+pub fn export_pgn_with_headers(tree: MoveTree, headers: Map<str, str>, result: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let ordered_keys = ["Event", "Site", "Date", "Round", "White", "Black", "Result", "ECO", "WhiteElo", "BlackElo"]
+    let any_hdr = false
+    for k in ordered_keys {
+        if headers.get_view(k) is .Some(v) && !v.is_empty() {
+            out.push_str("[")
+            out.push_str(k)
+            out.push_str(" \"")
+            out.push_str(v)
+            out.push_str("\"]\n")
+            any_hdr = true
+        }
+    }
     let root_fen = tree.nodes[0u64].pos.to_fen()
     let std_fen = Position.startpos().to_fen()
     if root_fen != std_fen {
         out.push_str("[SetUp \"1\"]\n[FEN \"")
         out.push_str(root_fen)
-        out.push_str("\"]\n\n")
+        out.push_str("\"]\n")
+        any_hdr = true
+    }
+    if any_hdr {
+        out.push_byte(10u8)
     }
     let body = std.bytes.Bytes.with_capacity(256u64)
+    let root_cblk = format_node_comment_block(tree.nodes[0u64])
+    if !root_cblk.is_empty() {
+        body.push_str("{")
+        body.push_str(root_cblk)
+        body.push_str("}")
+    }
     export_node_pgn(tree, 0u64, true, mut body)
     if !body.is_empty() {
         out.push_bytes(body.view_of())
@@ -328,6 +566,83 @@ pub fn export_pgn(tree: MoveTree, result: str) -> str {
     }
     out.push_str(result)
     try { out.to_str()? } catch { std.Malformed { .. } => "*" }
+}
+
+pub fn export_pgn(tree: MoveTree, result: str) -> str {
+    let empty_h = Map.new<str, str>()
+    export_pgn_with_headers(tree, empty_h, result)
+}
+
+priv fn parse_comment_into_node(raw: str, mut node: MoveNode) {
+    let len = raw.len()
+    let i = 0u64
+    let prose = std.bytes.Bytes.with_capacity(len)
+    while i < len {
+        if raw.byte(i) == 91u8 && i + 1u64 < len && raw.byte(i + 1u64) == 37u8 { // "[%"
+            let end = i + 2u64
+            while end < len && raw.byte(end) != 93u8 { end = end + 1u64 }
+            let tag = raw[(i + 2u64)..end].trim()
+            if tag.starts_with("cal ") {
+                let body = tag[4u64..tag.len()].trim()
+                for item in body.split(",") {
+                    let t = item.trim()
+                    if t.len() >= 5u64 {
+                        if AnnotColor.from_byte(t.byte(0u64)) is .Some(col) {
+                            if sq_from_alg(t[1u64..3u64]) is .Some(fr) {
+                                if sq_from_alg(t[3u64..5u64]) is .Some(to) {
+                                    node.arrows.push(BoardArrow { color: col, from: fr, to })
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if tag.starts_with("csl ") {
+                let body = tag[4u64..tag.len()].trim()
+                for item in body.split(",") {
+                    let t = item.trim()
+                    if t.len() >= 3u64 {
+                        if AnnotColor.from_byte(t.byte(0u64)) is .Some(col) {
+                            if sq_from_alg(t[1u64..3u64]) is .Some(sq) {
+                                node.highlights.push(SquareHighlight { color: col, sq })
+                            }
+                        }
+                    }
+                }
+            } else if tag.starts_with("clk ") {
+                node.clk = tag[4u64..tag.len()].trim()
+            }
+            i = if end < len { end + 1u64 } else { len }
+        } else {
+            prose.push_byte(raw.byte(i))
+            i = i + 1u64
+        }
+    }
+    let clean = prose.to_str() ?? ""
+    let trimmed = clean.trim()
+    if !trimmed.is_empty() {
+        if node.comment.is_empty() {
+            node.comment = trimmed
+        } else {
+            node.comment = "${node.comment} ${trimmed}"
+        }
+    }
+}
+
+priv fn strip_san_suffix_nag(san: str) -> (str, u8) {
+    let n = san.len()
+    if n >= 2u64 {
+        let tail2 = san[(n - 2u64)..n]
+        if tail2 == "!!" { return (san[0u64..(n - 2u64)].clone(), 3u8) }
+        if tail2 == "??" { return (san[0u64..(n - 2u64)].clone(), 4u8) }
+        if tail2 == "!?" { return (san[0u64..(n - 2u64)].clone(), 5u8) }
+        if tail2 == "?!" { return (san[0u64..(n - 2u64)].clone(), 6u8) }
+    }
+    if n >= 1u64 {
+        let last = san.byte(n - 1u64)
+        if last == 33u8 { return (san[0u64..(n - 1u64)].clone(), 1u8) } // '!'
+        if last == 63u8 { return (san[0u64..(n - 1u64)].clone(), 2u8) } // '?'
+    }
+    (san.clone(), 0u8)
 }
 
 priv fn is_space(b: u8) -> bool {
@@ -385,9 +700,9 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
             i = i + 1u64
             let cstart = i
             while i < len && pgn.byte(i) != 125u8 { i = i + 1u64 }
-            let comment = pgn[cstart..i].trim()
-            if !comment.is_empty() {
-                tree.nodes[tree.cursor].comment = comment
+            let raw_comment = pgn[cstart..i].trim()
+            if !raw_comment.is_empty() {
+                parse_comment_into_node(raw_comment, mut tree.nodes[tree.cursor])
             }
             if i < len && pgn.byte(i) == 125u8 { i = i + 1u64 }
         } else if b == 59u8 { // ';' line comment
@@ -412,8 +727,13 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
                 i = i + 1u64
             }
             let tok = pgn[tstart..i].clone()
-            if tok.is_empty() || tok.starts_with("$") {
-                // Skip NAGs for Slice 1
+            if tok.is_empty() {
+                // ignore
+            } else if tok.starts_with("$") && tok.len() > 1u64 {
+                let nval = std.num.parse_u32(tok[1u64..tok.len()]) ?? 0u32
+                if nval > 0u32 && nval <= 255u32 {
+                    tree.nodes[tree.cursor].nags.push(nval.to_u8())
+                }
             } else if is_result_token(tok) {
                 result = tok
             } else {
@@ -424,10 +744,14 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
                     san_tok = dot_parts[dot_parts.len() - 1u64].clone()
                 }
                 if !san_tok.is_empty() {
+                    let (clean_san, suffix_nag) = strip_san_suffix_nag(san_tok)
                     let cur_pos = tree.current_position()
-                    let mv = parse_san_move(cur_pos, san_tok)?
+                    let mv = parse_san_move(cur_pos, clean_san)?
                     last_parent = tree.cursor
-                    let _ = tree.play_move(mv)?
+                    let nid = tree.play_move(mv)?
+                    if suffix_nag > 0u8 {
+                        tree.nodes[nid].nags.push(suffix_nag)
+                    }
                 }
             }
         }

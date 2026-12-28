@@ -1524,9 +1524,9 @@ static bool blood_android_track_touch(
     float dy_dp = y_dp - host->origin_y_dp;
     if (!host->dragging && !host->sliding &&
         hypotf(dx_dp, dy_dp) > BLOOD_ANDROID_DRAG_SLOP_DP) {
-        // A sideways drag on a grabbed View.on_drag control belongs to the control;
-        // a vertical drag (or any drag on a non-draggable control) scrolls the list.
-        if (host->grabbed && fabsf(dx_dp) > fabsf(dy_dp)) {
+        // An active View.on_drag control (e.g. chessboard piece drag or vertical board
+        // resize handle) owns the drag in any direction; non-draggable areas scroll lists.
+        if (host->grabbed) {
             host->sliding = true;
         } else {
             host->dragging = true;
