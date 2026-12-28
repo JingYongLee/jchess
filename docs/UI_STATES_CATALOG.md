@@ -11,6 +11,21 @@ This catalog documents every deterministic UI state rendered by [`pkg/ui_harness
 | **Landscape** | `915 × 412` | `Landscape` | `Expanded` | Rotated phones & small tablets |
 | **Desktop** | `1120 × 720` | `Desktop` | `Expanded` | Linux / macOS / Windows desktop app |
 
+## Committed Screenshot Gallery
+
+All deterministic GPU VRT renders and clean notification-free physical hardware captures are checked into the repository under [`docs/ui_states/`](ui_states/):
+
+- **GPU VRT Contact Sheets (56 states):**
+  - [`docs/ui_states/vrt/grid_portrait.png`](ui_states/vrt/grid_portrait.png) — Portrait & Compact contact sheet
+  - [`docs/ui_states/vrt/grid_wide.png`](ui_states/vrt/grid_wide.png) — Landscape & Desktop (`1120 × 720`) contact sheet
+- **Individual GPU VRT States (56 PNGs):** [`docs/ui_states/vrt/`](ui_states/vrt/) (`01_portrait_start_dark.png` … `56_desktop_light_lines.png`)
+- **Live Physical Hardware Captures (24 PNGs, System UI Demo Mode — zero notification icons):**
+  - **Google Pixel 11 (`1080 × 2424`):** [`docs/ui_states/hardware/pixel11/`](ui_states/hardware/pixel11/) (`01_portrait_main.png` … `12_landscape_engines.png`)
+  - **Nothing Phone (2a) (`1084 × 2412`):** [`docs/ui_states/hardware/nothing2a/`](ui_states/hardware/nothing2a/) (`01_portrait_main.png` … `12_landscape_engines.png`)
+
+![Portrait & Compact Contact Sheet](ui_states/vrt/grid_portrait.png)
+![Landscape & Desktop Contact Sheet](ui_states/vrt/grid_wide.png)
+
 ## How to Capture & Review
 
 - **CI GPU VRT (macOS Metal + Ubuntu Lavapipe — all 56 states + contact sheets):**
