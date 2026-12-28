@@ -59,11 +59,20 @@ else
 fi
 
 echo "=== 3. Build pkg/app_desktop with mandatory UI_LINUX_HAS_WGPU=1 and \$ORIGIN/lib RUNPATH ==="
-BASE_CC="${BLOOD_CC:-$(command -v clang || command -v cc)}"
+BASE_CC="${BLOOD_CC:-}"
 if [ -z "$BASE_CC" ]; then
-  echo "FAIL: no C compiler (clang/cc) found in PATH" >&2
+  for cand in clang-23 clang-22 clang-21 clang-20 clang-19 clang cc; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      BASE_CC="$(command -v "$cand")"
+      break
+    fi
+  done
+fi
+if [ -z "$BASE_CC" ]; then
+  echo "FAIL: no C compiler (clang-19+/clang/cc) found in PATH" >&2
   exit 1
 fi
+echo "Using C compiler: $BASE_CC ($("$BASE_CC" --version | head -n 1))"
 
 cat > "$WRAPPER_CC" <<EOF
 #!/usr/bin/env bash
