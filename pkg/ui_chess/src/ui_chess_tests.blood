@@ -535,3 +535,55 @@ test "vrt_tier1_sheet_scrim_dismiss_and_report_render" {
     // Overlay scrim correctly occludes the 64 board squares behind it, leaving the modal sheet's own hits
     assert shell.hits >= 8u64
 }
+
+test "adversarial_p0_p1_guards_tc_anim_and_editor_validation" {
+    // 1. TimeControl animation scaling (Bullet < Blitz < Rapid, 0 under reduced_motion)
+    let bullet = TimeControl { base_ms: 60_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    let blitz = TimeControl { base_ms: 300_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    let rapid = TimeControl { base_ms: 900_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    assert bullet.anim_duration_ms(false) < blitz.anim_duration_ms(false)
+    assert blitz.anim_duration_ms(false) < rapid.anim_duration_ms(false)
+    assert bullet.anim_duration_ms(true) == 0u32
+
+    // 2. Ongoing-game mutation guards (cannot rewind/replace/review during active Play mode)
+    let app = BoardApp.new()
+    app.update(Msg.OpenSheet { kind: SheetKind.PlaySetup })
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.PassAndPlay })
+    app.update(Msg.PlayStartGame)
+    assert app.play.is_active()
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    assert app.tree.cursor == 1u64
+    app.update(Msg.StepStart)
+    assert app.tree.cursor == 1u64
+    app.update(Msg.RunGameReview)
+    assert app.review_state is ReviewState.Idle
+    app.update(Msg.NewGameApply)
+    assert app.tree.cursor == 1u64
+
+    // 3. Draw & Resign arming are mutually exclusive
+    app.update(Msg.PlayOfferDraw)
+    assert app.play.pass_play_draw_armed && !app.play.resign_armed
+    app.update(Msg.PlayResignTap)
+    assert app.play.resign_armed && !app.play.pass_play_draw_armed
+
+    // 4. Board Editor rejects missing kings
+    let ed_app = BoardApp.new()
+    ed_app.update(Msg.OpenSheet { kind: SheetKind.BoardEditor })
+    ed_app.editor_pos.board[4u64] = .None // erase White king
+    ed_app.update(Msg.EditorApply)
+    assert ed_app.banner == StatusBanner.ImportError
+    assert ed_app.sheet == SheetState.Open { kind: SheetKind.BoardEditor }
+
+    // 5. Imported PGN at root still reviews the full mainline
+    let rev_app = BoardApp.new()
+    assert rev_app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    rev_app.run_game_review()
+    match rev_app.review_state {
+        ReviewState.Complete { summary, .. } => {
+            assert summary.white.move_count == 2u32
+            assert summary.black.move_count == 2u32
+        },
+        _ => { assert false },
+    }
+}

@@ -844,6 +844,12 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
     let updated = s.analysis_inbox.drain_frame(pos, mut s.live_analysis)
     if updated && !s.live_analysis.pvs.is_empty() {
         let top = s.live_analysis.pvs[0u64]
+        for pv in s.live_analysis.pvs {
+            if pv.rank == 1u32 {
+                top = pv
+                break
+            }
+        }
         let best_uci = s.live_analysis.best_uci ?? ""
         s.record_node_eval(s.tree.cursor, top.score, best_uci)
         // Recompute hardened Only-Move with last-move, opening-book, and Maia-2 findability context
@@ -871,11 +877,23 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
     updated
 }
 
+/// Resolves the complete line for Game Report: root-to-cursor extended down the mainline
+/// so imported PGNs (whose cursor starts at root 0) still analyze the entire game.
+priv fn full_review_path(tree: chess.MoveTree) -> Vec<u64> {
+    let path = tree.branch_path()
+    let tail = tree.cursor
+    while tail < tree.nodes.len() && !tree.nodes[tail].children.is_empty() {
+        tail = tree.nodes[tail].children[0u64]
+        path.push(tail)
+    }
+    path
+}
+
 /// Runs an offline White vs. Black Game Report over the active branch of `MoveTree`,
 /// combining cached live engine evaluations with board-structure phase detection,
 /// opening-book recognition, and genuine piece-sacrifice detection.
 pub fn BoardApp.run_game_review(mut s: BoardApp) {
-    let path = s.tree.branch_path()
+    let path = full_review_path(s.tree)
     let inputs = Vec.new<analysis.ReviewMoveInput>()
     let i = 1u64
     while i < path.len() {
@@ -896,15 +914,19 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
             .Some(book) => book.by_epd.get_view(cur_pos.to_epd()).is_some(),
             .None => false,
         }
+        let is_mate = chess.is_in_check(cur_pos, cur_pos.side) && chess.legal_moves(cur_pos).is_empty()
         let (best_score, best_uci) = match s.lookup_node_eval(prev_id) {
             .Some((sc, bu)) => (sc, if bu.is_empty() { uci_str.clone() } else { bu }),
             .None => (engine.Score.Cp { white_cp: static_material_cp(prev_pos) }, uci_str.clone()),
         }
-        let played_score = match s.lookup_node_eval(cur_id) {
-            .Some((sc, _)) => sc,
-            .None => engine.Score.Cp { white_cp: static_material_cp(cur_pos) },
+        let played_score = if is_mate {
+            engine.Score.Mate { white_mate: if prev_pos.side == chess.Side.White { 1i32 } else { -1i32 } }
+        } else {
+            match s.lookup_node_eval(cur_id) {
+                .Some((sc, _)) => sc,
+                .None => engine.Score.Cp { white_cp: static_material_cp(cur_pos) },
+            }
         }
-        let is_mate = chess.is_in_check(cur_pos, cur_pos.side) && chess.legal_moves(cur_pos).is_empty()
         inputs.push(analysis.ReviewMoveInput {
             ply: i.to_u32(),
             san: cur_node.san.clone(),
@@ -1034,7 +1056,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
     if matches.is_empty() {
         return false
     }
-    if matches.len() > 1u64 {
+    if matches.len() > 1u64 && matches[0u64].promo.is_some() {
         if s.play.is_active() && s.play.auto_queen {
             for lm in matches {
                 if lm.promo == .Some(chess.PieceKind.Queen) {
@@ -1058,6 +1080,19 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
         return true
     }
     let mv = matches[0u64]
+    if matches.len() > 1u64 {
+        // Chess960 disambiguation: when King move and Castle share destination `to`,
+        // prefer Castle iff user tapped the rook square, otherwise prefer normal King move.
+        for lm in matches {
+            if lm.castle_rook_from == .Some(to) {
+                mv = lm
+                break
+            }
+            if !lm.is_castle() {
+                mv = lm
+            }
+        }
+    }
     let was_capture = pos.piece_at(mv.to).is_some() || mv.is_ep
     let was_castle = mv.is_castle()
     let played = try {
@@ -1200,6 +1235,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.sheet = SheetState.Closed
         },
         Msg.ResetBoard => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
             if s.tree.nodes.len() > 1u64 {
                 s.sheet = SheetState.Closed
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.NewLine }
@@ -1229,6 +1267,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.live_analysis.clear_for_gen(next_gen)
         },
         Msg.PrevKeyMoment => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
             let target_ply: Option<u64> = .None
             match std.mem.replace(mut s.review_state, ReviewState.Idle) {
                 ReviewState.Complete { summary: rev, active_key_moment } => {
@@ -1250,6 +1291,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.NextKeyMoment => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
             let target_ply: Option<u64> = .None
             match std.mem.replace(mut s.review_state, ReviewState.Idle) {
                 ReviewState.Complete { summary: rev, active_key_moment } => {
@@ -1378,6 +1422,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.play_draft.chess960_num = s.new_game_960_num
         },
         Msg.NewGameApply => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
             s.chess960 = s.new_game_960
             s.tree = if s.new_game_960 {
                 chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
@@ -1428,7 +1475,10 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.editor_pos.chess960 = !s.editor_pos.chess960
         },
         Msg.RunGameReview => {
-            let q = s.tree.branch_path()
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            let q = full_review_path(s.tree)
             if q.len() > 1u64 {
                 s.review_state = ReviewState.Running { queue: q, idx: 0u64, sent_idx: .None }
             } else {
@@ -1562,6 +1612,9 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             }
         },
         Msg.ScrubSparkline { bucket, total_buckets } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
             if total_buckets > 0u64 {
                 let path = s.tree.branch_path()
                 if path.len() >= 2u64 {
@@ -1710,6 +1763,16 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.editor_pos = chess.Position.startpos()
         },
         Msg.EditorApply => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            let has_wk = s.editor_pos.king_square(chess.Side.White).is_some()
+            let has_bk = s.editor_pos.king_square(chess.Side.Black).is_some()
+            let opp_in_check = has_wk && has_bk && chess.is_in_check(s.editor_pos, s.editor_pos.side.other())
+            if !has_wk || !has_bk || opp_in_check {
+                s.banner = StatusBanner.ImportError
+                return
+            }
             let fen = s.editor_pos.to_fen()
             if s.import_fen(fen) {
                 s.sheet = SheetState.Closed
@@ -1818,6 +1881,8 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.PlayOfferDraw => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                s.play.resign_armed = false
+                s.play.resign_arm_elapsed_ms = 0i64
                 if s.play.opponent == PlayOpponent.BluetoothPeer {
                     if !s.play.draw_offer_sent {
                         s.play.draw_offer_sent = true
@@ -1831,10 +1896,10 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                         s.play.result = GameResult.Draw { reason: 5u8 }
                     }
                 } else {
-                    // Engine accepts draw if >= 40 plies and eval within +/-25 cp, or repetition
-                    let plies = s.tree.branch_path().len()
-                    let near_equal = s.live_analysis.white_win_pct >= 47.0 && s.live_analysis.white_win_pct <= 53.0
-                    if (plies >= 40u64 && near_equal) || s.tree.repetition_level() != chess.RepetitionLevel.None {
+                    // Repetition claim is always valid; otherwise require >= 40 actual plies AND a live valid eval
+                    let plies = s.tree.branch_path().len() - 1u64
+                    let near_equal = s.live_analysis.has_eval && s.live_analysis.white_win_pct >= 47.0 && s.live_analysis.white_win_pct <= 53.0
+                    if s.tree.repetition_level() != chess.RepetitionLevel.None || (plies >= 40u64 && near_equal) {
                         s.play.result = GameResult.Draw { reason: 5u8 }
                     }
                 }
@@ -1842,6 +1907,7 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.PlayResignTap => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                s.play.pass_play_draw_armed = false
                 if !s.play.resign_armed {
                     s.play.resign_armed = true
                     s.play.resign_arm_elapsed_ms = 0i64
@@ -1988,23 +2054,27 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
             s.play.ble_vs_splash_ms = 0i32
         },
         Msg.StepStart => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             let _ = s.tree.go_to(0u64)
             s.interaction = BoardInteraction.Idle
             s.on_position_changed()
         },
         Msg.StepBack => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             if s.tree.step_back() {
                 s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.StepForward => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             if s.tree.step_forward() {
                 s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.StepEnd => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             while s.tree.step_forward() {}
             s.interaction = BoardInteraction.Idle
             s.on_position_changed()
@@ -2484,8 +2554,13 @@ priv fn draw_two_tab_workspace(
             }
             let tree_rows = collect_tree_rows(s.tree, s)
             if tree_rows.is_empty() {
+                let empty_msg = if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                    "Make your first move."
+                } else {
+                    "Tap pieces or an engine line to start analyzing."
+                }
                 v.col("mv_empty_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
-                    v.text("mv_empty", "Tap pieces or an engine line to start analyzing.", kit.text_muted)
+                    v.text("mv_empty", empty_msg, kit.text_muted)
                 }
             } else {
                 v.scroll("moves_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
@@ -3649,8 +3724,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         SheetKind.Settings => {
                             v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
-                                draw_hairline(mut v, kit, "hl_s1")
-                                draw_toggle_row(mut v, kit, "s_thr", "Threat arrow", s.show_threat, Msg.ToggleThreat)
                                 draw_hairline(mut v, kit, "hl_s2")
                                 draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
                                 draw_hairline(mut v, kit, "hl_s3")
@@ -3810,13 +3883,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                             let b_lbls: [str; 6] = ["k", "q", "r", "b", "n", "p"]
+                            let blk_swatch = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(0xCBD5E1u32, 1.0)),
+                                border_w: 1.0,
+                                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                                corners: ui.CornerShape.Squircle,
+                                radius: 8.0,
+                            })
                             v.row("ed_b", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
                                 let bi = 0u64
                                 while bi < 6u64 {
                                     let pc = chess.Piece { side: chess.Side.Black, kind: w_kinds[bi] }
                                     let sel_b = s.editor_brush == .Some(pc)
                                     if s.piece_atlas.get(pc) is .Some(tex_b) {
-                                        v.row_at("eb_p", bi, ui.Box { w: .Fixed(38.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: if sel_b { kit.tape_active } else { kit.tape_chip } }) { mut v =>
+                                        v.row_at("eb_p", bi, ui.Box { w: .Fixed(38.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: if sel_b { kit.tape_active } else { blk_swatch } }) { mut v =>
                                             v.on_click(Msg.EditorSelectBrush { piece: .Some(pc) })
                                             v.image("eb_i", ui.Size { w: 26.0, h: 26.0 }, tex_b)
                                         }
@@ -3825,7 +3905,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                     bi = bi + 1u64
                                 }
-                                v.button_styled("eb_clr", "Erase", if s.editor_brush.is_none() { kit.tape_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .None })
+                            }
+                            v.row("ed_er", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                                v.button_styled("eb_clr", "Erase Square", if s.editor_brush.is_none() { kit.tape_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .None })
                             }
                             v.row("ed_act", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
                                 let side_lbl = match s.editor_pos.side {
@@ -3874,8 +3956,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     draw_dice_stepper_row(mut v, kit, s.icon_atlas, "pv_num", "Position #", "#${dr.chess960_num}", Msg.NewGameStepNum { delta: -1i32 }, Msg.NewGameStepNum { delta: 1i32 }, Msg.NewGameRandomNum)
                                 }
                             }
-                            let glide_ms = dr.tc.anim_duration_ms(s.reduced_motion)
-                            v.text("ps_tc_l", "Time control (${dr.tc.label()} · ${glide_ms}ms glide)", kit.text_side_muted)
+                            v.text("ps_tc_l", "Time control (${dr.tc.label()})", kit.text_side_muted)
                             v.row("ps_tc1", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
                                 v.button_styled("tc_30s", "30s", if dr.tc.base_ms == 30_000i64 && dr.tc.bonus_ms == 0i64 { kit.tape_active } else { kit.tape_chip }, Msg.PlaySelectPreset { base_ms: 30_000i64, bonus_ms: 0i64 })
                                 v.button_styled("tc_1", "1+0", if dr.tc.base_ms == 60_000i64 && dr.tc.bonus_ms == 0i64 { kit.tape_active } else { kit.tape_chip }, Msg.PlaySelectPreset { base_ms: 60_000i64, bonus_ms: 0i64 })
