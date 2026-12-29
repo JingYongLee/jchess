@@ -89,7 +89,12 @@ kotlin {
 }
 
 tasks.withType<JavaCompile>().configureEach {
-    options.compilerArgs.addAll(listOf("-Xlint:all,-deprecation,-unchecked,-dangling-doc-comments", "-Werror"))
+    val xlint = if (JavaVersion.current() >= JavaVersion.VERSION_23) {
+        "-Xlint:all,-deprecation,-unchecked,-dangling-doc-comments"
+    } else {
+        "-Xlint:all,-deprecation,-unchecked"
+    }
+    options.compilerArgs.addAll(listOf(xlint, "-Werror"))
 }
 
 val verifyAppAssetsAndIcons = tasks.register("verifyAppAssetsAndIcons") {
