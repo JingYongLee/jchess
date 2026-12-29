@@ -409,11 +409,21 @@ pub fn draw_desktop_transport(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             if can_undo {
                 v.button_styled("dtr_undo", "Undo", kit.desk_footer_btn, Msg.PlayTakeback)
             }
-            let draw_armed = s.play.pass_play_draw_armed || s.play.draw_offer_sent || s.play.draw_offered_by_peer
-            let draw_lbl = if s.play.pass_play_draw_armed || s.play.draw_offered_by_peer { "Agree?" } else if s.play.draw_offer_sent { "Offered" } else { "Draw" }
-            let draw_msg = if s.play.draw_offered_by_peer && s.play.opponent == PlayOpponent.BluetoothPeer { Msg.BleAcceptDraw } else { Msg.PlayOfferDraw }
-            v.button_styled("dtr_draw", draw_lbl, if draw_armed { kit.desk_icon_btn_active } else { kit.desk_footer_btn }, draw_msg)
+            if s.tree.repetition_level() == chess.RepetitionLevel.Threefold {
+                v.button_styled("dtr_draw", "Claim Draw", kit.desk_icon_btn_active, Msg.PlayOfferDraw)
+            } else if s.play.opponent == PlayOpponent.PassAndPlay && s.play.pass_play_draw_armed {
+                v.button_styled("dtr_dr_ok", "Agree Draw", kit.desk_icon_btn_active, Msg.PlayOfferDraw)
+                v.button_styled("dtr_dr_no", "Cancel", kit.desk_footer_btn, Msg.PlayCancelDraw)
+            } else if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.draw_offer_sent {
+                v.button_styled("dtr_draw", "Cancel Draw", kit.desk_icon_btn_active, Msg.PlayCancelDraw)
+            } else {
+                let draw_armed = s.play.draw_offered_by_peer
+                let draw_lbl = if draw_armed { "Agree?" } else { "Draw" }
+                let draw_msg = if draw_armed && s.play.opponent == PlayOpponent.BluetoothPeer { Msg.BleAcceptDraw } else { Msg.PlayOfferDraw }
+                v.button_styled("dtr_draw", draw_lbl, if draw_armed { kit.desk_icon_btn_active } else { kit.desk_footer_btn }, draw_msg)
+            }
             v.button_styled("dtr_res", if s.play.resign_armed { "Resign?" } else { "Resign" }, if s.play.resign_armed { kit.btn_destructive } else { kit.desk_footer_btn }, Msg.PlayResignTap)
+            draw_icon_btn(mut v, kit, s.icon_atlas, "dtr_pflip", IconId.Flip, 32.0, 28.0, 15.0, kit.desk_footer_btn, "Flip board", "Flip", true, Msg.FlipBoard)
             v.button_styled("dtr_leave", "Leave", kit.desk_footer_btn, Msg.RequestLeavePlayMode)
         } else {
             let st_back = if can_back { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
@@ -428,77 +438,173 @@ pub fn draw_desktop_transport(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
 }
 
 /// Compact Pointer-Desktop inspector for Half-Screen Stacked (`780×950`) and CompactSplit (`< 1100dp`):
-/// 34dp engine strip (with 1-at-a-time expandable kibitzer row) + 2-column algebraic move table + 40dp transport bar.
+/// compact tab strip (Analysis | Explorer | Report | Notes) + banners + engine strip & 2-col moves + 40dp transport bar.
 pub fn draw_desktop_compact_inspector(
     mut v: ui.View<Msg>,
     kit: UiKit,
+    pal: Palette,
     s: BoardApp,
     pos: chess.Position,
     fixed_h: Option<f32>,
 ) {
     let hide_eval_now = s.is_analysis_suppressed()
+    let top_tab = s.desktop_top_tab
     v.col("desk_compact_insp", ui.Box { w: .Fill, h: if fixed_h is .Some(fh) { .Fixed(fh) } else { .Fill }, gap: 0.0, style: kit.desk_inspector }) { mut v =>
-        // 1. 34dp Compact Engine Strip (Primary eval/name/depth + PV1 + Pause/Engines)
+        // 0. Compact 34dp Tab Strip + Note / Move Actions
         if !hide_eval_now {
-            v.row("dci_eng", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_docbar }) { mut v =>
-                if !s.engine_host_note.is_empty() {
-                    v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        v.text("dci_pv_t", s.engine_host_note, kit.text_destructive)
-                    }
-                    v.button_styled("dci_retry", "Retry", kit.desk_tab_active, Msg.RetryEngine)
-                    v.button_styled("dci_cfg", "Switch", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
-                } else if !s.live_analysis.pvs.is_empty() {
-                    let top = s.live_analysis.pvs[0u64]
-                    let ev_s = format_desktop_eval_2dp(top.score)
-                    let pv_s = if s.cached_pv_san_gen == s.live_analysis.gen && !s.cached_pv_san.is_empty() {
-                        s.cached_pv_san[0u64].clone()
-                    } else {
-                        format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
-                    }
-                    v.row("dci_ev_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: kit.desk_tab_active }) { mut v =>
-                        v.text("dci_ev_t", ev_s, kit.text_side_active)
-                    }
-                    v.text("dci_d", "d${top.depth}", kit.desk_move_num)
-                    v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        v.on_click(Msg.PlayPvLine { index: 0u64 })
-                        v.text("dci_pv_t", pv_s, kit.text_primary)
-                    }
-                    v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
-                    v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
-                } else {
-                    v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        let st_txt = if s.engine_paused { "${s.running_engine_label()} · Paused" } else { "${s.running_engine_label()} · Analyzing…" }
-                        v.text("dci_pv_t", st_txt, kit.text_side_muted)
-                    }
-                    v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
-                    v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+            v.row("dci_tabs", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.button_styled("dci_t_eng", "Analysis", if top_tab == 0u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 0u8 })
+                v.button_styled("dci_t_exp", "Explorer", if top_tab == 1u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 1u8 })
+                v.button_styled("dci_t_rpt", "Report", if top_tab == 2u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 2u8 })
+                v.button_styled("dci_t_ann", "Notes", if top_tab == 3u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 3u8 })
+                v.row("dci_tsp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                let has_note = !s.tree.nodes[s.tree.cursor].comment.is_empty() || !s.tree.nodes[s.tree.cursor].nags.is_empty()
+                v.button_styled("dci_note", "Note", if has_note { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.OpenMoveNote { node_id: s.tree.cursor })
+                if s.tree.cursor != 0u64 {
+                    draw_icon_btn(mut v, kit, s.icon_atlas, "dci_ctx", IconId.More, 26.0, 24.0, 14.0, kit.desk_dense_btn, "Move actions", "...", true, Msg.OpenMoveContext { node_id: s.tree.cursor })
                 }
             }
-            // Optional 1-at-a-time expanded secondary kibitzer PV row
-            if s.desk_kibitzer_expanded >= 0i32 {
-                let kidx = s.desk_kibitzer_expanded.to_u64()
-                if kidx < s.kibitzers.len() && s.kibitzers[kidx].enabled {
-                    let kb = s.kibitzers[kidx]
-                    v.row("dci_kib_row", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
-                        v.text("dci_kl", kb.label, kit.text_side_active)
-                        v.text("dci_kd", "d${kb.depth}", kit.desk_move_num)
-                        v.text("dci_kp", if kb.pv_san.is_empty() { "Analyzing…" } else { kb.pv_san }, kit.text_primary)
-                    }
-                }
-            }
-            v.rect("dci_sep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+            v.rect("dci_tsep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
         }
 
-        // 2. Crisp 2-Column Algebraic Move Table (no chip tape, no literal `|`)
-        v.col("dci_moves_wrap", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
-            if s.tree.nodes.len() <= 1u64 {
-                v.row("dci_empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-                    v.text("dci_et", "Play a move or paste PGN / FEN", kit.text_muted)
-                    v.button_styled("dci_paste", "Paste", kit.desk_tab_idle, Msg.RequestClipboardImport)
+        // Status / Resume / Draw-offer / BLE Recovery Banners
+        if s.banner != StatusBanner.None {
+            let banner_msg = match s.banner {
+                StatusBanner.EngineWarming => "Engine warming up",
+                StatusBanner.WeightMissing => "Weights not downloaded",
+                StatusBanner.MastersSignedOut => "Connect Lichess for Explorer",
+                StatusBanner.MastersRateLimited => "Explorer paused (60s)",
+                StatusBanner.ImportError => "Invalid FEN or PGN",
+                StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
+                StatusBanner.None => "",
+            }
+            v.row("dci_banner", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.row("dci_bg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("dci_bt", banner_msg, kit.text_muted)
                 }
-            } else {
-                v.scroll("moves_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-                    draw_desktop_move_table(mut v, kit, s)
+                v.button_styled("dci_bclr", "Dismiss", kit.desk_tab_idle, Msg.DismissBanner)
+            }
+        }
+        if !s.play.is_active() {
+            if s.resume_match_offer is .Some(am) {
+                let rm_lbl = if am.mode == "nearby" { "Unfinished Nearby match (${am.ply} ply)" } else if am.mode == "pass_play" { "Unfinished Pass & Play (${am.ply} ply)" } else { "Unfinished game vs ${am.peer_name} (${am.ply} ply)" }
+                v.row("dci_res_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                    v.row("dci_rmg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("dci_rmt", rm_lbl, kit.text_primary)
+                    }
+                    v.button_styled("dci_rm_go", "Resume", kit.desk_icon_btn_active, Msg.ResumeSavedMatch)
+                    v.button_styled("dci_rm_ab", "Abandon", kit.desk_tab_idle, Msg.AbandonSavedMatch)
+                }
+            }
+        }
+        if s.play.draw_offered_by_peer {
+            v.row("dci_dr_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                v.row("dci_drg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("dci_drt", "Opponent offered a draw", kit.text_primary)
+                }
+                v.button_styled("dci_dr_ok", "Accept", kit.desk_icon_btn_active, Msg.BleAcceptDraw)
+                v.button_styled("dci_dr_no", "Decline", kit.desk_tab_idle, Msg.BleDeclineDraw)
+            }
+        }
+        if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            match s.play.ble_recovery {
+                BleRecoveryPhase.Reconnecting { remaining_sec, .. } => {
+                    v.row("dci_ble_r", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                        v.text("dci_ble_rt", "Peer disconnected · Clock running · ${remaining_sec}s", kit.text_primary)
+                    }
+                },
+                BleRecoveryPhase.Synchronizing { remaining_sec, .. } => {
+                    v.row("dci_ble_r", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                        v.text("dci_ble_rt", "Reconnecting & syncing board… ${remaining_sec}s", kit.text_primary)
+                    }
+                },
+                BleRecoveryPhase.Claimable => {
+                    v.row("dci_ble_c", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                        v.row("dci_bcg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("dci_bct", "Opponent disconnected", kit.text_primary)
+                        }
+                        v.button_styled("dci_clm_w", "Claim Victory", kit.desk_icon_btn_active, Msg.BleClaimVictory)
+                        v.button_styled("dci_clm_d", "Claim Draw", kit.desk_tab_idle, Msg.BleClaimDraw)
+                    }
+                },
+                BleRecoveryPhase.Connected => {},
+            }
+        }
+
+        if !hide_eval_now && top_tab == 1u8 {
+            v.scroll("dci_exp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                draw_masters_content(mut v, kit, pal, s)
+            }
+        } else if !hide_eval_now && top_tab == 2u8 {
+            let rpt_w = std.num.max(300.0f32, s.viewport_w - 28.0)
+            v.scroll("dci_rpt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                draw_report_content(mut v, kit, pal, s, rpt_w)
+            }
+        } else if !hide_eval_now && top_tab == 3u8 {
+            draw_desktop_inline_annotate(mut v, kit, s)
+        } else {
+            // 1. 34dp Compact Engine Strip (Primary eval/name/depth + PV1 + Pause/Engines)
+            if !hide_eval_now {
+                v.row("dci_eng", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_docbar }) { mut v =>
+                    if !s.engine_host_note.is_empty() {
+                        v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("dci_pv_t", s.engine_host_note, kit.text_destructive)
+                        }
+                        v.button_styled("dci_retry", "Retry", kit.desk_tab_active, Msg.RetryEngine)
+                        v.button_styled("dci_cfg", "Switch", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+                    } else if !s.live_analysis.pvs.is_empty() {
+                        let top = s.live_analysis.pvs[0u64]
+                        let ev_s = format_desktop_eval_2dp(top.score)
+                        let pv_s = if s.cached_pv_san_gen == s.live_analysis.gen && !s.cached_pv_san.is_empty() {
+                            s.cached_pv_san[0u64].clone()
+                        } else {
+                            format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
+                        }
+                        v.row("dci_ev_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: kit.desk_tab_active }) { mut v =>
+                            v.text("dci_ev_t", ev_s, kit.text_side_active)
+                        }
+                        v.text("dci_d", "d${top.depth}", kit.desk_move_num)
+                        v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.on_click(Msg.PlayPvLine { index: 0u64 })
+                            v.text("dci_pv_t", pv_s, kit.text_primary)
+                        }
+                        v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
+                        v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+                    } else {
+                        v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            let st_txt = if s.engine_paused { "${s.running_engine_label()} · Paused" } else { "${s.running_engine_label()} · Analyzing…" }
+                            v.text("dci_pv_t", st_txt, kit.text_side_muted)
+                        }
+                        v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
+                        v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+                    }
+                }
+                // Optional 1-at-a-time expanded secondary kibitzer PV row
+                if s.desk_kibitzer_expanded >= 0i32 {
+                    let kidx = s.desk_kibitzer_expanded.to_u64()
+                    if kidx < s.kibitzers.len() && s.kibitzers[kidx].enabled {
+                        let kb = s.kibitzers[kidx]
+                        v.row("dci_kib_row", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                            v.text("dci_kl", kb.label, kit.text_side_active)
+                            v.text("dci_kd", "d${kb.depth}", kit.desk_move_num)
+                            v.text("dci_kp", if kb.pv_san.is_empty() { "Analyzing…" } else { kb.pv_san }, kit.text_primary)
+                        }
+                    }
+                }
+                v.rect("dci_sep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+            }
+
+            // 2. Crisp 2-Column Algebraic Move Table (no chip tape, no literal `|`)
+            v.col("dci_moves_wrap", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                if s.tree.nodes.len() <= 1u64 {
+                    v.row("dci_empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text("dci_et", "Play a move or paste PGN / FEN", kit.text_muted)
+                        v.button_styled("dci_paste", "Paste", kit.desk_tab_idle, Msg.RequestClipboardImport)
+                    }
+                } else {
+                    v.scroll("moves_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                        draw_desktop_move_table(mut v, kit, s)
+                    }
                 }
             }
         }
@@ -797,6 +903,26 @@ pub fn draw_desktop_human_lens_card(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
             }
         }
     }
+}
+
+/// Returns true when 2+ engine arrow sources are active and `draw_desktop_arrow_legend` renders its 24dp strip.
+pub fn has_desktop_arrow_legend(s: BoardApp) -> bool {
+    if !s.show_arrows || s.is_analysis_suppressed() {
+        return false
+    }
+    let cnt = 0u64
+    if s.live_analysis.best_uci.is_some() {
+        cnt = cnt + 1u64
+    }
+    let ki = 0u64
+    while ki < s.kibitzers.len() {
+        let k = s.kibitzers[ki]
+        if k.enabled && !k.paused_by_lease && !k.best_uci.is_empty() {
+            cnt = cnt + 1u64
+        }
+        ki = ki + 1u64
+    }
+    cnt >= 2u64
 }
 
 /// 24dp Arrow Legend strip below the Desktop board when 2+ engine arrow sources are active.

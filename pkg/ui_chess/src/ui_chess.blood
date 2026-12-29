@@ -118,6 +118,7 @@ pub enum Msg {
     DeleteVariationLine { node_id: u64 }
     ToggleCompactKibitzer { index: i32 }
     ResetHalfscreenSplitter
+    ResizeDesktopTopPaneDrag { ev: ui.DragEvent }
     OpenContextMenu { target: ContextTarget, x: f32, y: f32, by_keyboard: bool }
     CloseContextMenu
     ContextMenuStep { delta: i32 }
@@ -392,6 +393,9 @@ pub struct BoardApp {
     pub hover_pv_preview_san: str = ""
     pub desk_inspector_w: f32 = 420.0
     pub desk_inspector_drag_start_w: f32 = 420.0
+    pub desk_top_pane_h: f32 = 250.0
+    pub desk_top_pane_drag_start_h: f32 = 250.0
+    pub desk_top_pane_dragging: bool = false
     pub allow_lc0_cpu_fallback: bool = false
     pub lc0_stats_expanded: bool = false
     pub last_maia2_raw: str = ""
@@ -4427,6 +4431,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.active_tab = PanelTab.Masters
             } else if tab == 2u8 {
                 s.active_tab = PanelTab.Report
+            } else {
+                s.active_tab = PanelTab.Moves
             }
         },
         Msg.LoadRefDbGame { index } => {
@@ -4680,6 +4686,23 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else if ev.kind == ui.DragKind.End {
                 s.resizing_board = false
                 s.storage_dirty = true
+            } else if ev.kind == ui.DragKind.Cancel {
+                s.resizing_board = false
+            }
+        },
+        Msg.ResizeDesktopTopPaneDrag { ev } => {
+            if ev.kind == ui.DragKind.Start {
+                s.desk_top_pane_dragging = true
+                s.desk_top_pane_drag_start_h = s.desk_top_pane_h
+            } else if ev.kind == ui.DragKind.Move {
+                s.desk_top_pane_dragging = true
+                let next_h = s.desk_top_pane_drag_start_h + (ev.y - ev.start_y)
+                s.desk_top_pane_h = clamp_desktop_top_pane_h(next_h, s.viewport_h)
+            } else if ev.kind == ui.DragKind.End {
+                s.desk_top_pane_dragging = false
+                s.storage_dirty = true
+            } else if ev.kind == ui.DragKind.Cancel {
+                s.desk_top_pane_dragging = false
             }
         },
         Msg.ToggleCompactKibitzer { index } => {
@@ -6786,6 +6809,13 @@ pub fn collect_tree_rows(tree: chess.MoveTree, s: BoardApp) -> Vec<TreeRow> {
 /// Top: 42dp flat tab strip + content-sized Analysis (zero empty black void!) / Explorer / Report / Notes
 /// Middle: persistent 2-column Algebraic Move Table owning all remaining height
 /// Bottom: flat 44dp borderless transport footer (no mobile capsule, no duplicate menu).
+/// Clamps the resizable top section height in the Split Desktop Workbench so neither the top
+/// Analysis/Explorer/Report/Notes pane nor the bottom Moves pane can ever be crushed.
+pub fn clamp_desktop_top_pane_h(h: f32, vp_h: f32) -> f32 {
+    let max_h = std.num.max(180.0f32, std.num.min(vp_h * 0.56, 480.0f32))
+    std.num.clamp(h, 140.0f32, max_h)
+}
+
 priv fn draw_desktop_split_workbench(
     mut v: ui.View<Msg>,
     kit: UiKit,
@@ -6818,7 +6848,9 @@ priv fn draw_desktop_split_workbench(
                 }
                 v.rect("dwt_sep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
 
-                // 2. Content-Sized Top Section (NO 50/50 empty black void!)
+                // 2. Resizable Top Section (scrollable fixed height with draggable 8dp vertical splitter below)
+                let split_top_h = clamp_desktop_top_pane_h(s.desk_top_pane_h, s.viewport_h)
+                v.scroll("desk_top_scroll", ui.Box { w: .Fill, h: .Fixed(split_top_h), gap: 0.0 }) { mut v =>
                 if top_tab == 0u8 {
                     let cfg_pvs: u64 = std.num.clamp(s.multipv.to_i64(), 1i64, 5i64).to_u64()
                     let pv_count = std.num.min(s.live_analysis.pvs.len(), cfg_pvs)
@@ -6947,20 +6979,28 @@ priv fn draw_desktop_split_workbench(
                     }
                     }
                 } else if top_tab == 1u8 {
-                    v.col("desk_exp_wrap", ui.Box { w: .Fill, h: .Fixed(260.0), pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+                    v.col("desk_exp_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                         draw_masters_content(mut v, kit, pal, s)
                     }
                 } else if top_tab == 2u8 {
                     let rpt_w = std.num.max(360.0f32, s.viewport_w * 0.34)
-                    v.scroll("rpt_scroll", ui.Box { w: .Fill, h: .Fixed(300.0), gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+                    v.col("rpt_scroll", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                         draw_report_content(mut v, kit, pal, s, rpt_w)
                     }
                 } else {
-                    v.col("desk_ann_wrap", ui.Box { w: .Fill, h: .Fixed(260.0) }) { mut v =>
+                    v.col("desk_ann_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                         draw_desktop_inline_annotate(mut v, kit, s)
                     }
                 }
-                v.rect("dwt_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                }
+                v.row("dwt_vsplit", ui.Box { w: .Fill, h: .Fixed(8.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_drag { ev => .Some(Msg.ResizeDesktopTopPaneDrag { ev }) }
+                    if s.desk_top_pane_dragging {
+                        v.rect("dwt_vbar_act", ui.Box { w: .Fixed(40.0), h: .Fixed(2.0), style: kit.desk_accent_bar })
+                    } else {
+                        v.rect("dwt_vbar", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                    }
+                }
             }
 
             // 3. Persistent Moves Section (`h: .Fill` — L2 obsidian card owning ALL remaining vertical space!)
@@ -7579,16 +7619,24 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         0.0
     }
     let max_sq: f32 = if budget.use_halfscreen_workbench {
-        // Dedicated half-screen desktop formula: topbar(41) + 2*side(40) + splitter(8) + inspector + vertical pads/gaps
-        let avail_w = vp_w - 24.0 - eval_w - eval_gap
-        let vertical_fixed = tab_bar_h + (side_row_h * 2.0) + 8.0 + half_insp_h + 28.0
+        // Dedicated half-screen desktop formula: topbar(41) + 2*side(40) + splitter(8) + inspector + minimal 12dp breathing room
+        let avail_w = vp_w - 16.0 - eval_w - eval_gap
+        let vertical_fixed = tab_bar_h + (side_row_h * 2.0) + 8.0 + half_insp_h + 12.0
         let avail_h = vp_h - vertical_fixed
         let cap = if avail_h < avail_w { avail_h } else { avail_w }
         cap / 8.0
     } else if is_landscape {
-        let avail_h = vp_h - pad_t - pad_b - tab_bar_h - (side_row_h * 2.0) - 8.0
-        let resize_handle_w: f32 = 24.0
-        let avail_w_cap = vp_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - budget.min_right_w
+        let bcol_pad_v: f32 = if budget.show_rail { 20.0 } else { 0.0 }
+        let legend_h: f32 = if budget.desktop_chrome && has_desktop_arrow_legend(s) { 30.0 } else { 0.0 }
+        let avail_h = vp_h - pad_t - pad_b - tab_bar_h - (side_row_h * 2.0) - bcol_pad_v - 12.0 - legend_h
+        let resize_handle_w: f32 = if budget.show_rail { 10.0 } else { 24.0 }
+        let max_right_for_min_board = std.num.max(budget.min_right_w, vp_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - 280.0)
+        let right_reserve = if budget.show_rail {
+            std.num.clamp(s.desk_inspector_w, budget.min_right_w, max_right_for_min_board)
+        } else {
+            budget.min_right_w
+        }
+        let avail_w_cap = vp_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - right_reserve
         let cap = if avail_w_cap < avail_h { avail_w_cap } else { avail_h }
         cap / 8.0
     } else {
@@ -8165,7 +8213,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 if budget.use_split_workbench {
                     draw_desktop_split_workbench(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
                 } else if budget.use_compact_inspector {
-                    draw_desktop_compact_inspector(mut v, kit, s, pos, .None)
+                    draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
                 } else {
                     v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                         draw_header_bar(mut v, kit, s, pos)
@@ -8188,8 +8236,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     draw_header_bar(mut v, kit, s, pos)
                 }
 
-                // 2. Slim Top Side Row (turn dot + Side + net material + inline castling rights)
-                v.row("top_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
+                // 2. Slim Top Side Row (aligned to centered board column in half-screen desktop)
+                let half_side_pad_x: f32 = if budget.use_halfscreen_workbench {
+                    std.num.max(8.0f32, (vp_w - (board_px + eval_w + eval_gap)) * 0.5)
+                } else {
+                    0.0
+                }
+                v.row("top_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center, pad: ui.Insets.xy(half_side_pad_x, 0.0) }) { mut v =>
                     let game_ended_tp = s.play.is_active() && s.play.result != GameResult.Ongoing
                     let top_turn = pos.side == top_side && !game_ended_tp
                     v.rect("tdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if top_turn { turn_dot_active } else { turn_dot_idle } })
@@ -8462,8 +8515,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // 4. Slim Bottom Side Row (turn dot + Side + net material + inline castling rights)
-                v.row("bot_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
+                // 4. Slim Bottom Side Row (aligned to centered board column in half-screen desktop)
+                v.row("bot_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center, pad: ui.Insets.xy(half_side_pad_x, 0.0) }) { mut v =>
                     let game_ended_bp = s.play.is_active() && s.play.result != GameResult.Ongoing
                     let bot_turn = pos.side == bot_side && !game_ended_bp
                     v.rect("bdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if bot_turn { turn_dot_active } else { turn_dot_idle } })
@@ -8494,9 +8547,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
 
                 if budget.use_halfscreen_workbench {
-                    // Half-Screen Pointer Desktop: 8dp hairline splitter + compact inspector (engine strip + move table + transport)
+                    // Half-Screen Pointer Desktop: 8dp hairline splitter + compact inspector filling remaining height
                     draw_halfscreen_splitter(mut v, kit, s)
-                    draw_desktop_compact_inspector(mut v, kit, s, pos, .Some(half_insp_h))
+                    draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
                 } else {
                     // TouchMobile Portrait: Draggable Board Resize Pill + Floating Capsule Dock + 2-Tab Workspace
                     draw_board_resize_handle(mut v, kit, s, false)
