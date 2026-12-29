@@ -41,7 +41,7 @@ pub fn Metrics.for_density(density: PointerDensity) -> Metrics {
         PointerDensity.Touch => Metrics {
             min_target_dp: 48.0,
             row_height_dp: 48.0,
-            action_height_dp: 44.0,
+            action_height_dp: 48.0,
             control_gap_dp: 10.0,
             sheet_radius_dp: 20.0,
         },
@@ -63,6 +63,40 @@ pub enum ButtonKind {
     Destructive
 }
 
+/// The 5 shipped application chrome themes (owned by `ui_kit`, strictly separate from chess board palettes).
+@derive(Copy, Eq, Hash, Show)
+pub enum ChromeTheme {
+    Green
+    Ruby
+    Slate
+    Walnut
+    Indigo
+}
+
+pub fn ChromeTheme.all() -> [ChromeTheme; 5] {
+    [ChromeTheme.Green, ChromeTheme.Ruby, ChromeTheme.Slate, ChromeTheme.Walnut, ChromeTheme.Indigo]
+}
+
+pub fn ChromeTheme.id(t: ChromeTheme) -> str {
+    match t {
+        ChromeTheme.Green => "green",
+        ChromeTheme.Ruby => "ruby",
+        ChromeTheme.Slate => "slate",
+        ChromeTheme.Walnut => "walnut",
+        ChromeTheme.Indigo => "indigo",
+    }
+}
+
+pub fn ChromeTheme.display_name(t: ChromeTheme) -> str {
+    match t {
+        ChromeTheme.Green => "Tournament Green",
+        ChromeTheme.Ruby => "Obsidian Ruby",
+        ChromeTheme.Slate => "Midnight Slate",
+        ChromeTheme.Walnut => "Warm Walnut",
+        ChromeTheme.Indigo => "Radiant Indigo",
+    }
+}
+
 /// Chess-agnostic semantic chrome tokens (strictly separate from any domain/board palette).
 /// Implements L0 -> L1 -> L2 -> L3 tonal elevation and harmonized semantic status roles
 /// in both Dark and Porcelain Light surface modes.
@@ -75,6 +109,8 @@ pub struct ThemeTokens {
     pub surface_l3: u32
     pub border_rgb: u32
     pub border_alpha: f32
+    pub border_control: u32
+    pub focus_ring: u32
     pub ink_primary: u32
     pub ink_secondary: u32
     pub ink_muted: u32
@@ -92,21 +128,169 @@ pub struct ThemeTokens {
     pub danger_surface: u32
     pub info_ink: u32
     pub info_surface: u32
+    pub presence_online: u32
+    pub presence_warning: u32
+    pub presence_offline: u32
+    pub destructive_bg: u32
+    pub destructive_hover: u32
+    pub destructive_pressed: u32
+    pub destructive_text: u32
+    pub scrim_rgb: u32
+    pub scrim_alpha: f32
+    pub desk_canvas_rgb: u32
+    pub desk_rail_rgb: u32
+    pub desk_inspector_rgb: u32
+    pub desk_sep_rgb: u32
+    pub desk_overlay_rgb: u32
+    pub desk_overlay_nav_rgb: u32
+    pub desk_input_rgb: u32
     pub chart_white_rgb: u32
     pub chart_black_rgb: u32
     pub chart_track_rgb: u32
 }
 
+/// Authoritative semantic token factory for all 5 `ChromeTheme` presets in Dark & Porcelain Light.
+pub fn theme_tokens_for(theme: ChromeTheme, is_light: bool) -> ThemeTokens {
+    let (accent, accent_hover, accent_pressed) = match theme {
+        ChromeTheme.Green => (0x047857u32, 0x065F46u32, 0x064E3Bu32),
+        ChromeTheme.Ruby => if is_light { (0xBE123Cu32, 0x9F1239u32, 0x881337u32) } else { (0xE11D48u32, 0xBE123Cu32, 0x9F1239u32) },
+        ChromeTheme.Slate => if is_light { (0x4338CAu32, 0x3730A3u32, 0x312E81u32) } else { (0x4F46E5u32, 0x4338CAu32, 0x3730A3u32) },
+        ChromeTheme.Walnut => if is_light { (0x9A3412u32, 0x7C2D12u32, 0x67240Eu32) } else { (0xC2410Cu32, 0x9A3412u32, 0x7C2D12u32) },
+        ChromeTheme.Indigo => (0x6D28D9u32, 0x5B21B6u32, 0x4C1D95u32),
+    }
+    let focus_ring = if is_light {
+        accent_hover
+    } else {
+        match theme {
+            ChromeTheme.Green => 0x34D399u32,
+            ChromeTheme.Ruby => 0xFB7185u32,
+            ChromeTheme.Slate => 0x818CF8u32,
+            ChromeTheme.Walnut => 0xFB923Cu32,
+            ChromeTheme.Indigo => 0xA78BFAu32,
+        }
+    }
+    if is_light {
+        let sel_surf = match theme {
+            ChromeTheme.Green => 0xE6F4EEu32,
+            ChromeTheme.Ruby => 0xFDECEFu32,
+            ChromeTheme.Slate => 0xEAEBFCu32,
+            ChromeTheme.Walnut => 0xFBF0EAu32,
+            ChromeTheme.Indigo => 0xF1ECFDu32,
+        }
+        return ThemeTokens {
+            is_light: true,
+            bg: 0xF7F6F2u32,
+            surface: 0xFFFFFFu32,
+            surface_elevated: 0xEFEDE7u32,
+            surface_l3: 0xE4E1D8u32,
+            border_rgb: 0x1C1B1Au32,
+            border_alpha: 0.10,
+            border_control: 0x78736Au32,
+            focus_ring,
+            ink_primary: 0x1C1B1Au32,
+            ink_secondary: 0x4A4742u32,
+            ink_muted: 0x5C5852u32,
+            accent,
+            accent_hover,
+            accent_pressed,
+            selected_surface: sel_surf,
+            selected_border: accent,
+            selected_ink: accent_hover,
+            success_ink: 0x065F46u32,
+            success_surface: 0xE6F7F0u32,
+            warning_ink: 0x92400Eu32,
+            warning_surface: 0xFEF3C7u32,
+            danger_ink: 0x991B1Bu32,
+            danger_surface: 0xFEE2E2u32,
+            info_ink: 0x1E40AFu32,
+            info_surface: 0xDBEAFEu32,
+            presence_online: 0x059669u32,
+            presence_warning: 0xB45309u32,
+            presence_offline: 0x64748Bu32,
+            destructive_bg: 0xDC2626u32,
+            destructive_hover: 0xB91C1Cu32,
+            destructive_pressed: 0x991B1Bu32,
+            destructive_text: 0xB91C1Cu32,
+            scrim_rgb: 0x000000u32,
+            scrim_alpha: 0.26,
+            desk_canvas_rgb: 0xF6F5F1u32,
+            desk_rail_rgb: 0xEFECE5u32,
+            desk_inspector_rgb: 0xFFFFFFu32,
+            desk_sep_rgb: 0xDFDCD5u32,
+            desk_overlay_rgb: 0xFFFFFFu32,
+            desk_overlay_nav_rgb: 0xF3F1EBu32,
+            desk_input_rgb: 0xFFFFFFu32,
+            chart_white_rgb: 0x334155u32,
+            chart_black_rgb: accent,
+            chart_track_rgb: 0xE2DFD7u32,
+        }
+    }
+    let (bg, l1, l2, l3, sel_surf) = match theme {
+        ChromeTheme.Green => (0x0F1112u32, 0x171A1Cu32, 0x202427u32, 0x2A2F33u32, 0x142B24u32),
+        ChromeTheme.Ruby => (0x0C0D10u32, 0x14161Bu32, 0x1C1F26u32, 0x262A33u32, 0x2E161Eu32),
+        ChromeTheme.Slate => (0x0B0E14u32, 0x131822u32, 0x1B2230u32, 0x242D3Fu32, 0x1A1E36u32),
+        ChromeTheme.Walnut => (0x11100Fu32, 0x1A1817u32, 0x24211Fu32, 0x2F2B28u32, 0x2C1C14u32),
+        ChromeTheme.Indigo => (0x0D0D14u32, 0x151521u32, 0x1F1F30u32, 0x2A2A40u32, 0x211936u32),
+    }
+    ThemeTokens {
+        is_light: false,
+        bg,
+        surface: l1,
+        surface_elevated: l2,
+        surface_l3: l3,
+        border_rgb: 0xFFFFFFu32,
+        border_alpha: 0.08,
+        border_control: 0x8A939Eu32,
+        focus_ring,
+        ink_primary: 0xF3F4F6u32,
+        ink_secondary: 0xCBD5E1u32,
+        ink_muted: 0x9CA3AFu32,
+        accent,
+        accent_hover,
+        accent_pressed,
+        selected_surface: sel_surf,
+        selected_border: accent,
+        selected_ink: 0xF3F4F6u32,
+        success_ink: 0x6EE7B7u32,
+        success_surface: 0x102820u32,
+        warning_ink: 0xFCD34Du32,
+        warning_surface: 0x2B2110u32,
+        danger_ink: 0xFCA5A5u32,
+        danger_surface: 0x2D1517u32,
+        info_ink: 0x93C5FDu32,
+        info_surface: 0x132238u32,
+        presence_online: 0x10B981u32,
+        presence_warning: 0xF59E0Bu32,
+        presence_offline: 0x888E99u32,
+        destructive_bg: 0xDC2626u32,
+        destructive_hover: 0xB91C1Cu32,
+        destructive_pressed: 0x991B1Bu32,
+        destructive_text: 0xF87171u32,
+        scrim_rgb: 0x000000u32,
+        scrim_alpha: 0.42,
+        desk_canvas_rgb: 0x14171Bu32,
+        desk_rail_rgb: 0x16191Du32,
+        desk_inspector_rgb: 0x191D22u32,
+        desk_sep_rgb: 0x31363Eu32,
+        desk_overlay_rgb: 0x1E2329u32,
+        desk_overlay_nav_rgb: 0x181C21u32,
+        desk_input_rgb: 0x101317u32,
+        chart_white_rgb: 0xE2E8F0u32,
+        chart_black_rgb: accent,
+        chart_track_rgb: bg,
+    }
+}
+
 priv fn srgb_channel_linear(c8: u32) -> f64 {
     let s = c8.to_f64() / 255.0
-    if s <= 0.03928 {
+    if s <= 0.04045 {
         s / 12.92
     } else {
         std.f64.pow((s + 0.055) / 1.055, 2.4)
     }
 }
 
-/// WCAG 2.x relative luminance (`0.0..=1.0`) for a packed `0xRRGGBB` sRGB color.
+/// WCAG 2.1 relative luminance (`0.0..=1.0`) for a packed `0xRRGGBB` sRGB color.
 pub fn relative_luminance(rgb: u32) -> f64 {
     let r = srgb_channel_linear((rgb >> 16u32) & 0xFFu32)
     let g = srgb_channel_linear((rgb >> 8u32) & 0xFFu32)
@@ -114,7 +298,7 @@ pub fn relative_luminance(rgb: u32) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// WCAG 2.x contrast ratio (`1.0..=21.0`) between two packed `0xRRGGBB` colors.
+/// WCAG 2.1 contrast ratio (`1.0..=21.0`) between two packed `0xRRGGBB` colors.
 pub fn wcag_contrast_ratio(fg_rgb: u32, bg_rgb: u32) -> f64 {
     let l1 = relative_luminance(fg_rgb)
     let l2 = relative_luminance(bg_rgb)
@@ -131,4 +315,9 @@ pub fn meets_aa_normal(fg_rgb: u32, bg_rgb: u32) -> bool {
 /// Returns `true` iff `(fg_rgb, bg_rgb)` satisfies WCAG AA large text / UI icons (`>= 3.0:1`).
 pub fn meets_aa_large(fg_rgb: u32, bg_rgb: u32) -> bool {
     wcag_contrast_ratio(fg_rgb, bg_rgb) >= 3.0
+}
+
+/// Returns `true` iff `(fg_rgb, bg_rgb)` satisfies WCAG AAA normal text (`>= 7.0:1`).
+pub fn meets_aaa_normal(fg_rgb: u32, bg_rgb: u32) -> bool {
+    wcag_contrast_ratio(fg_rgb, bg_rgb) >= 7.0
 }

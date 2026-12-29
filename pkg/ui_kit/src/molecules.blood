@@ -1,5 +1,29 @@
 namespace ui_kit
 
+/// Structured button spec for `action_pair_spec` (prevents bool-flag transposition).
+pub struct ButtonSpec {
+    pub id: str
+    pub label: str
+    pub kind: ButtonKind
+    pub disabled: bool = false
+}
+
+/// Equal-track modal/dialog action bar driven by `ButtonSpec` (supports per-button `disabled`).
+pub fn action_pair_spec<M>(
+    mut v: ui.View<M>,
+    kit: Kit,
+    id: str,
+    left: ButtonSpec,
+    move left_msg: M,
+    right: ButtonSpec,
+    move right_msg: M,
+) {
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(kit.metrics.action_height_dp), gap: kit.metrics.control_gap_dp, align: .Center, justify: .Center }) { mut v =>
+        fill_button_opt(mut v, kit, left.id, left.label, left.kind, left.disabled, move left_msg)
+        fill_button_opt(mut v, kit, right.id, right.label, right.kind, right.disabled, move right_msg)
+    }
+}
+
 /// Equal-track modal/dialog action bar: guarantees mathematically centered,
 /// symmetrical buttons AND dead-center labels regardless of label length or viewport width.
 pub fn action_pair<M>(
@@ -15,13 +39,18 @@ pub fn action_pair<M>(
     right_kind: ButtonKind,
     move right_msg: M,
 ) {
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-        fill_button(mut v, kit, left_id, left_lbl, left_kind, move left_msg)
-        fill_button(mut v, kit, right_id, right_lbl, right_kind, move right_msg)
-    }
+    action_pair_spec(
+        mut v,
+        kit,
+        id,
+        ButtonSpec { id: left_id.clone(), label: left_lbl.clone(), kind: left_kind, disabled: false },
+        move left_msg,
+        ButtonSpec { id: right_id.clone(), label: right_lbl.clone(), kind: right_kind, disabled: false },
+        move right_msg,
+    )
 }
 
-/// Apple HIG grouped inset menu row (44dp hit target, optional right detail & destructive tint).
+/// Apple HIG grouped inset menu row (density-driven hit target, optional right detail & destructive tint).
 pub fn menu_row<M>(
     mut v: ui.View<M>,
     kit: Kit,
@@ -31,7 +60,7 @@ pub fn menu_row<M>(
     destructive: bool,
     move msg: M,
 ) {
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+    v.row(id, ui.Box { w: .Fill, h: .Fixed(kit.metrics.row_height_dp), gap: 8.0, align: .Center }) { mut v =>
         v.on_click(move msg)
         v.row("mr_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.text("mr_t", label, if destructive { kit.text_destructive } else { kit.text_primary })

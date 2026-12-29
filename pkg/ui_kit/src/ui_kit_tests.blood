@@ -10,10 +10,56 @@ test "size_class_and_touch_metrics_contracts" {
     let touch = Metrics.for_density(PointerDensity.Touch)
     assert touch.min_target_dp >= 48.0
     assert touch.row_height_dp >= 48.0
-    assert touch.action_height_dp >= 44.0
+    assert touch.action_height_dp >= 48.0
 
     let ptr = Metrics.for_density(PointerDensity.Pointer)
     assert ptr.min_target_dp >= 36.0
+    assert ptr.action_height_dp >= 36.0
+}
+
+test "chrome_theme_5x2_full_wcag_aa_matrix_and_aaa_check" {
+    let themes = ChromeTheme.all()
+    let ti = 0u64
+    let aaa_count = 0u32
+    while ti < 5u64 {
+        let th = themes[ti]
+        assert !th.id().is_empty()
+        assert !th.display_name().is_empty()
+        let mi = 0u64
+        while mi < 2u64 {
+            let is_light = mi == 1u64
+            let tok = theme_tokens_for(th, is_light)
+            // Primary & secondary text on L0, L1, L2 surfaces >= 4.5:1 (AA Normal)
+            assert meets_aa_normal(tok.ink_primary, tok.bg)
+            assert meets_aa_normal(tok.ink_primary, tok.surface)
+            assert meets_aa_normal(tok.ink_primary, tok.surface_elevated)
+            assert meets_aa_normal(tok.ink_secondary, tok.surface)
+            assert meets_aa_normal(tok.ink_muted, tok.surface)
+            // White label on primary accent & destructive buttons >= 4.5:1
+            assert meets_aa_normal(0xFFFFFFu32, tok.accent)
+            assert meets_aa_normal(0xFFFFFFu32, tok.destructive_bg)
+            assert meets_aa_normal(tok.destructive_text, tok.surface)
+            // Selected surface & semantic status roles >= 4.5:1
+            assert meets_aa_normal(tok.selected_ink, tok.selected_surface)
+            assert meets_aa_normal(tok.success_ink, tok.success_surface)
+            assert meets_aa_normal(tok.warning_ink, tok.warning_surface)
+            assert meets_aa_normal(tok.danger_ink, tok.danger_surface)
+            assert meets_aa_normal(tok.info_ink, tok.info_surface)
+            // Control border, focus ring & presence dots >= 3.0:1 (AA UI Components) against surface & L2
+            assert meets_aa_large(tok.border_control, tok.surface)
+            assert meets_aa_large(tok.focus_ring, tok.surface)
+            assert meets_aa_large(tok.focus_ring, tok.surface_elevated)
+            assert meets_aa_large(tok.presence_online, tok.surface)
+            assert meets_aa_large(tok.presence_warning, tok.surface)
+            assert meets_aa_large(tok.presence_offline, tok.surface)
+            if meets_aaa_normal(tok.ink_primary, tok.surface) {
+                aaa_count = aaa_count + 1u32
+            }
+            mi = mi + 1u64
+        }
+        ti = ti + 1u64
+    }
+    assert aaa_count == 10u32
 }
 
 test "wcag_contrast_math_and_shipped_accent_floors" {

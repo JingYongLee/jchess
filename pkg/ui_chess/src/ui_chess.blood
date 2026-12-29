@@ -6005,28 +6005,14 @@ priv fn draw_game_over_card(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
         shadow_alpha: 0.45,
         pad: ui.Insets.all(14.0),
     })
-    let disabled_btn_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface_l3, 0.45)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.border_rgb, 0.45)),
-        corners: ui.CornerShape.Squircle,
-        radius: 12.0,
-        pad: ui.Insets.xy(12.0, 9.0),
-        color: .Some(ui.Color.from_rgb(pal.ink_muted, 0.75)),
-        text_align: .Some(ui.TextAlign.Center),
-    })
-    let offline_dot_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x888E99u32, 0.72)),
-        radius: 4.0,
-    })
     v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
         v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 24.0, 292.0)), h: .Hug, gap: 10.0, align: .Center, style: res_card_st }) { mut v =>
             v.text("res_t", s.play.result.label(), kit.text_heading)
             if s.play.opponent == PlayOpponent.BluetoothPeer {
                 let dot_st = match presence {
-                    PeerPresence.Online => kit.eng_dot_live,
-                    PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => kit.eng_dot_paused,
-                    _ => offline_dot_st,
+                    PeerPresence.Online => kit.base.dot_online,
+                    PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => kit.base.dot_warning,
+                    _ => kit.base.dot_offline,
                 }
                 v.row("res_pres", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
                     v.rect("res_pdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
@@ -6042,15 +6028,16 @@ priv fn draw_game_over_card(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                 let who = if s.play.ble_peer_name.is_empty() { "opponent" } else { s.play.ble_peer_name }
                 v.text("res_rm_w", "Waiting for ${who}...", kit.text_muted)
                 draw_action_pair(mut v, kit, "res_b", "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame, "res_rm_c", "Cancel", ui_kit.ButtonKind.Secondary, Msg.BleCancelRematch)
-            } else if caps.can_request_rematch {
-                draw_action_pair(mut v, kit, "res_b", "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame, "res_rm", "Rematch", ui_kit.ButtonKind.Secondary, Msg.PlayRematch)
             } else {
-                v.row("res_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    ui_kit.fill_button(mut v, kit.base, "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame)
-                    v.row("res_rm_dis", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, style: disabled_btn_st }) { mut v =>
-                        v.text("res_rm_dt", "Rematch", kit.text_muted)
-                    }
-                }
+                ui_kit.action_pair_spec(
+                    mut v,
+                    kit.base,
+                    "res_b",
+                    ui_kit.ButtonSpec { id: "res_an", label: "Analyze", kind: ui_kit.ButtonKind.Primary, disabled: false },
+                    Msg.PlayAnalyzeAfterGame,
+                    ui_kit.ButtonSpec { id: "res_rm", label: "Rematch", kind: ui_kit.ButtonKind.Secondary, disabled: !caps.can_request_rematch },
+                    Msg.PlayRematch,
+                )
             }
         }
     }

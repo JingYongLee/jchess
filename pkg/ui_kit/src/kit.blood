@@ -3,6 +3,7 @@ namespace ui_kit
 /// Frame-local `ui.StyleId` token bundle built once per frame from `ThemeTokens`.
 /// Generic over any application message type `M`.
 pub struct Kit {
+    pub metrics: Metrics
     pub bg: ui.StyleId
     pub card: ui.StyleId
     pub group_card: ui.StyleId
@@ -10,6 +11,7 @@ pub struct Kit {
     pub btn_default: ui.StyleId
     pub btn_active: ui.StyleId
     pub btn_destructive: ui.StyleId
+    pub btn_disabled: ui.StyleId
     pub tab_idle: ui.StyleId
     pub tab_active: ui.StyleId
     pub chip_default: ui.StyleId
@@ -33,6 +35,9 @@ pub struct Kit {
     pub text_kpi_big: ui.StyleId
     pub dot_active: ui.StyleId
     pub dot_idle: ui.StyleId
+    pub dot_online: ui.StyleId
+    pub dot_warning: ui.StyleId
+    pub dot_offline: ui.StyleId
     pub metric_tile: ui.StyleId
     pub switch_on: ui.StyleId
     pub switch_off: ui.StyleId
@@ -80,6 +85,10 @@ pub struct Kit {
 }
 
 pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
+    Kit.build_with_metrics(mut v, tok, Metrics.for_density(PointerDensity.Touch))
+}
+
+pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: Metrics) -> Kit {
     let tab_active_bg = if tok.is_light {
         ui.Color.from_rgb(tok.accent, 0.14)
     } else {
@@ -93,8 +102,10 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
     let font_heading = ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.5, explicit_face: true }
     let font_body = ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.5, explicit_face: true }
     let font_san = ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true }
+    let focus_border = ui.Color.from_rgb(tok.focus_ring, 0.90)
 
     Kit {
+        metrics,
         bg: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(tok.bg, 1.0)),
         }),
@@ -126,6 +137,7 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             pressed_bg: .Some(ui.Color.from_rgb(tok.surface_l3, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.border_rgb, tok.border_alpha)),
+            pressed_border: .Some(focus_border),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
             font: font_body,
             text_align: .Some(.Center),
@@ -140,6 +152,7 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             pressed_bg: .Some(ui.Color.from_rgb(tok.accent_pressed, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.accent, 1.0)),
+            pressed_border: .Some(focus_border),
             color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
             font: font_body,
             text_align: .Some(.Center),
@@ -149,11 +162,12 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             pad: ui.Insets.xy(12.0, 9.0),
         }),
         btn_destructive: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0xDC2626u32, 1.0)),
-            hover_bg: .Some(ui.Color.from_rgb(0xB91C1Cu32, 1.0)),
-            pressed_bg: .Some(ui.Color.from_rgb(0x991B1Bu32, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.destructive_bg, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(tok.destructive_hover, 1.0)),
+            pressed_bg: .Some(ui.Color.from_rgb(tok.destructive_pressed, 1.0)),
             border_w: 1.0,
-            border: .Some(ui.Color.from_rgb(0xDC2626u32, 1.0)),
+            border: .Some(ui.Color.from_rgb(tok.destructive_bg, 1.0)),
+            pressed_border: .Some(focus_border),
             color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
             font: font_body,
             text_align: .Some(.Center),
@@ -161,6 +175,19 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             corners: ui.CornerShape.Squircle,
             radius: 10.0,
             pad: ui.Insets.xy(12.0, 9.0),
+        }),
+        btn_disabled: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(tok.surface_l3, 0.55)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(tok.border_rgb, tok.border_alpha)),
+            color: .Some(ui.Color.from_rgb(tok.ink_muted, 0.75)),
+            font: font_body,
+            text_align: .Some(.Center),
+            text_trim: ui.TextTrim.Cap,
+            corners: ui.CornerShape.Squircle,
+            radius: 10.0,
+            pad: ui.Insets.xy(12.0, 9.0),
+            opacity: 0.55,
         }),
         tab_idle: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_muted, 1.0)),
@@ -306,7 +333,7 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             text_trim: ui.TextTrim.Cap,
         }),
         text_destructive: v.style(ui.Style {
-            color: .Some(ui.Color.from_rgb(if tok.is_light { 0xB91C1Cu32 } else { 0xF87171u32 }, 1.0)),
+            color: .Some(ui.Color.from_rgb(tok.destructive_text, 1.0)),
             font: font_body,
             text_trim: ui.TextTrim.Cap,
         }),
@@ -331,6 +358,18 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
         }),
         dot_idle: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(tok.ink_muted, 0.45)),
+            corners: ui.CornerShape.Circle,
+        }),
+        dot_online: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(tok.presence_online, 1.0)),
+            corners: ui.CornerShape.Circle,
+        }),
+        dot_warning: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(tok.presence_warning, 1.0)),
+            corners: ui.CornerShape.Circle,
+        }),
+        dot_offline: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(tok.presence_offline, 0.85)),
             corners: ui.CornerShape.Circle,
         }),
         metric_tile: v.style(ui.Style {
@@ -428,21 +467,21 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             pad: ui.Insets.xy(8.0, 5.0),
         }),
         desk_canvas: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xF6F5F1u32 } else { 0x14171Bu32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_canvas_rgb, 1.0)),
         }),
         desk_rail: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xEFECE5u32 } else { 0x16191Du32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_rail_rgb, 1.0)),
             pad: ui.Insets.xy(0.0, 10.0),
         }),
         desk_inspector: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xFFFFFFu32 } else { 0x191D22u32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_inspector_rgb, 1.0)),
         }),
         desk_docbar: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xEFECE5u32 } else { 0x16191Du32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_rail_rgb, 1.0)),
             pad: ui.Insets.xy(12.0, 0.0),
         }),
         desk_sep: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xDFDCD5u32 } else { 0x31363Eu32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_sep_rgb, 1.0)),
         }),
         desk_icon_btn: v.style(ui.Style {
             hover_bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xE5E1D8u32 } else { 0x252B32u32 }, 1.0)),
@@ -575,7 +614,7 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             corners: ui.CornerShape.Capsule,
         }),
         desk_overlay: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xFFFFFFu32 } else { 0x1E2329u32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_overlay_rgb, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(if tok.is_light { 0xD5D0C6u32 } else { 0x353C45u32 }, 1.0)),
             corners: ui.CornerShape.Squircle,
@@ -585,11 +624,11 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             shadow_alpha: if tok.is_light { 0.12 } else { 0.32 },
         }),
         desk_overlay_nav: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xF3F1EBu32 } else { 0x181C21u32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_overlay_nav_rgb, 1.0)),
             pad: ui.Insets.xy(8.0, 10.0),
         }),
         desk_input_bg: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if tok.is_light { 0xFFFFFFu32 } else { 0x101317u32 }, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_input_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(if tok.is_light { 0xD5D0C6u32 } else { 0x353C45u32 }, 1.0)),
@@ -604,7 +643,7 @@ pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
             pad: ui.Insets.xy(10.0, 6.0),
         }),
         desk_scrim: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(0x000000u32, if tok.is_light { 0.26 } else { 0.42 })),
+            bg: .Some(ui.Color.from_rgb(tok.scrim_rgb, tok.scrim_alpha)),
             overlay: true,
         }),
         desk_menu_item: v.style(ui.Style {

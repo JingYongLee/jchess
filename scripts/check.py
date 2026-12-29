@@ -53,7 +53,7 @@ def discover_packages() -> tuple[list[str], list[str]]:
         name = manifest.parent.name
         rel = f"pkg/{name}"
         if name in UI_PKGS:
-            if name in {"ui_chess", "app_ios"}:
+            if name in {"ui_kit", "ui_chess", "ui_harness", "app_ios"}:
                 vm_ui.append(rel)
         else:
             pure.append(rel)

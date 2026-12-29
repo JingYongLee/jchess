@@ -109,10 +109,21 @@ pub fn BoardTheme.next(t: BoardTheme) -> BoardTheme {
     }
 }
 
+pub fn BoardTheme.chrome_theme(t: BoardTheme) -> ui_kit.ChromeTheme {
+    match t {
+        BoardTheme.Green | BoardTheme.WarmGray | BoardTheme.Plum => ui_kit.ChromeTheme.Green,
+        BoardTheme.BloodDark | BoardTheme.BloodLight => ui_kit.ChromeTheme.Ruby,
+        BoardTheme.SlateBlue => ui_kit.ChromeTheme.Slate,
+        BoardTheme.Walnut => ui_kit.ChromeTheme.Walnut,
+        BoardTheme.RadiantIndigo => ui_kit.ChromeTheme.Indigo,
+    }
+}
+
 /// Semantic UI surface & ink tokens with explicit tonal elevation (L0 -> L1 -> L2 -> L3)
 /// and WCAG AA contrast across both Dark and Porcelain Light surface modes.
 @derive(Eq)
 pub struct Palette {
+    pub chrome_theme: ui_kit.ChromeTheme
     pub bg: u32
     pub surface: u32
     pub surface_elevated: u32
@@ -145,75 +156,45 @@ pub fn BoardTheme.is_radiant_variant(t: BoardTheme) -> bool {
 
 pub fn palette_for(theme: BoardTheme, mode: SurfaceMode) -> Palette {
     let eff_light = mode == SurfaceMode.Light || theme == BoardTheme.BloodLight
-    let (accent, accent_hover, accent_pressed) = match theme {
-        BoardTheme.Green => (0x047857u32, 0x065F46u32, 0x064E3Bu32),
-        BoardTheme.BloodDark | BoardTheme.BloodLight => if eff_light { (0xBE123Cu32, 0x9F1239u32, 0x881337u32) } else { (0xE11D48u32, 0xBE123Cu32, 0x9F1239u32) },
-        BoardTheme.SlateBlue => if eff_light { (0x4338CAu32, 0x3730A3u32, 0x312E81u32) } else { (0x4F46E5u32, 0x4338CAu32, 0x3730A3u32) },
-        BoardTheme.Walnut => if eff_light { (0x9A3412u32, 0x7C2D12u32, 0x67240Eu32) } else { (0xC2410Cu32, 0x9A3412u32, 0x7C2D12u32) },
-        BoardTheme.RadiantIndigo => if eff_light { (0x6D28D9u32, 0x5B21B6u32, 0x4C1D95u32) } else { (0x6D28D9u32, 0x5B21B6u32, 0x4C1D95u32) },
-        BoardTheme.WarmGray | BoardTheme.Plum => (0x047857u32, 0x065F46u32, 0x064E3Bu32),
-    }
-    if eff_light {
-        return Palette {
-            bg: 0xF7F6F2u32,
-            surface: 0xFFFFFFu32,
-            surface_elevated: 0xEFEDE7u32,
-            surface_l3: 0xE4E1D8u32,
-            border_rgb: 0x1C1B1Au32,
-            border_alpha: 0.10,
-            ink_primary: 0x1C1B1Au32,
-            ink_secondary: 0x4A4742u32,
-            ink_muted: 0x5C5852u32,
-            accent,
-            accent_hover,
-            accent_pressed,
-            board_frame_rgb: 0xD2CEC4u32,
-            eval_white_rgb: 0xFFFFFFu32,
-            eval_black_rgb: 0x2B2D33u32,
-            chart_white_rgb: 0x334155u32,
-            chart_black_rgb: accent,
-            chart_track_rgb: 0xE2DFD7u32,
-            selection_rgb: accent,
-            check_glow_rgb: 0xDC2626u32,
-            glow_rgb: accent,
-            eval_meniscus_rgb: accent,
-            cta_rgb: accent,
-            is_light: true,
+    let ct = theme.chrome_theme()
+    let tok = ui_kit.theme_tokens_for(ct, eff_light)
+    let frame = if eff_light {
+        0xD2CEC4u32
+    } else {
+        match theme {
+            BoardTheme.Green | BoardTheme.WarmGray | BoardTheme.Plum => 0x2E3438u32,
+            BoardTheme.BloodDark | BoardTheme.BloodLight => 0x2F3440u32,
+            BoardTheme.SlateBlue => 0x2D384Du32,
+            BoardTheme.Walnut => 0x3D3732u32,
+            BoardTheme.RadiantIndigo => 0x3C3A6Bu32,
         }
     }
-    let (bg, l1, l2, l3, frame) = match theme {
-        BoardTheme.Green => (0x0F1112u32, 0x171A1Cu32, 0x202427u32, 0x2A2F33u32, 0x2E3438u32),
-        BoardTheme.BloodDark | BoardTheme.BloodLight => (0x0C0D10u32, 0x14161Bu32, 0x1C1F26u32, 0x262A33u32, 0x2F3440u32),
-        BoardTheme.SlateBlue => (0x0B0E14u32, 0x131822u32, 0x1B2230u32, 0x242D3Fu32, 0x2D384Du32),
-        BoardTheme.Walnut => (0x11100Fu32, 0x1A1817u32, 0x24211Fu32, 0x2F2B28u32, 0x3D3732u32),
-        BoardTheme.RadiantIndigo => (0x0D0D14u32, 0x151521u32, 0x1F1F30u32, 0x2A2A40u32, 0x3C3A6Bu32),
-        BoardTheme.WarmGray | BoardTheme.Plum => (0x0F1112u32, 0x171A1Cu32, 0x202427u32, 0x2A2F33u32, 0x2E3438u32),
-    }
     Palette {
-        bg,
-        surface: l1,
-        surface_elevated: l2,
-        surface_l3: l3,
-        border_rgb: 0xFFFFFFu32,
-        border_alpha: 0.08,
-        ink_primary: 0xF3F4F6u32,
-        ink_secondary: 0xCBD5E1u32,
-        ink_muted: 0x9CA3AFu32,
-        accent,
-        accent_hover,
-        accent_pressed,
+        chrome_theme: ct,
+        bg: tok.bg,
+        surface: tok.surface,
+        surface_elevated: tok.surface_elevated,
+        surface_l3: tok.surface_l3,
+        border_rgb: tok.border_rgb,
+        border_alpha: tok.border_alpha,
+        ink_primary: tok.ink_primary,
+        ink_secondary: tok.ink_secondary,
+        ink_muted: tok.ink_muted,
+        accent: tok.accent,
+        accent_hover: tok.accent_hover,
+        accent_pressed: tok.accent_pressed,
         board_frame_rgb: frame,
-        eval_white_rgb: 0xF1F5F9u32,
-        eval_black_rgb: 0x1F242Du32,
-        chart_white_rgb: 0xE2E8F0u32,
-        chart_black_rgb: accent,
-        chart_track_rgb: bg,
-        selection_rgb: accent,
-        check_glow_rgb: 0xEF4444u32,
-        glow_rgb: accent,
-        eval_meniscus_rgb: accent,
-        cta_rgb: accent,
-        is_light: false,
+        eval_white_rgb: if eff_light { 0xFFFFFFu32 } else { 0xF1F5F9u32 },
+        eval_black_rgb: if eff_light { 0x2B2D33u32 } else { 0x1F242Du32 },
+        chart_white_rgb: tok.chart_white_rgb,
+        chart_black_rgb: tok.chart_black_rgb,
+        chart_track_rgb: tok.chart_track_rgb,
+        selection_rgb: tok.accent,
+        check_glow_rgb: if eff_light { 0xDC2626u32 } else { 0xEF4444u32 },
+        glow_rgb: tok.accent,
+        eval_meniscus_rgb: tok.accent,
+        cta_rgb: tok.accent,
+        is_light: eff_light,
     }
 }
 
@@ -224,43 +205,5 @@ pub fn font_eval_mono() -> ui.Font {
 
 /// Projects chess-domain `Palette` chrome roles into chess-agnostic `ui_kit.ThemeTokens`.
 pub fn Palette.to_ui_tokens(pal: Palette) -> ui_kit.ThemeTokens {
-    let (sel_surf, sel_ink) = if pal.is_light {
-        (0xE8F3EEu32, pal.accent_hover)
-    } else {
-        (0x1D2829u32, 0xF3F4F6u32)
-    }
-    let (suc_ink, suc_surf, wrn_ink, wrn_surf, dng_ink, dng_surf, inf_ink, inf_surf) = if pal.is_light {
-        (0x065F46u32, 0xE6F7F0u32, 0x92400Eu32, 0xFEF3C7u32, 0x991B1Bu32, 0xFEE2E2u32, 0x1E40AFu32, 0xDBEAFEu32)
-    } else {
-        (0x6EE7B7u32, 0x102820u32, 0xFCD34Du32, 0x2B2110u32, 0xFCA5A5u32, 0x2D1517u32, 0x93C5FDu32, 0x132238u32)
-    }
-    ui_kit.ThemeTokens {
-        is_light: pal.is_light,
-        bg: pal.bg,
-        surface: pal.surface,
-        surface_elevated: pal.surface_elevated,
-        surface_l3: pal.surface_l3,
-        border_rgb: pal.border_rgb,
-        border_alpha: pal.border_alpha,
-        ink_primary: pal.ink_primary,
-        ink_secondary: pal.ink_secondary,
-        ink_muted: pal.ink_muted,
-        accent: pal.accent,
-        accent_hover: pal.accent_hover,
-        accent_pressed: pal.accent_pressed,
-        selected_surface: sel_surf,
-        selected_border: pal.accent,
-        selected_ink: sel_ink,
-        success_ink: suc_ink,
-        success_surface: suc_surf,
-        warning_ink: wrn_ink,
-        warning_surface: wrn_surf,
-        danger_ink: dng_ink,
-        danger_surface: dng_surf,
-        info_ink: inf_ink,
-        info_surface: inf_surf,
-        chart_white_rgb: pal.chart_white_rgb,
-        chart_black_rgb: pal.chart_black_rgb,
-        chart_track_rgb: pal.chart_track_rgb,
-    }
+    ui_kit.theme_tokens_for(pal.chrome_theme, pal.is_light)
 }
