@@ -34,6 +34,7 @@ import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     private var bloodView: BloodView? = null
+    private var hostEffectDispatcher: HostEffectDispatcher? = null
     private var engineHost: EngineProcessHost? = null
     private var maia2WeightManager: Maia2WeightManager? = null
     private var maia2Engine: Maia2InferenceEngine? = null
@@ -173,10 +174,17 @@ class MainActivity : ComponentActivity() {
         bloodView = view
         setContentView(view)
 
+        // Always-on Host Effect Dispatcher (clipboard, OAuth, BLE, downloads, SFX) —
+        // decoupled from UCI engine binary availability or stdin pipe health.
+        hostEffectDispatcher = HostEffectDispatcher { req ->
+            runOnUiThread { handleHostEffect(req) }
+        }.also { it.start() }
+
         if (engineMap.isNotEmpty()) {
-            engineHost = EngineProcessHost(engineMap) { req ->
-                runOnUiThread { handleClipboardRequest(req) }
-            }.also { it.start() }
+            engineHost = EngineProcessHost(
+                enginePaths = engineMap,
+                onLifecycleWake = { runOnUiThread { bloodView?.requestFrame() } },
+            ).also { it.start() }
         }
 
         val wm = Maia2WeightManager(File(filesDir, "weights"))
@@ -228,9 +236,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleClipboardRequest(req: String) {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    private fun handleHostEffect(req: String) {
         if (req == "PASTE") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             val clip = cm.primaryClip
             val text = if (clip != null && clip.itemCount > 0) {
                 clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
@@ -255,10 +263,12 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
             }
         } else if (req.startsWith("COPY:")) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             val fen = req.removePrefix("COPY:")
             cm.setPrimaryClip(ClipData.newPlainText("jchess FEN", fen))
             Toast.makeText(this, "FEN copied", Toast.LENGTH_SHORT).show()
         } else if (req.startsWith("COPY_PGN:")) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             val pgn = req.removePrefix("COPY_PGN:")
             cm.setPrimaryClip(ClipData.newPlainText("jchess PGN", pgn))
             Toast.makeText(this, "PGN copied", Toast.LENGTH_SHORT).show()
@@ -964,6 +974,8 @@ class MainActivity : ComponentActivity() {
         bleTransport = null
         chessComClient?.shutdown()
         chessComClient = null
+        hostEffectDispatcher?.stop()
+        hostEffectDispatcher = null
         engineHost?.stop()
         engineHost = null
         maia2Engine?.close()

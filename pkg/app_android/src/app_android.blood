@@ -5,6 +5,8 @@ extern service Bridge {
     fn register_engine_jni(vm: u64) = "jchess_register_engine_jni";
     fn push_cmd(cmd: [u8]) -> bool = "jchess_engine_push_cmd";
     fn pop_line(mut out: [u8]) -> u64 = "jchess_engine_pop_line";
+    fn pop_ctrl_line(mut out: [u8]) -> u64 = "jchess_engine_pop_ctrl_line";
+    fn pop_lifecycle(mut out: [u8]) -> u64 = "jchess_engine_pop_lifecycle";
     fn clip_push_req(req: [u8]) -> bool = "jchess_clip_push_req";
     fn clip_pop_in(mut out: [u8]) -> u64 = "jchess_clip_pop_in";
 }
@@ -21,6 +23,8 @@ pub struct Session {
     pub surface: ui.android.Surface<ui_chess.Msg>
     pub app: ui_chess.BoardApp
     pub engine_session: engine.Session
+    pub active_engine_epoch: u64 = 0u64
+    pub engine_waiting_for_start: bool = true
     pub assets_dir: str = "assets"
     pub pending_uci_cmds: Vec<str> = Vec.new<str>()
     pub pending_uci_head: u64 = 0u64
@@ -149,13 +153,14 @@ priv fn sync_android_engine_focus(mut s: Session) {
         }
         s.engine_session = engine.Session.new(move cfg)
         if is_bundled_uci {
+            s.engine_waiting_for_start = true
             s.pending_uci_cmds.push("__SWITCH__:${s.synced_engine_id}")
             s.app.banner = ui_chess.StatusBanner.None
-            let start_cmds = s.engine_session.start()
-            enqueue_uci_cmds(mut s, move start_cmds)
         } else if s.synced_engine_id == "maia2" && s.app.maia2.is_ready() {
+            s.engine_waiting_for_start = false
             s.app.banner = ui_chess.StatusBanner.None
         } else {
+            s.engine_waiting_for_start = false
             s.app.banner = ui_chess.StatusBanner.WeightMissing
         }
         s.app.on_position_changed()
@@ -464,33 +469,130 @@ priv fn sync_android_engine_focus(mut s: Session) {
     }
 }
 
+priv fn build_android_engine_config(s: Session) -> engine.Config {
+    let is_lc0 = s.synced_engine_id == "lc0"
+    engine.Config {
+        hash_mb: s.synced_hash_mb,
+        threads: s.synced_threads,
+        multipv: s.synced_multipv,
+        mobile_profile: true,
+        lc0_verbose_move_stats: s.synced_lc0_vms,
+        weights_or_eval_path: if is_lc0 { s.app.lc0_weight_path.clone() } else { "" },
+        syzygy_path: s.app.syzygy_path.clone(),
+    }
+}
+
+priv fn handle_android_lifecycle_event(mut s: Session, raw: str) {
+    // Format: `epoch|kind|code|detail`
+    let p1 = try { raw.find("|")? } catch { std.NotFound => return }
+    let rest1 = raw[p1 + 1u64..raw.len()]
+    let p2 = try { rest1.find("|")? } catch { std.NotFound => return }
+    let rest2 = rest1[p2 + 1u64..rest1.len()]
+    let p3 = try { rest2.find("|")? } catch { std.NotFound => return }
+    let epoch = std.num.parse_u64(raw[0u64..p1]) ?? 0u64
+    let kind = std.num.parse_i64(rest1[0u64..p2]) ?? 0i64
+    let code = std.num.parse_i64(rest2[0u64..p3]) ?? 0i64
+    let detail = rest2[p3 + 1u64..rest2.len()].clone()
+
+    if kind == 1i64 {
+        // EVENT_STARTED(epoch, engine_id)
+        if epoch > s.active_engine_epoch {
+            s.active_engine_epoch = epoch
+            s.engine_waiting_for_start = false
+            s.pending_uci_cmds.clear()
+            s.pending_uci_head = 0u64
+            let cfg = build_android_engine_config(s)
+            s.engine_session = engine.Session.new(move cfg)
+            let start_cmds = s.engine_session.start()
+            enqueue_uci_cmds(mut s, move start_cmds)
+            s.last_engine_gen = .None
+            s.app.engine_host_note = ""
+            s.dirty = true
+        }
+    } else if kind == 2i64 || kind == 3i64 || kind == 4i64 {
+        // EVENT_EXITED (2) / EVENT_SPAWN_FAILED (3) / EVENT_WRITE_FAILED (4)
+        if epoch > 0u64 && s.active_engine_epoch > 0u64 && epoch != s.active_engine_epoch {
+            // Stale termination from a superseded incarnation: ignore.
+            return
+        }
+        let cls = if kind == 3i64 {
+            engine.FaultClass.SpawnFailed
+        } else if kind == 4i64 {
+            engine.FaultClass.BrokenPipe
+        } else if code != 0i64 {
+            engine.FaultClass.NonZeroExit
+        } else {
+            engine.FaultClass.UnexpectedEof
+        }
+        let reason = if kind == 3i64 {
+            if detail.is_empty() { "Engine failed to start" } else { detail.clone() }
+        } else if kind == 4i64 {
+            "Engine pipe broken"
+        } else {
+            "Engine exited (code $code)"
+        }
+        let _ = s.engine_session.on_transport_fault(cls, reason.clone(), .Some(code.to_i32()), detail)
+        s.engine_waiting_for_start = true
+        s.pending_uci_cmds.clear()
+        s.pending_uci_head = 0u64
+        s.last_engine_gen = .None
+        s.review_active_gen = 0u64
+        s.threat_active_gen = 0u64
+        s.threat_main_score = .None
+        s.app.engine_host_note = reason
+        s.dirty = true
+    }
+}
+
+priv fn parse_epoch_prefixed_line(raw: str) -> (u64, str) {
+    let pipe = try { raw.find("|")? } catch { std.NotFound => return (0u64, raw.clone()) }
+    if pipe == 0u64 || pipe > 20u64 {
+        return (0u64, raw.clone())
+    }
+    let ep = try {
+        std.num.parse_u64(raw[0u64..pipe])?
+    } catch {
+        std.Overflow | std.Malformed => return (0u64, raw.clone())
+    }
+    (ep, raw[pipe + 1u64..raw.len()].clone())
+}
+
 priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
-    // 1. Drain up to 24 stdout lines from Stockfish ring buffer -> engine.Session -> AnalysisInbox
     let scratch = Vec.filled<u8>(2048u64, 0u8)
+
+    // 0. Drain typed epoch-tagged lifecycle events FIRST (never dropped by stdout info flood)
+    let lc_count = 0u64
+    while lc_count < 16u64 {
+        let ln = Bridge.pop_lifecycle(mut scratch.view_of_mut())
+        if ln == 0u64 {
+            break
+        }
+        let ev = try { std.text.from_utf8_slice(scratch.slice(0u64, ln))? } catch { std.Malformed { .. } => { lc_count = lc_count + 1u64; continue } }
+        if !ev.is_empty() {
+            handle_android_lifecycle_event(mut s, ev)
+        }
+        lc_count = lc_count + 1u64
+    }
+
+    // 1. Drain lossless critical control lines first, then up to 24 stdout info lines
     let count = 0u64
     while count < 24u64 {
-        let n = Bridge.pop_line(mut scratch.view_of_mut())
+        let n = Bridge.pop_ctrl_line(mut scratch.view_of_mut())
+        if n == 0u64 {
+            n = Bridge.pop_line(mut scratch.view_of_mut())
+        }
         if n == 0u64 {
             break
         }
-        let line = try { std.text.from_utf8_slice(scratch.slice(0u64, n))? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
-        if !line.is_empty() {
-            if line == "__ENGINE_EXITED__" {
-                let cfg = engine.Config {
-                    hash_mb: s.synced_hash_mb,
-                    threads: s.synced_threads,
-                    multipv: s.synced_multipv,
-                    mobile_profile: true,
-                    syzygy_path: s.app.syzygy_path.clone(),
-                }
-                s.engine_session = engine.Session.new(cfg)
-                let start_cmds = s.engine_session.start()
-                enqueue_uci_cmds(mut s, move start_cmds)
-                s.last_engine_gen = .None
-                s.review_active_gen = 0u64
-                s.threat_active_gen = 0u64
-                s.threat_main_score = .None
-                s.dirty = true
+        let raw_line = try { std.text.from_utf8_slice(scratch.slice(0u64, n))? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
+        if !raw_line.is_empty() {
+            let (line_epoch, line) = parse_epoch_prefixed_line(raw_line)
+            if line_epoch > 0u64 && line_epoch != s.active_engine_epoch {
+                // Stale stdout line from a previous process incarnation: drop.
+                count = count + 1u64
+                continue
+            }
+            if line.is_empty() {
                 count = count + 1u64
                 continue
             }
@@ -588,12 +690,21 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         count = count + 1u64
     }
 
-    // 2. Sync active board focus generation -> push queued UCI commands to Stockfish ring buffer
+    // 2. Sync active board focus generation -> push epoch-tagged UCI commands to stdin ring buffer
     sync_android_engine_focus(mut s)
     while s.pending_uci_head < s.pending_uci_cmds.len() {
         let cmd = s.pending_uci_cmds[s.pending_uci_head]
-        let bytes = std.bytes.of_str(cmd)
-        let _ = Bridge.push_cmd(bytes.view_of())
+        let wire = if cmd.starts_with("__SWITCH__:") || cmd.starts_with("__RESTART__:") {
+            cmd.clone()
+        } else if s.active_engine_epoch > 0u64 && !s.engine_waiting_for_start {
+            "${s.active_engine_epoch}|${cmd}"
+        } else {
+            ""
+        }
+        if !wire.is_empty() {
+            let bytes = std.bytes.of_str(wire)
+            let _ = Bridge.push_cmd(bytes.view_of())
+        }
         s.pending_uci_head = s.pending_uci_head + 1u64
     }
     s.pending_uci_cmds.clear()
@@ -929,14 +1040,15 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
         syzygy_path,
     }
     let engine_session = engine.Session.new(move cfg)
-    let start_cmds = engine_session.start()
     let surface = ui.android.Surface.new<ui_chess.Msg>(1024u64, .Dark)
     let session = Session {
         surface,
         app,
         engine_session,
+        active_engine_epoch: 0u64,
+        engine_waiting_for_start: true,
         assets_dir,
-        pending_uci_cmds: start_cmds,
+        pending_uci_cmds: Vec.new<str>(),
     }
     std.hot.box_new<Session>(move session)
 }

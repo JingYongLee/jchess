@@ -18,6 +18,8 @@ typedef struct {
 } LineQueue;
 
 static LineQueue g_stdout_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static LineQueue g_ctrl_q   = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static LineQueue g_lifecycle_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_stdin_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_clip_in_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -64,6 +66,16 @@ bool jchess_engine_push_cmd(const uint8_t *ptr, size_t len) {
 // Called by Blood render thread (app_android.blood) to pop one UCI stdout line from Stockfish.
 uint64_t jchess_engine_pop_line(uint8_t *out, size_t cap) {
     return (uint64_t)queue_pop(&g_stdout_q, out, cap);
+}
+
+// Lossless critical UCI control lines (`uciok`, `readyok`, `bestmove`, `CRITICAL ERROR`).
+uint64_t jchess_engine_pop_ctrl_line(uint8_t *out, size_t cap) {
+    return (uint64_t)queue_pop(&g_ctrl_q, out, cap);
+}
+
+// Typed epoch-tagged engine lifecycle events (`epoch|kind|code|detail`).
+uint64_t jchess_engine_pop_lifecycle(uint8_t *out, size_t cap) {
+    return (uint64_t)queue_pop(&g_lifecycle_q, out, cap);
 }
 
 // Clipboard bridge: Blood pushes "PASTE" or "COPY:<fen>" requests; Kotlin feeds pasted PGN/FEN.
@@ -122,6 +134,110 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedLine(
     if (!bytes) return JNI_FALSE;
     bool ok = queue_push(&g_stdout_q, (const uint8_t *)bytes, (size_t)len);
     (*env)->ReleaseByteArrayElements(env, line, bytes, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+static bool is_critical_uci_line(const char *s, size_t len) {
+    if (len == 5 && memcmp(s, "uciok", 5) == 0) return true;
+    if (len == 7 && memcmp(s, "readyok", 7) == 0) return true;
+    if (len >= 9 && memcmp(s, "bestmove ", 9) == 0) return true;
+    if (len >= 27 && memcmp(s, "info string CRITICAL ERROR:", 27) == 0) return true;
+    return false;
+}
+
+static size_t format_u64_dec(uint64_t v, char *dst, size_t cap) {
+    char tmp[24];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    if (n > cap) n = cap;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+static size_t format_i32_dec(int32_t v, char *dst, size_t cap) {
+    if (cap == 0) return 0;
+    size_t pos = 0;
+    uint64_t mag;
+    if (v < 0) {
+        dst[pos++] = '-';
+        mag = (uint64_t)(-(int64_t)v);
+    } else {
+        mag = (uint64_t)v;
+    }
+    return pos + format_u64_dec(mag, dst + pos, cap - pos);
+}
+
+// Epoch-tagged UCI stdout line: critical control lines go to lossless g_ctrl_q.
+JNIEXPORT jboolean JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedEpochLine(
+    JNIEnv *env,
+    jclass cls,
+    jlong epoch,
+    jbyteArray line
+) {
+    (void)cls;
+    if (!line || epoch <= 0) return JNI_FALSE;
+    jsize len = (*env)->GetArrayLength(env, line);
+    if (len <= 0) return JNI_FALSE;
+    jbyte *bytes = (*env)->GetByteArrayElements(env, line, NULL);
+    if (!bytes) return JNI_FALSE;
+    uint8_t buf[JCHESS_LINE_MAX];
+    size_t pos = format_u64_dec((uint64_t)epoch, (char *)buf, 32);
+    buf[pos++] = '|';
+    size_t copy_len = (size_t)len;
+    if (pos + copy_len >= JCHESS_LINE_MAX) {
+        copy_len = JCHESS_LINE_MAX - 1 - pos;
+    }
+    memcpy(buf + pos, bytes, copy_len);
+    bool critical = is_critical_uci_line((const char *)bytes, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, line, bytes, JNI_ABORT);
+    bool ok = queue_push(critical ? &g_ctrl_q : &g_stdout_q, buf, pos + copy_len);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// Typed epoch-tagged engine lifecycle event: `epoch|kind|code|detail`.
+JNIEXPORT jboolean JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedLifecycle(
+    JNIEnv *env,
+    jclass cls,
+    jlong epoch,
+    jint kind,
+    jint code,
+    jbyteArray detail
+) {
+    (void)cls;
+    uint8_t buf[JCHESS_LINE_MAX];
+    size_t pos = format_u64_dec(epoch > 0 ? (uint64_t)epoch : 0u, (char *)buf, 32);
+    buf[pos++] = '|';
+    pos += format_i32_dec((int32_t)kind, (char *)(buf + pos), 16);
+    buf[pos++] = '|';
+    pos += format_i32_dec((int32_t)code, (char *)(buf + pos), 16);
+    buf[pos++] = '|';
+    if (detail) {
+        jsize dlen = (*env)->GetArrayLength(env, detail);
+        if (dlen > 0) {
+            jbyte *bytes = (*env)->GetByteArrayElements(env, detail, NULL);
+            if (bytes) {
+                size_t copy_len = (size_t)dlen;
+                if (pos + copy_len >= JCHESS_LINE_MAX) {
+                    copy_len = JCHESS_LINE_MAX - 1 - pos;
+                }
+                memcpy(buf + pos, bytes, copy_len);
+                pos += copy_len;
+                (*env)->ReleaseByteArrayElements(env, detail, bytes, JNI_ABORT);
+            }
+        }
+    }
+    bool ok = queue_push(&g_lifecycle_q, buf, pos);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -334,6 +450,8 @@ void jchess_register_engine_jni(uint64_t vm_raw) {
     }
     static const JNINativeMethod methods[] = {
         { "nativeFeedLine", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedLine },
+        { "nativeFeedEpochLine", "(J[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedEpochLine },
+        { "nativeFeedLifecycle", "(JII[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedLifecycle },
         { "nativePopCmd", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmd },
         { "nativePopClipReq", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq },
         { "nativeFeedClipText", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedClipText },
