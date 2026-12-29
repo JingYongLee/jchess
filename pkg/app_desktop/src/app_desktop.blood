@@ -20,6 +20,7 @@ priv struct DesktopSyncState {
     pub review_active_gen: u64 = 0u64
     pub last_explorer_key: str = ""
     pub last_cloud_fen: str = ""
+    pub last_dl_poll_ns: u64 = 0u64
 }
 
 priv fn send_raw_uci(mut eng: engine.SubprocessEngine, line: str) {
@@ -339,6 +340,7 @@ priv fn invalidate_main_slot(mut r: ui.app.Runner<ui.app.Main, ui_chess.Msg>) {
 priv fn tick_desktop_frame(
     mut s: ui_chess.BoardApp,
     mut st: DesktopSyncState,
+    mut jobs: DesktopAsyncJobs,
     assets_dir: str,
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let dirty = false
@@ -368,9 +370,15 @@ priv fn tick_desktop_frame(
         dirty = true
     }
     if s.maia2_dl.is_active() || s.lc0_dl.is_active() {
-        if poll_desktop_downloads(mut s) {
-            dirty = true
+        if now_ns >= st.last_dl_poll_ns + 100_000_000u64 {
+            st.last_dl_poll_ns = now_ns
+            if poll_desktop_downloads(mut s) {
+                dirty = true
+            }
         }
+    }
+    if jobs.poll(mut s, now_ns) {
+        dirty = true
     }
     if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
         if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
@@ -392,7 +400,7 @@ priv fn tick_desktop_frame(
             vi = vi + 1u64
         }
     }
-    if drain_desktop_host_effects(mut s, assets_dir) {
+    if drain_desktop_host_effects(mut s, mut jobs, assets_dir, now_ns) {
         dirty = true
     }
     dirty
@@ -411,6 +419,8 @@ priv fn run_desktop_with_engine(
     let opened = false
     let initial_sync_frames: u8 = 0u8
     let clean = true
+    let jobs = DesktopAsyncJobs {}
+    defer jobs.shutdown()
     let sync_st = DesktopSyncState {
         synced_threads: s.engine_threads,
         synced_hash_mb: s.engine_hash_mb,
@@ -442,7 +452,7 @@ priv fn run_desktop_with_engine(
         }
 
         let dirty = sync_main_slot_metrics(mut r, mut s)
-        if tick_desktop_frame(mut s, mut sync_st, assets_dir) {
+        if tick_desktop_frame(mut s, mut sync_st, mut jobs, assets_dir) {
             dirty = true
         }
         if step_live_engine(mut eng, mut s, mut sync_st) {
@@ -492,7 +502,7 @@ priv fn run_desktop_with_engine(
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
                     ui_chess.on(mut s, move msg, mut sink)
-                    let _ = drain_desktop_host_effects(mut s, assets_dir)
+                    let _ = drain_desktop_host_effects(mut s, mut jobs, assets_dir, std.sys.Clock.now())
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
@@ -528,6 +538,8 @@ priv fn run_desktop_no_engine(
     let opened = false
     let initial_sync_frames: u8 = 0u8
     let clean = true
+    let jobs = DesktopAsyncJobs {}
+    defer jobs.shutdown()
     let sync_st = DesktopSyncState {}
     defer { if !clean { r.abort_turn() } }
 
@@ -552,7 +564,7 @@ priv fn run_desktop_no_engine(
         }
 
         let dirty = sync_main_slot_metrics(mut r, mut s)
-        if tick_desktop_frame(mut s, mut sync_st, assets_dir) {
+        if tick_desktop_frame(mut s, mut sync_st, mut jobs, assets_dir) {
             dirty = true
         }
         if dirty {
@@ -599,7 +611,7 @@ priv fn run_desktop_no_engine(
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
                     ui_chess.on(mut s, move msg, mut sink)
-                    let _ = drain_desktop_host_effects(mut s, assets_dir)
+                    let _ = drain_desktop_host_effects(mut s, mut jobs, assets_dir, std.sys.Clock.now())
                     let _ = s.flush_auto_save()
                     pump = r.end_on_any(slot, move sink)
                 }
@@ -804,7 +816,7 @@ pub fn main() -> u8 {
         }
     }
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
-        init_desktop_lichess_auth(mut app)
+        init_desktop_lichess_auth(mut app, assets_dir)
         let spawned: Option<engine.SubprocessEngine> = try {
             let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
             let started = try {

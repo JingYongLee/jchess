@@ -25,7 +25,7 @@ class Maia2WeightManager(private val weightsDir: File) {
             id = "maia2_rapid_onnx",
             fileName = "maia2_rapid.onnx",
             url = "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx",
-            expectedSha256 = "",
+            expectedSha256 = "0586eb4c157f10087789d0d94c595e07bbb4063646ea70aa5bfaf48f29f94326",
             sizeBytes = 44_040_192L,
         )
     }
@@ -43,7 +43,7 @@ class Maia2WeightManager(private val weightsDir: File) {
     ): Result<File> = runCatching {
         weightsDir.mkdirs()
         val target = weightFile(spec)
-        val tmp = File(weightsDir, "${spec.fileName}.tmp")
+        val tmp = File(weightsDir, "${spec.fileName}.${System.nanoTime()}.tmp")
         val conn = (URL(spec.url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -69,15 +69,22 @@ class Maia2WeightManager(private val weightsDir: File) {
                     }
                 }
             }
-            if (spec.expectedSha256.isNotEmpty()) {
-                val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actual.equals(spec.expectedSha256, ignoreCase = true)) {
-                    tmp.delete()
-                    error("SHA-256 mismatch for ${spec.id}: expected ${spec.expectedSha256}, got $actual")
-                }
+            require(spec.expectedSha256.isNotEmpty()) { "Missing pinned SHA-256 for ${spec.id}" }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actual.equals(spec.expectedSha256, ignoreCase = true)) {
+                tmp.delete()
+                error("SHA-256 mismatch for ${spec.id}: expected ${spec.expectedSha256}, got $actual")
             }
-            if (target.exists()) target.delete()
-            check(tmp.renameTo(target)) { "Failed to finalize ${target.absolutePath}" }
+            if (!tmp.renameTo(target)) {
+                val backup = File(weightsDir, "${spec.fileName}.bak")
+                if (target.exists()) target.renameTo(backup)
+                if (!tmp.renameTo(target)) {
+                    if (backup.exists()) backup.renameTo(target)
+                    tmp.delete()
+                    error("Failed to finalize ${target.absolutePath}")
+                }
+                if (backup.exists()) backup.delete()
+            }
             target
         } finally {
             conn.disconnect()

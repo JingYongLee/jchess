@@ -1,5 +1,76 @@
 namespace app_desktop
 
+priv fn parent_dir_of(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    if parts.len() <= 1u64 {
+        return ""
+    }
+    let out = ""
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        if i == 0u64 {
+            out = parts[0u64].clone()
+        } else {
+            out = "${out}/${parts[i]}"
+        }
+        i = i + 1u64
+    }
+    if out.is_empty() && path.starts_with("/") {
+        return "/"
+    }
+    out
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Resolves `desktop_host_helper.py` anchored to explicit override, executable directory,
+/// or `assets_dir`'s parent directory — never falling back to arbitrary CWD.
+priv fn resolve_helper_path(assets_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("JCHESS_HELPER_PATH") is .Some(override_p) && !override_p.is_empty() {
+        if path_exists(override_p) {
+            return .Some(override_p)
+        }
+    }
+    let exe_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exe_opt is .Some(exe_p) && !exe_p.is_empty() {
+        let exe_dir = parent_dir_of(exe_p)
+        if !exe_dir.is_empty() {
+            let bundled = "${exe_dir}/scripts/desktop_host_helper.py"
+            if path_exists(bundled) {
+                return .Some(bundled)
+            }
+        }
+    }
+    let assets_parent = parent_dir_of(assets_dir)
+    if !assets_parent.is_empty() {
+        let beside_assets = "${assets_parent}/scripts/desktop_host_helper.py"
+        if path_exists(beside_assets) {
+            return .Some(beside_assets)
+        }
+    }
+    .None
+}
+
+priv fn desktop_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return "${xdg}/jchess"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return "${home}/.local/share/jchess"
+    }
+    "/tmp/jchess"
+}
+
 priv fn run_python_capture(args: [str]) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("python3")
     for a in args {
@@ -17,18 +88,56 @@ priv fn run_python_capture(args: [str]) -> Option<str> needs { std.sys.Process }
     }
 }
 
-priv fn run_helper(args: [str]) -> str needs { std.sys.Process } {
+priv fn run_helper_sync(assets_dir: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(helper) = resolve_helper_path(assets_dir) else { return "" }
     let argv = Vec.with_capacity<str>(args.len() + 1u64)
-    argv.push("scripts/desktop_host_helper.py")
+    argv.push(helper)
     for a in args {
         argv.push(a.clone())
     }
     run_python_capture(argv.view_of()) ?? ""
 }
 
-priv fn copy_to_clipboard(text: str) needs { std.sys.Process } {
-    let argv: [str; 3] = ["-c", "import sys; sys.path.insert(0, 'scripts'); import desktop_host_helper as h; h.cmd_clip_copy(sys.argv[1])", text.clone()]
-    let _ = run_python_capture(argv)
+/// Pipes `text` over stdin to `desktop_host_helper.py clip_copy` via `std.sys.spawn_io`
+/// (zero `python3 -c` argv leakage).
+priv fn copy_to_clipboard(assets_dir: str, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(helper) = resolve_helper_path(assets_dir) else { return }
+    let cmd = std.sys.command("python3")
+    cmd.args.push(helper)
+    cmd.args.push("clip_copy")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => {
+            let payload = std.bytes.Bytes.new()
+            payload.push_str(text)
+            let _ = try {
+                child.write_all(payload.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            child.close_stdin()
+            let _ = try {
+                let _ = child.wait()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        },
+        .None => {},
+    }
 }
 
 priv fn desktop_export_path(filename: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -44,10 +153,188 @@ priv fn desktop_export_path(filename: str) -> str needs { std.sys.Fs, std.sys.En
     "/tmp/${filename}"
 }
 
-/// Drains all 22 `ui_chess.HostEffect` variants on Desktop (Linux / macOS) for 100% mobile parity.
+@derive(Copy, Eq)
+priv enum AsyncJobKind {
+    Masters
+    CloudEval
+    Tablebase
+    LoadGame
+    OAuth
+}
+
+priv struct AsyncHelperJob {
+    pub kind: AsyncJobKind
+    pub child: std.sys.IoChild
+    pub buf: std.bytes.Bytes
+    pub acc: str
+    pub deadline_ns: u64
+}
+
+/// Bounded non-blocking worker pool (one slot per network/OAuth lane) backed by `std.sys.spawn_io`.
+/// Keeps the Desktop UI render thread responsive while network/OAuth requests run.
+pub struct DesktopAsyncJobs {
+    priv explorer: Option<AsyncHelperJob> = .None
+    priv cloud_eval: Option<AsyncHelperJob> = .None
+    priv tablebase: Option<AsyncHelperJob> = .None
+    priv load_game: Option<AsyncHelperJob> = .None
+    priv oauth: Option<AsyncHelperJob> = .None
+}
+
+priv fn consume_job_opt(move opt: Option<AsyncHelperJob>) needs { std.sys.Process } {
+    match move opt {
+        .Some(AsyncHelperJob { child, .. }) => child.abort(),
+        .None => {},
+    }
+}
+
+priv fn abort_slot(mut slot: Option<AsyncHelperJob>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .None)
+    consume_job_opt(move old)
+}
+
+priv fn spawn_async_slot(
+    mut slot: Option<AsyncHelperJob>,
+    assets_dir: str,
+    kind: AsyncJobKind,
+    args: [str],
+    now_ns: u64,
+    timeout_ns: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    abort_slot(mut slot)
+    let .Some(helper) = resolve_helper_path(assets_dir) else { return }
+    let cmd = std.sys.command("python3")
+    cmd.args.push(helper)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => {
+            let prev = std.mem.replace(
+                mut slot,
+                .Some(AsyncHelperJob {
+                    kind,
+                    child: move child,
+                    buf: std.bytes.Bytes.new(),
+                    acc: "",
+                    deadline_ns: now_ns + timeout_ns,
+                }),
+            )
+            consume_job_opt(move prev)
+        },
+        .None => {},
+    }
+}
+
+priv fn poll_async_slot(
+    mut slot: Option<AsyncHelperJob>,
+    mut app: ui_chess.BoardApp,
+    now_ns: u64,
+) -> bool needs { std.sys.Process } {
+    let cur = std.mem.replace(mut slot, .None)
+    let .Some(job) = move cur else { return false }
+    if now_ns > job.deadline_ns {
+        let AsyncHelperJob { child, .. } = move job
+        child.abort()
+        return false
+    }
+    let eof = false
+    let reads = 0u32
+    while reads < 8u32 {
+        job.buf.clear()
+        let n_opt: Option<u64> = try {
+            .Some(job.child.read_stdout_within(mut job.buf, 0u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut {
+                    .None
+                } else {
+                    .Some(0u64)
+                }
+            }
+        }
+        match n_opt {
+            .None => { break },
+            .Some(0u64) => {
+                eof = true
+                break
+            },
+            .Some(_) => {
+                let chunk = std.text.from_utf8_lossy(job.buf.view_of())
+                job.acc = "${job.acc}${chunk}"
+            },
+        }
+        reads = reads + 1u32
+    }
+    if !eof {
+        let prev = std.mem.replace(mut slot, .Some(move job))
+        consume_job_opt(move prev)
+        return false
+    }
+    let AsyncHelperJob { kind, child, acc, .. } = move job
+    child.abort()
+    let payload = acc.trim()
+    if payload.is_empty() {
+        return false
+    }
+    match kind {
+        AsyncJobKind.Masters | AsyncJobKind.CloudEval | AsyncJobKind.OAuth => {
+            app.apply_masters_payload(payload)
+            true
+        },
+        AsyncJobKind.Tablebase => {
+            app.apply_tablebase_payload(payload)
+            true
+        },
+        AsyncJobKind.LoadGame => {
+            let _ = app.import_pgn(payload)
+            true
+        },
+    }
+}
+
+pub fn DesktopAsyncJobs.poll(
+    mut jobs: DesktopAsyncJobs,
+    mut app: ui_chess.BoardApp,
+    now_ns: u64,
+) -> bool needs { std.sys.Process } {
+    let changed = false
+    if poll_async_slot(mut jobs.explorer, mut app, now_ns) { changed = true }
+    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns) { changed = true }
+    if poll_async_slot(mut jobs.tablebase, mut app, now_ns) { changed = true }
+    if poll_async_slot(mut jobs.load_game, mut app, now_ns) { changed = true }
+    if poll_async_slot(mut jobs.oauth, mut app, now_ns) { changed = true }
+    changed
+}
+
+pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth } = move jobs
+    consume_job_opt(move explorer)
+    consume_job_opt(move cloud_eval)
+    consume_job_opt(move tablebase)
+    consume_job_opt(move load_game)
+    consume_job_opt(move oauth)
+}
+
+/// Drains all `ui_chess.HostEffect` variants on Desktop (Linux / macOS), dispatching
+/// network/OAuth effects off the UI thread via `DesktopAsyncJobs`.
 pub fn drain_desktop_host_effects(
     mut app: ui_chess.BoardApp,
+    mut jobs: DesktopAsyncJobs,
     assets_dir: str,
+    now_ns: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let effects = app.drain_host_effects()
     if effects.is_empty() {
@@ -57,7 +344,7 @@ pub fn drain_desktop_host_effects(
     for eff in move effects {
         match move eff {
             ui_chess.HostEffect.ClipboardPaste => {
-                let pasted = run_helper(["clip_paste"])
+                let pasted = run_helper_sync(assets_dir, ["clip_paste"])
                 if !pasted.is_empty() {
                     if !app.import_fen(pasted) {
                         let _ = app.import_pgn(pasted)
@@ -67,10 +354,10 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.ClipboardCopyFen { fen } => {
-                copy_to_clipboard(fen)
+                copy_to_clipboard(assets_dir, fen)
             },
             ui_chess.HostEffect.CopyPgn { pgn } => {
-                copy_to_clipboard(pgn)
+                copy_to_clipboard(assets_dir, pgn)
             },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
                 let out_path = desktop_export_path("jchess_export.png")
@@ -81,75 +368,47 @@ pub fn drain_desktop_host_effects(
                 let _ = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path)
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
-                let res = run_helper(["tablebase", fen])
-                if !res.is_empty() {
-                    app.apply_tablebase_payload(res)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.tablebase, assets_dir, AsyncJobKind.Tablebase, ["tablebase", fen], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.MastersQuery { fen } => {
-                let res = run_helper(["masters", fen])
-                if !res.is_empty() {
-                    app.apply_masters_payload(res)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["masters", fen], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
-                let res = run_helper(["lichess", fen])
-                if !res.is_empty() {
-                    app.apply_masters_payload(res)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["lichess", fen], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
-                let res = run_helper(["player", username, color, fen])
-                if !res.is_empty() {
-                    app.apply_masters_payload(res)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["player", username, color, fen], now_ns, 20_000_000_000u64)
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
-                let res = run_helper(["cloud_eval", fen])
-                if !res.is_empty() {
-                    app.apply_masters_payload(res)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.cloud_eval, assets_dir, AsyncJobKind.CloudEval, ["cloud_eval", fen], now_ns, 10_000_000_000u64)
             },
             ui_chess.HostEffect.LoadMasterGame { id } => {
-                let pgn = run_helper(["load_game", id])
-                if !pgn.is_empty() {
-                    let _ = app.import_pgn(pgn)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.load_game, assets_dir, AsyncJobKind.LoadGame, ["load_game", id], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.LichessAuth => {
-                let res = run_helper(["oauth"])
-                if !res.is_empty() {
-                    app.apply_masters_payload(res)
-                    changed = true
-                }
+                spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["oauth"], now_ns, 95_000_000_000u64)
             },
             ui_chess.HostEffect.LichessDisconnect => {
-                let res = run_helper(["disconnect"])
+                let res = run_helper_sync(assets_dir, ["disconnect"])
                 if !res.is_empty() {
                     app.apply_masters_payload(res)
                     changed = true
                 }
             },
             ui_chess.HostEffect.Maia2Download => {
-                let st = run_helper(["download_start", "maia2"])
+                let st = run_helper_sync(assets_dir, ["download_start", "maia2"])
                 if app.apply_download_status("maia2", st) {
                     changed = true
                 }
             },
             ui_chess.HostEffect.Lc0WeightDownload => {
-                let st = run_helper(["download_start", "lc0"])
+                let st = run_helper_sync(assets_dir, ["download_start", "lc0"])
                 if app.apply_download_status("lc0", st) {
                     changed = true
                 }
             },
             ui_chess.HostEffect.CancelDownload { id } => {
-                let st = run_helper(["download_cancel", id.clone()])
+                let st = run_helper_sync(assets_dir, ["download_cancel", id.clone()])
                 if app.apply_download_status(id, st) {
                     changed = true
                 }
@@ -157,7 +416,7 @@ pub fn drain_desktop_host_effects(
             ui_chess.HostEffect.RequestStaticEval => {},
             ui_chess.HostEffect.PlaySfx { name } => {
                 if app.sound_enabled {
-                    let _ = run_helper(["sfx", name])
+                    let _ = run_helper_sync(assets_dir, ["sfx", name])
                 }
             },
             ui_chess.HostEffect.SaveCurrentGame => {
@@ -167,7 +426,7 @@ pub fn drain_desktop_host_effects(
                 let _ = app.persist_delete_saved_game(id)
             },
             ui_chess.HostEffect.SafImportPgn => {
-                let pasted = run_helper(["clip_paste"])
+                let pasted = run_helper_sync(assets_dir, ["clip_paste"])
                 if !pasted.is_empty() {
                     let _ = app.import_pgn(pasted)
                     changed = true
@@ -196,29 +455,57 @@ pub fn drain_desktop_host_effects(
     changed
 }
 
-/// Restores saved desktop Lichess OAuth session (with automatic username heal) on startup.
-pub fn init_desktop_lichess_auth(mut app: ui_chess.BoardApp) needs { std.sys.Process } {
-    let status = run_helper(["auth_status"])
+/// Reads weight download status directly from disk in Blood (zero Python subprocesses).
+priv fn read_download_status_direct(dl_id: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = desktop_data_dir()
+    let st_path = "${base}/downloads/${dl_id}.status"
+    let raw_opt: Option<str> = try {
+        let bytes = std.sys.Fs.read(st_path)?
+        .Some(std.text.from_utf8_lossy(bytes.view_of()).trim())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if raw_opt is .Some(raw) && !raw.is_empty() {
+        return raw
+    }
+    let fname = if dl_id == "maia2" {
+        "maia2_rapid.onnx"
+    } else if dl_id == "lc0" {
+        "t1-256x10-distilled-swa-2432500.pb.gz"
+    } else {
+        return "NONE"
+    }
+    let w_path = "${base}/weights/${fname}"
+    if path_exists(w_path) {
+        return "READY|${w_path}|1|0|"
+    }
+    "NONE"
+}
+
+/// Restores saved desktop Lichess OAuth session and installed weights on startup.
+pub fn init_desktop_lichess_auth(
+    mut app: ui_chess.BoardApp,
+    assets_dir: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let status = run_helper_sync(assets_dir, ["auth_status"])
     if !status.is_empty() {
         app.apply_masters_payload(status)
     }
-    let m_st = run_helper(["download_status", "maia2"])
-    let _ = app.apply_download_status("maia2", m_st)
-    let l_st = run_helper(["download_status", "lc0"])
-    let _ = app.apply_download_status("lc0", l_st)
+    let _ = app.apply_download_status("maia2", read_download_status_direct("maia2"))
+    let _ = app.apply_download_status("lc0", read_download_status_direct("lc0"))
 }
 
-/// Polls active background weight downloads on Desktop without blocking the UI loop.
-pub fn poll_desktop_downloads(mut app: ui_chess.BoardApp) -> bool needs { std.sys.Process } {
+/// Polls active background weight downloads directly from status files in Blood (zero subprocesses).
+pub fn poll_desktop_downloads(mut app: ui_chess.BoardApp) -> bool needs { std.sys.Fs, std.sys.Env } {
     let dirty = false
     if app.maia2_dl.is_active() {
-        let st = run_helper(["download_status", "maia2"])
+        let st = read_download_status_direct("maia2")
         if app.apply_download_status("maia2", st) {
             dirty = true
         }
     }
     if app.lc0_dl.is_active() {
-        let st = run_helper(["download_status", "lc0"])
+        let st = read_download_status_direct("lc0")
         if app.apply_download_status("lc0", st) {
             dirty = true
         }

@@ -61,15 +61,17 @@ def load_auth() -> dict[str, str]:
 
 
 def save_auth(token: str, username: str) -> None:
-    p = config_dir() / "lichess.json"
-    p.write_text(
-        json.dumps({"access_token": token, "username": username}),
-        encoding="utf-8",
-    )
+    d = config_dir()
+    p = d / "lichess.json"
+    tmp = d / f"lichess.{os.getpid()}.tmp"
+    payload = json.dumps({"access_token": token, "username": username}).encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        p.chmod(0o600)
-    except OSError:
-        pass
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
 
 
 def clear_auth() -> None:
@@ -276,27 +278,49 @@ def cmd_oauth() -> str:
     auth_url = f"https://lichess.org/oauth?{params}"
     result: dict[str, str] = {}
 
+    class ReusableHTTPServer(http.server.HTTPServer):
+        allow_reuse_address = True
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/oauth/lichess":
+                self.send_response(404)
+                self.end_headers()
+                return
             qs = urllib.parse.parse_qs(parsed.query)
             if qs.get("state", [""])[0] == state and "code" in qs:
                 result["code"] = qs["code"][0]
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"<html><body><h3>jchess connected to Lichess. You may close this tab.</h3></body></html>")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    b"<html><body><h3>jchess connected to Lichess. You may close this tab.</h3></body></html>"
+                )
+            else:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Invalid OAuth callback state.")
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    opener = shutil.which("xdg-open") or shutil.which("open")
-    if opener:
-        subprocess.Popen([opener, auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    server = http.server.HTTPServer(("127.0.0.1", OAUTH_PORT), Handler)
-    server.timeout = 90.0
-    server.handle_request()
-    server.server_close()
+    # Bind loopback listener BEFORE launching the browser so the callback can never race.
+    server = ReusableHTTPServer(("127.0.0.1", OAUTH_PORT), Handler)
+    try:
+        opener = shutil.which("xdg-open") or shutil.which("open")
+        if opener:
+            subprocess.Popen([opener, auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 90.0
+        while "code" not in result:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            server.timeout = min(remaining, 2.0)
+            server.handle_request()
+    finally:
+        server.server_close()
     code = result.get("code", "")
     if not code:
         return "LICHESS_SIGNED_OUT"
@@ -381,16 +405,18 @@ def ensure_sfx_wav(name: str) -> Path:
     return path
 
 
-WEIGHT_SPECS: dict[str, tuple[str, str, int]] = {
+WEIGHT_SPECS: dict[str, tuple[str, str, int, str]] = {
     "maia2": (
         "maia2_rapid.onnx",
         "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx",
         44_040_192,
+        "0586eb4c157f10087789d0d94c595e07bbb4063646ea70aa5bfaf48f29f94326",
     ),
     "lc0": (
         "t1-256x10-distilled-swa-2432500.pb.gz",
         "https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz",
         36_700_160,
+        "bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406",
     ),
 }
 
@@ -425,7 +451,7 @@ def cmd_download_status(dl_id: str) -> str:
     spec = WEIGHT_SPECS.get(dl_id)
     if spec is None:
         return "NONE"
-    filename, _url, _est = spec
+    filename, _url, _est, _sha = spec
     target = _weights_dir() / filename
     st_path = _downloads_dir() / f"{dl_id}.status"
     if st_path.exists():
@@ -464,16 +490,17 @@ def cmd_download_worker(dl_id: str) -> None:
     spec = WEIGHT_SPECS.get(dl_id)
     if spec is None:
         return
-    filename, url, est_size = spec
+    filename, url, est_size, expected_sha = spec
     target = _weights_dir() / filename
-    tmp = _weights_dir() / f"{filename}.tmp"
+    tmp = _weights_dir() / f"{filename}.{os.getpid()}.tmp"
     cancel_flag = _downloads_dir() / f"{dl_id}.cancel"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "jchess-desktop/0.1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=25) as resp:
             cl = resp.headers.get("Content-Length")
             total = int(cl) if cl and cl.isdigit() and int(cl) > 0 else est_size
             downloaded = 0
+            hasher = hashlib.sha256()
             t_start = time.monotonic()
             t_last = t_start
             ema_bps = 0.0
@@ -489,6 +516,7 @@ def cmd_download_worker(dl_id: str) -> None:
                     if not chunk:
                         break
                     out.write(chunk)
+                    hasher.update(chunk)
                     downloaded += len(chunk)
                     now = time.monotonic()
                     if now - t_last >= 0.12:
@@ -503,7 +531,10 @@ def cmd_download_worker(dl_id: str) -> None:
             _write_dl_status(dl_id, f"VERIFYING|{downloaded}|{total}|0|")
             if downloaded <= 0:
                 raise RuntimeError("Empty download response")
-            tmp.replace(target)
+            actual_sha = hasher.hexdigest()
+            if actual_sha.lower() != expected_sha.lower():
+                raise RuntimeError(f"SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})")
+            os.replace(tmp, target)
             _write_dl_status(dl_id, f"READY|{target}|{downloaded}|0|")
     except Exception as exc:
         if tmp.exists():
