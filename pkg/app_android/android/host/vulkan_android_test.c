@@ -867,8 +867,8 @@ static int run_android_text_tests(void) {
     BloodAndroidTextBitmap emoji;
     CHECK(blood_android_text_rasterize(
         text, (const uint8_t *)"😀", 4u, 19.5f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &emoji));
-    CHECK(emoji.argb && !emoji.alpha);
-    CHECK(emoji.argb[(size_t)(emoji.height / 2u) * emoji.width] == 0x40ffb520u);
+    CHECK(emoji.alpha && !emoji.argb);
+    CHECK(emoji.alpha[(size_t)(emoji.height / 2u) * emoji.width] == 0x40u);
     blood_android_text_free_bitmap(&emoji);
     g_ink_rgb = 0xffffff;
 
@@ -1029,7 +1029,7 @@ static int run_text_scratch_tests(void) {
     BloodAndroidTextBitmap b1;
     CHECK(blood_android_text_rasterize(
         t1, (const uint8_t *)"wide color", 10u, 16.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b1));
-    CHECK(b1.argb != NULL && b1.alpha == NULL);
+    CHECK(b1.alpha != NULL && b1.argb == NULL);
     CHECK(g_bitmap_creates == bmp0 + 1);
     CHECK(g_canvas_creates == cnv0 + 1);
     CHECK(g_int_array_creates == arr0 + 1);

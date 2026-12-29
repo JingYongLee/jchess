@@ -40,7 +40,10 @@
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
 
-static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
+static const jint k_face_weights[] = { 400, 500, 600, 700, 400, 300, 400 };
+_Static_assert(
+    sizeof(k_face_weights) / sizeof(k_face_weights[0]) == BLOOD_TEXT_FACE_SLOTS,
+    "k_face_weights must match BLOOD_TEXT_FACE_SLOTS");
 
 // Widths that Android measured before. Every presented frame measures each visible line again, and
 // each of those is a call into Java. A full slot is replaced.
@@ -1121,7 +1124,6 @@ bool blood_android_text_rasterize_locale(
 
     // Keep all UI text on the R8 mask atlas plane (avoids Android 16/Pixel 11 Skia channel
     // rounding tripping the RGBA color-emoji plane and sampling R8 as red-on-black).
-    bool color = false;
     {
         alpha = malloc((size_t)total_px);
         if (!alpha) goto cleanup;
@@ -1137,14 +1139,6 @@ bool blood_android_text_rasterize_locale(
             }
             off += (size_t)n;
         }
-    }
-    if (color) {
-        free(alpha);
-        alpha = NULL;
-        argb = malloc((size_t)total_px * sizeof(*argb));
-        if (!argb) goto cleanup;
-        (*env)->GetIntArrayRegion(env, arr, 0, (jsize)total_px, (jint *)argb);
-        if (jni_clear_exc(env)) goto cleanup;
     }
 
     out->width = (uint32_t)w_px;

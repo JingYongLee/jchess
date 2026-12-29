@@ -2,13 +2,12 @@
 set -euo pipefail
 
 # Download exhaustive cross-platform VRT artifacts (Linux Vulkan + macOS Metal)
-# from the latest GitHub Actions CI run so local Linux AI agents can inspect
-# Android, iOS, macOS, and Desktop UI states adversarially without Apple hardware.
+# from the latest completed GitHub Actions CI run on main.
 #
 # Usage:
 #   ./scripts/fetch_ci_vrt.sh [out_dir] [run_id]
 
-OUT_DIR="${1:-/tmp/jchess-ci-vrt}"
+OUT_DIR="${1:-}"
 RUN_ID="${2:-}"
 
 if ! command -v gh >/dev/null 2>&1; then
@@ -17,20 +16,34 @@ if ! command -v gh >/dev/null 2>&1; then
 fi
 
 if [ -z "$RUN_ID" ]; then
-  RUN_ID="$(gh run list --workflow ci.yml --branch main --limit 1 --json databaseId -q '.[0].databaseId')"
+  RUN_ID="$(gh run list --workflow ci.yml --branch main --status completed --limit 1 --json databaseId -q '.[0].databaseId')"
 fi
 
 if [ -z "$RUN_ID" ]; then
-  echo "ERROR: No CI run found for workflow ci.yml on main." >&2
+  echo "ERROR: No completed CI run found for workflow ci.yml on main." >&2
   exit 1
 fi
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jchess-ci-vrt.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
 
-echo "Downloading CI VRT artifacts from run ${RUN_ID} into ${OUT_DIR}..."
-gh run download "$RUN_ID" --name vrt-snapshots-linux --dir "${OUT_DIR}/linux" || true
-gh run download "$RUN_ID" --name vrt-snapshots-macos --dir "${OUT_DIR}/macos" || true
+echo "Downloading CI VRT artifacts from completed run ${RUN_ID}..."
+gh run download "$RUN_ID" --name vrt-snapshots-linux --dir "${STAGE_DIR}/linux"
+gh run download "$RUN_ID" --name vrt-snapshots-macos --dir "${STAGE_DIR}/macos"
 
-echo "Downloaded VRT files:"
-find "$OUT_DIR" -maxdepth 3 -name '*.png' | sort
+if [ -n "$OUT_DIR" ]; then
+  if [ -e "$OUT_DIR" ]; then
+    echo "ERROR: Refusing to overwrite existing path: ${OUT_DIR}" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$OUT_DIR")"
+  mv "$STAGE_DIR" "$OUT_DIR"
+  trap - EXIT
+  FINAL_DIR="$OUT_DIR"
+else
+  trap - EXIT
+  FINAL_DIR="$STAGE_DIR"
+fi
+
+echo "Downloaded VRT files into ${FINAL_DIR}:"
+find "$FINAL_DIR" -maxdepth 3 -name '*.png' | sort

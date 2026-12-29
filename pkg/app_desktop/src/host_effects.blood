@@ -26,11 +26,6 @@ priv fn run_helper(args: [str]) -> str needs { std.sys.Process } {
     run_python_capture(argv.view_of()) ?? ""
 }
 
-priv fn run_bluez(cmd: str) -> str needs { std.sys.Process } {
-    let argv: [str; 2] = ["scripts/bluez_ble_bridge.py", cmd.clone()]
-    run_python_capture(argv) ?? ""
-}
-
 priv fn copy_to_clipboard(text: str) needs { std.sys.Process } {
     let argv: [str; 3] = ["-c", "import sys; sys.path.insert(0, 'scripts'); import desktop_host_helper as h; h.cmd_clip_copy(sys.argv[1])", text.clone()]
     let _ = run_python_capture(argv)
@@ -188,16 +183,13 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.BleCommand { cmd } => {
-                let res = run_bluez(cmd)
-                for line in res.split("\n") {
-                    if !line.is_empty() {
-                        app.apply_ble_payload(line)
-                        changed = true
-                    }
+                if cmd != "STOP" && cmd != "PREFLIGHT" {
+                    app.apply_ble_payload("ERR|Nearby Bluetooth play is available on mobile devices.")
+                    changed = true
                 }
             },
             ui_chess.HostEffect.BleSendMove { uci } => {
-                let _ = run_bluez("MOVE:${uci}")
+                let _ = uci
             },
         }
     }

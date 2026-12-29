@@ -125,17 +125,13 @@ class MainActivity : ComponentActivity() {
         val stockfishPath = File(applicationInfo.nativeLibraryDir, "libstockfish.so").absolutePath
         val patriciaPath = File(applicationInfo.nativeLibraryDir, "libpatricia.so").absolutePath
         val berserkPath = File(applicationInfo.nativeLibraryDir, "libberserk.so").absolutePath
-        val obsidianPath = File(applicationInfo.nativeLibraryDir, "libobsidian.so").absolutePath
         val plentyPath = File(applicationInfo.nativeLibraryDir, "libplentychess.so").absolutePath
-        val recklessPath = File(applicationInfo.nativeLibraryDir, "libreckless.so").absolutePath
         val lc0Path = File(applicationInfo.nativeLibraryDir, "liblc0.so").absolutePath
         val engineMap = buildMap {
             if (File(stockfishPath).exists()) put("stockfish", stockfishPath)
             if (File(patriciaPath).exists()) put("patricia", patriciaPath)
             if (File(berserkPath).exists()) put("berserk", berserkPath)
-            if (File(obsidianPath).exists()) put("obsidian", obsidianPath)
             if (File(plentyPath).exists()) put("plentychess", plentyPath)
-            if (File(recklessPath).exists()) put("reckless", recklessPath)
             if (File(lc0Path).exists()) put("lc0", lc0Path)
         }
 

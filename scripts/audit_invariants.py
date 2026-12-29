@@ -38,12 +38,17 @@ def check_font_face_bindings() -> None:
     print(f"OK: font face bindings ({len(bound_faces)} bound, covering all {len(used_faces)} used in ui_chess)")
 
 
-def check_r8_text_atlas_guard() -> None:
-    src = (ROOT / "pkg/app_android/android/host/text_android.c").read_text()
-    if "bool color = false;" not in src:
-        fail("text_android.c missing `bool color = false;` R8 mask-plane guard (prevents Pixel 11 red-on-black text bug)")
+def check_package_caps_manifests() -> None:
+    """Every workspace package.blood manifest must declare explicit `caps:`."""
+    manifests = sorted((ROOT / "pkg").glob("*/package.blood"))
+    if not manifests:
+        fail("No pkg/*/package.blood manifests found")
+        return
+    missing = [str(m.relative_to(ROOT)) for m in manifests if not re.search(r"^\s*caps\s*:", m.read_text(), re.MULTILINE)]
+    if missing:
+        fail(f"Package manifest(s) missing explicit `caps:` declaration: {', '.join(missing)}")
     else:
-        print("OK: Android text_android.c R8 mask-plane guard present")
+        print(f"OK: all {len(manifests)} workspace package.blood manifests declare explicit caps")
 
 
 def check_icon_safe_zones() -> None:
@@ -141,12 +146,11 @@ def check_apk_16k_alignment() -> None:
     print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment")
 
 
-def check_ui_glyph_coverage() -> None:
+def _read_ttf_codepoints(ttf_path: Path) -> set[int] | None:
     import struct
-    ttf_path = ROOT / "assets/fonts/outfit_regular.ttf"
-    if not ttf_path.exists():
-        fail("missing assets/fonts/outfit_regular.ttf")
-        return
+
+    if not ttf_path.is_file():
+        return None
     data = ttf_path.read_bytes()
     num_tables = struct.unpack(">H", data[4:6])[0]
     cmap_off = None
@@ -157,8 +161,7 @@ def check_ui_glyph_coverage() -> None:
             cmap_off = tbl_off
             break
     if cmap_off is None:
-        fail("outfit_regular.ttf missing cmap table")
-        return
+        return None
     cps: set[int] = set()
     n_sub = struct.unpack(">H", data[cmap_off + 2 : cmap_off + 4])[0]
     for i in range(n_sub):
@@ -172,18 +175,44 @@ def check_ui_glyph_coverage() -> None:
             for s_cp, e_cp in zip(start_codes, end_codes):
                 if s_cp != 0xFFFF:
                     cps.update(range(s_cp, e_cp + 1))
+    return cps
+
+
+def check_ui_glyph_coverage() -> None:
+    fonts = [
+        ROOT / "assets/fonts/outfit_regular.ttf",
+        ROOT / "assets/fonts/outfit_medium.ttf",
+        ROOT / "assets/fonts/outfit_semibold.ttf",
+        ROOT / "assets/fonts/outfit_bold.ttf",
+        ROOT / "assets/fonts/ibm_plex_mono_bold.ttf",
+    ]
+    font_cps: list[tuple[str, set[int]]] = []
+    for fpath in fonts:
+        cps = _read_ttf_codepoints(fpath)
+        if cps is None:
+            fail(f"missing or invalid TTF cmap in {fpath.relative_to(ROOT)}")
+            return
+        font_cps.append((fpath.name, cps))
+
+    # Outfit weights must cover all UI string literals; union with IBM Plex Mono checked per font.
+    outfit_common = set.intersection(*(cps for name, cps in font_cps if name.startswith("outfit_")))
+    ui_pkgs = ["ui_chess", "ui_kit", "app_android", "app_desktop", "app_ios"]
+    str_lit_re = re.compile(r'"((?:[^"\\]|\\.)*)"')
     missing: list[str] = []
-    for p in sorted((ROOT / "pkg/ui_chess/src").glob("*.blood")):
-        for lineno, line in enumerate(p.read_text().splitlines(), 1):
-            if line.strip().startswith("//"):
+    for pkg in ui_pkgs:
+        for p in sorted((ROOT / "pkg" / pkg / "src").glob("*.blood")):
+            if p.name.endswith("_tests.blood"):
                 continue
-            for ch in line:
-                if ord(ch) >= 128 and ord(ch) not in cps:
-                    missing.append(f"{p.name}:{lineno} U+{ord(ch):04X}")
+            for lineno, line in enumerate(p.read_text().splitlines(), 1):
+                code = line.split("//", 1)[0]
+                for m in str_lit_re.finditer(code):
+                    for ch in m.group(1):
+                        if ord(ch) >= 128 and ord(ch) not in outfit_common:
+                            missing.append(f"{pkg}/{p.name}:{lineno} U+{ord(ch):04X}")
     if missing:
-        fail(f"UI text uses glyphs missing from Outfit TTF (renders as tofu box): {missing[:5]}")
+        fail(f"UI string literals use glyphs missing from bundled Outfit TTF weights (tofu box): {missing[:5]}")
         return
-    print(f"OK: all UI glyphs in pkg/ui_chess covered by outfit_regular.ttf ({len(cps)} glyphs)")
+    print(f"OK: all UI string literals across {len(ui_pkgs)} UI packages covered by all {len(fonts)} bundled TTF fonts ({len(outfit_common)} common Outfit glyphs)")
 
 
 def check_vrt_catalog_png_parity() -> None:
@@ -201,7 +230,7 @@ def check_vrt_catalog_png_parity() -> None:
 def main() -> None:
     check_font_face_bindings()
     check_ui_glyph_coverage()
-    check_r8_text_atlas_guard()
+    check_package_caps_manifests()
     check_icon_safe_zones()
     check_gear_icon_aspect_ratio()
     check_oauth_redirect_parity()

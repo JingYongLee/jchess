@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== 1. blood check --all-errors ==="
-blood check --all-errors
+echo "=== 1. blood check --frozen --all-errors ==="
+blood check --frozen --all-errors
 
 echo "=== 2. blood lint + dead code gate ==="
 blood lint
@@ -31,12 +31,15 @@ else
     blood test
 fi
 
-echo "=== 5. Android arm64 16 KiB cdylib (if NDK available) ==="
+echo "=== 5. C23 Android host unit tests (ASan + UBSan) ==="
+./scripts/run_c_host_tests.sh
+
+echo "=== 6. Android arm64 16 KiB cdylib (if NDK available) ==="
 if [ -n "${ANDROID_NDK_HOME:-}" ] || [ -d "/nix/store/ip3lqwcm1jmpqslvncxd0jbj46aa7baw-androidsdk/libexec/android-sdk/ndk/28.2.13676358" ]; then
     ./scripts/build_android_cdylib.sh
 fi
 
-echo "=== 6. Regression invariant audit ==="
+echo "=== 7. Regression invariant audit ==="
 python3 scripts/audit_invariants.py
 
 echo "=== verify OK ==="

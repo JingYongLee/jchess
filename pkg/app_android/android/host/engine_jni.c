@@ -343,7 +343,7 @@ void jchess_register_engine_jni(uint64_t vm_raw) {
         { "nativeMaia2EncodeBoard", "([B)[F", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2EncodeBoard },
         { "nativeMaia2DecodeLogits", "([BI[B[FFZ)[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2DecodeLogits },
     };
-    if ((*env)->RegisterNatives(env, cls, methods, 9) != 0) {
+    if ((*env)->RegisterNatives(env, cls, methods, (jint)(sizeof(methods) / sizeof(methods[0]))) != 0) {
         (*env)->ExceptionClear(env);
     }
     (*env)->DeleteLocalRef(env, cls);

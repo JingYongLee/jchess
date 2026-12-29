@@ -100,7 +100,7 @@ BLOOD_CC="$WRAPPER_CC" blood build pkg/app_desktop/ -o "$STAGE_DIR/jchess-deskto
 echo "=== 4. Stage relocatable tarball (jchess-desktop + lib/libwgpu_native.so + assets + scripts) ==="
 install -m 755 "$WGPU_SO" "$STAGE_DIR/lib/libwgpu_native.so"
 cp -R assets "$STAGE_DIR/assets"
-cp scripts/desktop_host_helper.py scripts/bluez_ble_bridge.py "$STAGE_DIR/scripts/"
+cp scripts/desktop_host_helper.py "$STAGE_DIR/scripts/"
 
 TARBALL="$OUT_DIR/jchess-linux-x86_64.tar.gz"
 tar -czf "$TARBALL" -C "$STAGE_DIR" .
