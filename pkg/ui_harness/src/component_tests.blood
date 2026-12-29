@@ -1,6 +1,32 @@
 namespace ui_harness
 
-/// Structural, a11y, 5-point hit-ownership, and Pseudo-locale gate over the shared `ui_stories` registry.
+priv struct StoryProbe {
+    pub env: ui_stories.StoryEnv
+    pub clicks: u32 = 0u32
+}
+
+priv fn probe_on(mut p: StoryProbe, move _msg: ui_stories.StoryMsg, move cmds: ui.Cmds<ui_stories.StoryMsg>) -> ui.Cmds<ui_stories.StoryMsg> {
+    p.clicks = p.clicks + 1u32
+    cmds
+}
+
+priv fn click_story_control(
+    mut sc: ui.Scene<ui_stories.StoryMsg>,
+    mut probe: StoryProbe,
+    st: ui_stories.StorySpec,
+    icons: ui_stories.StoryIcons,
+    target_id: ui.Id,
+) -> bool {
+    let .Some(r) = sc.rect_of(target_id) else { return false }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    sc.input_with(mut probe, ui.Input.Move { x: cx, y: cy }, |p, mut v| ui_stories.draw_component_story(st, p.env, icons, mut v), probe_on)
+    sc.input_with(mut probe, ui.Input.Down { x: cx, y: cy }, |p, mut v| ui_stories.draw_component_story(st, p.env, icons, mut v), probe_on)
+    sc.input_with(mut probe, ui.Input.Up { x: cx, y: cy }, |p, mut v| ui_stories.draw_component_story(st, p.env, icons, mut v), probe_on)
+    true
+}
+
+/// Structural, a11y, 5-point hit-ownership, disabled-click-blocking, and Pseudo-locale gate over `ui_stories`.
 @tag("native_ui")
 test "component_registry_structural_a11y_and_hit_gate" {
     let stories = ui_stories.component_story_catalog()
@@ -23,15 +49,16 @@ test "component_registry_structural_a11y_and_hit_gate" {
                     locale,
                     reduced_motion: false,
                 }
+                let probe = StoryProbe { env, clicks: 0u32 }
                 let vp_h = if st.h_dp < 520.0 { 520.0 } else { st.h_dp }
                 let sc = ui.Scene.open<ui_stories.StoryMsg>(4096u64, st.w_dp, vp_h)
                 sc.prefer(.Instant)
                 let sh = ui.FakeShell {}
                 let _ = sc.step_with(
-                    env,
+                    probe,
                     mut sh,
                     ui.OutlineText {},
-                    |s, mut v| ui_stories.draw_component_story(st, s, empty_icons, mut v),
+                    |p, mut v| ui_stories.draw_component_story(st, p.env, empty_icons, mut v),
                 )
                 let findings = ui.lint_layout(sc, ui.LayoutLintConfig {
                     check_viewport_read: false,
@@ -47,20 +74,26 @@ test "component_registry_structural_a11y_and_hit_gate" {
                     assert inspect_hit_owner_5pt(sc, r1.child("btn_pri"))
                     assert inspect_centered_child(sc, r1.child("btn_pri"), r1.child("btn_pri").child("btn_pri_t"), 1.5)
                     let r2 = root.child("st_btn_r2")
-                    assert sc.control(r2.child("btn_dis_sec")).is_none()
+                    assert click_story_control(mut sc, mut probe, st, empty_icons, r2.child("btn_dis_sec"))
+                    assert probe.clicks == 0u32
+                    assert click_story_control(mut sc, mut probe, st, empty_icons, r1.child("btn_pri"))
+                    assert probe.clicks == 1u32
                 } else if st.kind == ui_stories.StoryKind.ActionPairs {
                     let ap_dis = root.child("ap_dis")
                     assert inspect_hit_owner_5pt(sc, ap_dis.child("ap_l2"))
-                    assert sc.control(ap_dis.child("ap_r2")).is_none()
+                    assert click_story_control(mut sc, mut probe, st, empty_icons, ap_dis.child("ap_r2"))
+                    assert probe.clicks == 0u32
                 } else if st.kind == ui_stories.StoryKind.StatusPillsAndBadges {
                     let r1 = root.child("sp_r1")
                     assert inspect_hit_owner_5pt(sc, r1.child("pill_on"))
-                    assert sc.control(r1.child("pill_off")).is_none()
+                    assert click_story_control(mut sc, mut probe, st, empty_icons, r1.child("pill_off"))
+                    assert probe.clicks == 0u32
                 } else if st.kind == ui_stories.StoryKind.IconButtonsAndAtlas {
                     let r1 = root.child("ib_r1")
                     assert inspect_hit_owner_5pt(sc, r1.child("ib_idle"))
                     assert inspect_hit_owner_5pt(sc, r1.child("ib_act"))
-                    assert sc.control(r1.child("ib_dis")).is_none()
+                    assert click_story_control(mut sc, mut probe, st, empty_icons, r1.child("ib_dis"))
+                    assert probe.clicks == 0u32
                 }
                 cases_checked = cases_checked + 1u32
                 di = di + 1u64
