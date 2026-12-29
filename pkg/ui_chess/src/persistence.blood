@@ -19,6 +19,8 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
         reduced_motion: s.user_reduced_motion,
         chesscom_username: s.chesscom_username.clone(),
         settings_category: s.settings_category,
+        premoves_enabled: s.premoves_enabled,
+        auto_queen_mode: s.auto_queen_mode.id(),
     }
 }
 
@@ -52,12 +54,40 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.chesscom_input_anchor = snap.chesscom_username.len
     s.chesscom_input_caret = snap.chesscom_username.len
     s.settings_category = snap.settings_category
+    s.premoves_enabled = snap.premoves_enabled
+    s.auto_queen_mode = auto_queen_mode_from_id(snap.auto_queen_mode)
     if !snap.player_handle.is_empty() {
         s.player_handle = snap.player_handle.clone()
     }
     s.interaction = BoardInteraction.Idle
     s.on_position_changed()
     s.storage_dirty = false
+}
+
+/// Applies persisted user preferences from SQLite without overwriting the active
+/// board tree (used after Android non-empty JSON snapshot restoration).
+pub fn BoardApp.apply_prefs_from_db(
+    mut s: BoardApp,
+    db_path: str,
+) needs { std.sys.Fs } {
+    if db_path.is_empty() {
+        return
+    }
+    if storage.try_load_session(db_path) is .Some(snap) {
+        s.sound_enabled = snap.sound_enabled
+        s.cloud_eval_enabled = snap.cloud_eval_enabled
+        s.show_threat = snap.show_threat
+        s.surface_mode = if snap.surface_mode == "light" { SurfaceMode.Light } else { SurfaceMode.Dark }
+        s.user_reduced_motion = snap.reduced_motion
+        s.reduced_motion = s.user_reduced_motion || s.system_reduced_motion
+        s.chesscom_username = snap.chesscom_username.clone()
+        s.settings_category = snap.settings_category
+        s.premoves_enabled = snap.premoves_enabled
+        s.auto_queen_mode = auto_queen_mode_from_id(snap.auto_queen_mode)
+        if !snap.player_handle.is_empty() {
+            s.player_handle = snap.player_handle.clone()
+        }
+    }
 }
 
 /// Loads an offline Lichess `names.tsv` opening book from `path` into `BoardApp`.
@@ -90,13 +120,17 @@ pub fn BoardApp.auto_restore_from_db(
     s.storage_db_path = .Some(db_path.clone())
     s.saved_games = storage.try_list_saved_games_page(db_path, s.saved_games_limit, 0u64)
     s.resume_match_offer = storage.try_load_active_match(db_path)
-    match storage.try_load_session(db_path) {
+    let restored = match storage.try_load_session(db_path) {
         .Some(snap) => {
             s.apply_storage_snapshot(snap)
             true
         },
         .None => false,
     }
+    if s.resume_match_offer.is_some() {
+        s.clear_analysis_for_play()
+    }
+    restored
 }
 
 /// Persists `BoardApp` immediately to its configured SQLite database path (if any).

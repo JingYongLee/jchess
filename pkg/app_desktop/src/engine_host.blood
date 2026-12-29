@@ -547,7 +547,7 @@ pub fn DesktopEngineHost.step(
 
     let lease = if app.review_state is ui_chess.ReviewState.Running { .. } {
         engine.Lease.ReviewPrimary
-    } else if app.play.is_active() && app.play.result == ui_chess.GameResult.Ongoing {
+    } else if app.is_analysis_suppressed() {
         engine.Lease.PlayPrimary
     } else {
         engine.Lease.None
@@ -707,9 +707,16 @@ pub fn DesktopEngineHost.step(
 
             // Normal live / AI search when not in review and options are synced
             let is_ai_turn_now = app.play.is_ai_turn(app.current_position().side)
-            if !review_running
+            let suppressed = app.is_analysis_suppressed()
+            if suppressed && !is_ai_turn_now && !review_running {
+                if eng.session.state is engine.State.Searching { .. } {
+                    stop_safe(mut eng)
+                    dirty = true
+                }
+                host.slots[0u64].last_gen = .None
+            } else if !review_running
                 && !host.slots[0u64].pending_opts_sync
-                && (!app.engine_paused || is_ai_turn_now)
+                && (is_ai_turn_now || (!suppressed && !app.engine_paused))
             {
                 let want_gen = app.analysis_inbox.focus_gen
                 if host.slots[0u64].last_gen != .Some(want_gen) {
@@ -810,12 +817,18 @@ pub fn DesktopEngineHost.step(
                                         }
                                     }
                                 } else if !eng.session.snapshot.pvs.is_empty() {
-                                    let snap = eng.session.snapshot.duplicate()
-                                    let _ = app.analysis_inbox.post_snapshot(move snap)
-                                    let _ = app.pump_analysis()
-                                    dirty = true
+                                    if app.is_analysis_suppressed() {
+                                        if app.play.is_active() {
+                                            app.record_ai_opponent_score(eng.session.snapshot.pvs[0u64].score)
+                                        }
+                                    } else {
+                                        let snap = eng.session.snapshot.duplicate()
+                                        let _ = app.analysis_inbox.post_snapshot(move snap)
+                                        let _ = app.pump_analysis()
+                                        dirty = true
+                                    }
                                 }
-                            } else {
+                            } else if !app.is_analysis_suppressed() {
                                 let ki = idx - 1u64
                                 if ki < app.kibitzers.len() && !eng.session.snapshot.pvs.is_empty() {
                                     let top = eng.session.snapshot.pvs[0u64]

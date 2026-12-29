@@ -360,10 +360,25 @@ pub fn draw_clock_pill(
     }
 }
 
+/// Contextual one-shot "Choose piece" escape hatch rendered above the dock/footer
+/// whenever auto-queen would trigger (so Resign never shifts horizontally).
+pub fn draw_choose_piece_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if !s.can_auto_queen_trigger_now() {
+        return
+    }
+    v.row("promo_esc_bar", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+        let lbl = if s.underpromote_once { "Choose piece ✓" } else { "Choose piece" }
+        v.button_styled("btn_choose_piece", lbl, if s.underpromote_once { kit.tape_active } else { kit.tape_chip }, Msg.ToggleUnderpromoteOnce)
+        let cap = if s.underpromote_once { "Next promotion opens piece picker" } else { "Auto-queen active" }
+        v.text("promo_esc_cap", cap, kit.text_side_muted)
+    }
+}
+
 /// Sculpted Linear/Oura board-adjacent quick action bar:
 /// - Analysis mode: Flip | Engine On/Off | |< | < | > | >| + detached circular Menu button
 /// - Play mode: Undo | Draw | 2-tap Resign (3s auto-disarm) | Flip + detached circular Menu button
 pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    draw_choose_piece_bar(mut v, kit, s)
     v.row("nav_bar", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
         v.row("dock_capsule", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 2.0, align: .Center, style: kit.dock_capsule }) { mut v =>
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -577,7 +592,7 @@ pub fn draw_engine_strip(
     is_compact: bool,
     maia_summary: str,
 ) {
-    if s.play.is_active() && s.play.hide_eval_during_play {
+    if s.is_analysis_suppressed() {
         return
     }
     draw_hairline(mut v, kit, "es_div")
@@ -1080,7 +1095,9 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             RetryDrillState.Idle => {},
         }
 
-        if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
+        if s.retry_drill.is_active() {
+            // Keep Retry Drill focused: hide underlying report accuracy, sparkline, and Best: answers.
+        } else if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
             let w_kpi = if rev.white.move_count > 0u32 { "${rev.white.overall_accuracy_pct}%" } else { "-" }
             let b_kpi = if rev.black.move_count > 0u32 { "${rev.black.overall_accuracy_pct}%" } else { "-" }
             v.row("rp_kpi", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
@@ -1148,6 +1165,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
         } else {
             v.text("rp_empty", "Analyze your game for accuracy and key moments.", kit.text_muted)
         }
+        if !s.retry_drill.is_active() {
         v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
             match s.review_state {
                 ReviewState.Running { .. } => {
@@ -1156,7 +1174,9 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 _ => {
                     let is_done = s.review_state is ReviewState.Complete { .. }
                     v.button_styled("rp_run", if is_done { "Reanalyze" } else { "Analyze Game" }, kit.tape_active, Msg.RunGameReview)
-                    if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
+                    if s.retry_drill.is_active() {
+            // Keep Retry Drill focused: hide underlying report accuracy, sparkline, and Best: answers.
+        } else if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
                         let mistake_cnt = 0u64
                         for km in rev.key_moments {
                             if km.bucket == analysis.ReviewBucket.Mistake
@@ -1178,6 +1198,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                     }
                 },
             }
+        }
         }
     }
 }

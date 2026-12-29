@@ -16,6 +16,29 @@ priv struct DesktopSyncState {
 
 priv fn sync_desktop_auto_queries(mut app: ui_chess.BoardApp, mut st: DesktopSyncState) {
     let fen = app.current_position().to_fen()
+    if app.is_analysis_suppressed() {
+        // Only allow private Maia-2 opponent move generation during a Maia-2 bot turn.
+        let is_maia_ai_turn = app.play.is_active()
+            && app.play.opponent == ui_chess.PlayOpponent.Maia2
+            && !app.current_position().chess960
+            && app.play.is_ai_turn(app.current_position().side)
+            && app.maia2.is_ready()
+        if is_maia_ai_turn {
+            let m_key = "${fen}|${app.maia_elo}|${app.maia_elo_oppo}|${app.analysis_inbox.focus_gen}"
+            if st.last_maia2_key != m_key {
+                st.last_maia2_key = m_key
+                let elo_s = std.num.clamp(app.maia_elo.to_i64(), 1100i64, 1900i64).to_u16()
+                let elo_o = std.num.clamp(app.maia_elo_oppo.to_i64(), 1100i64, 1900i64).to_u16()
+                app.push_effect(ui_chess.HostEffect.Maia2Infer {
+                    fen: fen.clone(),
+                    elo_self: elo_s,
+                    elo_oppo: elo_o,
+                    gen: app.analysis_inbox.focus_gen,
+                })
+            }
+        }
+        return
+    }
     if app.cloud_eval_enabled && st.last_cloud_fen != fen {
         st.last_cloud_fen = fen.clone()
         app.push_effect(ui_chess.HostEffect.CloudEvalQuery { fen: fen.clone() })
@@ -27,7 +50,7 @@ priv fn sync_desktop_auto_queries(mut app: ui_chess.BoardApp, mut st: DesktopSyn
     } else {
         false
     }
-    if (maia_kib_active || app.maia2.is_ready()) && !app.play.is_active() {
+    if maia_kib_active || app.maia2.is_ready() {
         let m_key = "${fen}|${app.maia_elo}|${app.maia_elo_oppo}|${app.analysis_inbox.focus_gen}"
         if st.last_maia2_key != m_key {
             st.last_maia2_key = m_key

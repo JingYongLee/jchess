@@ -17,6 +17,8 @@ pub struct SessionSnapshot {
     pub reduced_motion: bool = false
     pub chesscom_username: str = ""
     pub settings_category: u8 = 0u8
+    pub premoves_enabled: bool = true
+    pub auto_queen_mode: str = "off"
 }
 
 pub struct NetManifestRow {
@@ -164,16 +166,18 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     p_hdl.push(text_param("player_handle"))
     p_hdl.push(text_param(snap.player_handle))
     let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_hdl.view_of())?
-    let extra_prefs: [(str, str); 6] = [
+    let extra_prefs: [(str, str); 8] = [
         ("cloud_eval_enabled", if snap.cloud_eval_enabled { "1" } else { "0" }),
         ("show_threat", if snap.show_threat { "1" } else { "0" }),
         ("surface_mode", snap.surface_mode.clone()),
         ("reduced_motion", if snap.reduced_motion { "1" } else { "0" }),
         ("chesscom_username", snap.chesscom_username.clone()),
         ("settings_category", "${snap.settings_category}"),
+        ("premoves_enabled", if snap.premoves_enabled { "1" } else { "0" }),
+        ("auto_queen_mode", snap.auto_queen_mode.clone()),
     ]
     let ep = 0u64
-    while ep < 6u64 {
+    while ep < 8u64 {
         let (ek, ev) = extra_prefs[ep]
         let p_ex = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
         p_ex.push(text_param(ek))
@@ -199,6 +203,8 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     let reduced_motion = false
     let chesscom_username = ""
     let settings_category = 0u8
+    let premoves_enabled = true
+    let auto_queen_mode = "off"
     let pref_rows = db.query("SELECT k, v FROM app_prefs")?
     let pr = 0u64
     while pr < pref_rows.len() {
@@ -226,8 +232,13 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
                 "4" => 4u8,
                 "5" => 5u8,
                 "6" => 6u8,
+                "7" => 7u8,
                 _ => 0u8,
             }
+        } else if pk == "premoves_enabled" {
+            premoves_enabled = pv != "0"
+        } else if pk == "auto_queen_mode" && !pv.is_empty() {
+            auto_queen_mode = pv
         }
         pr = pr + 1u64
     }
@@ -248,6 +259,8 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         reduced_motion,
         chesscom_username,
         settings_category,
+        premoves_enabled,
+        auto_queen_mode,
     })
 }
 

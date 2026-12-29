@@ -119,7 +119,7 @@ test "promotion_picker_opens_and_resolves_choice" {
 
     app.update(Msg.TapSquare { sq: a7 })
     app.update(Msg.TapSquare { sq: a8 })
-    assert app.interaction.pending_promotion() == .Some(PendingPromotion { from: a7, to: a8 })
+    assert app.interaction.pending_promotion() == .Some(PendingPromotion { from: a7, to: a8, side: chess.Side.White, is_premove: false })
     assert app.tree.cursor == 0u64
 
     // Choose Knight underpromotion
@@ -678,7 +678,7 @@ test "single_premove_and_natural_ai_pacing_and_untimed_clamp" {
     app.play_draft.opponent = PlayOpponent.Stockfish
     app.play_draft.side_choice = PlaySideChoice.White
     app.play_draft.natural_ai_pacing = true
-    app.play_draft.premoves_enabled = true
+    app.premoves_enabled = true
     app.update(Msg.PlayStartGame)
     assert app.play.is_active()
     // Human plays 1. e4
@@ -1740,7 +1740,7 @@ test "slice3 ble premove ordering, chess960 highlights & queue-time promo premov
     app_pr.play.mode = AppMode.Playing
     app_pr.play.opponent = PlayOpponent.Stockfish
     app_pr.play.human_side = chess.Side.White
-    app_pr.play.auto_queen = false
+    app_pr.auto_queen_mode = AutoQueenMode.Off
     app_pr.play.natural_ai_pacing = false
     // Tap a7 -> a8 on Black's turn -> opens promotion picker at queue time!
     app_pr.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 6u8 } })
@@ -2248,4 +2248,159 @@ test "android_back_in_play_mode_confirms_and_returns_to_analysis" {
     assert saw_disc
     assert saw_clear
     assert check_invariants(app).is_empty()
+}
+
+test "always_hidden_play_analysis_suppression_maia_ai_draw_and_cloud_eval_guard" {
+    let app = BoardApp.new()
+    // Seed live analysis & tabs before starting play
+    let pvs = Vec.new<engine.PvLine>()
+    let ucis = Vec.new<str>()
+    ucis.push("e2e4")
+    pvs.push(engine.PvLine {
+        rank: 1u32,
+        depth: 18u32,
+        seldepth: 22u32,
+        score: engine.Score.Cp { white_cp: 40i32 },
+        bound: engine.ScoreBound.Exact,
+        nodes: 1000u64,
+        nps: 10000u64,
+        time_ms: 100u64,
+        wdl: .None,
+        pv_uci: move ucis,
+    })
+    let snap = engine.AnalysisSnapshot {
+        gen: app.analysis_inbox.focus_gen,
+        engine_name: "Stockfish",
+        caps: app.live_analysis.caps,
+        pvs: move pvs,
+        lc0_stats: Vec.new<engine.Lc0MoveStat>(),
+        bestmove: .None,
+    }
+    assert app.analysis_inbox.post_snapshot(move snap)
+    let _ = app.pump_analysis()
+    assert app.live_analysis.has_eval
+
+    // Start Stockfish game: analysis immediately cleared & suppressed
+    app.play_draft.opponent = PlayOpponent.Stockfish
+    app.play_draft.side_choice = PlaySideChoice.White
+    app.update(Msg.PlayStartGame)
+    assert app.is_analysis_suppressed()
+    assert !app.live_analysis.has_eval
+    assert app.active_tab == PanelTab.Moves
+
+    // Reducer bypasses blocked during play
+    app.update(Msg.SelectPanelTab { tab: PanelTab.Masters })
+    assert app.active_tab == PanelTab.Moves
+    app.update(Msg.SelectPanelTab { tab: PanelTab.Report })
+    assert app.active_tab == PanelTab.Moves
+    app.update(Msg.SelectDesktopTopTab { tab: 1u8 })
+    assert app.desktop_top_tab != 1u8
+    app.update(Msg.RequestTablebaseQuery)
+    assert app.tablebase is TablebaseState.Idle
+    app.update(Msg.PlayPvLine { index: 0u64 })
+    assert app.tree.cursor == 0u64
+    // Stale cloud eval rejected while suppressed
+    app.apply_masters_payload("CLOUD_EVAL_OK|32|45|e2e4 e7e5")
+    assert !app.cloud_eval_active
+    assert !app.live_analysis.has_eval
+
+    // Private AI score enables AI draw acceptance without populating live_analysis
+    app.record_ai_opponent_score(engine.Score.Cp { white_cp: 0i32 })
+    assert !app.live_analysis.has_eval
+    assert app.play.ai_eval_white_win_pct is .Some(wp) && wp >= 47.0 && wp <= 53.0
+
+    // Maia-2 opponent payload enqueues AI move without leaking into player-facing app.maia2
+    let m_app = BoardApp.new()
+    m_app.maia2 = Maia2State.Ready { pred: .None }
+    m_app.play.mode = AppMode.Playing
+    m_app.play.opponent = PlayOpponent.Maia2
+    m_app.play.human_side = chess.Side.Black
+    m_app.play.natural_ai_pacing = false
+    assert m_app.apply_maia2_opponent_payload("MAIA2_OK|1500|52|e2e4:480,d2d4:320")
+    assert m_app.maia2 is Maia2State.Ready { pred: .None }
+    assert m_app.tree.branch_path().len() == 2u64
+
+    // Game Over stays suppressed until explicit PlayAnalyzeAfterGame
+    app.finish_game(GameResult.WhiteWins { reason: 3u8 })
+    assert app.is_analysis_suppressed()
+    app.update(Msg.PlayAnalyzeAfterGame)
+    assert !app.is_analysis_suppressed()
+    assert app.active_tab == PanelTab.Report
+    assert app.desktop_top_tab == 2u8
+    assert check_invariants(app).is_empty()
+}
+
+test "gameplay_settings_choose_piece_pill_premove_color_and_desktop_shift_override" {
+    // 1. Premove promotion picker shows human side's pieces (White on Black's turn) & clears on TogglePremoves OFF
+    let p_pm = try { chess.Position.from_fen("4k3/P7/8/8/8/8/8/4K3 b - - 0 1")? } catch { chess.FenError { .. } => chess.Position.startpos() }
+    let app = BoardApp.new()
+    app.tree = chess.MoveTree.new(p_pm)
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.Stockfish
+    app.play.human_side = chess.Side.White
+    app.premoves_enabled = true
+    app.auto_queen_mode = AutoQueenMode.WhenPremoving
+    // Auto-queen would trigger on premove -> contextual Choose piece pill visible
+    assert app.can_auto_queen_trigger_now()
+    // Arm one-shot Choose piece -> premove a7->a8 opens picker with White side & is_premove == true
+    app.update(Msg.ToggleUnderpromoteOnce)
+    assert app.underpromote_once
+    app.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 6u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 7u8 } })
+    assert !app.underpromote_once
+    assert app.interaction.pending_promotion() == .Some(PendingPromotion {
+        from: chess.Square { file: 0u8, rank: 6u8 },
+        to: chess.Square { file: 0u8, rank: 7u8 },
+        side: chess.Side.White,
+        is_premove: true,
+    })
+    // Disabling Premoves mid-game immediately clears premove picker & queued premove
+    app.update(Msg.TogglePremoves)
+    assert !app.premoves_enabled
+    assert app.interaction == BoardInteraction.Idle
+    assert app.play.premove.is_none()
+    assert !app.can_auto_queen_trigger_now()
+
+    // 2. Desktop Shift-on-release overrides AutoQueenMode.Always for BOTH click-to-move and drag-and-drop
+    let p_w = try { chess.Position.from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")? } catch { chess.FenError { .. } => chess.Position.startpos() }
+    let d_app = BoardApp.new()
+    d_app.input_modality = InputModality.PointerDesktop
+    d_app.tree = chess.MoveTree.new(p_w)
+    d_app.play.mode = AppMode.Playing
+    d_app.play.opponent = PlayOpponent.PassAndPlay
+    d_app.auto_queen_mode = AutoQueenMode.Always
+    assert d_app.can_auto_queen_trigger_now()
+    let br = ui.Rect { x: 0.0, y: 0.0, w: 640.0, h: 640.0 }
+    let a7 = chess.Square { file: 0u8, rank: 6u8 }
+    let a8 = chess.Square { file: 0u8, rank: 7u8 }
+    // Click a7 then Shift+Click a8 -> opens promotion picker!
+    d_app.update(Msg.BoardLeftDown { sq: a7, x: 40.0, y: 120.0, rect: br })
+    d_app.update(Msg.BoardLeftUp { sq: .Some(a7), x: 40.0, y: 120.0, rect: br, shift: false })
+    d_app.update(Msg.BoardLeftDown { sq: a8, x: 40.0, y: 40.0, rect: br })
+    d_app.update(Msg.BoardLeftUp { sq: .Some(a8), x: 40.0, y: 40.0, rect: br, shift: true })
+    assert d_app.interaction.pending_promotion() == .Some(PendingPromotion { from: a7, to: a8, side: chess.Side.White, is_premove: false })
+    d_app.update(Msg.CancelPromotion)
+
+    // Drag a7 -> a8 with Shift held -> opens promotion picker; without Shift -> auto-queens!
+    d_app.update(Msg.BoardLeftDown { sq: a7, x: 40.0, y: 120.0, rect: br })
+    d_app.update(Msg.BoardLeftMove { x: 40.0, y: 40.0 })
+    d_app.update(Msg.BoardLeftUp { sq: .Some(a8), x: 40.0, y: 40.0, rect: br, shift: true })
+    assert d_app.interaction.pending_promotion() == .Some(PendingPromotion { from: a7, to: a8, side: chess.Side.White, is_premove: false })
+    d_app.update(Msg.CancelPromotion)
+
+    d_app.update(Msg.BoardLeftDown { sq: a7, x: 40.0, y: 120.0, rect: br })
+    d_app.update(Msg.BoardLeftMove { x: 40.0, y: 40.0 })
+    d_app.update(Msg.BoardLeftUp { sq: .Some(a8), x: 40.0, y: 40.0, rect: br, shift: false })
+    assert d_app.interaction == BoardInteraction.Idle
+    assert d_app.current_position().piece_at(a8) == .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen })
+
+    // 3. Snapshot round-trip preserves premoves_enabled & auto_queen_mode
+    let s_app = BoardApp.new()
+    s_app.premoves_enabled = false
+    s_app.auto_queen_mode = AutoQueenMode.WhenPremoving
+    let raw = s_app.encode_snapshot()
+    let restored = BoardApp.restore_snapshot(raw.view_of())
+    assert !restored.premoves_enabled
+    assert restored.auto_queen_mode == AutoQueenMode.WhenPremoving
+    assert check_invariants(d_app).is_empty()
 }

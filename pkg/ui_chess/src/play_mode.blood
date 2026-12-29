@@ -389,16 +389,39 @@ pub enum BleRecoveryPhase {
     Claimable
 }
 
+/// User-level automatic queen promotion preference (persisted in SQLite `app_prefs`).
+@derive(Copy, Eq, Show)
+pub enum AutoQueenMode {
+    Off
+    WhenPremoving
+    Always
+}
+
+pub fn AutoQueenMode.id(m: AutoQueenMode) -> str {
+    match m {
+        AutoQueenMode.Off => "off",
+        AutoQueenMode.WhenPremoving => "premove",
+        AutoQueenMode.Always => "always",
+    }
+}
+
+pub fn auto_queen_mode_from_id(id: str) -> AutoQueenMode {
+    if id == "always" {
+        return AutoQueenMode.Always
+    }
+    if id == "premove" {
+        return AutoQueenMode.WhenPremoving
+    }
+    AutoQueenMode.Off
+}
+
 /// Separate draft state for Play Setup & BLE Lobby so editing options never mutates an active game.
 @derive(Copy, Eq, Show)
 pub struct PlaySetupDraft {
     pub opponent: PlayOpponent = PlayOpponent.Maia2
     pub side_choice: PlaySideChoice = PlaySideChoice.White
     pub tc: TimeControl = TimeControl {}
-    pub hide_eval_during_play: bool = true
-    pub auto_queen: bool = false
     pub natural_ai_pacing: bool = true
-    pub premoves_enabled: bool = true
     pub chess960: bool = false
     pub chess960_num: u32 = 518u32
     pub custom_minutes: u32 = 5u32
@@ -410,10 +433,7 @@ pub fn PlaySetupDraft.from_session(p: PlaySession, chess960: bool, chess960_num:
         opponent: p.opponent,
         side_choice: p.side_choice,
         tc: p.tc,
-        hide_eval_during_play: p.hide_eval_during_play,
-        auto_queen: p.auto_queen,
         natural_ai_pacing: p.natural_ai_pacing,
-        premoves_enabled: p.premoves_enabled,
         chess960,
         chess960_num,
         custom_minutes: p.custom_minutes,
@@ -430,10 +450,7 @@ pub struct PlaySession {
     pub clock: ClockState = ClockState {}
     pub clock_history: Vec<ClockSnapshot> = Vec.new<ClockSnapshot>()
     pub result: GameResult = GameResult.Ongoing
-    pub hide_eval_during_play: bool = true
-    pub auto_queen: bool = false
     pub natural_ai_pacing: bool = true
-    pub premoves_enabled: bool = true
     pub resign_armed: bool = false
     pub resign_arm_elapsed_ms: i64 = 0i64
     pub resign_arm_deadline_ns: u64 = 0u64
@@ -444,6 +461,7 @@ pub struct PlaySession {
     pub ai_requested_cursor: Option<u64> = .None
     pub pending_ai_move: Option<str> = .None
     pub pending_ai_remaining_ms: i32 = 0i32
+    pub ai_eval_white_win_pct: Option<f64> = .None
     pub premove: Option<Premove> = .None
     pub custom_minutes: u32 = 5u32
     pub custom_bonus_sec: u32 = 0u32
@@ -500,10 +518,12 @@ pub fn compute_natural_ai_delay_ms(
     std.num.clamp(raw.to_i64(), lo_ms.to_i64(), hi_ms.to_i64()).to_i32()
 }
 
+/// Returns true if this play session structurally supports premoves (all single-seat
+/// timed or untimed modes against AI or BLE peer; Pass & Play never allows premoves).
+/// Combine with `BoardApp.premoves_enabled` (via `play_capabilities(s).can_premove`).
 pub fn PlaySession.allows_premove(p: PlaySession) -> bool {
     p.mode == AppMode.Playing
         && p.result == GameResult.Ongoing
-        && p.premoves_enabled
         && p.opponent != PlayOpponent.PassAndPlay
 }
 

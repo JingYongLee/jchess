@@ -177,6 +177,8 @@ priv struct AsyncHelperJob {
 pub struct DesktopAsyncJobs {
     priv explorer: Option<AsyncHelperJob> = .None
     priv cloud_eval: Option<AsyncHelperJob> = .None
+    priv cloud_eval_gen: u64 = 0u64
+    priv cloud_eval_fen: str = ""
     priv tablebase: Option<AsyncHelperJob> = .None
     priv load_game: Option<AsyncHelperJob> = .None
     priv oauth: Option<AsyncHelperJob> = .None
@@ -316,6 +318,8 @@ priv fn poll_async_slot(
     maia2_fen: str,
     maia2_elo: u32,
     maia2_legal: str,
+    cloud_gen: u64,
+    cloud_fen: str,
 ) -> bool needs { std.sys.Process } {
     let cur = std.mem.replace(mut slot, .None)
     let .Some(job) = move cur else { return false }
@@ -364,15 +368,38 @@ priv fn poll_async_slot(
         return false
     }
     match kind {
-        AsyncJobKind.Masters | AsyncJobKind.CloudEval | AsyncJobKind.OAuth => {
+        AsyncJobKind.OAuth => {
+            app.apply_masters_payload(payload)
+            true
+        },
+        AsyncJobKind.Masters => {
+            if app.is_analysis_suppressed() {
+                return false
+            }
+            app.apply_masters_payload(payload)
+            true
+        },
+        AsyncJobKind.CloudEval => {
+            if app.is_analysis_suppressed()
+                || cloud_gen != app.analysis_inbox.focus_gen
+                || cloud_fen != app.current_position().to_fen()
+            {
+                return false
+            }
             app.apply_masters_payload(payload)
             true
         },
         AsyncJobKind.Tablebase => {
+            if app.is_analysis_suppressed() {
+                return false
+            }
             app.apply_tablebase_payload(payload)
             true
         },
         AsyncJobKind.LoadGame => {
+            if app.play.is_active() {
+                return false
+            }
             let _ = app.import_pgn(payload)
             true
         },
@@ -382,6 +409,9 @@ priv fn poll_async_slot(
         },
         AsyncJobKind.Maia2 => {
             let decoded = decode_maia2_helper_output(maia2_fen, maia2_elo, maia2_legal, payload)
+            if app.is_analysis_suppressed() {
+                return app.apply_maia2_opponent_payload(decoded)
+            }
             app.apply_maia2_desktop_payload(decoded)
             true
         },
@@ -434,13 +464,13 @@ pub fn DesktopAsyncJobs.poll(
     now_ns: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let changed = false
-    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "") { changed = true }
-    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "") { changed = true }
-    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "") { changed = true }
-    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "") { changed = true }
-    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "") { changed = true }
-    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "") { changed = true }
-    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal) {
+    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
+    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "", jobs.cloud_eval_gen, jobs.cloud_eval_fen) { changed = true }
+    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
+    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
+    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
+    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
+    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "") {
         if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
             maia2_cache_store(mut jobs, jobs.maia2_inflight_key.clone(), app.last_maia2_raw)
         }
@@ -546,7 +576,11 @@ pub fn drain_desktop_host_effects(
                 spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["player", username, color, fen], now_ns, 20_000_000_000u64)
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
-                spawn_async_slot(mut jobs.cloud_eval, assets_dir, AsyncJobKind.CloudEval, ["cloud_eval", fen], now_ns, 10_000_000_000u64)
+                if !app.is_analysis_suppressed() {
+                    jobs.cloud_eval_gen = app.analysis_inbox.focus_gen
+                    jobs.cloud_eval_fen = fen.clone()
+                    spawn_async_slot(mut jobs.cloud_eval, assets_dir, AsyncJobKind.CloudEval, ["cloud_eval", fen], now_ns, 10_000_000_000u64)
+                }
             },
             ui_chess.HostEffect.LoadMasterGame { id } => {
                 spawn_async_slot(mut jobs.load_game, assets_dir, AsyncJobKind.LoadGame, ["load_game", id], now_ns, 15_000_000_000u64)

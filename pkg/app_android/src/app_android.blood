@@ -52,6 +52,7 @@ pub struct Session {
     pub last_maia2_key: str = ""
     pub last_masters_fen: str = ""
     pub last_cloud_eval_fen: str = ""
+    pub last_cloud_eval_gen: u64 = 0u64
     pub dirty: bool = false
     pub fonts_bound: bool = false
     pub reader_enabled: bool = false
@@ -367,8 +368,13 @@ priv fn sync_android_engine_focus(mut s: Session) {
         return
     }
 
-    // 2. Active board focus generation -> position + go infinite (skipped only when analysis is paused)
-    if s.synced_paused {
+    // 2. Active board focus generation -> position + go infinite (skipped when analysis is paused or suppressed)
+    if s.synced_paused || s.app.is_analysis_suppressed() {
+        if s.app.is_analysis_suppressed() && s.engine_session.state is engine.State.Searching { .. } {
+            let stop_cmds = s.engine_session.request_stop()
+            enqueue_uci_cmds(mut s, move stop_cmds)
+            s.last_engine_gen = .None
+        }
         return
     }
     let want_gen = s.app.analysis_inbox.focus_gen
@@ -517,10 +523,16 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                     }
                 }
             } else if !(s.app.review_state is ui_chess.ReviewState.Running { .. }) && !s.engine_session.snapshot.pvs.is_empty() {
-                let snap = s.engine_session.snapshot.duplicate()
-                let _ = s.app.analysis_inbox.post_snapshot(move snap)
-                if s.app.pump_analysis() {
-                    s.dirty = true
+                if s.app.is_analysis_suppressed() {
+                    if s.app.play.is_active() {
+                        s.app.record_ai_opponent_score(s.engine_session.snapshot.pvs[0u64].score)
+                    }
+                } else {
+                    let snap = s.engine_session.snapshot.duplicate()
+                    let _ = s.app.analysis_inbox.post_snapshot(move snap)
+                    if s.app.pump_analysis() {
+                        s.dirty = true
+                    }
                 }
             }
         }
@@ -667,7 +679,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         }
     }
     // Auto-fetch Lichess Explorer (Masters / Lichess / My Games) when connected and viewing Explorer tab
-    if s.app.masters_opt_in && s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { username } {
+    if !s.app.is_analysis_suppressed() && s.app.masters_opt_in && s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { username } {
         let cur_fen = s.app.current_position().to_fen()
         let col_s = if s.app.my_games_as_white { "white" } else { "black" }
         let m_key = if s.app.explorer_source == 2u8 {
@@ -691,26 +703,34 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
     }
     if s.app.maia2.is_ready() {
         let pos = s.app.current_position()
-        let fen_now = pos.to_fen()
-        let tc_s = if s.app.maia_blitz { "blitz" } else { "rapid" }
-        let m_key = "${fen_now}|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${s.app.analysis_inbox.focus_gen}"
-        if m_key != s.last_maia2_key {
-            s.last_maia2_key = m_key
-            let legals = chess.legal_moves(pos)
-            let ucis = Vec.with_capacity<str>(legals.len())
-            for lm in legals {
-                ucis.push(lm.to_uci(pos.chess960))
+        let allow_maia_query = !s.app.is_analysis_suppressed()
+            || (s.app.play.is_active()
+                && s.app.play.opponent == ui_chess.PlayOpponent.Maia2
+                && !pos.chess960
+                && s.app.play.is_ai_turn(pos.side))
+        if allow_maia_query {
+            let fen_now = pos.to_fen()
+            let tc_s = if s.app.maia_blitz { "blitz" } else { "rapid" }
+            let m_key = "${fen_now}|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${s.app.analysis_inbox.focus_gen}"
+            if m_key != s.last_maia2_key {
+                s.last_maia2_key = m_key
+                let legals = chess.legal_moves(pos)
+                let ucis = Vec.with_capacity<str>(legals.len())
+                for lm in legals {
+                    ucis.push(lm.to_uci(pos.chess960))
+                }
+                let csv = std.text.join(ucis, ",")
+                let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${fen_now}|${csv}"
+                let _ = Bridge.clip_push_req(std.bytes.of_str(pred_req).view_of())
             }
-            let csv = std.text.join(ucis, ",")
-            let pred_req = "MAIA2_PRED|${s.app.maia_elo}|${s.app.maia_elo_oppo}|${tc_s}|${fen_now}|${csv}"
-            let _ = Bridge.clip_push_req(std.bytes.of_str(pred_req).view_of())
         }
     }
     // Opt-in Lichess Cloud Eval auto-query on position change (Analysis mode)
-    if s.app.cloud_eval_enabled && !s.app.play.is_active() {
+    if s.app.cloud_eval_enabled && !s.app.is_analysis_suppressed() {
         let cf = s.app.current_position().to_fen()
         if cf != s.last_cloud_eval_fen {
             s.last_cloud_eval_fen = cf.clone()
+            s.last_cloud_eval_gen = s.app.analysis_inbox.focus_gen
             let _ = Bridge.clip_push_req(std.bytes.of_str("CLOUD_EVAL:${cf}").view_of())
         }
     }
@@ -763,13 +783,28 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
         if !clip_text.is_empty() {
             if clip_text.starts_with("CHESSCOM_") {
                 s.app.apply_chesscom_payload(clip_text)
-            } else if clip_text.starts_with("MASTERS_") || clip_text.starts_with("LICHESS_") || clip_text.starts_with("USER_GAMES_") || clip_text.starts_with("CLOUD_EVAL_") {
+            } else if clip_text.starts_with("CLOUD_EVAL_") {
+                if !s.app.is_analysis_suppressed()
+                    && s.last_cloud_eval_gen == s.app.analysis_inbox.focus_gen
+                    && s.last_cloud_eval_fen == s.app.current_position().to_fen()
+                {
+                    s.app.apply_masters_payload(clip_text)
+                }
+            } else if clip_text.starts_with("LICHESS_") {
                 s.app.apply_masters_payload(clip_text)
                 if clip_text.starts_with("LICHESS_AUTH|") {
                     s.last_masters_fen = ""
                 }
+            } else if clip_text.starts_with("MASTERS_") || clip_text.starts_with("USER_GAMES_") {
+                if !s.app.is_analysis_suppressed() {
+                    s.app.apply_masters_payload(clip_text)
+                }
             } else if clip_text.starts_with("MAIA2_") {
-                s.app.apply_maia2_payload(clip_text)
+                if s.app.is_analysis_suppressed() && clip_text.starts_with("MAIA2_OK|") {
+                    let _ = s.app.apply_maia2_opponent_payload(clip_text)
+                } else if !s.app.is_analysis_suppressed() || !clip_text.starts_with("MAIA2_OK|") {
+                    s.app.apply_maia2_payload(clip_text)
+                }
             } else if clip_text.starts_with("LC0_READY|") {
                 s.app.lc0_weight_path = clip_text.replace("LC0_READY|", "")
                 s.app.lc0_downloading = false
@@ -786,7 +821,9 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
                 s.app.lc0_dl = ui_kit.DownloadPhase.Failed { reason: "Network download failed", tick_ms: 0u32 }
                 s.app.banner = ui_chess.StatusBanner.WeightMissing
             } else if clip_text.starts_with("TB_") {
-                s.app.apply_tablebase_payload(clip_text)
+                if !s.app.is_analysis_suppressed() {
+                    s.app.apply_tablebase_payload(clip_text)
+                }
             } else if clip_text.starts_with("BLE_") || clip_text.starts_with("J2|") {
                 s.app.apply_ble_payload(clip_text)
             } else {
@@ -817,7 +854,8 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
         provide { std.sys.SystemFs } {
             let _ = restored.load_openings_from_path(openings_path)
             if !db_path.is_empty() {
-                restored.storage_db_path = .Some(db_path)
+                restored.storage_db_path = .Some(db_path.clone())
+                restored.apply_prefs_from_db(db_path)
             }
         }
         restored

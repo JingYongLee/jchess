@@ -4,6 +4,8 @@ namespace ui_chess
 pub struct PendingPromotion {
     pub from: chess.Square
     pub to: chess.Square
+    pub side: chess.Side
+    pub is_premove: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -122,6 +124,10 @@ pub enum Msg {
     BoardRightMove { sq: chess.Square, x: f32, y: f32 }
     BoardRightUp { sq: chess.Square }
     BoardRightCancel
+    BoardLeftDown { sq: chess.Square, x: f32, y: f32, rect: ui.Rect }
+    BoardLeftMove { x: f32, y: f32 }
+    BoardLeftUp { sq: Option<chess.Square>, x: f32, y: f32, rect: ui.Rect, shift: bool }
+    BoardLeftCancel
     ToggleVariationCollapse { root_id: u64 }
     CopyFenAtNode { node_id: u64 }
     CopyPgnFromNode { node_id: u64 }
@@ -294,10 +300,10 @@ pub enum Msg {
     PlayStepMinutes { delta: i32 }
     PlayStepBonusSec { delta: i32 }
     PlayCycleBonusMode
-    PlayToggleHideEval
-    PlayToggleAutoQueen
     PlayToggleNaturalPacing
-    PlayTogglePremoves
+    TogglePremoves
+    SetAutoQueenMode { mode: AutoQueenMode }
+    ToggleUnderpromoteOnce
     PlaySetHubMode { mode: u8 }
     PlaySetStep { step: u8 }
     BleRequestEnableBt
@@ -447,6 +453,9 @@ pub struct BoardApp {
     pub play_setup_960: bool = false
     pub new_game_960_num: u32 = 518u32
     pub player_handle: str = "Player"
+    pub premoves_enabled: bool = true
+    pub auto_queen_mode: AutoQueenMode = AutoQueenMode.Off
+    pub underpromote_once: bool = false
     pub player_handle_rev: u64 = 0u64
     pub player_handle_anchor: u64 = 6u64
     pub player_handle_caret: u64 = 6u64
@@ -458,6 +467,8 @@ pub struct BoardApp {
     pub empty_hold_x: f32 = 0.0
     pub empty_hold_y: f32 = 0.0
     pub empty_hold_start_ns: u64 = 0u64
+    pub desk_left_pointer_down: bool = false
+    pub desk_left_down_prev_sel: Option<chess.Square> = .None
     pub last_tick_ns: u64 = 0u64
     pub maia_elo: u32 = 1500u32
     pub maia_elo_oppo: u32 = 1500u32
@@ -1194,6 +1205,9 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         return
     }
     if payload.starts_with("CLOUD_EVAL_OK|") {
+        if s.is_analysis_suppressed() {
+            return
+        }
         let parts = payload.split("|")
         if parts.len() >= 4u64 {
             let depth = std.num.parse_u32(parts[1u64]) ?? 30u32
@@ -1259,6 +1273,9 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         return
     }
     if payload.starts_with("MASTERS_429") {
+        if s.is_analysis_suppressed() {
+            return
+        }
         s.masters_fetch = MastersFetchState.RateLimited
         s.banner = StatusBanner.MastersRateLimited
         return
@@ -1422,7 +1439,139 @@ pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
     s.arrow_overlay_key = ""
 }
 
+/// Returns true whenever player-facing engine eval, PV lines, arrows, explorer,
+/// tablebase, and Maia-2 analysis must be suppressed (live play through Game Over
+/// until explicit Analyze, or active Retry Mistakes drill).
+pub fn BoardApp.is_analysis_suppressed(s: BoardApp) -> bool {
+    s.play.is_active() || s.retry_drill.is_active()
+}
+
+/// Records the AI opponent's private evaluation (white win probability 0..=100)
+/// for AI draw-offer acceptance without exposing any eval to player-facing UI.
+pub fn BoardApp.record_ai_opponent_score(mut s: BoardApp, sc: engine.Score) {
+    let wp = analysis.winning_chance(sc, chess.Side.White)
+    s.play.ai_eval_white_win_pct = .Some(wp)
+}
+
+/// Applies a Maia-2 opponent prediction during live Play Mode without publishing
+/// anything to player-facing `BoardApp.maia2`, Human Lens, or practicality badges.
+pub fn BoardApp.apply_maia2_opponent_payload(mut s: BoardApp, payload: str) -> bool {
+    if !s.play.is_active() || s.play.opponent != PlayOpponent.Maia2 || !payload.starts_with("MAIA2_OK|") {
+        return false
+    }
+    let parts = payload.split("|")
+    if parts.len() < 4u64 {
+        return false
+    }
+    let win_pct = (std.num.parse_u32(parts[2u64]) ?? 50u32).to_f64()
+    s.play.ai_eval_white_win_pct = .Some(win_pct)
+    let top_uci = ""
+    for item in parts[3u64].split(",") {
+        if !item.is_empty() {
+            let kv = item.split(":")
+            if kv.len() >= 2u64 && !kv[0u64].is_empty() {
+                top_uci = kv[0u64].clone()
+                break
+            }
+        }
+    }
+    if top_uci.is_empty() {
+        return false
+    }
+    if s.play.is_ai_turn(s.current_position().side) && s.play.pending_ai_move.is_none() {
+        return s.enqueue_ai_move(top_uci)
+    }
+    false
+}
+
+/// Clears all player-facing analysis state when entering or resuming a game.
+pub fn BoardApp.clear_analysis_for_play(mut s: BoardApp) {
+    s.play.ai_eval_white_win_pct = .None
+    s.clear_hover_pv()
+    s.cloud_eval_active = false
+    let next_gen = s.analysis_inbox.advance_focus()
+    s.live_analysis.clear_for_gen(next_gen)
+    if s.maia2.is_ready() {
+        s.maia2 = Maia2State.Ready { pred: .None }
+    }
+    s.practicality_badges.clear()
+    s.human_trap_uci = .None
+    s.static_eval_summary = ""
+    s.tablebase = TablebaseState.Idle
+    s.masters_moves.clear()
+    s.masters_fetch = MastersFetchState.Idle
+    s.review_state = ReviewState.Idle
+    s.retry_drill = RetryDrillState.Idle
+    s.active_tab = PanelTab.Moves
+    s.arrow_overlay_key = ""
+}
+
+/// Returns true when automatic queen promotion should bypass the piece picker
+/// for the given promotion (`is_premove` = queued on opponent's turn, `shift_held` = desktop Shift override).
+priv fn should_auto_queen(s: BoardApp, is_premove: bool, shift_held: bool) -> bool {
+    if !s.play.is_active() || shift_held || s.underpromote_once {
+        return false
+    }
+    if is_premove {
+        s.auto_queen_mode == AutoQueenMode.WhenPremoving || s.auto_queen_mode == AutoQueenMode.Always
+    } else {
+        s.auto_queen_mode == AutoQueenMode.Always
+    }
+}
+
+/// Returns true when auto-queen would actually trigger on the current position
+/// (so the contextual one-shot "Choose piece" escape hatch should be shown).
+pub fn BoardApp.can_auto_queen_trigger_now(s: BoardApp) -> bool {
+    if !s.play.is_active() || s.play.result != GameResult.Ongoing {
+        return false
+    }
+    let pos = s.current_position()
+    if s.play.is_human_turn(pos.side) {
+        if s.auto_queen_mode != AutoQueenMode.Always {
+            return false
+        }
+        let legals = chess.legal_moves(pos)
+        for lm in legals {
+            if lm.promo.is_some() {
+                return true
+            }
+        }
+        return false
+    }
+    if !play_capabilities(s).can_premove {
+        return false
+    }
+    if s.auto_queen_mode != AutoQueenMode.WhenPremoving && s.auto_queen_mode != AutoQueenMode.Always {
+        return false
+    }
+    let hs = s.play.human_side
+    let src_rank: u8 = if hs == chess.Side.White { 6u8 } else { 1u8 }
+    let dst_rank: u8 = if hs == chess.Side.White { 7u8 } else { 0u8 }
+    let f: u8 = 0u8
+    while f < 8u8 {
+        let from_sq = chess.Square { file: f, rank: src_rank }
+        if pos.piece_at(from_sq) == .Some(chess.Piece { side: hs, kind: chess.PieceKind.Pawn }) {
+            let df: i32 = -1i32
+            while df <= 1i32 {
+                let nf = f.to_i32() + df
+                if nf >= 0i32 && nf < 8i32 {
+                    let to_sq = chess.Square { file: nf.to_u8(), rank: dst_rank }
+                    if is_valid_premove(pos, from_sq, to_sq, hs) && premove_needs_promo(pos, from_sq, to_sq, hs) {
+                        return true
+                    }
+                }
+                df = df + 1i32
+            }
+        }
+        f = f + 1u8
+    }
+    false
+}
+
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
+    if !s.can_auto_queen_trigger_now() {
+        s.underpromote_once = false
+    }
     s.clear_hover_pv()
     s.cloud_eval_active = false
     let next_gen = s.analysis_inbox.advance_focus()
@@ -1992,8 +2141,6 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.play.tc = tc
         s.play.custom_minutes = s.play_draft.custom_minutes
         s.play.custom_bonus_sec = s.play_draft.custom_bonus_sec
-        s.play.hide_eval_during_play = s.play_draft.hide_eval_during_play
-        s.play.auto_queen = s.play_draft.auto_queen
         s.play.human_side = if host_is_white { chess.Side.White } else { chess.Side.Black }
         s.play.mode = AppMode.Playing
         s.play.result = GameResult.Ongoing
@@ -2131,6 +2278,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.interaction = BoardInteraction.Idle
         s.ble = BleSessionState.Playing { role, peer_name: "Nearby Peer", seq: 0u32, pending_offer: false }
         s.close_all_sheets()
+        s.clear_analysis_for_play()
         s.on_position_changed()
     } else if payload.starts_with("BLE_MOVE|") {
         if !s.play.is_active() || s.play.opponent != PlayOpponent.BluetoothPeer || s.play.result != GameResult.Ongoing {
@@ -2449,7 +2597,7 @@ pub fn screen_to_square(x: f32, y: f32, rect: ui.Rect, flipped: bool) -> Option<
 /// Attempts to play a move from `from` to `to`.
 /// - If it is a legal pawn promotion, opens `pending_promo` instead of guessing Queen.
 /// - If it is a unique legal move (including castling & en-passant), plays it on `MoveTree`.
-priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) -> bool {
+priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: chess.Square, shift_held: bool) -> bool {
     let pos = s.current_position()
     let legals = chess.legal_moves(pos)
     let matches = Vec.new<chess.Move>()
@@ -2462,7 +2610,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
         return false
     }
     if matches.len() > 1u64 && matches[0u64].promo.is_some() {
-        if s.play.is_active() && s.play.auto_queen {
+        if should_auto_queen(s, false, shift_held) {
             for lm in matches {
                 if lm.promo == .Some(chess.PieceKind.Queen) {
                     let played_q = try {
@@ -2473,6 +2621,7 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
                     }
                     if played_q {
                         let was_cap = pos.piece_at(lm.to).is_some() || lm.is_ep
+                        s.underpromote_once = false
                         s.interaction = BoardInteraction.Idle
                         s.after_move_played(pos.side, lm.to_uci(pos.chess960), was_cap, false)
                         return true
@@ -2481,7 +2630,8 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
             }
         }
         // Pawn promotion (Q/R/B/N) — surface edge-aware promotion picker
-        s.interaction = BoardInteraction.Promoting { promo: PendingPromotion { from, to: matches[0u64].to } }
+        s.underpromote_once = false
+        s.interaction = BoardInteraction.Promoting { promo: PendingPromotion { from, to: matches[0u64].to, side: pos.side, is_premove: false } }
         return true
     }
     let mv = matches[0u64]
@@ -2539,10 +2689,106 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
         chess.NotationError { .. } => false
     }
     if played {
+        s.underpromote_once = false
         s.interaction = BoardInteraction.Idle
         s.after_move_played(pos.side, mv.to_uci(pos.chess960), was_capture, was_castle)
     }
     played
+}
+
+priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) -> bool {
+    try_move_squares_with_shift(mut s, from, to, false)
+}
+
+priv fn handle_tap_square_with_shift(mut s: BoardApp, sq: chess.Square, shift_held: bool) {
+    if s.annot_draw_mode && !s.play.is_active() {
+        s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { color: s.annot_color, sq })
+        s.storage_dirty = true
+        return
+    }
+    if s.interaction is BoardInteraction.Promoting { .. } {
+        s.interaction = BoardInteraction.Idle
+        return
+    }
+    let caps = play_capabilities(s)
+    if !caps.can_move_board {
+        s.interaction = BoardInteraction.Idle
+        return
+    }
+    let pos = s.current_position()
+    if !s.play.is_human_turn(pos.side) {
+        if caps.can_premove {
+            match s.interaction.selected_square() {
+                .Some(from) => {
+                    if from == sq {
+                        s.interaction = BoardInteraction.Idle
+                        s.play.premove = .None
+                    } else if is_valid_premove(pos, from, sq, s.play.human_side) {
+                        queue_premove_with_shift(mut s, pos, from, sq, shift_held)
+                    } else if pos.piece_at(sq) is .Some(pc) && pc.side == s.play.human_side {
+                        s.interaction = BoardInteraction.Selected { sq }
+                    } else {
+                        s.interaction = BoardInteraction.Idle
+                        s.play.premove = .None
+                    }
+                },
+                .None => {
+                    if s.play.premove is .Some(pm) && (pm.from == sq || pm.to == sq) {
+                        s.play.premove = .None
+                    } else if pos.piece_at(sq) is .Some(pc) && pc.side == s.play.human_side {
+                        s.interaction = BoardInteraction.Selected { sq }
+                    } else {
+                        s.play.premove = .None
+                    }
+                },
+            }
+            return
+        }
+        s.interaction = BoardInteraction.Idle
+        return
+    }
+    match s.interaction.selected_square() {
+        .Some(from) => {
+            if from == sq {
+                s.interaction = BoardInteraction.Idle
+            } else if try_move_squares_with_shift(mut s, from, sq, shift_held) {
+                // Played or opened promotion picker
+            } else if pos.piece_at(sq) is .Some(pc) {
+                if pc.side == pos.side {
+                    s.interaction = BoardInteraction.Selected { sq }
+                } else {
+                    s.interaction = BoardInteraction.Idle
+                }
+            } else {
+                s.interaction = BoardInteraction.Idle
+            }
+        },
+        .None => {
+            if pos.piece_at(sq) is .Some(pc) {
+                if pc.side == pos.side {
+                    s.interaction = BoardInteraction.Selected { sq }
+                }
+            }
+        },
+    }
+}
+
+priv fn queue_premove_with_shift(mut s: BoardApp, pos: chess.Position, from: chess.Square, to: chess.Square, shift_held: bool) {
+    if premove_needs_promo(pos, from, to, s.play.human_side) {
+        if should_auto_queen(s, true, shift_held) {
+            s.play.premove = .Some(build_premove(pos, from, to, s.play.human_side, .Some(chess.PieceKind.Queen)))
+            s.underpromote_once = false
+            s.interaction = BoardInteraction.Idle
+        } else {
+            s.play.premove = .None
+            s.underpromote_once = false
+            s.interaction = BoardInteraction.Promoting { promo: PendingPromotion { from, to, side: s.play.human_side, is_premove: true } }
+        }
+    } else {
+        s.play.premove = .Some(build_premove(pos, from, to, s.play.human_side, .None))
+        s.underpromote_once = false
+        s.interaction = BoardInteraction.Idle
+    }
 }
 
 priv fn BoardApp.after_move_played(
@@ -2843,7 +3089,7 @@ pub fn BoardApp.finish_game(mut s: BoardApp, result: GameResult) {
 
 /// Executes a queued Lichess-style single premove at 0.0s clock cost if legal on the human's turn.
 pub fn BoardApp.execute_queued_premove(mut s: BoardApp) -> bool {
-    if !s.play.allows_premove() || !s.play.is_human_turn(s.current_position().side) {
+    if !play_capabilities(s).can_premove || !s.play.is_human_turn(s.current_position().side) {
         return false
     }
     if std.mem.take(mut s.play.premove) is .Some(pm) {
@@ -3564,6 +3810,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.layout_mode = mode
         },
         Msg.SelectPanelTab { tab } => {
+            if s.play.is_active() && tab != PanelTab.Moves {
+                return
+            }
             s.active_tab = tab
             match tab {
                 PanelTab.Masters => { s.desktop_top_tab = 1u8 },
@@ -3685,6 +3934,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.play.rematch_offer_sent = false
             s.play.rematch_pending_match_id = 0u64
             s.clear_pending_play_actions()
+            s.clear_analysis_for_play()
             if s.banner == StatusBanner.MatchDisputed { s.banner = StatusBanner.None }
             s.chess960 = s.new_game_960
             s.tree = if s.new_game_960 {
@@ -3766,6 +4016,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.annot_color = color
         },
         Msg.SwitchGameTab { index } => {
+            if s.play.is_active() {
+                return
+            }
             if index < s.game_tabs.len() && index != s.active_game_tab {
                 if s.active_game_tab < s.game_tabs.len() {
                     s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
@@ -3783,6 +4036,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.NewGameTab => {
+            if s.play.is_active() {
+                return
+            }
             if s.game_tabs.is_empty() {
                 s.game_tabs.push(GameTab {
                     title: if s.opening_name.is_empty() { "Game 1" } else { s.opening_name.clone() },
@@ -3804,6 +4060,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.CloseGameTab { index } => {
+            if s.play.is_active() {
+                return
+            }
             if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() {
                 let kept = Vec.with_capacity<GameTab>(s.game_tabs.len() - 1u64)
                 let i = 0u64
@@ -3908,6 +4167,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.arrow_overlay_key = ""
         },
         Msg.HoverPvEnter { index } => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             s.hover_pv_target = .Some(index)
             s.hover_pv_gen = s.hover_pv_gen + 1u64
         },
@@ -3917,6 +4179,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.ActivateHoverPv { index, gen } => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             if gen == s.hover_pv_gen && s.hover_pv_target == .Some(index) && index < s.live_analysis.pvs.len() {
                 let pv = s.live_analysis.pvs[index]
                 let cur = s.current_position()
@@ -3991,6 +4256,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.SelectDesktopTopTab { tab } => {
+            if s.play.is_active() && tab != 3u8 {
+                return
+            }
             s.desktop_top_tab = tab
             if tab == 1u8 {
                 s.active_tab = PanelTab.Masters
@@ -4037,13 +4305,16 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.RequestTablebaseQuery => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             let fen = s.current_position().to_fen()
             s.tablebase = TablebaseState.Loading { fen: fen.clone() }
             s.open_sheet_root(SheetKind.Tablebase)
             s.push_effect(HostEffect.TablebaseQuery { fen })
         },
         Msg.PlayTablebaseMove { index } => {
-            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            if s.is_analysis_suppressed() {
                 return
             }
             let uci_opt: Option<str> = match s.tablebase {
@@ -4063,7 +4334,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.editor_pos.chess960 = !s.editor_pos.chess960
         },
         Msg.RunGameReview => {
-            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            if s.play.is_active() {
                 return
             }
             s.desktop_top_tab = 2u8
@@ -4338,6 +4609,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.PlayPvMoves { moves_uci } => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             s.context_menu = .None
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
@@ -4432,6 +4706,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.PlayPvLine { index } => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             if index < s.live_analysis.pvs.len() {
                 let pv = s.live_analysis.pvs[index]
                 if !pv.pv_uci.is_empty() {
@@ -4442,6 +4719,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.RequestMastersQuery => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             let fen = s.current_position().to_fen()
             s.masters_opt_in = true
             s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
@@ -4748,6 +5028,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.PlayMastersMove { index } => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
@@ -4980,6 +5263,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.clear_pending_play_actions()
                 s.interaction = BoardInteraction.Idle
                 s.close_all_sheets()
+                s.clear_analysis_for_play()
                 s.on_position_changed()
             }
         },
@@ -5026,6 +5310,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.RequestStaticEval => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             s.static_eval_summary = "Evaluating..."
             s.push_effect(HostEffect.RequestStaticEval)
         },
@@ -5119,17 +5406,40 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.PlayCycleBonusMode => {
             s.play_draft.tc.bonus_mode = s.play_draft.tc.bonus_mode.next()
         },
-        Msg.PlayToggleHideEval => {
-            s.play_draft.hide_eval_during_play = !s.play_draft.hide_eval_during_play
+        Msg.TogglePremoves => {
+            s.premoves_enabled = !s.premoves_enabled
+            s.storage_dirty = true
+            if !s.premoves_enabled {
+                s.play.premove = .None
+                let clear_inter = match s.interaction {
+                    BoardInteraction.Promoting { promo } => promo.is_premove,
+                    BoardInteraction.Idle => false,
+                    _ => s.play.is_active() && !s.play.is_human_turn(s.current_position().side),
+                }
+                if clear_inter {
+                    s.interaction = BoardInteraction.Idle
+                }
+                if !s.can_auto_queen_trigger_now() {
+                    s.underpromote_once = false
+                }
+            }
         },
-        Msg.PlayToggleAutoQueen => {
-            s.play_draft.auto_queen = !s.play_draft.auto_queen
+        Msg.SetAutoQueenMode { mode } => {
+            s.auto_queen_mode = mode
+            s.storage_dirty = true
+            if !s.can_auto_queen_trigger_now() {
+                s.underpromote_once = false
+            }
+        },
+        Msg.ToggleUnderpromoteOnce => {
+            if s.can_auto_queen_trigger_now() {
+                s.underpromote_once = !s.underpromote_once
+            } else {
+                s.underpromote_once = false
+            }
         },
         Msg.PlayToggleNaturalPacing => {
             s.play_draft.natural_ai_pacing = !s.play_draft.natural_ai_pacing
-        },
-        Msg.PlayTogglePremoves => {
-            s.play_draft.premoves_enabled = !s.play_draft.premoves_enabled
         },
         Msg.PlaySetHubMode { mode } => {
             s.play_hub_mode = mode
@@ -5169,10 +5479,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.play.tc = s.play_draft.tc
             s.play.custom_minutes = s.play_draft.custom_minutes
             s.play.custom_bonus_sec = s.play_draft.custom_bonus_sec
-            s.play.hide_eval_during_play = s.play_draft.hide_eval_during_play
-            s.play.auto_queen = s.play_draft.auto_queen
             s.play.natural_ai_pacing = s.play_draft.natural_ai_pacing
-            s.play.premoves_enabled = s.play_draft.premoves_enabled
             s.play.pending_ai_move = .None
             s.play.pending_ai_remaining_ms = 0i32
             s.play.premove = .None
@@ -5195,6 +5502,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.play.peer_draw_offer_id = 0u64
             s.play.revoked_draw_offer_id = 0u64
             s.clear_pending_play_actions()
+            s.clear_analysis_for_play()
             if s.banner == StatusBanner.MatchDisputed { s.banner = StatusBanner.None }
             s.play.ble_vs_splash_ms = if s.reduced_motion { 0i32 } else { 1800i32 }
             s.play.clock = ClockState.for_tc(s.play.tc)
@@ -5278,9 +5586,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.finish_game(GameResult.Draw { reason: 5u8 })
                 }
             } else {
-                // Repetition claim is always valid; otherwise require >= 40 actual plies AND a live valid eval
+                // Repetition claim is always valid; otherwise require >= 40 actual plies AND a private AI eval near equality
                 let plies = s.tree.branch_path().len() - 1u64
-                let near_equal = s.live_analysis.has_eval && s.live_analysis.white_win_pct >= 47.0 && s.live_analysis.white_win_pct <= 53.0
+                let near_equal = match s.play.ai_eval_white_win_pct {
+                    .Some(wp) => wp >= 47.0 && wp <= 53.0,
+                    .None => s.live_analysis.has_eval && s.live_analysis.white_win_pct >= 47.0 && s.live_analysis.white_win_pct <= 53.0,
+                }
                 if s.tree.repetition_level() != chess.RepetitionLevel.None || (plies >= 40u64 && near_equal) {
                     s.finish_game(GameResult.Draw { reason: 5u8 })
                 }
@@ -5370,6 +5681,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             s.play.mode = AppMode.Analysis
             s.play.disarm_resign()
+            s.on_position_changed()
             let q = s.tree.branch_path()
             if q.len() > 1u64 {
                 s.review_state = ReviewState.Running { queue: q, idx: 0u64, sent_idx: .None }
@@ -5379,6 +5691,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.retry_drill = RetryDrillState.Idle
             s.close_all_sheets()
             s.active_tab = PanelTab.Report
+            s.desktop_top_tab = 2u8
         },
         Msg.RequestLeavePlayMode => {
             if s.play.is_active() {
@@ -5723,14 +6036,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 }
             }
         },
-        Msg.TapSquare { sq } => {
+        Msg.BoardLeftDown { sq, x, y, rect } => {
+            s.drag_rect = rect
+            s.desk_left_pointer_down = true
+            s.desk_left_down_prev_sel = s.interaction.selected_square()
             if s.annot_draw_mode && !s.play.is_active() {
-                s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { color: s.annot_color, sq })
-                s.storage_dirty = true
+                s.annot_drag_from = .Some(sq)
                 return
             }
             if s.interaction is BoardInteraction.Promoting { .. } {
-                s.interaction = BoardInteraction.Idle
                 return
             }
             let caps = play_capabilities(s)
@@ -5739,71 +6053,101 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             let pos = s.current_position()
-            if !s.play.is_human_turn(pos.side) {
-                if caps.can_premove {
-                    match s.interaction.selected_square() {
-                        .Some(from) => {
-                            if from == sq {
-                                s.interaction = BoardInteraction.Idle
-                                s.play.premove = .None
-                            } else if is_valid_premove(pos, from, sq, s.play.human_side) {
-                                if premove_needs_promo(pos, from, sq, s.play.human_side) {
-                                    if s.play.auto_queen {
-                                        s.play.premove = .Some(build_premove(pos, from, sq, s.play.human_side, .Some(chess.PieceKind.Queen)))
-                                        s.interaction = BoardInteraction.Idle
-                                    } else {
-                                        s.interaction = BoardInteraction.Promoting { promo: PendingPromotion { from, to: sq } }
-                                    }
-                                } else {
-                                    s.play.premove = .Some(build_premove(pos, from, sq, s.play.human_side, .None))
-                                    s.interaction = BoardInteraction.Idle
-                                }
-                            } else if pos.piece_at(sq) is .Some(pc) && pc.side == s.play.human_side {
-                                s.interaction = BoardInteraction.Selected { sq }
-                            } else {
-                                s.interaction = BoardInteraction.Idle
-                                s.play.premove = .None
-                            }
-                        },
-                        .None => {
-                            if s.play.premove is .Some(pm) && (pm.from == sq || pm.to == sq) {
-                                s.play.premove = .None
-                            } else if pos.piece_at(sq) is .Some(pc) && pc.side == s.play.human_side {
-                                s.interaction = BoardInteraction.Selected { sq }
-                            } else {
-                                s.play.premove = .None
-                            }
-                        },
-                    }
-                    return
-                }
+            let is_premove_drag = !s.play.is_human_turn(pos.side) && caps.can_premove
+            if !s.play.is_human_turn(pos.side) && !is_premove_drag {
                 s.interaction = BoardInteraction.Idle
                 return
             }
-            match s.interaction.selected_square() {
-                .Some(from) => {
-                    if from == sq {
-                        s.interaction = BoardInteraction.Idle
-                    } else if try_move_squares(mut s, from, sq) {
-                        // Played or opened promotion picker
-                    } else if pos.piece_at(sq) is .Some(pc) {
-                        if pc.side == pos.side {
-                            s.interaction = BoardInteraction.Selected { sq }
+            let drag_side = if is_premove_drag { s.play.human_side } else { pos.side }
+            if pos.piece_at(sq) is .Some(pc) && pc.side == drag_side {
+                s.interaction = BoardInteraction.PendingDrag { from: sq, start_x: x, start_y: y }
+            }
+        },
+        Msg.BoardLeftMove { x, y } => {
+            if !s.desk_left_pointer_down {
+                return
+            }
+            match s.interaction {
+                BoardInteraction.PendingDrag { from, start_x, start_y } => {
+                    let dx = x - start_x
+                    let dy = y - start_y
+                    if dx * dx + dy * dy >= DRAG_SLOP_PX * DRAG_SLOP_PX {
+                        s.interaction = BoardInteraction.Dragging { from, x, y }
+                    }
+                },
+                BoardInteraction.Dragging { from, .. } => {
+                    s.interaction = BoardInteraction.Dragging { from, x, y }
+                },
+                _ => {},
+            }
+        },
+        Msg.BoardLeftUp { sq, x: _, y: _, rect, shift } => {
+            s.drag_rect = rect
+            let prev_sel = s.desk_left_down_prev_sel
+            s.desk_left_pointer_down = false
+            s.desk_left_down_prev_sel = .None
+            if s.annot_draw_mode && !s.play.is_active() {
+                if s.annot_drag_from is .Some(fr) {
+                    if sq is .Some(to) {
+                        if fr == to {
+                            s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { color: s.annot_color, sq: fr })
                         } else {
+                            s.tree.toggle_arrow(s.tree.cursor, chess.BoardArrow { color: s.annot_color, from: fr, to })
+                        }
+                        s.storage_dirty = true
+                    }
+                }
+                s.annot_drag_from = .None
+                return
+            }
+            let pos = s.current_position()
+            let caps = play_capabilities(s)
+            let is_premove_drag = !s.play.is_human_turn(pos.side) && caps.can_premove
+            match s.interaction {
+                BoardInteraction.Dragging { from, .. } => {
+                    if sq is .Some(to) {
+                        if is_premove_drag {
+                            if from != to && is_valid_premove(pos, from, to, s.play.human_side) {
+                                queue_premove_with_shift(mut s, pos, from, to, shift)
+                            } else {
+                                s.interaction = BoardInteraction.Idle
+                            }
+                        } else if !try_move_squares_with_shift(mut s, from, to, shift) {
                             s.interaction = BoardInteraction.Idle
                         }
                     } else {
                         s.interaction = BoardInteraction.Idle
                     }
                 },
-                .None => {
-                    if pos.piece_at(sq) is .Some(pc) {
-                        if pc.side == pos.side {
-                            s.interaction = BoardInteraction.Selected { sq }
+                BoardInteraction.PendingDrag { from, .. } => {
+                    // Click without drag slop: restore previous selection if user clicked a different piece
+                    if prev_sel is .Some(ps) && ps != from {
+                        s.interaction = BoardInteraction.Selected { sq: ps }
+                        handle_tap_square_with_shift(mut s, from, shift)
+                    } else if prev_sel == .Some(from) {
+                        s.interaction = BoardInteraction.Idle
+                        if is_premove_drag {
+                            s.play.premove = .None
                         }
+                    } else {
+                        s.interaction = BoardInteraction.Selected { sq: from }
+                    }
+                },
+                _ => {
+                    if sq is .Some(target_sq) {
+                        handle_tap_square_with_shift(mut s, target_sq, shift)
                     }
                 },
             }
+        },
+        Msg.BoardLeftCancel => {
+            s.desk_left_pointer_down = false
+            s.desk_left_down_prev_sel = .None
+            s.annot_drag_from = .None
+            s.interaction = BoardInteraction.Idle
+        },
+        Msg.TapSquare { sq } => {
+            handle_tap_square_with_shift(mut s, sq, false)
         },
         Msg.BoardDrag { ev } => {
             if s.annot_draw_mode && !s.play.is_active() {
@@ -5902,17 +6246,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             if screen_to_square(ev.x, ev.y, ev.rect, s.flipped) is .Some(to) {
                                 if is_premove_drag {
                                     if from != to && is_valid_premove(pos, from, to, s.play.human_side) {
-                                        if premove_needs_promo(pos, from, to, s.play.human_side) {
-                                            if s.play.auto_queen {
-                                                s.play.premove = .Some(build_premove(pos, from, to, s.play.human_side, .Some(chess.PieceKind.Queen)))
-                                                s.interaction = BoardInteraction.Idle
-                                            } else {
-                                                s.interaction = BoardInteraction.Promoting { promo: PendingPromotion { from, to } }
-                                            }
-                                        } else {
-                                            s.play.premove = .Some(build_premove(pos, from, to, s.play.human_side, .None))
-                                            s.interaction = BoardInteraction.Idle
-                                        }
+                                        queue_premove_with_shift(mut s, pos, from, to, false)
                                     } else {
                                         s.interaction = BoardInteraction.Idle
                                     }
@@ -6216,7 +6550,7 @@ priv fn draw_desktop_split_workbench(
     total_pieces: u32,
     maia_strip: str,
 ) {
-    let hide_top_for_play = s.play.is_active() && s.play.hide_eval_during_play
+    let hide_top_for_play = s.play.is_active()
     let top_tab = s.desktop_top_tab
     let can_back = s.tree.cursor != 0u64
     let can_fwd = !s.tree.nodes[s.tree.cursor].children.is_empty()
@@ -6521,7 +6855,8 @@ priv fn draw_desktop_split_workbench(
                 }
             }
 
-            // 4. Flat 44dp Transport Footer (1dp top divider, borderless SVG chevrons, real disabled states)
+            // 4. Contextual "Choose piece" escape hatch (above footer so Resign never shifts) + 44dp Transport Footer
+            draw_choose_piece_bar(mut v, kit, s)
             v.rect("desk_ft_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
             v.row("desk_footer", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -6563,21 +6898,24 @@ priv fn draw_two_tab_workspace(
     total_pieces: u32,
     maia_strip: str,
 ) {
-    let is_masters = s.active_tab == PanelTab.Masters
-    let is_report = s.active_tab == PanelTab.Report
+    let suppress_tabs = s.play.is_active()
+    let is_masters = !suppress_tabs && s.active_tab == PanelTab.Masters
+    let is_report = !suppress_tabs && s.active_tab == PanelTab.Report
     let is_moves = !is_masters && !is_report
     v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: kit.card }) { mut v =>
         // First-class 3-tab segmented bar (Moves | Explorer | Report) inside a recessed pill track
         v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
             v.row("ws_seg", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center, style: kit.seg_track }) { mut v =>
                 v.button_styled("tab_moves", "Moves", if is_moves { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Moves })
-                v.button_styled("tab_masters", "Explorer", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
-                v.button_styled("tab_report", "Report", if is_report { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Report })
+                if !suppress_tabs {
+                    v.button_styled("tab_masters", "Explorer", if is_masters { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Masters })
+                    v.button_styled("tab_report", "Report", if is_report { kit.tab_active } else { kit.tab_idle }, Msg.SelectPanelTab { tab: PanelTab.Report })
+                }
             }
             v.row("tab_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
-            if total_pieces <= 7u32 && !pos.castling.white_king_side.is_some() && !pos.castling.white_queen_side.is_some() && !pos.castling.black_king_side.is_some() && !pos.castling.black_queen_side.is_some() {
+            if !s.is_analysis_suppressed() && total_pieces <= 7u32 && !pos.castling.white_king_side.is_some() && !pos.castling.white_queen_side.is_some() && !pos.castling.black_king_side.is_some() && !pos.castling.black_queen_side.is_some() {
                 v.button_styled("tb_chip", "TB ${total_pieces}p", kit.tape_chip, Msg.RequestTablebaseQuery)
-            } else if total_pieces <= 7u32 && !is_compact {
+            } else if !s.is_analysis_suppressed() && total_pieces <= 7u32 && !is_compact {
                 v.text("tb_chip", "TB ${total_pieces}p", kit.text_side_muted)
             }
             if is_moves && !is_compact {
@@ -6936,7 +7274,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     }
     let legal_targets: Vec<chess.Square> = match s.interaction.selected_square() {
         .Some(sel) => {
-            if !s.play.is_human_turn(pos.side) && s.play.allows_premove() {
+            if !s.play.is_human_turn(pos.side) && play_capabilities(s).can_premove {
                 premove_targets(pos, sel, s.play.human_side)
             } else {
                 s.legal_targets_for(sel)
@@ -7141,7 +7479,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         shadow_alpha: if pal.is_light { 0.14 } else { 0.36 },
         clip_children: true,
     })
-    let hide_eval_now = (s.play.is_active() && s.play.hide_eval_during_play) || s.retry_drill.is_active()
+    let hide_eval_now = s.is_analysis_suppressed()
     let best_dest: Option<chess.Square> = if s.show_arrows && !hide_eval_now {
         match s.live_analysis.best_uci {
             .Some(u) => match parse_uci_squares(u) { .Some((_, to_sq)) => .Some(to_sq), .None => .None },
@@ -7248,7 +7586,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     v.row("board_row", ui.Box { w: .Hug, h: .Fixed(board_px), gap: eval_gap }) { mut v =>
                     v.stack("board_stack", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px) }) { mut v =>
                         v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                            v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                            if s.input_modality != InputModality.PointerDesktop {
+                                v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                            }
                             let row_i = 0u64
                             while row_i < 8u64 {
                                 v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
@@ -7261,7 +7601,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         let coord_st = if is_light { coord_on_light } else { coord_on_dark }
                                         let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
                                         v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
-                                            v.on_click(Msg.TapSquare { sq })
+                                            if s.input_modality == InputModality.PointerDesktop {
+                                                v.describe_click_label("${file_chars[file.to_u64()]}${rank_chars[rank.to_u64()]}")
+                                                v.on_key(.Enter, ui.Mods {}, Msg.TapSquare { sq })
+                                                v.on_key(.Space, ui.Mods {}, Msg.TapSquare { sq })
+                                            } else {
+                                                v.on_click(Msg.TapSquare { sq })
+                                            }
                                             if s.arrow_overlay_id.is_none() {
                                                 if best_dest == .Some(sq) {
                                                     v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
@@ -7324,9 +7670,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         if s.input_modality == InputModality.PointerDesktop {
                             let rg_active = s.board_right_gesture.is_some()
+                            let lg_active = s.desk_left_pointer_down
                             let fl_cap = s.flipped
                             v.on_input(|move ev| -> ui.Reply<Msg> {
                                 match ev.kind {
+                                    ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            return ui.Reply.Send(Msg.BoardLeftDown {
+                                                sq,
+                                                x: ev.rect.x + ev.x,
+                                                y: ev.rect.y + ev.y,
+                                                rect: ev.rect,
+                                            })
+                                        }
+                                        ui.Reply.Pass
+                                    },
                                     ui.InputKind.Down { button: ui.Button.Right, .. } => {
                                         if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
                                             if ev.mods.cmd && ev.mods.shift {
@@ -7347,6 +7705,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         ui.Reply.Pass
                                     },
                                     ui.InputKind.Move => {
+                                        if lg_active {
+                                            return ui.Reply.Send(Msg.BoardLeftMove {
+                                                x: ev.rect.x + ev.x,
+                                                y: ev.rect.y + ev.y,
+                                            })
+                                        }
                                         if !rg_active {
                                             return ui.Reply.Pass
                                         }
@@ -7354,6 +7718,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
                                         }
                                         ui.Reply.Take
+                                    },
+                                    ui.InputKind.Up { button: ui.Button.Left } => {
+                                        if !lg_active {
+                                            return ui.Reply.Pass
+                                        }
+                                        let sq_opt = board_local_to_square(ev.x, ev.y, board_px, fl_cap)
+                                        ui.Reply.Send(Msg.BoardLeftUp {
+                                            sq: sq_opt,
+                                            x: ev.rect.x + ev.x,
+                                            y: ev.rect.y + ev.y,
+                                            rect: ev.rect,
+                                            shift: ev.mods.shift,
+                                        })
                                     },
                                     ui.InputKind.Up { button: ui.Button.Right } => {
                                         if !rg_active {
@@ -7365,7 +7742,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         ui.Reply.Send(Msg.BoardRightCancel)
                                     },
                                     ui.InputKind.Cancel => {
-                                        if rg_active { ui.Reply.Send(Msg.BoardRightCancel) } else { ui.Reply.Pass }
+                                        if lg_active {
+                                            ui.Reply.Send(Msg.BoardLeftCancel)
+                                        } else if rg_active {
+                                            ui.Reply.Send(Msg.BoardRightCancel)
+                                        } else {
+                                            ui.Reply.Pass
+                                        }
                                     },
                                     _ => ui.Reply.Pass,
                                 }
@@ -7560,7 +7943,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.row("board_row", ui.Box { w: .Fill, h: .Fixed(board_px), gap: eval_gap, justify: .Center }) { mut v =>
                     v.stack("board_stack", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px) }) { mut v =>
                         v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                            v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                            if s.input_modality != InputModality.PointerDesktop {
+                                v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
+                            }
                             let row_i = 0u64
                             while row_i < 8u64 {
                                 v.row_at("rank", row_i, ui.Box { w: .Fixed(board_px), h: .Fixed(sq_px), gap: 0.0 }) { mut v =>
@@ -7573,7 +7958,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         let coord_st = if is_light { coord_on_light } else { coord_on_dark }
                                         let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
                                         v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
-                                            v.on_click(Msg.TapSquare { sq })
+                                            if s.input_modality == InputModality.PointerDesktop {
+                                                v.describe_click_label("${file_chars[file.to_u64()]}${rank_chars[rank.to_u64()]}")
+                                                v.on_key(.Enter, ui.Mods {}, Msg.TapSquare { sq })
+                                                v.on_key(.Space, ui.Mods {}, Msg.TapSquare { sq })
+                                            } else {
+                                                v.on_click(Msg.TapSquare { sq })
+                                            }
                                             if s.arrow_overlay_id.is_none() {
                                                 if best_dest == .Some(sq) {
                                                     v.rect("best_tint", ui.Box { w: .Fill, h: .Fill, style: best_tint_style })
@@ -7636,9 +8027,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         if s.input_modality == InputModality.PointerDesktop {
                             let rg_active = s.board_right_gesture.is_some()
+                            let lg_active = s.desk_left_pointer_down
                             let fl_cap = s.flipped
                             v.on_input(|move ev| -> ui.Reply<Msg> {
                                 match ev.kind {
+                                    ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            return ui.Reply.Send(Msg.BoardLeftDown {
+                                                sq,
+                                                x: ev.rect.x + ev.x,
+                                                y: ev.rect.y + ev.y,
+                                                rect: ev.rect,
+                                            })
+                                        }
+                                        ui.Reply.Pass
+                                    },
                                     ui.InputKind.Down { button: ui.Button.Right, .. } => {
                                         if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
                                             if ev.mods.cmd && ev.mods.shift {
@@ -7659,6 +8062,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         ui.Reply.Pass
                                     },
                                     ui.InputKind.Move => {
+                                        if lg_active {
+                                            return ui.Reply.Send(Msg.BoardLeftMove {
+                                                x: ev.rect.x + ev.x,
+                                                y: ev.rect.y + ev.y,
+                                            })
+                                        }
                                         if !rg_active {
                                             return ui.Reply.Pass
                                         }
@@ -7666,6 +8075,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
                                         }
                                         ui.Reply.Take
+                                    },
+                                    ui.InputKind.Up { button: ui.Button.Left } => {
+                                        if !lg_active {
+                                            return ui.Reply.Pass
+                                        }
+                                        let sq_opt = board_local_to_square(ev.x, ev.y, board_px, fl_cap)
+                                        ui.Reply.Send(Msg.BoardLeftUp {
+                                            sq: sq_opt,
+                                            x: ev.rect.x + ev.x,
+                                            y: ev.rect.y + ev.y,
+                                            rect: ev.rect,
+                                            shift: ev.mods.shift,
+                                        })
                                     },
                                     ui.InputKind.Up { button: ui.Button.Right } => {
                                         if !rg_active {
@@ -7677,7 +8099,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         ui.Reply.Send(Msg.BoardRightCancel)
                                     },
                                     ui.InputKind.Cancel => {
-                                        if rg_active { ui.Reply.Send(Msg.BoardRightCancel) } else { ui.Reply.Pass }
+                                        if lg_active {
+                                            ui.Reply.Send(Msg.BoardLeftCancel)
+                                        } else if rg_active {
+                                            ui.Reply.Send(Msg.BoardRightCancel)
+                                        } else {
+                                            ui.Reply.Pass
+                                        }
                                     },
                                     _ => ui.Reply.Pass,
                                 }
@@ -7801,7 +8229,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         }
 
         // Edge-aware Promotion Picker overlay (>=48x48px targets, Squircle + ambient shadow)
-        if s.interaction.pending_promotion().is_some() {
+        if s.interaction.pending_promotion() is .Some(pp) {
             let scrim_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55)),
                 overlay: true,
@@ -7821,14 +8249,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.on_click(Msg.CancelPromotion)
                 v.key(.Escape, ui.Mods {}, Msg.CancelPromotion)
                 v.col("promo_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: picker_style }) { mut v =>
-                    v.text("promo_title", "Promote to", kit.text_heading)
+                    v.text("promo_title", if pp.is_premove { "Premove promotion" } else { "Promote to" }, kit.text_heading)
                     v.row("promo_row", ui.Box { w: .Hug, h: .Fixed(56.0), gap: 8.0 }) { mut v =>
                         let p_kinds: [chess.PieceKind; 4] = [chess.PieceKind.Queen, chess.PieceKind.Rook, chess.PieceKind.Bishop, chess.PieceKind.Knight]
                         let p_lbls: [str; 4] = ["Q", "R", "B", "N"]
                         let pk_i = 0u64
                         while pk_i < 4u64 {
                             let pk = p_kinds[pk_i]
-                            let pc_obj = chess.Piece { side: pos.side, kind: pk }
+                            let pc_obj = chess.Piece { side: pp.side, kind: pk }
                             if s.piece_atlas.get(pc_obj) is .Some(tex_id) {
                                 v.row_at("promo_p", pk_i, ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: kit.btn_default }) { mut v =>
                                     v.on_click(Msg.ChoosePromotion { kind: pk })
@@ -8105,10 +8533,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                     if tier == ui_kit.SurfaceTier.TwoPane && kind == SheetKind.Settings {
                         let tpm = ui_kit.two_pane_metrics(panel_max_w)
-                        let cat_names: [str; 7] = ["Accounts", "Appearance", "Analysis", "Engines", "Storage", "Shortcuts", "About"]
-                        let cat_icons: [IconId; 7] = [IconId.Broadcast, IconId.BoardGrid, IconId.Brain, IconId.Settings, IconId.Database, IconId.Help, IconId.Info]
-                        let cat_titles: [str; 7] = ["Online Accounts", "Appearance", "Analysis & Feedback", "Engines", "Storage & Tablebases", "Keyboard Shortcuts", "About & Credits"]
-                        let cat_subs: [str; 7] = [
+                        // Visual order puts Gameplay (stored ID 7) 3rd without shifting persisted category IDs 0..6.
+                        let cat_order: [u8; 8] = [0u8, 1u8, 7u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+                        let cat_names: [str; 8] = ["Accounts", "Appearance", "Analysis", "Engines", "Storage", "Shortcuts", "About", "Gameplay"]
+                        let cat_icons: [IconId; 8] = [IconId.Broadcast, IconId.BoardGrid, IconId.Brain, IconId.Settings, IconId.Database, IconId.Help, IconId.Info, IconId.PlayPawn]
+                        let cat_titles: [str; 8] = ["Online Accounts", "Appearance", "Analysis & Feedback", "Engines", "Storage & Tablebases", "Keyboard Shortcuts", "About & Credits", "Gameplay"]
+                        let cat_subs: [str; 8] = [
                             "Connect public accounts for cloud evaluation, explorer and game imports.",
                             "Surface mode, board theme and piece set apply live across every open tab.",
                             "Control analysis arrows, cloud evaluation, sound and motion preferences.",
@@ -8116,15 +8546,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             "Local Syzygy endgame tablebases and downloaded neural weights.",
                             "Desktop analysis, navigation and playback key bindings.",
                             "Version, license and project information.",
+                            "Premoves and automatic queen promotion apply live across every game.",
                         ]
-                        let cat_idx: u64 = if s.settings_category <= 6u8 { s.settings_category.to_u64() } else { 0u64 }
+                        let cat_idx: u64 = if s.settings_category <= 7u8 { s.settings_category.to_u64() } else { 0u64 }
                         v.rect("tp_sep_top", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_hairline_soft })
                         if tpm.use_top_pills {
                             v.row("tp_pills", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0), style: kit.base.desk_overlay_nav }) { mut v =>
                                 let ci = 0u64
-                                while ci < 7u64 {
-                                    let active = s.settings_category == ci.to_u8()
-                                    v.button_styled("tp_p_${ci}", cat_names[ci], if active { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SelectSettingsCategory { cat: ci.to_u8() })
+                                while ci < 8u64 {
+                                    let cid = cat_order[ci]
+                                    let active = s.settings_category == cid
+                                    v.button_styled("tp_p_${cid}", cat_names[cid.to_u64()], if active { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SelectSettingsCategory { cat: cid })
                                     ci = ci + 1u64
                                 }
                             }
@@ -8134,17 +8566,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.col("tp_nav", ui.Box { w: .Fixed(tpm.nav_w), h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 12.0), style: kit.base.desk_overlay_nav }) { mut v =>
                                     v.text("tp_nav_grp1", "Preferences", kit.desk_eyebrow)
                                     let n_i = 0u64
-                                    while n_i < 5u64 {
-                                        let active = s.settings_category == n_i.to_u8()
-                                        draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${n_i}", cat_icons[n_i], cat_names[n_i].clone(), active, Msg.SelectSettingsCategory { cat: n_i.to_u8() })
+                                    while n_i < 6u64 {
+                                        let cid = cat_order[n_i]
+                                        let active = s.settings_category == cid
+                                        draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${cid}", cat_icons[cid.to_u64()], cat_names[cid.to_u64()].clone(), active, Msg.SelectSettingsCategory { cat: cid })
                                         n_i = n_i + 1u64
                                     }
-                                    v.col("tp_nav_sp", ui.Box { w: .Fill, h: .Fixed(8.0) }) { mut v => {} }
+                                    v.col("tp_nav_sp", ui.Box { w: .Fill, h: .Fixed(8.0) }) { _ => {} }
                                     v.text("tp_nav_grp2", "System", kit.desk_eyebrow)
-                                    let n_j = 5u64
-                                    while n_j < 7u64 {
-                                        let active = s.settings_category == n_j.to_u8()
-                                        draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${n_j}", cat_icons[n_j], cat_names[n_j].clone(), active, Msg.SelectSettingsCategory { cat: n_j.to_u8() })
+                                    let n_j = 6u64
+                                    while n_j < 8u64 {
+                                        let cid = cat_order[n_j]
+                                        let active = s.settings_category == cid
+                                        draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${cid}", cat_icons[cid.to_u64()], cat_names[cid.to_u64()].clone(), active, Msg.SelectSettingsCategory { cat: cid })
                                         n_j = n_j + 1u64
                                     }
                                 }
@@ -8204,6 +8638,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                 } else if s.settings_category == 1u8 {
                                     draw_desktop_appearance_pane(mut v, kit, pal, s)
+                                } else if s.settings_category == 7u8 {
+                                    v.col("set_gp_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: kit.desk_group_flat }) { mut v =>
+                                        ui_kit.toggle_row_sub(mut v, kit.base, "s_pm", "Premoves", "Queue 1 move on opponent's turn (0s cost).", s.premoves_enabled, Msg.TogglePremoves)
+                                        draw_soft_hairline(mut v, kit, "hl_gp1")
+                                        v.col("s_aq_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                            v.text("s_aq_lbl", "Auto-promote to Queen", kit.text_primary)
+                                            let aq_tabs = Vec.new<ui_kit.TabOption<Msg>>()
+                                            aq_tabs.push(ui_kit.TabOption { id: "aq_off", label: "Off", active: s.auto_queen_mode == AutoQueenMode.Off, msg: Msg.SetAutoQueenMode { mode: AutoQueenMode.Off } })
+                                            aq_tabs.push(ui_kit.TabOption { id: "aq_pm", label: "When premoving", active: s.auto_queen_mode == AutoQueenMode.WhenPremoving, msg: Msg.SetAutoQueenMode { mode: AutoQueenMode.WhenPremoving } })
+                                            aq_tabs.push(ui_kit.TabOption { id: "aq_all", label: "Always", active: s.auto_queen_mode == AutoQueenMode.Always, msg: Msg.SetAutoQueenMode { mode: AutoQueenMode.Always } })
+                                            ui_kit.segmented_tabs(mut v, kit.base, "s_aq_seg", move aq_tabs)
+                                            v.text("s_aq_cap", "Takes effect immediately. Hold Shift or click Choose piece to underpromote.", kit.desk_pane_sub)
+                                        }
+                                    }
                                 } else if s.settings_category == 2u8 {
                                     v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
                                         draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
@@ -8704,7 +9152,22 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.col("set_app_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_menu_row(mut v, kit, "s_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.PushSheet { kind: SheetKind.Appearance })
                             }
-                            // 3. Analysis & Feedback
+                            // 3. Gameplay
+                            v.text("set_gp_h", "Gameplay", kit.text_side_muted)
+                            v.col("set_gp_grp", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.group_card }) { mut v =>
+                                ui_kit.toggle_row_sub(mut v, kit.base, "s_pm", "Premoves", "Queue 1 move on opponent's turn (0s cost).", s.premoves_enabled, Msg.TogglePremoves)
+                                draw_hairline(mut v, kit, "hl_gp1")
+                                v.col("s_aq_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                    v.text("s_aq_lbl", "Auto-promote to Queen", kit.text_primary)
+                                    let aq_tabs = Vec.new<ui_kit.TabOption<Msg>>()
+                                    aq_tabs.push(ui_kit.TabOption { id: "aq_off", label: "Off", active: s.auto_queen_mode == AutoQueenMode.Off, msg: Msg.SetAutoQueenMode { mode: AutoQueenMode.Off } })
+                                    aq_tabs.push(ui_kit.TabOption { id: "aq_pm", label: "When premoving", active: s.auto_queen_mode == AutoQueenMode.WhenPremoving, msg: Msg.SetAutoQueenMode { mode: AutoQueenMode.WhenPremoving } })
+                                    aq_tabs.push(ui_kit.TabOption { id: "aq_all", label: "Always", active: s.auto_queen_mode == AutoQueenMode.Always, msg: Msg.SetAutoQueenMode { mode: AutoQueenMode.Always } })
+                                    ui_kit.segmented_tabs(mut v, kit.base, "s_aq_seg", move aq_tabs)
+                                    v.text("s_aq_cap", "Takes effect immediately. Tap Choose piece to underpromote.", kit.text_side_muted)
+                                }
+                            }
+                            // 4. Analysis & Feedback
                             v.text("set_an_h", "Analysis & Feedback", kit.text_side_muted)
                             v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
@@ -9150,17 +9613,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             }
                                         }
                                     }
-                                    draw_hairline(mut v, kit, "hl_p3")
-                                    draw_toggle_row(mut v, kit, "ps_he", "Hide eval during play", dr.hide_eval_during_play, Msg.PlayToggleHideEval)
-                                    draw_hairline(mut v, kit, "hl_p4")
-                                    draw_toggle_row(mut v, kit, "ps_aq", "Auto-promote to Queen", dr.auto_queen, Msg.PlayToggleAutoQueen)
                                     if s.play_hub_mode == 0u8 {
                                         draw_hairline(mut v, kit, "hl_p5")
                                         ui_kit.toggle_row_sub(mut v, kit.base, "ps_pace", "Natural AI pacing", "Human-like tempo while AI clock ticks.", dr.natural_ai_pacing, Msg.PlayToggleNaturalPacing)
-                                    }
-                                    if s.play_hub_mode != 1u8 {
-                                        draw_hairline(mut v, kit, "hl_p6")
-                                        ui_kit.toggle_row_sub(mut v, kit.base, "ps_pm", "Premoves", "Queue 1 move on opponent's turn (0s cost).", dr.premoves_enabled, Msg.PlayTogglePremoves)
                                     }
                                 }
                             }
