@@ -224,3 +224,234 @@ test "gpu_offscreen_headless_surface_renders_nonzero_pixels" {
         assert any_lit
     }
 }
+
+@tag("native_ui")
+test "e2e_exact_64_0_board_obstruction_and_scrim_blocking" {
+    let d = E2EDriver.open(412.0, 915.0, ui_chess.LayoutMode.Portrait, true)
+    let vp = ui.Id.root().child("viewport")
+    let board_id = vp.child("root").child("board_row").child("board_stack").child("board")
+
+    // 1. Unobstructed analysis: all 64 board squares must own their exact center pick
+    assert d.count_unobstructed_board_squares(board_id) == 64u64
+
+    // 2. Docked Game Report tab: still 64/64 unobstructed (0% modal obstruction invariant)
+    let tabs = vp.child("root").child("workspace").child("ws_tabs").child("ws_seg")
+    assert d.click_id(tabs.child("tab_report"))
+    assert d.app.active_tab == ui_chess.PanelTab.Report
+    assert d.app.sheet == ui_chess.SheetState.Closed
+    assert d.count_unobstructed_board_squares(board_id) == 64u64
+
+    // 3. Open blocking modal (Engines): 0/64 board squares may be picked, and clicking over e2 must not select/move
+    let eng_btn = vp.child("root").child("opening_bar").child("btn_eng_pill")
+    assert d.click_id(eng_btn)
+    assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines }
+    let _ = d.settle_ticks(16u64, 30u64)
+    assert d.count_unobstructed_board_squares(board_id) == 0u64
+
+    // Real pointer Down -> Up at board e2 center while modal is open must NEVER select e2 or play a move
+    let .Some(br) = d.rect_of(board_id) else {
+        assert false
+        return
+    }
+    let e2_x = br.x + 4.5 * (br.w / 8.0)
+    let e2_y = br.y + 6.5 * (br.h / 8.0)
+    d.click_point(e2_x, e2_y)
+    assert d.app.interaction.selected_square().is_none()
+    assert d.app.tree.cursor == 0u64
+}
+
+@tag("native_ui")
+test "e2e_changed_viewport_triggers_rebuild_and_geometry_update" {
+    let d = E2EDriver.open(1120.0, 720.0, ui_chess.LayoutMode.Desktop, true)
+    assert d.scene.reads_viewport()
+
+    let vp = ui.Id.root().child("viewport")
+    let land = vp.child("desk_shell").child("root_land")
+    let board_id = land.child("board_col").child("board_row").child("board_stack").child("board")
+    let rail = land.child("desk_rail_wrap").child("desk_rail")
+    let rail_rep = rail.child("rail_rep")
+
+    let .Some(old_br) = d.rect_of(board_id) else {
+        assert false
+        return
+    }
+    // Below 1280dp, drawer rail items are hidden
+    assert !d.is_mounted(rail_rep)
+
+    // Resize to Wide Desktop (1576x950) with zero keypresses -> must trigger Rebuild & expand board + rail
+    let fk = d.resize(1576.0, 950.0)
+    assert fk is ui.engine.FrameKind.Rebuild { .. }
+    let .Some(new_br) = d.rect_of(board_id) else {
+        assert false
+        return
+    }
+    assert new_br.w > old_br.w + 80.0
+    assert d.is_mounted(rail_rep)
+}
+
+@tag("native_ui")
+test "e2e_builtin_ui_lint_layout_zero_zero_size_interactive" {
+    let presets: [(f32, f32, ui_chess.LayoutMode); 4] = [
+        (412.0, 915.0, ui_chess.LayoutMode.Portrait),
+        (320.0, 568.0, ui_chess.LayoutMode.Portrait),
+        (915.0, 412.0, ui_chess.LayoutMode.Landscape),
+        (1280.0, 800.0, ui_chess.LayoutMode.Desktop),
+    ]
+    let cfg = ui.LayoutLintConfig {
+        check_viewport_read: false,
+        check_text_below_6pt: false,
+    }
+    let zero_size_hits = 0u64
+    let checked_presets = 0u64
+    let i = 0u64
+    while i < 4u64 {
+        let (w, h, mode) = presets[i]
+        let d = E2EDriver.open(w, h, mode, true)
+        let findings = ui.lint_layout(d.scene, cfg)
+        let j = 0u64
+        while j < findings.len() {
+            if findings[j].rule == ui.LayoutRule.ZeroSizeInteractive {
+                zero_size_hits = zero_size_hits + 1u64
+            }
+            j = j + 1u64
+        }
+        checked_presets = checked_presets + 1u64
+        i = i + 1u64
+    }
+    assert checked_presets == 4u64
+    assert zero_size_hits == 0u64
+}
+
+@tag("native_ui")
+test "e2e_full_motion_sheet_enter_settles_with_ticks_only" {
+    // Non-instant motion: real fade_enter + enter_dy spring on mobile bottom sheet.
+    let d = E2EDriver.open(412.0, 915.0, ui_chess.LayoutMode.Portrait, false)
+    let _ = d.settle_ticks(16u64, 30u64)
+
+    // Open CommandMenu -> must want animation frames and settle purely via EV_TICK (no extra keypresses)
+    d.app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.CommandMenu })
+    d.scene.invalidate()
+    let _ = d.step()
+    assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandMenu }
+
+    let flags_before = ui_chess.compute_android_host_flags(
+        d.app,
+        ui_chess.AndroidHostInputs {
+            engine_active: false,
+            review_active: false,
+            scene_wants_frame: d.scene.wants_frame_now(),
+        },
+    )
+    assert flags_before.wants_frame
+
+    let ticks = d.settle_ticks(16u64, 120u64)
+    assert ticks > 0u64
+    assert ticks < 120u64
+    assert !d.scene.wants_frame_now()
+
+    // Switch to Settings -> must also settle cleanly via ticks only
+    d.app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.Settings })
+    d.scene.invalidate()
+    let _ = d.step()
+    let ticks2 = d.settle_ticks(16u64, 120u64)
+    assert ticks2 < 120u64
+    assert !d.scene.wants_frame_now()
+}
+
+@tag("native_ui")
+test "e2e_menu_scroll_to_settings_isolates_scroll_offset" {
+    // Use compact height (568dp) so CommandMenu definitely overflows and scrolls.
+    let d = E2EDriver.open(360.0, 568.0, ui_chess.LayoutMode.Portrait, false)
+    d.app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.CommandMenu })
+    d.scene.invalidate()
+    let _ = d.step()
+    let _ = d.settle_ticks(16u64, 120u64)
+
+    let vp = ui.Id.root().child("viewport")
+    let panel_id = vp.child("sheet_scrim").child("sheet_track").child("sheet_panel")
+    let menu_scroll_id = panel_id.child("sheet_scroll_command_menu")
+    let .Some(msr) = d.rect_of(menu_scroll_id) else {
+        assert false
+        return
+    }
+    assert msr.h > 100.0
+
+    // Scroll CommandMenu down and verify positive scroll offset on source sheet
+    let _ = d.scroll_at(msr.x + msr.w * 0.5, msr.y + msr.h * 0.5, 220.0)
+    let _ = d.settle_ticks(16u64, 60u64)
+    let menu_scroll_y = d.scene.scroll_of(menu_scroll_id)
+    assert menu_scroll_y > 10.0
+
+    // Click Settings row in Menu (or transition via OpenSheet if scrolled into view)
+    let settings_row_id = menu_scroll_id.child("cm_g3").child("cm_set")
+    assert d.click_id(settings_row_id)
+    let _ = d.settle_ticks(16u64, 120u64)
+    assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings }
+
+    // Destination sheet must mount its own scroll container starting at 0.0 with first row visible
+    let set_scroll_id = panel_id.child("sheet_scroll_settings")
+    let .Some(ssr) = d.rect_of(set_scroll_id) else {
+        assert false
+        return
+    }
+    assert d.scene.scroll_of(set_scroll_id) == 0.0
+    let first_row_id = set_scroll_id.child("set_li_grp").child("li_acc_row")
+    let .Some(fr) = d.rect_of(first_row_id) else {
+        assert false
+        return
+    }
+    assert fr.y >= ssr.y - 1.0 && fr.y < ssr.y + ssr.h
+}
+
+@tag("native_ui")
+test "e2e_android_routing_interrupted_drag_and_resize" {
+    let app = ui_chess.BoardApp.new()
+    app.viewport_w = 412.0
+    app.viewport_h = 915.0
+    app.layout_mode = ui_chess.LayoutMode.Portrait
+    app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.CommandMenu })
+    app.sheet_dragging = true
+    app.sheet_drag_dy = 48.0
+
+    // 1. EV_BLUR (12) must settle an interrupted sheet drag cleanly
+    let changed_blur = ui_chess.android_post_route_check(
+        mut app,
+        ui.engine.EV_BLUR,
+        app.tree.cursor,
+        app.board_theme,
+        app.piece_theme,
+        app.flipped,
+        app.sheet,
+    )
+    assert changed_blur
+    assert !app.sheet_dragging
+    assert app.sheet_settle == ui_chess.SheetSettleState.Restoring
+
+    // 2. EV_UP (5) must also settle an interrupted sheet drag cleanly
+    app.sheet_dragging = true
+    app.sheet_drag_dy = 120.0
+    let changed_up = ui_chess.android_post_route_check(
+        mut app,
+        ui.engine.EV_UP,
+        app.tree.cursor,
+        app.board_theme,
+        app.piece_theme,
+        app.flipped,
+        app.sheet,
+    )
+    assert changed_up
+    assert !app.sheet_dragging
+    assert app.sheet_settle == ui_chess.SheetSettleState.Dismissing
+
+    // 3. EV_RESIZE updates viewport + layout_mode before layout and cancels active drags
+    app.sheet_dragging = true
+    app.sheet_drag_dy = 30.0
+    assert ui_chess.android_apply_resize(mut app, 915i32 * 16i32, 412i32 * 16i32)
+    assert app.layout_mode == ui_chess.LayoutMode.Landscape
+    assert app.viewport_w == 915.0 && app.viewport_h == 412.0
+    assert !app.sheet_dragging
+
+    // 4. Android back button closes open sheet
+    assert ui_chess.android_handle_back(mut app)
+    assert app.sheet == ui_chess.SheetState.Closed
+}

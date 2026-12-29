@@ -865,62 +865,25 @@ pub fn blood_android_event(
                 s.dirty = true
             }
         } else if kind == ui.android.EV_BACK {
-            if s.app.confirm_dialog is ui_chess.ConfirmDialogState.Pending { .. } {
-                s.app.update(ui_chess.Msg.ConfirmDismiss)
-                s.dirty = true
-            } else if s.app.interaction.pending_promotion().is_some() {
-                s.app.update(ui_chess.Msg.CancelPromotion)
-                s.dirty = true
-            } else if s.app.sheet is ui_chess.SheetState.Open { .. } {
-                s.app.update(ui_chess.Msg.CloseSheet)
+            if ui_chess.android_handle_back(mut s.app) {
                 s.dirty = true
             }
-        } else if kind == 2u32 {
+        } else if kind == ui.engine.EV_RESIZE {
             // EV_RESIZE: update viewport & layout_mode BEFORE route() so the first rotated frame never renders stale orientation!
-            if a > 0i32 && b > 0i32 {
-                s.app.viewport_w = a.to_f32() / 16.0
-                s.app.viewport_h = b.to_f32() / 16.0
-                s.app.layout_mode = if a > b {
-                    ui_chess.LayoutMode.Landscape
-                } else {
-                    ui_chess.LayoutMode.Portrait
-                }
-                s.app.arrow_overlay_key = ""
-                s.app.interaction = ui_chess.BoardInteraction.Idle
+            if ui_chess.android_apply_resize(mut s.app, a, b) {
                 s.dirty = true
             }
             let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
-            // Safety net: if touch UP (4) or BLUR (8) completes without DragKind.End,
-            // auto-settle the sheet so it can never get stuck half-dismissed.
-            if (kind == 4u32 || kind == 8u32) && s.app.sheet_dragging {
-                s.app.finish_sheet_drag()
-                s.dirty = true
-            }
-        } else if kind == 1u32 {
-            // EV_TICK: tick chess clock + resign auto-disarm, upload SVG atlases, pump engine, render frame
+        } else if kind == ui.engine.EV_TICK {
+            // EV_TICK: tick chess clock + resign auto-disarm + animations, upload SVG atlases, pump engine, render frame
             let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
                 ((now_ns - s.last_tick_ns) / 1_000_000u64).to_i64()
             } else {
                 0i64
             }
             s.last_tick_ns = now_ns
-            s.app.last_tick_ns = now_ns
-            if s.app.play.tick_resign_timeout(dt_ms) {
-                s.dirty = true
-            }
-            if s.app.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
-                let rem = s.app.play.ble_vs_splash_ms - dt_ms.to_i32()
-                s.app.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
-                s.dirty = true
-            }
-            if s.app.tick_pending_ai_move(dt_ms) {
-                s.dirty = true
-            }
-            if s.app.tick_sheet_settle(dt_ms) {
-                s.dirty = true
-            }
-            if s.app.tick_downloads(dt_ms) {
+            if ui_chess.android_tick_state(mut s.app, now_ns, dt_ms) {
                 s.dirty = true
             }
             // Advance Blood ui's internal animation clock (`fade_enter`, `fade_exit`, `enter_dy`, springs)
@@ -928,17 +891,8 @@ pub fn blood_android_event(
             ui.android.route(
                 mut s.surface.inner.window,
                 mut s.app,
-                ui.engine.HostEvent { kind: 1u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: now_ns },
+                ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: now_ns },
             )
-            if s.app.play.is_active() && s.app.play.result == ui_chess.GameResult.Ongoing && s.app.play.tc.base_ms > 0i64 {
-                if s.app.play.clock.tick(s.app.play.tc, s.app.current_position().side, now_ns) is .Some(flag_res) {
-                    s.app.play.result = flag_res
-                    s.app.push_effect(ui_chess.HostEffect.PlaySfx { name: "flag_fall" })
-                } else if s.app.play.clock.just_crossed_low {
-                    s.app.push_effect(ui_chess.HostEffect.PlaySfx { name: "low_time" })
-                }
-                s.dirty = true
-            }
             provide { Bridge, std.sys.SystemFs, ui.WindowHost } {
                 let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
                     && s.app.piece_atlas.theme == s.app.piece_theme
@@ -996,45 +950,38 @@ pub fn blood_android_event(
                 t_ns: now_ns,
             }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
-            // Safety net: if touch UP (4) or BLUR (8) completes without DragKind.End,
-            // auto-settle the sheet so it can never get stuck half-dismissed.
-            if (kind == 4u32 || kind == 8u32) && s.app.sheet_dragging {
-                s.app.finish_sheet_drag()
-                s.dirty = true
-            }
             if s.app.storage_dirty {
                 provide { std.sys.SystemFs } {
                     let _ = s.app.flush_auto_save()
                 }
             }
-            if s.app.tree.cursor != prev_cursor || s.app.board_theme != prev_theme || s.app.piece_theme != prev_piece || s.app.flipped != prev_flip || s.app.sheet != prev_sheet {
+            if ui_chess.android_post_route_check(mut s.app, kind, prev_cursor, prev_theme, prev_piece, prev_flip, prev_sheet) {
                 s.dirty = true
             }
         }
 
         let req = s.surface.requests(0u32, s.dirty)
         s.dirty = false
-        // Keep requesting Choreographer EV_TICK frames while engine, clock, downloads, or resign-confirm is active
         let engine_active = !s.app.engine_paused
             && (s.engine_session.state == engine.State.Starting
                 || s.engine_session.state is engine.State.Searching { .. }
                 || s.engine_session.state is engine.State.Stopping { .. })
         let review_active = s.app.review_state is ui_chess.ReviewState.Running { .. } || s.threat_active_gen > 0u64
-        let clock_active = s.app.play.is_active() && s.app.play.tc.base_ms > 0i64 && s.app.play.result == ui_chess.GameResult.Ongoing
-        let sheet_settling = s.app.sheet_settle != ui_chess.SheetSettleState.Idle
-        let dl_active = s.app.maia2_dl.is_active() || s.app.lc0_dl.is_active()
-        if engine_active || review_active || clock_active || sheet_settling || dl_active || s.app.play.resign_armed || s.app.play.ble_vs_splash_ms > 0i32 || s.app.play.pending_ai_move.is_some() {
+        let flags = ui_chess.compute_android_host_flags(
+            s.app,
+            ui_chess.AndroidHostInputs {
+                engine_active,
+                review_active,
+                scene_wants_frame: s.surface.inner.window.wants_frame_now(),
+            },
+        )
+        if flags.wants_frame {
             req = req | ui.android.REQ_WANTS_FRAME
         }
-        // Request predictive Back when a confirmation dialog, modal sheet, or promotion picker is open
-        if s.app.confirm_dialog is ui_chess.ConfirmDialogState.Pending { .. }
-            || s.app.sheet is ui_chess.SheetState.Open { .. }
-            || s.app.interaction.pending_promotion().is_some()
-        {
+        if flags.wants_back {
             req = req | ui.android.REQ_BACK
         }
-        // Capture both touch axes during active chess piece drag, board resize, or sheet swipe
-        if (s.app.interaction is ui_chess.BoardInteraction.Dragging { .. }) || s.app.resizing_board || s.app.sheet_dragging {
+        if flags.wants_capture {
             req = req | ui.android.REQ_CAPTURE
         }
         req

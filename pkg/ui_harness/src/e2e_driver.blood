@@ -1,0 +1,128 @@
+namespace ui_harness
+
+/// Adapter matching `Scene.input_with`'s `on` signature (`move cmds -> ui.Cmds<Msg>`).
+priv fn e2e_on(mut s: ui_chess.BoardApp, move msg: ui_chess.Msg, move cmds: ui.Cmds<ui_chess.Msg>) -> ui.Cmds<ui_chess.Msg> {
+    let c = move cmds
+    ui_chess.on(mut s, move msg, mut c)
+    c
+}
+
+/// Playwright-style persistent headless E2E driver over `ui.Scene`, `ui.FakeShell`,
+/// `ui.OutlineText`, and real pointer/key/resize/tick routing.
+pub struct E2EDriver {
+    pub app: ui_chess.BoardApp
+    pub scene: ui.Scene<ui_chess.Msg>
+    pub shell: ui.FakeShell
+    pub now_ns: u64
+}
+
+pub fn E2EDriver.open(
+    w: f32,
+    h: f32,
+    mode: ui_chess.LayoutMode,
+    instant_motion: bool,
+) -> E2EDriver {
+    let app = ui_chess.BoardApp.new()
+    app.viewport_w = w
+    app.viewport_h = h
+    app.layout_mode = mode
+    app.inset_top = if mode == ui_chess.LayoutMode.Desktop { 8.0 } else { 12.0 }
+    app.inset_bottom = if mode == ui_chess.LayoutMode.Desktop { 8.0 } else { 12.0 }
+    if mode == ui_chess.LayoutMode.Desktop && app.game_tabs.is_empty() {
+        app.game_tabs.push(ui_chess.GameTab { title: "Game 1", pgn: "*", cursor: 0u64 })
+        app.active_game_tab = 0u64
+    }
+    let scene = ui.Scene.open<ui_chess.Msg>(4096u64, w, h)
+    if instant_motion {
+        scene.prefer(.Instant)
+    }
+    let shell = ui.FakeShell {}
+    let d = E2EDriver {
+        app: move app,
+        scene: move scene,
+        shell: move shell,
+        now_ns: 1_000_000_000u64,
+    }
+    let _ = d.step()
+    d
+}
+
+pub fn E2EDriver.step(mut d: E2EDriver) -> ui.engine.FrameKind {
+    d.scene.step_with(d.app, mut d.shell, ui.OutlineText {}, ui_chess.draw)
+}
+
+pub fn E2EDriver.rect_of(d: E2EDriver, id: ui.Id) -> Option<ui.Rect> {
+    d.scene.rect_of(id)
+}
+
+pub fn E2EDriver.is_mounted(d: E2EDriver, id: ui.Id) -> bool {
+    d.scene.rect_of(id).is_some()
+}
+
+pub fn E2EDriver.click_point(mut d: E2EDriver, x: f32, y: f32) {
+    d.scene.input_with(mut d.app, ui.Input.Move { x, y }, ui_chess.draw, e2e_on)
+    d.scene.input_with(mut d.app, ui.Input.Down { x, y }, ui_chess.draw, e2e_on)
+    d.scene.input_with(mut d.app, ui.Input.Up { x, y }, ui_chess.draw, e2e_on)
+    d.scene.invalidate()
+    let _ = d.step()
+}
+
+pub fn E2EDriver.click_id(mut d: E2EDriver, id: ui.Id) -> bool {
+    let .Some(r) = d.scene.rect_of(id) else { return false }
+    d.click_point(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    true
+}
+
+pub fn E2EDriver.scroll_at(mut d: E2EDriver, x: f32, y: f32, dy: f32) -> ui.engine.FrameKind {
+    d.scene.input_with(mut d.app, ui.Input.Wheel { x, y, dy }, ui_chess.draw, e2e_on)
+    d.step()
+}
+
+pub fn E2EDriver.resize(mut d: E2EDriver, w: f32, h: f32) -> ui.engine.FrameKind {
+    d.app.viewport_w = w
+    d.app.viewport_h = h
+    d.scene.input_with(mut d.app, ui.Input.Resize { width: w, height: h }, ui_chess.draw, e2e_on)
+    d.step()
+}
+
+pub fn E2EDriver.tick_ms(mut d: E2EDriver, dt_ms: u64) -> ui.engine.FrameKind {
+    d.now_ns = d.now_ns + dt_ms * 1_000_000u64
+    d.scene.input_with(mut d.app, ui.Input.Tick { now_ns: d.now_ns }, ui_chess.draw, e2e_on)
+    d.step()
+}
+
+pub fn E2EDriver.settle_ticks(mut d: E2EDriver, step_ms: u64, max_ticks: u64) -> u64 {
+    let ticks = 0u64
+    while ticks < max_ticks && d.scene.wants_frame_now() {
+        let _ = d.tick_ms(step_ms)
+        ticks = ticks + 1u64
+    }
+    ticks
+}
+
+/// Counts how many of the 64 chessboard squares are the exact topmost control owner
+/// at their center coordinate via `Scene.pick(.Control, x, y) == Scene.control(sq_id)`.
+pub fn E2EDriver.count_unobstructed_board_squares(d: E2EDriver, board_id: ui.Id) -> u64 {
+    let matched = 0u64
+    let r = 0u64
+    while r < 8u64 {
+        let row_id = board_id.child("r").index(r)
+        let c = 0u64
+        while c < 8u64 {
+            let sq_idx = (7u64 - r) * 8u64 + c
+            let sq_id = row_id.child("sq").index(sq_idx)
+            if d.scene.rect_of(sq_id) is .Some(sr) {
+                let cx = sr.x + sr.w * 0.5
+                let cy = sr.y + sr.h * 0.5
+                let expected = d.scene.control(sq_id)
+                let actual = d.scene.pick(.Control, cx, cy)
+                if expected.is_some() && actual == expected {
+                    matched = matched + 1u64
+                }
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    matched
+}

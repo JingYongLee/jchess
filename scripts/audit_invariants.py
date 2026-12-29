@@ -218,9 +218,9 @@ def check_runtime_host_and_ui_invariants() -> None:
         return
 
     # 2. Android EV_TICK animation clock + sheet dirty tracking:
-    #    EV_TICK (kind == 1u32) must route into ui.android.route so fade_enter/enter_dy/springs advance.
-    if "kind: 1u32" not in app_android or "prev_sheet" not in app_android:
-        fail("app_android.blood must route EV_TICK (kind: 1u32) to ui.android.route and track prev_sheet")
+    #    EV_TICK (kind == 1u32 / ui.engine.EV_TICK) must route into ui.android.route so fade_enter/enter_dy/springs advance.
+    if ("kind: 1u32" not in app_android and "ui.engine.EV_TICK" not in app_android) or "prev_sheet" not in app_android:
+        fail("app_android.blood must route EV_TICK to ui.android.route and track prev_sheet")
         return
 
     # 3. Desktop Runner .ShellChange handshake:
