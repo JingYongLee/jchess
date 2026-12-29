@@ -390,15 +390,21 @@ test "e2e_menu_scroll_to_settings_isolates_scroll_offset" {
     }
     assert msr.h > 100.0
 
-    // Scroll CommandMenu down and verify positive scroll offset on source sheet
-    let _ = d.scroll_at(msr.x + msr.w * 0.5, msr.y + msr.h * 0.5, 220.0)
+    // Scroll CommandMenu down so Settings at bottom is in view, and verify positive scroll offset
+    let _ = d.scroll_at(msr.x + msr.w * 0.5, msr.y + msr.h * 0.5, 420.0)
     let _ = d.settle_ticks(16u64, 60u64)
     let menu_scroll_y = d.scene.scroll_of(menu_scroll_id)
     assert menu_scroll_y > 10.0
 
-    // Click Settings row in Menu (or transition via OpenSheet if scrolled into view)
+    // Click Settings row in Menu using viewport-adjusted screen coordinate (content y - scroll_y)
     let settings_row_id = menu_scroll_id.child("cm_g3").child("cm_set")
-    assert d.click_id(settings_row_id)
+    let .Some(srow_r) = d.rect_of(settings_row_id) else {
+        assert false
+        return
+    }
+    let click_y = srow_r.y - menu_scroll_y + srow_r.h * 0.5
+    assert click_y >= msr.y && click_y <= msr.y + msr.h
+    d.click_point(srow_r.x + srow_r.w * 0.5, click_y)
     let _ = d.settle_ticks(16u64, 120u64)
     assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings }
 

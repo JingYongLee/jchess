@@ -623,14 +623,140 @@ priv fn run_desktop_no_engine(
     exit_code
 }
 
+priv fn smoke_on(mut s: ui_chess.BoardApp, move msg: ui_chess.Msg, move cmds: ui.Cmds<ui_chess.Msg>) -> ui.Cmds<ui_chess.Msg> {
+    let c = move cmds
+    ui_chess.on(mut s, move msg, mut c)
+    c
+}
+
+priv fn run_desktop_e2e_smoke(
+    move state: ui_chess.BoardApp,
+    assets_dir: str,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let app = move state
+    app.invariant_mode = ui_chess.InvariantMode.Fail
+    let win = ui.Window.open(
+        1120.0,
+        720.0,
+        "jchess-e2e-smoke",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if !win.is_open() {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: headless window failed to open")
+        return 1u8
+    }
+    defer win.close()
+
+    sync_desktop_assets(mut app, mut win, assets_dir)
+    let scene = ui.Scene.open<ui_chess.Msg>(4096u64, 1120.0, 720.0)
+    scene.prefer(.Instant)
+
+    // 1. Initial frame render + non-black pixel check
+    let k1 = scene.step_host_with(app, mut win, ui_chess.draw)
+    let _ = win.present_offscreen(mut scene, k1, false)
+    scene.invalidate()
+    let k2 = scene.step_host_with(app, mut win, ui_chess.draw)
+    let _ = win.present_offscreen(mut scene, k2, false)
+    let sz = win.pixel_size()
+    let bytes = sz.byte_len()
+    if bytes == 0u64 {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: empty framebuffer")
+        return 1u8
+    }
+    let px = Vec.filled<u8>(bytes, 0u8)
+    let _ = win.read_pixels(mut px)
+    let lit = false
+    let bi = 0u64
+    while bi < bytes {
+        if px[bi] > 16u8 { lit = true; break }
+        bi = bi + 4u64
+    }
+    if !lit {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: rendered framebuffer is all black")
+        return 1u8
+    }
+
+    // 2. Changed viewport metrics trigger Rebuild + board geometry expansion
+    let vp = ui.Id.root().child("viewport")
+    let board_id = vp.child("desk_shell").child("root_land").child("board_col").child("board_row").child("board_stack").child("board")
+    let .Some(br_old) = scene.rect_of(board_id) else {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: board rect missing")
+        return 1u8
+    }
+    app.viewport_w = 1576.0
+    app.viewport_h = 950.0
+    scene.input_with(mut app, ui.Input.Resize { width: 1576.0, height: 950.0 }, ui_chess.draw, smoke_on)
+    let k_res = scene.step_host_with(app, mut win, ui_chess.draw)
+    if !(k_res is ui.engine.FrameKind.Rebuild { .. }) {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: resize did not trigger Rebuild")
+        return 1u8
+    }
+    let .Some(br_new) = scene.rect_of(board_id) else {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: resized board rect missing")
+        return 1u8
+    }
+    if br_new.w <= br_old.w {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: board did not expand on resize")
+        return 1u8
+    }
+
+    // 3. Interactive board move 1. e4 via real pointer Move -> Down -> Up
+    let sq_w = br_new.w / 8.0
+    let sq_h = br_new.h / 8.0
+    let e2_x = br_new.x + 4.5 * sq_w
+    let e2_y = br_new.y + 6.5 * sq_h
+    let e4_x = br_new.x + 4.5 * sq_w
+    let e4_y = br_new.y + 4.5 * sq_h
+    scene.input_with(mut app, ui.Input.Move { x: e2_x, y: e2_y }, ui_chess.draw, smoke_on)
+    scene.input_with(mut app, ui.Input.Down { x: e2_x, y: e2_y }, ui_chess.draw, smoke_on)
+    scene.input_with(mut app, ui.Input.Up { x: e2_x, y: e2_y }, ui_chess.draw, smoke_on)
+    scene.invalidate()
+    let _ = scene.step_host_with(app, mut win, ui_chess.draw)
+    scene.input_with(mut app, ui.Input.Move { x: e4_x, y: e4_y }, ui_chess.draw, smoke_on)
+    scene.input_with(mut app, ui.Input.Down { x: e4_x, y: e4_y }, ui_chess.draw, smoke_on)
+    scene.input_with(mut app, ui.Input.Up { x: e4_x, y: e4_y }, ui_chess.draw, smoke_on)
+    scene.invalidate()
+    let _ = scene.step_host_with(app, mut win, ui_chess.draw)
+    if app.tree.cursor != 1u64 || app.tree.nodes[1u64].san != "e4" {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: 1. e4 interactive move did not commit")
+        return 1u8
+    }
+
+    // 4. Open modal + Escape dismiss + zero invariant violations
+    app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.Settings })
+    scene.invalidate()
+    let k_sh = scene.step_host_with(app, mut win, ui_chess.draw)
+    let _ = win.present_offscreen(mut scene, k_sh, false)
+    if app.sheet != (ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings }) {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: Settings modal did not open")
+        return 1u8
+    }
+    scene.input_with(mut app, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, ui_chess.draw, smoke_on)
+    scene.invalidate()
+    let _ = scene.step_host_with(app, mut win, ui_chess.draw)
+    if app.sheet != ui_chess.SheetState.Closed {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: Escape did not dismiss Settings modal")
+        return 1u8
+    }
+    let vs = ui_chess.check_invariants(app)
+    if !vs.is_empty() {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: invariant violation after scenario")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("E2E_SMOKE_OK: real wgpu-native interactive scenario passed")
+    0u8
+}
+
 pub fn main() -> u8 {
-    let (db_path, openings_path, assets_dir, engine_bin, syzygy_path) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, engine_bin, syzygy_path, e2e_smoke) = provide { std.sys.SystemEnv } {
         (
             env_or_default("JCHESS_DB_PATH", "jchess_state.db"),
             env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv"),
             env_or_default("JCHESS_ASSETS_DIR", "assets"),
             env_or_default("JCHESS_ENGINE_PATH", "stockfish"),
             env_or_default("JCHESS_SYZYGY_PATH", ""),
+            env_or_default("JCHESS_E2E_SMOKE", ""),
         )
     }
     let app = provide { std.sys.SystemFs } {
@@ -648,6 +774,11 @@ pub fn main() -> u8 {
             cursor: 0u64,
         })
         app.active_game_tab = 0u64
+    }
+    if e2e_smoke == "1" {
+        return provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemStdio } {
+            run_desktop_e2e_smoke(move app, assets_dir)
+        }
     }
     app.syzygy_path = syzygy_path.clone()
     let inv_raw = provide { std.sys.SystemEnv } {

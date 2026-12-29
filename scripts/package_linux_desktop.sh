@@ -205,4 +205,27 @@ if len(data) < 10_000:
 print(f"OK: rendered real wgpu-native frame ({len(data)} bytes PNG)")
 PY
 
+echo "=== 7. Interactive real-binary E2E smoke scenario (resize, 1. e4, modal, invariants) ==="
+E2E_LOG="$VERIFY_DIR/e2e_smoke.log"
+set +e
+(
+  cd "$VERIFY_DIR"
+  VK_ICD_FILENAMES="$LVP_ICD" \
+  JCHESS_E2E_SMOKE=1 \
+  JCHESS_DEV_INVARIANTS=fail \
+  JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
+  JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
+  JCHESS_DB_PATH="$VERIFY_DIR/e2e_smoke.db" \
+  JCHESS_ENGINE_PATH="/bin/false" \
+  timeout 60s ./jchess-desktop
+) >"$E2E_LOG" 2>&1
+E2E_RC=$?
+set -e
+
+cat "$E2E_LOG"
+if [ "$E2E_RC" -ne 0 ] || ! grep -q 'E2E_SMOKE_OK' "$E2E_LOG"; then
+  echo "FAIL: unpacked jchess-desktop interactive E2E smoke failed (rc=$E2E_RC)" >&2
+  exit 1
+fi
+
 echo "=== Linux desktop packaging & real-renderer smoke gate PASSED ==="
