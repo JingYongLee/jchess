@@ -47,12 +47,9 @@ class JchessDeviceE2ETest {
         val playTile = device.wait(Until.findObject(By.descContains("Play")), 5_000L)
         assertNotNull("Menu sheet did not settle after tapping Menu", playTile)
 
-        // 3. Scroll Menu sheet down and open Settings
-        val w = device.displayWidth
-        val h = device.displayHeight
-        device.swipe(w / 2, (h * 0.78f).toInt(), w / 2, (h * 0.30f).toInt(), 18)
+        // 3. Settings is immediately reachable in the compact Menu without scrolling
         val settingsRow = device.wait(Until.findObject(By.descContains("Settings")), 5_000L)
-        assertNotNull("Settings row missing after scrolling Menu", settingsRow)
+        assertNotNull("Settings row missing in compact Menu", settingsRow)
         settingsRow!!.click()
 
         // 4. Verify Settings settles with top Lichess section visible (scroll_y == 0)

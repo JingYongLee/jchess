@@ -147,7 +147,7 @@ def cmd_explorer(endpoint: str, fen: str) -> str:
     auth = load_auth()
     enc = urllib.parse.quote(fen, safe="")
     code, body = http_get(
-        f"https://explorer.lichess.ovh/{endpoint}?fen={enc}&moves=5",
+        f"https://explorer.lichess.org/{endpoint}?fen={enc}&moves=5",
         token=auth.get("access_token"),
     )
     if code == 429:
@@ -176,7 +176,7 @@ def cmd_player_explorer(username: str, color: str, fen: str) -> str:
     enc_u = urllib.parse.quote(username, safe="")
     enc_f = urllib.parse.quote(fen, safe="")
     code, body = http_get(
-        f"https://explorer.lichess.ovh/player?player={enc_u}&color={safe_color}&fen={enc_f}&recentGames=4",
+        f"https://explorer.lichess.org/player?player={enc_u}&color={safe_color}&fen={enc_f}&recentGames=4",
         accept="application/x-ndjson",
         token=token or None,
         timeout=15.0,

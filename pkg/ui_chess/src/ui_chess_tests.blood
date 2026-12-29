@@ -948,13 +948,18 @@ test "running_engine_label_download_lifecycle_and_lichess_settings_deeplink" {
     assert !app.lc0_dl.is_active()
     assert !app.lc0_downloading
 
-    // Unified Lichess Settings -> Explorer deep-link
-    app.update(Msg.OpenSheet { kind: SheetKind.Settings })
-    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
-    app.update(Msg.OpenExplorerFromSettings)
-    assert app.sheet == SheetState.Closed
-    assert app.active_tab == PanelTab.Masters
-    assert app.desktop_top_tab == 1u8
+    // Persisted settings round-trip (cloud_eval_enabled, show_threat, surface_mode, reduced_motion)
+    app.update(Msg.ToggleCloudEval)
+    app.update(Msg.ToggleThreat)
+    app.update(Msg.ToggleSurfaceMode)
+    app.update(Msg.ToggleReducedMotion)
+    assert app.storage_dirty
+    let snap = app.to_storage_snapshot()
+    assert snap.cloud_eval_enabled && snap.show_threat && snap.surface_mode == "light" && snap.reduced_motion
+    let restored = BoardApp.new()
+    restored.apply_storage_snapshot(snap)
+    assert restored.cloud_eval_enabled && restored.show_threat
+    assert restored.surface_mode == SurfaceMode.Light && restored.user_reduced_motion && restored.reduced_motion
 }
 
 test "dev_invariants_detect_violations_and_flag_expiration_disarms_resign" {

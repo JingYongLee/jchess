@@ -718,7 +718,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val encUser = URLEncoder.encode(username, "UTF-8")
                 val encFen = URLEncoder.encode(fen, "UTF-8")
-                val url = URL("https://explorer.lichess.ovh/player?player=$encUser&color=$safeColor&fen=$encFen&recentGames=4")
+                val url = URL("https://explorer.lichess.org/player?player=$encUser&color=$safeColor&fen=$encFen&recentGames=4")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 10_000
@@ -845,7 +845,7 @@ class MainActivity : ComponentActivity() {
         Thread({
             try {
                 val encoded = URLEncoder.encode(fen, "UTF-8")
-                val conn = (URL("https://explorer.lichess.ovh/$endpoint?fen=$encoded&moves=5").openConnection() as HttpURLConnection).apply {
+                val conn = (URL("https://explorer.lichess.org/$endpoint?fen=$encoded&moves=5").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8_000
                     readTimeout = 8_000

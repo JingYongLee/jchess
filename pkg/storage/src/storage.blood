@@ -11,6 +11,10 @@ pub struct SessionSnapshot {
     pub aids_enabled: bool = true
     pub sound_enabled: bool = true
     pub player_handle: str = "Player"
+    pub cloud_eval_enabled: bool = false
+    pub show_threat: bool = false
+    pub surface_mode: str = "dark"
+    pub reduced_motion: bool = false
 }
 
 pub struct NetManifestRow {
@@ -84,6 +88,21 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     p_hdl.push(text_param("player_handle"))
     p_hdl.push(text_param(snap.player_handle))
     let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_hdl.view_of())?
+    let extra_prefs: [(str, str); 4] = [
+        ("cloud_eval_enabled", if snap.cloud_eval_enabled { "1" } else { "0" }),
+        ("show_threat", if snap.show_threat { "1" } else { "0" }),
+        ("surface_mode", snap.surface_mode.clone()),
+        ("reduced_motion", if snap.reduced_motion { "1" } else { "0" }),
+    ]
+    let ep = 0u64
+    while ep < 4u64 {
+        let (ek, ev) = extra_prefs[ep]
+        let p_ex = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+        p_ex.push(text_param(ek))
+        p_ex.push(text_param(ev))
+        let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_ex.view_of())?
+        ep = ep + 1u64
+    }
 }
 
 pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -96,6 +115,10 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     }
     let sound_enabled = true
     let player_handle = "Player"
+    let cloud_eval_enabled = false
+    let show_threat = false
+    let surface_mode = "dark"
+    let reduced_motion = false
     let pref_rows = db.query("SELECT k, v FROM app_prefs")?
     let pr = 0u64
     while pr < pref_rows.len() {
@@ -105,6 +128,14 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             sound_enabled = pv != "0"
         } else if pk == "player_handle" && !pv.is_empty() {
             player_handle = pv
+        } else if pk == "cloud_eval_enabled" {
+            cloud_eval_enabled = pv == "1"
+        } else if pk == "show_threat" {
+            show_threat = pv == "1"
+        } else if pk == "surface_mode" && !pv.is_empty() {
+            surface_mode = pv
+        } else if pk == "reduced_motion" {
+            reduced_motion = pv == "1"
         }
         pr = pr + 1u64
     }
@@ -119,6 +150,10 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         aids_enabled: cell_i64(rows, 0u64, 7u64) != 0i64,
         sound_enabled,
         player_handle,
+        cloud_eval_enabled,
+        show_threat,
+        surface_mode,
+        reduced_motion,
     })
 }
 
