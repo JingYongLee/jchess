@@ -68,6 +68,8 @@ class BleChessTransport(
     private val discoveredDevices = mutableListOf<BluetoothDevice>()
     private var advertising = false
     private var scanning = false
+    private var guestNotificationsEnabled = false
+    private var pendingAdvGen: Long = 0L
     @Volatile private var negotiatedMtu: Int = 23
 
     private val txQueue = ArrayDeque<ByteArray>()
@@ -158,17 +160,48 @@ class BleChessTransport(
                 addCharacteristic(challengeCh)
             }
             gattServer = mgr.openGattServer(context, object : BluetoothGattServerCallback() {
+                override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+                    bleExecutor.execute {
+                        if (connGen.get() != gen || pendingAdvGen != gen) return@execute
+                        pendingAdvGen = 0L
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            onEvent("BLE_STATUS|GATT service add failed ($status)")
+                            return@execute
+                        }
+                        val adv = adapter?.bluetoothLeAdvertiser
+                        if (adv == null) {
+                            onEvent("BLE_STATUS|BLE advertising unsupported")
+                            return@execute
+                        }
+                        val settings = AdvertiseSettings.Builder()
+                            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                            .setConnectable(true)
+                            .build()
+                        val advData = AdvertiseData.Builder()
+                            .addServiceUuid(ParcelUuid(SERVICE_UUID))
+                            .build()
+                        val scanResp = AdvertiseData.Builder()
+                            .setIncludeDeviceName(true)
+                            .build()
+                        adv.startAdvertising(settings, advData, scanResp, advertiseCb)
+                        val tcLabel = hostChallengeInfo.split("|").getOrNull(1) ?: "5+0"
+                        onEvent("BLE_STATUS|Hosting ($tcLabel)...")
+                    }
+                }
+
                 override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
                     bleExecutor.execute {
                         if (connGen.get() != gen) return@execute
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
                             connectedGuest = device
+                            guestNotificationsEnabled = false
                             txQueue.clear()
                             txInFlight = false
                             onEvent("BLE_LINK_RECONNECTED")
                             onEvent("BLE_STATUS|Challenger connected · Waiting for accept")
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             connectedGuest = null
+                            guestNotificationsEnabled = false
                             txQueue.clear()
                             txInFlight = false
                             onEvent("BLE_LINK_LOST|gatt_disc")
@@ -217,6 +250,31 @@ class BleChessTransport(
                     offset: Int,
                     value: ByteArray?,
                 ) {
+                    if (preparedWrite) {
+                        if (responseNeeded) {
+                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+                        }
+                        return
+                    }
+                    if (offset != 0) {
+                        if (responseNeeded) {
+                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                        }
+                        return
+                    }
+                    if (descriptor.uuid == CCCD_UUID) {
+                        val enabled = value != null && (
+                            value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ||
+                                value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)
+                            )
+                        bleExecutor.execute {
+                            if (connGen.get() != gen) return@execute
+                            guestNotificationsEnabled = enabled
+                            if (enabled) {
+                                drainTxQueueLocked()
+                            }
+                        }
+                    }
                     if (responseNeeded) {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                     }
@@ -231,6 +289,18 @@ class BleChessTransport(
                     offset: Int,
                     value: ByteArray?,
                 ) {
+                    if (preparedWrite) {
+                        if (responseNeeded) {
+                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
+                        }
+                        return
+                    }
+                    if (offset != 0) {
+                        if (responseNeeded) {
+                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                        }
+                        return
+                    }
                     if (responseNeeded) {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
                     }
@@ -238,26 +308,16 @@ class BleChessTransport(
                     if (msg.isNotEmpty() && connGen.get() == gen) onEvent(msg)
                 }
             })
-            gattServer?.addService(svc)
-
-            val adv = ad.bluetoothLeAdvertiser
-            if (adv == null) {
+            if (ad.bluetoothLeAdvertiser == null) {
                 onEvent("BLE_STATUS|BLE advertising unsupported")
                 return@execute
             }
-            val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setConnectable(true)
-                .build()
-            val advData = AdvertiseData.Builder()
-                .addServiceUuid(ParcelUuid(SERVICE_UUID))
-                .build()
-            val scanResp = AdvertiseData.Builder()
-                .setIncludeDeviceName(true)
-                .build()
-            adv.startAdvertising(settings, advData, scanResp, advertiseCb)
-            val tcLabel = hostChallengeInfo.split("|").getOrNull(1) ?: "5+0"
-            onEvent("BLE_STATUS|Hosting ($tcLabel)...")
+            pendingAdvGen = gen
+            val added = gattServer?.addService(svc) == true
+            if (!added) {
+                pendingAdvGen = 0L
+                onEvent("BLE_STATUS|GATT service add failed")
+            }
         }
     }
 
@@ -438,25 +498,23 @@ class BleChessTransport(
     fun sendPacket(payload: String) {
         val raw = payload.toByteArray(StandardCharsets.UTF_8)
         bleExecutor.execute {
-            // Only enforce client-side negotiated MTU cap; on GATT server, Android's stack
-            // may not invoke onMtuChanged on all OEM builds even after the client negotiates 247.
-            val bytes = if (clientGatt != null && negotiatedMtu > 23) {
-                val maxPayload = (negotiatedMtu - 3).coerceAtLeast(20)
-                if (raw.size <= maxPayload) raw else raw.copyOf(maxPayload)
-            } else {
-                raw
+            val maxPayload = if (negotiatedMtu > 23) (negotiatedMtu - 3).coerceAtLeast(20) else 244
+            if (raw.size > maxPayload) {
+                onEvent("BLE_STATUS|Packet too large for BLE MTU (${raw.size} > $maxPayload)")
+                return@execute
             }
-            txQueue.addLast(bytes)
+            txQueue.addLast(raw)
             drainTxQueueLocked()
         }
     }
 
     private fun drainTxQueueLocked() {
         if (txInFlight || txQueue.isEmpty()) return
-        val bytes = txQueue.removeFirst()
         val guest = connectedGuest
         val sChar = serverChar
         if (guest != null && sChar != null) {
+            if (!guestNotificationsEnabled) return
+            val bytes = txQueue.removeFirst()
             txInFlight = true
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 gattServer?.notifyCharacteristicChanged(guest, sChar, false, bytes) == BluetoothStatusCodes.SUCCESS
@@ -474,6 +532,7 @@ class BleChessTransport(
         val cGatt = clientGatt
         val cChar = clientChar
         if (cGatt != null && cChar != null) {
+            val bytes = txQueue.removeFirst()
             txInFlight = true
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 cGatt.writeCharacteristic(cChar, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
@@ -521,6 +580,8 @@ class BleChessTransport(
         gattServer = null
         serverChar = null
         connectedGuest = null
+        guestNotificationsEnabled = false
+        pendingAdvGen = 0L
     }
 
     fun stop() {

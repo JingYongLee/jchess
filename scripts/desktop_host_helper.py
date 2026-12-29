@@ -258,6 +258,62 @@ def cmd_load_study(study_id: str, chapter_id: str = "") -> str:
     return body.strip() if code == 200 else ""
 
 
+def cmd_broadcast_list() -> str:
+    code, body = http_get(
+        "https://lichess.org/api/broadcast?nb=12",
+        accept="application/x-ndjson",
+    )
+    if code != 200 or not body.strip():
+        return ""
+    rows: list[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        tour = obj.get("tour")
+        rounds = obj.get("rounds")
+        if not isinstance(tour, dict) or not isinstance(rounds, list) or not rounds:
+            continue
+        tour_name = str(tour.get("name", "")).replace("|", " ").replace("~", " ").strip()
+        picked = rounds[0]
+        for r in rounds:
+            if isinstance(r, dict) and r.get("ongoing"):
+                picked = r
+                break
+        if not isinstance(picked, dict):
+            continue
+        rid = str(picked.get("id", "")).strip()
+        rname = str(picked.get("name", "")).replace("|", " ").replace("~", " ").strip()
+        status = "Live" if picked.get("ongoing") else ("Finished" if picked.get("finished") else "Upcoming")
+        title = f"{tour_name} · {rname}" if rname else tour_name
+        if rid and title:
+            rows.append(f"{rid}~{title}~{status}")
+        if len(rows) >= 12:
+            break
+    return f"BC_OK|{'|'.join(rows)}" if rows else ""
+
+
+def cmd_broadcast_round_pgn(round_id: str) -> str:
+    safe_id = "".join(ch for ch in round_id if ch.isalnum() or ch in "-_")
+    if not safe_id:
+        return ""
+    code, body = http_get(
+        f"https://lichess.org/api/broadcast/round/{safe_id}.pgn",
+        accept="application/x-chess-pgn",
+    )
+    if code != 200 or not body.strip():
+        return ""
+    # Extract the first complete game from the round PGN so MoveTree imports cleanly
+    games = body.strip().split("\n\n\n")
+    return games[0].strip() if games else body.strip()
+
+
 def cmd_oauth() -> str:
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
     challenge = (
@@ -841,6 +897,10 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(cmd_tablebase(argv[2]))
     elif cmd == "load_game" and len(argv) >= 3:
         sys.stdout.write(cmd_load_game(argv[2]))
+    elif cmd == "broadcast_list":
+        sys.stdout.write(cmd_broadcast_list())
+    elif cmd == "broadcast_round_pgn" and len(argv) >= 3:
+        sys.stdout.write(cmd_broadcast_round_pgn(argv[2]))
     elif cmd == "chesscom_archives" and len(argv) >= 3:
         sys.stdout.write(cmd_chesscom_archives(argv[2]))
     elif cmd == "chesscom_games" and len(argv) >= 4:

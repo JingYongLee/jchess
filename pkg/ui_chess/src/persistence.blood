@@ -205,6 +205,84 @@ pub fn BoardApp.persist_delete_saved_game(mut s: BoardApp, del_id: i64) -> bool 
     false
 }
 
+/// Indexes a PGN string into the local Reference Database and refreshes `ref_db_games` for the current position.
+pub fn BoardApp.persist_index_ref_db(mut s: BoardApp, pgn: str) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_index_pgn_into_ref_db(path, pgn) {
+            let _ = s.refresh_ref_db(s.current_position().to_epd())
+            return true
+        }
+    }
+    false
+}
+
+/// Queries the local Reference Database for games matching `epd` and populates `s.ref_db_games`.
+pub fn BoardApp.refresh_ref_db(mut s: BoardApp, epd: str) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        let rows = storage.try_query_ref_db_by_epd(path, epd)
+        let next = Vec.with_capacity<RefDbGameRow>(rows.len())
+        for r in rows {
+            next.push(RefDbGameRow {
+                id: r.id,
+                white: r.white.clone(),
+                black: r.black.clone(),
+                white_elo: r.white_elo,
+                black_elo: r.black_elo,
+                eco: r.eco.clone(),
+                result: r.result.clone(),
+                pgn: r.pgn.clone(),
+            })
+        }
+        s.ref_db_games = next
+        return true
+    }
+    false
+}
+
+/// Persists a new Repertoire SRS card to SQLite and refreshes `s.repertoire_cards`.
+pub fn BoardApp.persist_srs_card(mut s: BoardApp, card: storage.SrsCardRow) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_save_srs_card(path, card) {
+            let _ = s.refresh_srs_cards()
+            return true
+        }
+    }
+    false
+}
+
+/// Updates an existing Repertoire SRS card's level in SQLite and refreshes `s.repertoire_cards`.
+pub fn BoardApp.persist_srs_level(mut s: BoardApp, id: i64, srs_level: u32) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_update_srs_card_level(path, id, srs_level) {
+            let _ = s.refresh_srs_cards()
+            return true
+        }
+    }
+    false
+}
+
+/// Loads Repertoire SRS cards from SQLite into `s.repertoire_cards`.
+pub fn BoardApp.refresh_srs_cards(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        let rows = storage.try_list_srs_cards(path)
+        let next = Vec.with_capacity<RepertoireCard>(rows.len())
+        for r in rows {
+            next.push(RepertoireCard {
+                id: r.id,
+                fen: r.fen.clone(),
+                expected_uci: r.expected_uci.clone(),
+                expected_san: r.expected_san.clone(),
+                line_name: r.line_name.clone(),
+                for_white: r.for_white,
+                srs_level: r.srs_level,
+            })
+        }
+        s.repertoire_cards = next
+        return true
+    }
+    false
+}
+
 /// Cold-launch bootstrap helper: creates `BoardApp`, restores persisted SQLite state
 /// (if `db_path` exists), and loads the offline opening book (`openings_path`).
 pub fn BoardApp.bootstrap(

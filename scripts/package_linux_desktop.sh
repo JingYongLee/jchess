@@ -94,8 +94,15 @@ fi
 EOF
 chmod +x "$WRAPPER_CC"
 
-mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/scripts" "$OUT_DIR"
+mkdir -p "$STAGE_DIR/lib" "$STAGE_DIR/bin" "$STAGE_DIR/scripts" "$OUT_DIR"
 BLOOD_CC="$WRAPPER_CC" blood build pkg/app_desktop/ -o "$STAGE_DIR/jchess-desktop"
+
+if [ -f "native/bluez_ble_bridge.c" ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsystemd; then
+  echo "=== 3b. Build native/bluez_ble_bridge.c (sd-bus BlueZ GATT helper) ==="
+  # shellcheck disable=SC2046
+  "$BASE_CC" -std=c11 -O2 -Wall -Wextra -Werror native/bluez_ble_bridge.c \
+    $(pkg-config --cflags --libs libsystemd) -o "$STAGE_DIR/bin/jchess-ble-bridge"
+fi
 
 echo "=== 4. Stage relocatable tarball (jchess-desktop + lib/libwgpu_native.so + assets + scripts) ==="
 install -m 755 "$WGPU_SO" "$STAGE_DIR/lib/libwgpu_native.so"

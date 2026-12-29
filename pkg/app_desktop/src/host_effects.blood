@@ -207,6 +207,7 @@ priv enum AsyncJobKind {
     OAuth
     ChessCom
     Maia2
+    Broadcasts
 }
 
 priv struct AsyncHelperJob {
@@ -217,17 +218,27 @@ priv struct AsyncHelperJob {
     pub deadline_ns: u64
 }
 
+priv struct DesktopBleBridge {
+    pub child: std.sys.IoChild
+    pub buf: std.bytes.Bytes
+    pub acc: str
+}
+
 /// Bounded non-blocking worker pool (one slot per network/OAuth lane) backed by `std.sys.spawn_io`.
 /// Keeps the Desktop UI render thread responsive while network/OAuth requests run.
 pub struct DesktopAsyncJobs {
     priv explorer: Option<AsyncHelperJob> = .None
+    priv explorer_fen: str = ""
     priv cloud_eval: Option<AsyncHelperJob> = .None
     priv cloud_eval_gen: u64 = 0u64
     priv cloud_eval_fen: str = ""
     priv tablebase: Option<AsyncHelperJob> = .None
+    priv tablebase_fen: str = ""
     priv load_game: Option<AsyncHelperJob> = .None
     priv oauth: Option<AsyncHelperJob> = .None
     priv chesscom: Option<AsyncHelperJob> = .None
+    priv broadcasts: Option<AsyncHelperJob> = .None
+    priv ble_bridge: Option<DesktopBleBridge> = .None
     priv maia2: Option<AsyncHelperJob> = .None
     priv maia2_pending_fen: str = ""
     priv maia2_pending_elo_self: u16 = 1500u16
@@ -365,6 +376,7 @@ priv fn poll_async_slot(
     maia2_legal: str,
     cloud_gen: u64,
     cloud_fen: str,
+    expect_fen: str,
 ) -> bool needs { std.sys.Process } {
     let cur = std.mem.replace(mut slot, .None)
     let .Some(job) = move cur else { return false }
@@ -418,7 +430,9 @@ priv fn poll_async_slot(
             true
         },
         AsyncJobKind.Masters => {
-            if app.is_analysis_suppressed() {
+            if app.is_analysis_suppressed()
+                || (!expect_fen.is_empty() && expect_fen != app.current_position().to_fen())
+            {
                 return false
             }
             app.apply_masters_payload(payload)
@@ -435,7 +449,9 @@ priv fn poll_async_slot(
             true
         },
         AsyncJobKind.Tablebase => {
-            if app.is_analysis_suppressed() {
+            if app.is_analysis_suppressed()
+                || (!expect_fen.is_empty() && expect_fen != app.current_position().to_fen())
+            {
                 return false
             }
             app.apply_tablebase_payload(payload)
@@ -452,7 +468,13 @@ priv fn poll_async_slot(
             app.apply_chesscom_payload(payload)
             true
         },
+        AsyncJobKind.Broadcasts => {
+            app.apply_broadcasts_payload(payload)
+        },
         AsyncJobKind.Maia2 => {
+            if !maia2_fen.is_empty() && maia2_fen != app.current_position().to_fen() {
+                return false
+            }
             let decoded = decode_maia2_helper_output(maia2_fen, maia2_elo, maia2_legal, payload)
             if app.is_analysis_suppressed() {
                 return app.apply_maia2_opponent_payload(decoded)
@@ -502,6 +524,137 @@ priv fn maia2_cache_store(mut jobs: DesktopAsyncJobs, key: str, val: str) {
     jobs.maia2_cache_vals.push(val.clone())
 }
 
+priv fn resolve_ble_bridge_path(assets_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("JCHESS_BLE_BRIDGE_PATH") is .Some(ov) && !ov.is_empty() && path_exists(ov) {
+        return .Some(ov)
+    }
+    let exe_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    if exe_opt is .Some(exe_p) && !exe_p.is_empty() {
+        let exe_dir = parent_dir_of(exe_p)
+        if !exe_dir.is_empty() {
+            let b1 = "${exe_dir}/bin/jchess-ble-bridge"
+            if path_exists(b1) { return .Some(b1) }
+            let b2 = "${exe_dir}/jchess-ble-bridge"
+            if path_exists(b2) { return .Some(b2) }
+        }
+    }
+    let assets_parent = parent_dir_of(assets_dir)
+    if !assets_parent.is_empty() {
+        let b3 = "${assets_parent}/build/jchess-ble-bridge"
+        if path_exists(b3) { return .Some(b3) }
+    }
+    .None
+}
+
+priv fn consume_ble_bridge_opt(move opt: Option<DesktopBleBridge>) needs { std.sys.Process } {
+    match move opt {
+        .Some(DesktopBleBridge { child, .. }) => child.abort(),
+        .None => {},
+    }
+}
+
+priv fn send_ble_bridge_line(
+    mut jobs: DesktopAsyncJobs,
+    assets_dir: str,
+    line: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if jobs.ble_bridge.is_none() {
+        let .Some(bin_p) = resolve_ble_bridge_path(assets_dir) else { return false }
+        let cmd = std.sys.command(bin_p)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let spawned: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move spawned {
+            .Some(child) => {
+                let prev = std.mem.replace(mut jobs.ble_bridge, .Some(DesktopBleBridge { child: move child, buf: std.bytes.Bytes.new(), acc: "" }))
+                consume_ble_bridge_opt(move prev)
+            },
+            .None => return false,
+        }
+    }
+    let cur = std.mem.replace(mut jobs.ble_bridge, .None)
+    let .Some(br) = move cur else { return false }
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("${line}\n")
+    let ok = try {
+        br.child.write_all(payload.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        let prev = std.mem.replace(mut jobs.ble_bridge, .Some(move br))
+        consume_ble_bridge_opt(move prev)
+        true
+    } else {
+        let DesktopBleBridge { child, .. } = move br
+        child.abort()
+        false
+    }
+}
+
+priv fn poll_ble_bridge(mut jobs: DesktopAsyncJobs, mut app: ui_chess.BoardApp) -> bool needs { std.sys.Process } {
+    let cur = std.mem.replace(mut jobs.ble_bridge, .None)
+    let .Some(br) = move cur else { return false }
+    let changed = false
+    let alive = true
+    let reads = 0u32
+    while reads < 8u32 {
+        br.buf.clear()
+        let n_opt: Option<u64> = try {
+            .Some(br.child.read_stdout_within(mut br.buf, 0u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut { .None } else { .Some(0u64) }
+            }
+        }
+        match n_opt {
+            .None => { break },
+            .Some(0u64) => {
+                alive = false
+                break
+            },
+            .Some(_) => {
+                let chunk = std.text.from_utf8_lossy(br.buf.view_of())
+                br.acc = "${br.acc}${chunk}"
+            },
+        }
+        reads = reads + 1u32
+    }
+    if !br.acc.is_empty() && br.acc.contains("\n") {
+        let parts = std.text.split(br.acc, "\n")
+        let last_i = parts.len() - 1u64
+        let pi = 0u64
+        while pi < last_i {
+            let ln = parts[pi].trim()
+            if !ln.is_empty() {
+                app.apply_ble_payload(ln)
+                changed = true
+            }
+            pi = pi + 1u64
+        }
+        br.acc = parts[last_i].clone()
+    }
+    if alive {
+        let prev = std.mem.replace(mut jobs.ble_bridge, .Some(move br))
+        consume_ble_bridge_opt(move prev)
+    } else {
+        let DesktopBleBridge { child, .. } = move br
+        child.abort()
+    }
+    changed
+}
+
 pub fn DesktopAsyncJobs.poll(
     mut jobs: DesktopAsyncJobs,
     mut app: ui_chess.BoardApp,
@@ -509,13 +662,15 @@ pub fn DesktopAsyncJobs.poll(
     now_ns: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let changed = false
-    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
-    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "", jobs.cloud_eval_gen, jobs.cloud_eval_fen) { changed = true }
-    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
-    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
-    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
-    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "") { changed = true }
-    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "") {
+    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.explorer_fen) { changed = true }
+    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "", jobs.cloud_eval_gen, jobs.cloud_eval_fen, "") { changed = true }
+    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.tablebase_fen) { changed = true }
+    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
+    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
+    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
+    if poll_async_slot(mut jobs.broadcasts, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
+    if poll_ble_bridge(mut jobs, mut app) { changed = true }
+    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "", "") {
         if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
             maia2_cache_store(mut jobs, jobs.maia2_inflight_key.clone(), app.last_maia2_raw)
         }
@@ -559,13 +714,15 @@ pub fn DesktopAsyncJobs.poll(
 }
 
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom, maia2, .. } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom, broadcasts, ble_bridge, maia2, .. } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
     consume_job_opt(move load_game)
     consume_job_opt(move oauth)
     consume_job_opt(move chesscom)
+    consume_job_opt(move broadcasts)
+    consume_ble_bridge_opt(move ble_bridge)
     consume_job_opt(move maia2)
 }
 
@@ -573,6 +730,7 @@ pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Pr
 /// network/OAuth effects off the UI thread via `DesktopAsyncJobs`.
 pub fn drain_desktop_host_effects(
     mut app: ui_chess.BoardApp,
+    mut host: DesktopEngineHost,
     mut jobs: DesktopAsyncJobs,
     assets_dir: str,
     now_ns: u64,
@@ -609,15 +767,19 @@ pub fn drain_desktop_host_effects(
                 let _ = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path)
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
+                jobs.tablebase_fen = fen.clone()
                 spawn_async_slot(mut jobs.tablebase, assets_dir, AsyncJobKind.Tablebase, ["tablebase", fen], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.MastersQuery { fen } => {
+                jobs.explorer_fen = fen.clone()
                 spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["masters", fen], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
+                jobs.explorer_fen = fen.clone()
                 spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["lichess", fen], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
+                jobs.explorer_fen = fen.clone()
                 spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["player", username, color, fen], now_ns, 20_000_000_000u64)
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
@@ -677,7 +839,11 @@ pub fn drain_desktop_host_effects(
                     changed = true
                 }
             },
-            ui_chess.HostEffect.RequestStaticEval => {},
+            ui_chess.HostEffect.RequestStaticEval => {
+                if host.request_static_eval(mut app) {
+                    changed = true
+                }
+            },
             ui_chess.HostEffect.RetryEngine => {},
             ui_chess.HostEffect.PlaySfx { name } => {
                 if app.sound_enabled {
@@ -713,32 +879,56 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.BleCommand { cmd } => {
-                if cmd != "STOP" && cmd != "PREFLIGHT" {
-                    app.apply_ble_payload("ERR|Nearby Bluetooth play is available on mobile devices.")
-                    changed = true
+                if !send_ble_bridge_line(mut jobs, assets_dir, cmd.clone()) {
+                    if cmd != "STOP" && cmd != "DISCONNECT" {
+                        app.apply_ble_payload("BLE_STATUS|Desktop BLE bridge unavailable (install jchess-ble-bridge)")
+                        changed = true
+                    }
                 }
             },
             ui_chess.HostEffect.BleSendMove { uci } => {
-                let _ = uci
+                let _ = send_ble_bridge_line(mut jobs, assets_dir, "SEND|${uci}")
+            },
+            ui_chess.HostEffect.IndexRefDbPgn { pgn } => {
+                if app.persist_index_ref_db(pgn) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.QueryRefDb { epd } => {
+                if app.refresh_ref_db(epd) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.SaveSrsCard { card } => {
+                if app.persist_srs_card(card) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.UpdateSrsLevel { id, srs_level } => {
+                if app.persist_srs_level(id, srs_level) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.RefreshSrsCards => {
+                if app.refresh_srs_cards() {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.FetchBroadcasts => {
+                spawn_async_slot(mut jobs.broadcasts, assets_dir, AsyncJobKind.Broadcasts, ["broadcast_list"], now_ns, 15_000_000_000u64)
+            },
+            ui_chess.HostEffect.LoadBroadcastRound { id } => {
+                spawn_async_slot(mut jobs.load_game, assets_dir, AsyncJobKind.LoadGame, ["broadcast_round_pgn", id], now_ns, 15_000_000_000u64)
             },
         }
     }
     changed
 }
 
-/// Reads weight download status directly from disk in Blood (zero Python subprocesses).
+/// Reads weight download status directly from disk in Blood (zero Python subprocesses),
+/// verifying that a reported `READY|<path>` weight file still exists on disk.
 priv fn read_download_status_direct(dl_id: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let base = desktop_data_dir()
-    let st_path = "${base}/downloads/${dl_id}.status"
-    let raw_opt: Option<str> = try {
-        let bytes = std.sys.Fs.read(st_path)?
-        .Some(std.text.from_utf8_lossy(bytes.view_of()).trim())
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-    if raw_opt is .Some(raw) && !raw.is_empty() {
-        return raw
-    }
     let fname = if dl_id == "maia2" {
         "maia2_rapid.onnx"
     } else if dl_id == "lc0" {
@@ -747,21 +937,38 @@ priv fn read_download_status_direct(dl_id: str) -> str needs { std.sys.Fs, std.s
         return "NONE"
     }
     let w_path = "${base}/weights/${fname}"
+    let st_path = "${base}/downloads/${dl_id}.status"
+    let raw_opt: Option<str> = try {
+        let bytes = std.sys.Fs.read(st_path)?
+        .Some(std.text.from_utf8_lossy(bytes.view_of()).trim())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if raw_opt is .Some(raw) && !raw.is_empty() {
+        if raw.starts_with("READY|") {
+            let parts = std.text.split(raw, "|")
+            let target_p = if parts.len() >= 2u64 && !parts[1u64].is_empty() { parts[1u64].clone() } else { w_path.clone() }
+            if path_exists(target_p) {
+                return raw
+            }
+            return "NONE"
+        }
+        return raw
+    }
     if path_exists(w_path) {
         return "READY|${w_path}|1|0|"
     }
     "NONE"
 }
 
-/// Restores saved desktop Lichess OAuth session and installed weights on startup.
+/// Restores saved desktop Lichess OAuth session (non-blocking) and installed weights on startup.
 pub fn init_desktop_lichess_auth(
     mut app: ui_chess.BoardApp,
+    mut jobs: DesktopAsyncJobs,
     assets_dir: str,
+    now_ns: u64,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let status = run_helper_sync(assets_dir, ["auth_status"])
-    if !status.is_empty() {
-        app.apply_masters_payload(status)
-    }
+    spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["auth_status"], now_ns, 10_000_000_000u64)
     let _ = app.apply_download_status("maia2", read_download_status_direct("maia2"))
     let _ = app.apply_download_status("lc0", read_download_status_direct("lc0"))
 }

@@ -309,6 +309,57 @@ priv fn handle_desktop_slot_fault(
     }
 }
 
+/// Dispatches an on-demand UCI `eval` inspection to primary engine slot 0.
+pub fn DesktopEngineHost.request_static_eval(
+    mut host: DesktopEngineHost,
+    mut app: ui_chess.BoardApp,
+) -> bool needs { std.sys.Process } {
+    let cur_pos = app.current_position()
+    if chess.validate_standard_position(cur_pos) is .Some(err) {
+        app.static_eval_summary = err
+        return true
+    }
+    let eng_opt = take_host_eng(mut host, 0u64)
+    match move eng_opt {
+        .Some(eng) => {
+            let fen = cur_pos.to_fen()
+            let ok = try {
+                eng.request_static_eval(fen)?
+                true
+            } catch {
+                engine.TransportError { .. } => false
+            }
+            put_host_eng(mut host, 0u64, .Some(move eng))
+            if ok {
+                host.slots[0u64].last_gen = .None
+            } else {
+                app.static_eval_summary = "Static eval unavailable"
+            }
+            true
+        },
+        .None => {
+            app.static_eval_summary = "Engine unavailable"
+            true
+        },
+    }
+}
+
+priv fn extract_static_eval_summary(lines: [str]) -> str {
+    let best = ""
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            if ln.contains("Final evaluation") || ln.contains("Total evaluation") || ln.contains("NNUE evaluation") {
+                return ln
+            }
+            best = ln
+        }
+        i = i + 1u64
+    }
+    best
+}
+
 priv fn sync_primary_slot(
     mut host: DesktopEngineHost,
     mut app: ui_chess.BoardApp,
@@ -985,6 +1036,14 @@ pub fn DesktopEngineHost.step(
                         global_lines = global_lines + count
                         if count > 0u64 {
                             if idx == 0u64 {
+                                if eng.session.snapshot.static_eval is .Some(sev) {
+                                    let summary_ln = extract_static_eval_summary(sev.raw_lines.view_of())
+                                    if !summary_ln.is_empty() {
+                                        app.static_eval_summary = summary_ln
+                                        eng.session.snapshot.static_eval = .None
+                                        dirty = true
+                                    }
+                                }
                                 if host.review_active_gen > 0u64 && eng.session.snapshot.gen == host.review_active_gen {
                                     if eng.session.snapshot.bestmove is .Some(bm) {
                                         let sc = if !eng.session.snapshot.pvs.is_empty() {

@@ -225,9 +225,11 @@ pub enum Msg {
     SelectDesktopSidebar { tab: u8 }
     SelectDesktopTopTab { tab: u8 }
     LoadRefDbGame { index: u64 }
+    IndexCurrentGameIntoRefDb
     PracticeRepertoireCard { index: u64 }
     AddCurrentToRepertoire
     OpenBroadcastRound { index: u64 }
+    RefreshBroadcasts
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
@@ -404,6 +406,9 @@ pub struct BoardApp {
     pub desktop_top_tab: u8 = 0u8
     pub ref_db_games: Vec<RefDbGameRow> = Vec.new<RefDbGameRow>()
     pub repertoire_cards: Vec<RepertoireCard> = Vec.new<RepertoireCard>()
+    pub active_srs_card_id: i64 = 0i64
+    pub active_srs_expected_uci: str = ""
+    pub active_srs_feedback: str = ""
     pub broadcast_rounds: Vec<BroadcastRoundRow> = Vec.new<BroadcastRoundRow>()
     pub flipped: bool = false
     pub layout_mode: LayoutMode = LayoutMode.Portrait
@@ -2757,11 +2762,66 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
         chess.NotationError { .. } => false
     }
     if played {
+        let played_uci = mv.to_uci(pos.chess960)
         s.underpromote_once = false
         s.interaction = BoardInteraction.Idle
-        s.after_move_played(pos.side, mv.to_uci(pos.chess960), was_capture, was_castle)
+        s.after_move_played(pos.side, played_uci.clone(), was_capture, was_castle)
+        if !s.play.is_active() && !s.active_srs_expected_uci.is_empty() {
+            if played_uci == s.active_srs_expected_uci {
+                let next_lv = 2u32
+                let ci = 0u64
+                while ci < s.repertoire_cards.len() {
+                    if s.repertoire_cards[ci].id == s.active_srs_card_id && s.repertoire_cards[ci].expected_uci == played_uci {
+                        s.repertoire_cards[ci].srs_level = s.repertoire_cards[ci].srs_level + 1u32
+                        next_lv = s.repertoire_cards[ci].srs_level
+                        break
+                    }
+                    ci = ci + 1u64
+                }
+                s.active_srs_feedback = "Correct! Promoted to Lv.${next_lv}"
+                s.active_srs_expected_uci = ""
+                if s.active_srs_card_id > 0i64 {
+                    s.push_effect(HostEffect.UpdateSrsLevel { id: s.active_srs_card_id, srs_level: next_lv })
+                }
+                s.active_srs_card_id = 0i64
+            } else {
+                s.active_srs_feedback = "Not the repertoire move (expected ${s.active_srs_expected_uci})"
+            }
+        }
     }
     played
+}
+
+/// Parses live Lichess broadcast list payloads (`BC_OK|<id>~<title>~<status>|...`) into `s.broadcast_rounds`.
+pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool {
+    let trimmed = payload.trim()
+    if !trimmed.starts_with("BC_OK|") {
+        return false
+    }
+    let body = trimmed[6u64..trimmed.len()].clone()
+    let next = Vec.new<BroadcastRoundRow>()
+    for item in body.split("|") {
+        let t = item.trim().clone()
+        if t.is_empty() {
+            continue
+        }
+        let f = t.split("~")
+        if f.len() >= 3u64 {
+            let rid = f[0u64].trim().clone()
+            let title = f[1u64].trim().clone()
+            let status = f[2u64].trim().clone()
+            if !rid.is_empty() && !title.is_empty() {
+                next.push(BroadcastRoundRow {
+                    id: rid,
+                    title,
+                    status,
+                    round_name: "",
+                })
+            }
+        }
+    }
+    s.broadcast_rounds = next
+    true
 }
 
 priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) -> bool {
@@ -4420,6 +4480,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 s.desktop_sidebar_tab = tab
                 s.desktop_sidebar_open = true
+                if tab == 0u8 {
+                    s.push_effect(HostEffect.QueryRefDb { epd: s.current_position().to_epd() })
+                } else if tab == 1u8 {
+                    s.push_effect(HostEffect.RefreshSrsCards)
+                } else if tab == 2u8 && s.broadcast_rounds.is_empty() {
+                    s.push_effect(HostEffect.FetchBroadcasts)
+                }
             }
         },
         Msg.SelectDesktopTopTab { tab } => {
@@ -4443,10 +4510,21 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 }
             }
         },
+        Msg.IndexCurrentGameIntoRefDb => {
+            if s.tree.nodes.len() > 1u64 {
+                let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                s.push_effect(HostEffect.IndexRefDbPgn { pgn })
+            }
+        },
         Msg.PracticeRepertoireCard { index } => {
             if index < s.repertoire_cards.len() {
-                let fen = s.repertoire_cards[index].fen.clone()
-                let _ = s.import_fen(fen)
+                let card = s.repertoire_cards[index]
+                if s.import_fen(card.fen.clone()) {
+                    s.flipped = !card.for_white
+                    s.active_srs_card_id = card.id
+                    s.active_srs_expected_uci = card.expected_uci.clone()
+                    s.active_srs_feedback = "Drill: find the move for ${card.line_name}"
+                }
             }
         },
         Msg.AddCurrentToRepertoire => {
@@ -4454,13 +4532,30 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let nd = s.tree.nodes[s.tree.cursor]
                 if nd.parent is .Some(pid) && nd.mv is .Some(mv) {
                     let p_pos = s.tree.nodes[pid].pos
+                    let ln = if s.opening_name.is_empty() { "Custom Line" } else { s.opening_name.clone() }
+                    let fen = p_pos.to_fen()
+                    let uci = mv.to_uci(p_pos.chess960)
+                    let san = nd.san.clone()
+                    let for_w = p_pos.side == chess.Side.White
                     s.repertoire_cards.push(RepertoireCard {
-                        fen: p_pos.to_fen(),
-                        expected_uci: mv.to_uci(p_pos.chess960),
-                        expected_san: nd.san.clone(),
-                        line_name: if s.opening_name.is_empty() { "Custom Line" } else { s.opening_name.clone() },
-                        for_white: p_pos.side == chess.Side.White,
+                        id: 0i64,
+                        fen: fen.clone(),
+                        expected_uci: uci.clone(),
+                        expected_san: san.clone(),
+                        line_name: ln.clone(),
+                        for_white: for_w,
                         srs_level: 1u32,
+                    })
+                    s.push_effect(HostEffect.SaveSrsCard {
+                        card: storage.SrsCardRow {
+                            id: 0i64,
+                            fen,
+                            expected_uci: uci,
+                            expected_san: san,
+                            line_name: ln,
+                            for_white: for_w,
+                            srs_level: 1u32,
+                        },
                     })
                 }
             }
@@ -4469,9 +4564,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if index < s.broadcast_rounds.len() {
                 let gid = s.broadcast_rounds[index].id.clone()
                 if !gid.is_empty() {
-                    s.push_effect(HostEffect.LoadMasterGame { id: gid })
+                    s.push_effect(HostEffect.LoadBroadcastRound { id: gid })
                 }
             }
+        },
+        Msg.RefreshBroadcasts => {
+            s.push_effect(HostEffect.FetchBroadcasts)
         },
         Msg.RequestTablebaseQuery => {
             if s.is_analysis_suppressed() {

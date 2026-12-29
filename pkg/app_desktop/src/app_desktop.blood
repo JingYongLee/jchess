@@ -235,6 +235,7 @@ priv fn invalidate_main_slot(mut r: ui.app.Runner<ui.app.Main, ui_chess.Msg>) {
 
 priv fn tick_desktop_frame(
     mut s: ui_chess.BoardApp,
+    mut host: DesktopEngineHost,
     mut st: DesktopSyncState,
     mut jobs: DesktopAsyncJobs,
     assets_dir: str,
@@ -298,7 +299,7 @@ priv fn tick_desktop_frame(
             vi = vi + 1u64
         }
     }
-    if drain_desktop_host_effects(mut s, mut jobs, assets_dir, now_ns) {
+    if drain_desktop_host_effects(mut s, mut host, mut jobs, assets_dir, now_ns) {
         dirty = true
     }
     dirty
@@ -319,6 +320,7 @@ priv fn run_desktop(
     let clean = true
     let jobs = DesktopAsyncJobs {}
     defer jobs.shutdown()
+    init_desktop_lichess_auth(mut s, mut jobs, assets_dir, std.sys.Clock.now())
     let sync_st = DesktopSyncState {}
     defer { if !clean { r.abort_turn() } }
 
@@ -343,7 +345,7 @@ priv fn run_desktop(
         }
 
         let dirty = sync_main_slot_metrics(mut r, mut s)
-        if tick_desktop_frame(mut s, mut sync_st, mut jobs, assets_dir) {
+        if tick_desktop_frame(mut s, mut host, mut sync_st, mut jobs, assets_dir) {
             dirty = true
         }
         if host.step(mut s) {
@@ -399,7 +401,7 @@ priv fn run_desktop(
                         // Reset debounce window so rapid arrow-key stepping never hits SQLite synchronously
                         sync_st.save_due_ns = std.sys.Clock.now() + 550_000_000u64
                     }
-                    let _ = drain_desktop_host_effects(mut s, mut jobs, assets_dir, std.sys.Clock.now())
+                    let _ = drain_desktop_host_effects(mut s, mut host, mut jobs, assets_dir, std.sys.Clock.now())
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { slot, info } => {
@@ -614,7 +616,6 @@ pub fn main() -> u8 {
         }
     }
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
-        init_desktop_lichess_auth(mut app, assets_dir)
         let host_caps = parse_host_caps(run_helper_sync(assets_dir, ["sys_caps"]))
         let spawned: Option<engine.SubprocessEngine> = try {
             let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
