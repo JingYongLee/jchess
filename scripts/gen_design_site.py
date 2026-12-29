@@ -139,10 +139,12 @@ def build_components_html(rows: list[dict[str, Any]], has_pngs: bool) -> str:
         mode = html.escape(str(r["mode"]))
         dens = html.escape(str(r["density"]))
         png = html.escape(str(r.get("png", "")))
+        w_dp = int(r.get("w_dp", 0))
+        h_dp = int(r.get("h_dp", 0))
         img_tag = (
-            f'<img src="components/{png}" alt="{title}" loading="lazy" />'
+            f'<img src="components/{png}" alt="{title}" width="{w_dp}" height="{h_dp}" loading="lazy" />'
             if has_pngs and r.get("gpu_rendered")
-            else f'<div class="placeholder">{r.get("w_dp")}x{r.get("h_dp")} dp (metadata only)</div>'
+            else f'<div class="placeholder">{w_dp}x{h_dp} dp (metadata only)</div>'
         )
         cards.append(
             f'<article class="comp-card" data-group="{grp}" data-mode="{mode}" data-theme="{theme}" data-q="{(title + " " + sid + " " + grp + " " + theme).lower()}">'
@@ -228,7 +230,7 @@ def generate_site(comp_dir: Path | None, baseline_dir: Path | None, out_dir: Pat
   section {{ margin-bottom:40px; }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); gap:16px; }}
   .card,.comp-card {{ background:var(--surf); border:1px solid var(--bdr); border-radius:12px; padding:14px; }}
-  .comp-card img {{ max-width:100%; height:auto; border-radius:8px; margin:10px 0; border:1px solid var(--bdr); image-rendering:pixelated; }}
+  .comp-card img {{ display:block; max-width:100%; height:auto; border-radius:8px; margin:10px 0; border:1px solid var(--bdr); }}
   .swatches {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }}
   .sw {{ padding:6px 10px; border-radius:8px; font-size:12px; font-weight:600; color:#fff; }}
   .meta {{ display:flex; flex-direction:column; gap:2px; }}
