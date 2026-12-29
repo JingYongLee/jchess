@@ -310,6 +310,7 @@ pub enum Msg {
     PlayResignTap
     PlayRematch
     PlayAnalyzeAfterGame
+    RequestLeavePlayMode
     RequestSafImportPgn
     RequestSafExportPgn
     RequestSharePgn
@@ -4148,6 +4149,20 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             }
                         }
                     },
+                    ConfirmAction.LeavePlayMode => {
+                        if s.play.opponent == PlayOpponent.BluetoothPeer {
+                            s.ble = BleSessionState.Idle
+                            s.push_effect(HostEffect.BleCommand { cmd: "DISCONNECT" })
+                        }
+                        s.push_effect(HostEffect.ClearActiveMatch)
+                        s.play = PlaySession.idle()
+                        s.interaction = BoardInteraction.Idle
+                        s.review_state = ReviewState.Idle
+                        s.retry_drill = RetryDrillState.Idle
+                        s.close_all_sheets()
+                        s.active_tab = PanelTab.Moves
+                        s.on_position_changed()
+                    },
                 }
             }
         },
@@ -5364,6 +5379,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.retry_drill = RetryDrillState.Idle
             s.close_all_sheets()
             s.active_tab = PanelTab.Report
+        },
+        Msg.RequestLeavePlayMode => {
+            if s.play.is_active() {
+                s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.LeavePlayMode }
+            }
         },
         Msg.RequestSafImportPgn => {
             if s.tree.nodes.len() > 1u64 {
@@ -7787,9 +7807,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 overlay: true,
             })
             let picker_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+                bg: .Some(ui.Color.from_rgb(pal.desk_overlay_rgb, 1.0)),
                 border_w: 1.0,
-                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                border: .Some(ui.Color.from_rgb(pal.desk_border_strong_rgb, 1.0)),
                 corners: ui.CornerShape.Squircle,
                 radius: 16.0,
                 shadow_blur: 16.0,
@@ -7837,7 +7857,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             let scrim_alpha: f32 = if !spec.has_scrim {
                 0.0
             } else if is_desktop_modal {
-                if pal.is_light { 0.26 } else { 0.44 }
+                if pal.is_light { 0.38 } else { 0.64 }
             } else {
                 0.48 * scrim_frac
             }
@@ -7849,7 +7869,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 fade_exit: true,
             })
             let panel_bg_rgb: u32 = if is_desktop_modal {
-                if pal.is_light { 0xFFFFFFu32 } else { 0x1E2329u32 }
+                pal.desk_overlay_rgb
             } else {
                 pal.surface
             }
@@ -7865,7 +7885,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             let sheet_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(panel_bg_rgb, 1.0)),
                 border_w: 1.0,
-                border: .Some(ui.Color.from_rgb(pal.border_rgb, if is_desktop_modal { 0.16 } else { pal.border_alpha })),
+                border: if is_desktop_modal {
+                    .Some(ui.Color.from_rgb(pal.border_rgb, if pal.is_light { 0.08 } else { 0.07 }))
+                } else {
+                    .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha))
+                },
                 corners: ui.CornerShape.Squircle,
                 radius: if is_desktop_modal { spec.radius } else { 0.0 },
                 radii: if is_desktop_modal { .None } else { .Some(ui.CornerRadii.new(20.0, 20.0, 0.0, 0.0)) },
@@ -8010,7 +8034,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)
                                     }
                                     let f_st = v.style(ui.Style {
-                                        bg: .Some(ui.Color.from_rgb(if pal.is_light { 0xFFFFFFu32 } else { pal.surface_l3 }, 1.0)),
+                                        bg: .Some(ui.Color.from_rgb(pal.desk_input_rgb, 1.0)),
                                         color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
                                         border_w: if is_err { 1.5 } else { 1.0 },
                                         border: .Some(f_border_col),
@@ -8082,7 +8106,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     if tier == ui_kit.SurfaceTier.TwoPane && kind == SheetKind.Settings {
                         let tpm = ui_kit.two_pane_metrics(panel_max_w)
                         let cat_names: [str; 7] = ["Accounts", "Appearance", "Analysis", "Engines", "Storage", "Shortcuts", "About"]
-                        v.rect("tp_sep_top", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                        let cat_icons: [IconId; 7] = [IconId.Broadcast, IconId.BoardGrid, IconId.Brain, IconId.Settings, IconId.Database, IconId.Help, IconId.Info]
+                        let cat_titles: [str; 7] = ["Online Accounts", "Appearance", "Analysis & Feedback", "Engines", "Storage & Tablebases", "Keyboard Shortcuts", "About & Credits"]
+                        let cat_subs: [str; 7] = [
+                            "Connect public accounts for cloud evaluation, explorer and game imports.",
+                            "Surface mode, board theme and piece set apply live across every open tab.",
+                            "Control analysis arrows, cloud evaluation, sound and motion preferences.",
+                            "Choose the active analysis engine and tune its search options.",
+                            "Local Syzygy endgame tablebases and downloaded neural weights.",
+                            "Desktop analysis, navigation and playback key bindings.",
+                            "Version, license and project information.",
+                        ]
+                        let cat_idx: u64 = if s.settings_category <= 6u8 { s.settings_category.to_u64() } else { 0u64 }
+                        v.rect("tp_sep_top", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_hairline_soft })
                         if tpm.use_top_pills {
                             v.row("tp_pills", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0), style: kit.base.desk_overlay_nav }) { mut v =>
                                 let ci = 0u64
@@ -8095,21 +8131,34 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         v.row("tp_body", ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 0.0 }) { mut v =>
                             if !tpm.use_top_pills {
-                                v.col("tp_nav", ui.Box { w: .Fixed(tpm.nav_w), h: .Fill, gap: 2.0, style: kit.base.desk_overlay_nav }) { mut v =>
-                                    let ci = 0u64
-                                    while ci < 7u64 {
-                                        let active = s.settings_category == ci.to_u8()
-                                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "tp_n_${ci}", label: cat_names[ci].clone(), highlighted: active }, Msg.SelectSettingsCategory { cat: ci.to_u8() })
-                                        ci = ci + 1u64
+                                v.col("tp_nav", ui.Box { w: .Fixed(tpm.nav_w), h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 12.0), style: kit.base.desk_overlay_nav }) { mut v =>
+                                    v.text("tp_nav_grp1", "Preferences", kit.desk_eyebrow)
+                                    let n_i = 0u64
+                                    while n_i < 5u64 {
+                                        let active = s.settings_category == n_i.to_u8()
+                                        draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${n_i}", cat_icons[n_i], cat_names[n_i].clone(), active, Msg.SelectSettingsCategory { cat: n_i.to_u8() })
+                                        n_i = n_i + 1u64
+                                    }
+                                    v.col("tp_nav_sp", ui.Box { w: .Fill, h: .Fixed(8.0) }) { mut v => {} }
+                                    v.text("tp_nav_grp2", "System", kit.desk_eyebrow)
+                                    let n_j = 5u64
+                                    while n_j < 7u64 {
+                                        let active = s.settings_category == n_j.to_u8()
+                                        draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${n_j}", cat_icons[n_j], cat_names[n_j].clone(), active, Msg.SelectSettingsCategory { cat: n_j.to_u8() })
+                                        n_j = n_j + 1u64
                                     }
                                 }
-                                v.rect("tp_vsep", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
+                                v.rect("tp_vsep", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_hairline_soft })
                             }
-                            v.scroll(kind.scroll_key(), ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 10.0, pad: ui.Insets.all(16.0), style: submenu_enter_st }) { mut v =>
-                                v.col("tp_cat_${s.settings_category}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: submenu_enter_st }) { mut v =>
+                            v.scroll(kind.scroll_key(), ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 12.0, pad: ui.Insets.all(16.0), style: submenu_enter_st }) { mut v =>
+                                v.col("tp_cat_${s.settings_category}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: submenu_enter_st }) { mut v =>
+                                v.col("tp_cat_hdr", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("tp_cat_title", cat_titles[cat_idx], kit.desk_pane_title)
+                                    v.text("tp_cat_sub", cat_subs[cat_idx], kit.desk_pane_sub)
+                                }
                                 if s.settings_category == 0u8 {
-                                    v.text("set_acc_h", "Online Accounts", kit.text_side_muted)
-                                    v.col("set_li_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    v.text("set_acc_grp_lbl", "Connected accounts", kit.desk_eyebrow)
+                                    v.col("set_li_grp", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
                                         match s.lichess_auth {
                                             LichessAuthState.SignedOut => {
                                                 v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
@@ -8135,7 +8184,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 }
                                             },
                                         }
-                                        draw_hairline(mut v, kit, "hl_acc_cc")
+                                        draw_soft_hairline(mut v, kit, "hl_acc_cc")
                                         if s.chesscom_username.is_empty() {
                                             draw_menu_row(mut v, kit, "cc_acc_row", "Chess.com", "Set public username ›", false, Msg.PushSheet { kind: SheetKind.ChessComImport })
                                         } else {
@@ -8149,29 +8198,36 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             }
                                         }
                                     }
+                                    v.col("set_acc_privacy", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.all(12.0), style: kit.desk_group_flat }) { mut v =>
+                                        v.text("set_acc_privacy_t", "Privacy & sessions", kit.desk_eyebrow)
+                                        v.text("set_acc_privacy_b", "Passwords never pass through JChess. Lichess authenticates in your browser; Chess.com only stores a public username for archive imports.", kit.desk_pane_sub)
+                                    }
                                 } else if s.settings_category == 1u8 {
                                     draw_desktop_appearance_pane(mut v, kit, pal, s)
                                 } else if s.settings_category == 2u8 {
-                                    v.text("set_an_h", "Analysis & Feedback", kit.text_side_muted)
-                                    v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
                                         draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
-                                        draw_hairline(mut v, kit, "hl_s1")
+                                        draw_soft_hairline(mut v, kit, "hl_s1")
                                         ui_kit.toggle_row_sub(mut v, kit.base, "s_thr", "Threat arrow", "Flags opponent tactical threats via fast null-move search.", s.show_threat, Msg.ToggleThreat)
-                                        draw_hairline(mut v, kit, "hl_s_cld")
+                                        draw_soft_hairline(mut v, kit, "hl_s_cld")
                                         ui_kit.toggle_row_sub(mut v, kit.base, "s_cld", "Lichess cloud evaluation", "Works anonymously without sign-in; sends positions to Lichess.", s.cloud_eval_enabled, Msg.ToggleCloudEval)
-                                        draw_hairline(mut v, kit, "hl_s2")
+                                        draw_soft_hairline(mut v, kit, "hl_s2")
                                         draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
-                                        draw_hairline(mut v, kit, "hl_s3")
+                                        draw_soft_hairline(mut v, kit, "hl_s3")
                                         draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
                                     }
                                 } else if s.settings_category == 3u8 {
-                                    v.text("set_eng_h", "Active Engine", kit.text_side_muted)
-                                    v.col("set_eng_g", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    v.text("set_eng_grp_lbl", "Active engine", kit.desk_eyebrow)
+                                    v.col("set_eng_g", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
                                         draw_menu_row(mut v, kit, "s_eng_open", s.running_engine_label(), "Configure Engines ›", false, Msg.PushSheet { kind: SheetKind.Engines })
                                     }
+                                    v.col("set_eng_note", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.all(12.0), style: kit.desk_group_flat }) { mut v =>
+                                        v.text("set_eng_note_t", "Live tuning", kit.desk_eyebrow)
+                                        v.text("set_eng_note_b", "Threads and Hash apply immediately to the running engine. Maia-2 and Lc0 download their neural weights in the background.", kit.desk_pane_sub)
+                                    }
                                 } else if s.settings_category == 4u8 {
-                                    v.text("set_st_h", "Storage & Tablebases", kit.text_side_muted)
-                                    v.col("set_st_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    v.text("set_st_grp_lbl", "Local tablebases", kit.desk_eyebrow)
+                                    v.col("set_st_grp", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
                                         let tb_status = if s.syzygy_tables_count > 0u32 {
                                             "Syzygy tablebases: ${s.syzygy_tables_count} files ready"
                                         } else {
@@ -8181,12 +8237,18 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             v.text("syzygy_lbl", tb_status, kit.text_side_muted)
                                         }
                                     }
+                                    v.col("set_st_note", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.all(12.0), style: kit.desk_group_flat }) { mut v =>
+                                        v.text("set_st_note_t", "Where files live", kit.desk_eyebrow)
+                                        v.text("set_st_note_b", "Neural weights are stored under ~/.local/share/jchess/weights. Endgame tables are read directly from JCHESS_SYZYGY_PATH with no copying.", kit.desk_pane_sub)
+                                    }
                                 } else if s.settings_category == 5u8 {
                                     draw_desktop_shortcuts_content(mut v, kit)
                                 } else {
-                                    v.text("ab_ver", "jchess v0.1.0 · Written in Blood", kit.text_primary)
-                                    v.text("ab_lic", "GPL-3.0-or-later · github.com/JingYongLee/jchess", kit.text_side_muted)
-                                    v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
+                                    v.col("ab_grp", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0), style: kit.desk_group_flat }) { mut v =>
+                                        v.text("ab_ver", "jchess v0.1.0 · Written in Blood", kit.text_primary)
+                                        v.text("ab_lic", "GPL-3.0-or-later · github.com/JingYongLee/jchess", kit.text_side_muted)
+                                        v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
+                                    }
                                 }
                                 }
                             }
@@ -8278,13 +8340,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 // Option 4B Master-Detail Split on Desktop & Landscape (zero vertical scroll!)
                                 v.row("eng_md", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
                                     // Left Rail: 6 selectable Engine Capability Cards
-                                    v.col("eng_rail", ui.Box { w: .Fixed(214.0), h: .Hug, gap: 6.0 }) { mut v =>
+                                    v.col("eng_rail", ui.Box { w: .Fixed(214.0), h: .Hug, gap: 2.0 }) { mut v =>
                                         let ri = 0u64
                                         while ri < 6u64 {
                                             let active_e = ri == active_pos
                                             let eid = all_ids[ri]
-                                            v.row_at("er", ri, ui.Box { w: .Fill, h: .Fixed(46.0), gap: 6.0, align: .Center, style: if active_e { kit.base.selected_card } else { kit.metric_tile } }) { mut v =>
+                                            v.row_at("er", ri, ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0, align: .Center, style: if active_e { if is_desktop_modal { kit.desk_nav_active } else { kit.base.selected_card } } else { if is_desktop_modal { kit.desk_nav_item } else { kit.metric_tile } } }) { mut v =>
                                                 v.on_click(Msg.SelectEngineIndex { idx: all_idxs[ri] })
+                                                if is_desktop_modal {
+                                                    v.row("er_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                                                        if active_e {
+                                                            v.rect("er_b", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: kit.desk_accent_bar })
+                                                        }
+                                                    }
+                                                }
                                                 v.col("er_c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                                     v.text("er_n", engine.short_name_for_id(eid), if active_e { kit.text_side_active } else { kit.text_primary })
                                                     v.text("er_r", all_roles[ri], kit.text_side_muted)
@@ -8294,8 +8363,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         }
                                     }
                                     // Right Detail Pane: Active Engine Profile + Per-Engine Weights + Capability-Gated Options
+                                    let prof_st = if is_desktop_modal { kit.desk_group_flat } else { kit.metric_tile }
+                                    let prof_pad = if is_desktop_modal { ui.Insets.all(14.0) } else { ui.Insets.xy(10.0, 8.0) }
                                     v.col("eng_det", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                                        v.col("eng_prof", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: kit.metric_tile }) { mut v =>
+                                        v.col("eng_prof", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: prof_st, pad: prof_pad }) { mut v =>
                                             v.row("ep_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                                 v.text("ep_name", engine.short_name_for_id(all_ids[active_pos]), kit.text_heading)
                                                 v.text("ep_role", all_roles[active_pos], kit.text_side_active)
@@ -8320,18 +8391,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         if caps.verbose_move_stats && caps.weights_file {
                                             ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
                                         }
-                                        v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                            draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
-                                            draw_hairline(mut v, kit, "hl_e1")
-                                            draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
-                                            draw_hairline(mut v, kit, "hl_e2")
-                                            draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                                        v.text("eng_opts_lbl", "Search & engine options", kit.desk_eyebrow)
+                                        v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: if is_desktop_modal { kit.desk_group_flat } else { kit.group_card } }) { mut v =>
+                                            draw_sheet_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", is_desktop_modal, Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
+                                            draw_soft_hairline(mut v, kit, "hl_e1")
+                                            draw_sheet_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", is_desktop_modal, Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
+                                            draw_soft_hairline(mut v, kit, "hl_e2")
+                                            draw_sheet_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", is_desktop_modal, Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
                                             if caps.skill_level {
-                                                draw_hairline(mut v, kit, "hl_e_skl")
-                                                draw_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
+                                                draw_soft_hairline(mut v, kit, "hl_e_skl")
+                                                draw_sheet_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", is_desktop_modal, Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
                                             }
                                             if caps.aggressive_style {
-                                                draw_hairline(mut v, kit, "hl_e_agg")
+                                                draw_soft_hairline(mut v, kit, "hl_e_agg")
                                                 v.row("agg_row", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
                                                     v.row("agg_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                                         v.text("agg_t", "High-EAS presets", kit.text_side_muted)
@@ -8342,39 +8414,39 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 }
                                             }
                                             if caps.uci_elo {
-                                                draw_hairline(mut v, kit, "hl_e_lim")
+                                                draw_soft_hairline(mut v, kit, "hl_e_lim")
                                                 draw_toggle_row(mut v, kit, "st_lim", "Limit strength (UCI_Elo)", s.uci_elo_enabled, Msg.ToggleUciElo)
                                                 if s.uci_elo_enabled {
-                                                    draw_hairline(mut v, kit, "hl_e_elo")
-                                                    draw_stepper_row(mut v, kit, "st_uelo", "Target Elo", "${s.uci_elo}", Msg.StepUciElo { delta: -100i32 }, Msg.StepUciElo { delta: 100i32 })
+                                                    draw_soft_hairline(mut v, kit, "hl_e_elo")
+                                                    draw_sheet_stepper_row(mut v, kit, "st_uelo", "Target Elo", "${s.uci_elo}", is_desktop_modal, Msg.StepUciElo { delta: -100i32 }, Msg.StepUciElo { delta: 100i32 })
                                                 }
                                             }
                                             if caps.contempt {
-                                                draw_hairline(mut v, kit, "hl_e_cnt")
-                                                draw_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
+                                                draw_soft_hairline(mut v, kit, "hl_e_cnt")
+                                                draw_sheet_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", is_desktop_modal, Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
                                             }
                                             if caps.normalize {
-                                                draw_hairline(mut v, kit, "hl_e_nrm")
+                                                draw_soft_hairline(mut v, kit, "hl_e_nrm")
                                                 ui_kit.toggle_row_sub(mut v, kit.base, "st_nrm", "Normalize eval", "Scales centipawns so +1.00 = 50% expected win chance.", s.engine_normalize, Msg.ToggleEngineNormalize)
                                             }
                                             if caps.minimal {
-                                                draw_hairline(mut v, kit, "hl_e_min")
+                                                draw_soft_hairline(mut v, kit, "hl_e_min")
                                                 ui_kit.toggle_row_sub(mut v, kit.base, "st_min", "Minimal UCI output", "Suppresses intermediate depth spam for cleaner analysis.", s.engine_minimal, Msg.ToggleEngineMinimal)
                                             }
                                             if caps.verbose_move_stats {
-                                                draw_hairline(mut v, kit, "hl_e_vms")
+                                                draw_soft_hairline(mut v, kit, "hl_e_vms")
                                                 ui_kit.toggle_row_sub(mut v, kit.base, "st_vms", "Lc0 policy/visit arrows", "Draws neural policy prior & MCTS visit-share overlays.", s.lc0_verbose_move_stats, Msg.ToggleLc0Verbose)
                                             }
                                             if caps.rating_conditioned_wdl {
-                                                draw_hairline(mut v, kit, "hl_e_ms")
-                                                draw_stepper_row(mut v, kit, "st_ms", "Maia-2 self Elo", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
-                                                draw_hairline(mut v, kit, "hl_e_mo")
-                                                draw_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
-                                                draw_hairline(mut v, kit, "hl_e_mtc")
+                                                draw_soft_hairline(mut v, kit, "hl_e_ms")
+                                                draw_sheet_stepper_row(mut v, kit, "st_ms", "Maia-2 self Elo", "${s.maia_elo}", is_desktop_modal, Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                                                draw_soft_hairline(mut v, kit, "hl_e_mo")
+                                                draw_sheet_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", is_desktop_modal, Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
+                                                draw_soft_hairline(mut v, kit, "hl_e_mtc")
                                                 draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
                                             }
                                             if caps.static_eval {
-                                                draw_hairline(mut v, kit, "hl_e_sev")
+                                                draw_soft_hairline(mut v, kit, "hl_e_sev")
                                                 v.row("sev_row", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                                     let sev_txt = if s.static_eval_summary.is_empty() { "Static NNUE eval" } else { s.static_eval_summary }
                                                     v.row("sev_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
@@ -8412,18 +8484,18 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
                                 }
                                 v.text("eng_cfg_lbl", "Search & engine options", kit.text_side_muted)
-                                v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                    draw_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
-                                    draw_hairline(mut v, kit, "hl_e1")
-                                    draw_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
-                                    draw_hairline(mut v, kit, "hl_e2")
-                                    draw_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                                v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: if is_desktop_modal { kit.desk_group_flat } else { kit.group_card } }) { mut v =>
+                                    draw_sheet_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", is_desktop_modal, Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
+                                    draw_soft_hairline(mut v, kit, "hl_e1")
+                                    draw_sheet_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", is_desktop_modal, Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
+                                    draw_soft_hairline(mut v, kit, "hl_e2")
+                                    draw_sheet_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", is_desktop_modal, Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
                                     if caps.skill_level {
-                                        draw_hairline(mut v, kit, "hl_e_skl")
-                                        draw_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
+                                        draw_soft_hairline(mut v, kit, "hl_e_skl")
+                                        draw_sheet_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", is_desktop_modal, Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
                                     }
                                     if caps.aggressive_style {
-                                        draw_hairline(mut v, kit, "hl_e_agg")
+                                        draw_soft_hairline(mut v, kit, "hl_e_agg")
                                         v.row("agg_row", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
                                             v.row("agg_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                                 v.text("agg_t", "High-EAS presets", kit.text_side_muted)
@@ -8434,39 +8506,39 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         }
                                     }
                                     if caps.uci_elo {
-                                        draw_hairline(mut v, kit, "hl_e_lim")
+                                        draw_soft_hairline(mut v, kit, "hl_e_lim")
                                         draw_toggle_row(mut v, kit, "st_lim", "Limit strength (UCI_Elo)", s.uci_elo_enabled, Msg.ToggleUciElo)
                                         if s.uci_elo_enabled {
-                                            draw_hairline(mut v, kit, "hl_e_elo")
-                                            draw_stepper_row(mut v, kit, "st_uelo", "Target Elo", "${s.uci_elo}", Msg.StepUciElo { delta: -100i32 }, Msg.StepUciElo { delta: 100i32 })
+                                            draw_soft_hairline(mut v, kit, "hl_e_elo")
+                                            draw_sheet_stepper_row(mut v, kit, "st_uelo", "Target Elo", "${s.uci_elo}", is_desktop_modal, Msg.StepUciElo { delta: -100i32 }, Msg.StepUciElo { delta: 100i32 })
                                         }
                                     }
                                     if caps.contempt {
-                                        draw_hairline(mut v, kit, "hl_e_cnt")
-                                        draw_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
+                                        draw_soft_hairline(mut v, kit, "hl_e_cnt")
+                                        draw_sheet_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", is_desktop_modal, Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
                                     }
                                     if caps.normalize {
-                                        draw_hairline(mut v, kit, "hl_e_nrm")
+                                        draw_soft_hairline(mut v, kit, "hl_e_nrm")
                                         ui_kit.toggle_row_sub(mut v, kit.base, "st_nrm", "Normalize eval", "Scales centipawns so +1.00 = 50% expected win chance.", s.engine_normalize, Msg.ToggleEngineNormalize)
                                     }
                                     if caps.minimal {
-                                        draw_hairline(mut v, kit, "hl_e_min")
+                                        draw_soft_hairline(mut v, kit, "hl_e_min")
                                         ui_kit.toggle_row_sub(mut v, kit.base, "st_min", "Minimal UCI output", "Suppresses intermediate depth spam for cleaner analysis.", s.engine_minimal, Msg.ToggleEngineMinimal)
                                     }
                                     if caps.verbose_move_stats {
-                                        draw_hairline(mut v, kit, "hl_e_vms")
+                                        draw_soft_hairline(mut v, kit, "hl_e_vms")
                                         ui_kit.toggle_row_sub(mut v, kit.base, "st_vms", "Lc0 policy/visit arrows", "Draws neural policy prior & MCTS visit-share overlays.", s.lc0_verbose_move_stats, Msg.ToggleLc0Verbose)
                                     }
                                     if caps.rating_conditioned_wdl {
-                                        draw_hairline(mut v, kit, "hl_e_ms")
-                                        draw_stepper_row(mut v, kit, "st_ms", "Maia-2 self Elo", "${s.maia_elo}", Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
-                                        draw_hairline(mut v, kit, "hl_e_mo")
-                                        draw_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
-                                        draw_hairline(mut v, kit, "hl_e_mtc")
+                                        draw_soft_hairline(mut v, kit, "hl_e_ms")
+                                        draw_sheet_stepper_row(mut v, kit, "st_ms", "Maia-2 self Elo", "${s.maia_elo}", is_desktop_modal, Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                                        draw_soft_hairline(mut v, kit, "hl_e_mo")
+                                        draw_sheet_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", is_desktop_modal, Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
+                                        draw_soft_hairline(mut v, kit, "hl_e_mtc")
                                         draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
                                     }
                                     if caps.static_eval {
-                                        draw_hairline(mut v, kit, "hl_e_sev")
+                                        draw_soft_hairline(mut v, kit, "hl_e_sev")
                                         v.row("sev_row", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
                                             let sev_txt = if s.static_eval_summary.is_empty() { "Static NNUE eval" } else { s.static_eval_summary }
                                             v.row("sev_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
@@ -9439,9 +9511,22 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 ConfirmAction.DisconnectLichess => ("Disconnect Lichess?", "You can reconnect anytime to browse Masters games.", "Disconnect"),
                 ConfirmAction.DeleteVariation { .. } => ("Delete variation?", "This removes this move and its continuation.", "Delete"),
                 ConfirmAction.OpenChessComGame { .. } => ("End ongoing game?", "Opening this Chess.com game will replace your active game.", "Open"),
+                ConfirmAction.LeavePlayMode => {
+                    if s.play.result == GameResult.Ongoing {
+                        let body = if s.play.opponent == PlayOpponent.BluetoothPeer {
+                            "Leaving will end your Nearby match and return to Analysis."
+                        } else {
+                            "Your current game will be ended and opened in Analysis."
+                        }
+                        ("Leave ongoing game?", body, "Leave")
+                    } else {
+                        ("Return to Analysis?", "Leave the finished game screen and open the Analysis board.", "Analysis")
+                    }
+                },
             }
             let is_destr = match action {
                 ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } | ConfirmAction.OpenChessComGame { .. } => true,
+                ConfirmAction.LeavePlayMode => s.play.result == GameResult.Ongoing,
                 _ => false,
             }
             if action == ConfirmAction.NewLine {
@@ -9450,9 +9535,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     overlay: true,
                 })
                 let c_card = v.style(ui.Style {
-                    bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+                    bg: .Some(ui.Color.from_rgb(pal.desk_overlay_rgb, 1.0)),
                     border_w: 1.0,
-                    border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                    border: .Some(ui.Color.from_rgb(pal.desk_border_strong_rgb, 1.0)),
                     corners: ui.CornerShape.Squircle,
                     radius: 20.0,
                     shadow_blur: 20.0,
@@ -9606,7 +9691,7 @@ priv fn draw_player_handle_input(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, 
                     ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)
                 }
                 let f_st = v.style(ui.Style {
-                    bg: .Some(ui.Color.from_rgb(if pal.is_light { 0xFFFFFFu32 } else { pal.surface_l3 }, 1.0)),
+                    bg: .Some(ui.Color.from_rgb(pal.desk_input_rgb, 1.0)),
                     color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
                     border_w: if is_err { 1.5 } else { 1.0 },
                     border: .Some(f_border_col),

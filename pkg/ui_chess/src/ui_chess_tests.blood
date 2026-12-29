@@ -2200,3 +2200,52 @@ test "slice3_running_clocks_no_contest_and_resume_sync" {
     }
     assert check_invariants(c).is_empty()
 }
+
+test "android_back_in_play_mode_confirms_and_returns_to_analysis" {
+    let app = BoardApp.new()
+    let idle_inputs = AndroidHostInputs { engine_active: false, review_active: false, scene_wants_frame: false }
+
+    // 1. In Analysis with no overlays, Android Back is NOT intercepted (allows OS exit)
+    assert !compute_android_host_flags(app, idle_inputs).wants_back
+    assert !android_handle_back(mut app)
+
+    // 2. During an ongoing game, Back is intercepted and opens ConfirmAction.LeavePlayMode
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.Stockfish
+    app.play.result = GameResult.Ongoing
+    assert compute_android_host_flags(app, idle_inputs).wants_back
+    assert android_handle_back(mut app)
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.LeavePlayMode }
+
+    // Dismissing keeps the game active; pressing Back on the dialog dismisses it
+    assert android_handle_back(mut app)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.play.is_active()
+
+    // 3. After game finishes (Game Over overlay visible), Back STILL intercepts & prompts confirmation
+    app.play.opponent = PlayOpponent.BluetoothPeer
+    app.play.result = GameResult.WhiteWins { reason: 1u8 }
+    app.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 4u32, pending_offer: false }
+    assert compute_android_host_flags(app, idle_inputs).wants_back
+    assert android_handle_back(mut app)
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.LeavePlayMode }
+
+    // Confirming returns cleanly to Analysis, disconnects BLE, clears active match, and releases Back
+    let _ = app.drain_host_effects()
+    app.update(Msg.ConfirmProceed)
+    assert !app.play.is_active()
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.ble is BleSessionState.Idle
+    assert !compute_android_host_flags(app, idle_inputs).wants_back
+    assert !android_handle_back(mut app)
+    let fx = app.drain_host_effects()
+    let saw_disc = false
+    let saw_clear = false
+    for e in fx {
+        if e is HostEffect.BleCommand { cmd } && cmd == "DISCONNECT" { saw_disc = true }
+        if e is HostEffect.ClearActiveMatch { saw_clear = true }
+    }
+    assert saw_disc
+    assert saw_clear
+    assert check_invariants(app).is_empty()
+}

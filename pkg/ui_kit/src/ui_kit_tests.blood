@@ -136,15 +136,96 @@ test "download_phase_formatting_and_clock_advance" {
     assert !p3.is_active()
 }
 
-test "desktop_surface_specs_popover_placement_two_pane_and_fuzzy_score" {
-    // Desktop overlay WCAG AA contrast verification (Dark & Porcelain Light)
-    assert meets_aa_normal(0xF1F3F5u32, 0x1E2329u32)
-    assert meets_aa_normal(0xF1F3F5u32, 0x181C21u32)
-    assert meets_aa_normal(0xA5E8CEu32, 0x203B34u32)
-    assert meets_aa_normal(0x1B1A19u32, 0xFFFFFFu32)
-    assert meets_aa_normal(0x1B1A19u32, 0xF3F1EBu32)
-    assert meets_aa_normal(0x16765Cu32, 0xDFECE7u32)
+test "desktop_per_theme_surfaces_5x2_wcag_aa_elevation_and_distinct_atmosphere" {
+    let themes = ChromeTheme.all()
+    let ti = 0u64
+    while ti < 5u64 {
+        let th = themes[ti]
+        let mi = 0u64
+        while mi < 2u64 {
+            let is_light = mi == 1u64
+            let tok = theme_tokens_for(th, is_light)
+            let dk = desk_tokens_for(th, is_light)
+            // Every desktop token is sourced from the per-theme desk ramp (zero hard-coded graphite).
+            assert tok.desk_canvas_rgb == dk.desk_canvas_rgb
+            assert tok.desk_rail_rgb == dk.desk_rail_rgb
+            assert tok.desk_inspector_rgb == dk.desk_inspector_rgb
+            assert tok.desk_overlay_rgb == dk.desk_overlay_rgb
+            assert tok.desk_overlay_nav_rgb == dk.desk_overlay_nav_rgb
+            assert tok.desk_input_rgb == dk.desk_input_rgb
+            assert tok.desk_sep_rgb == dk.desk_sep_rgb
+            assert tok.desk_border_strong_rgb == dk.desk_border_strong_rgb
+            assert tok.desk_active_surface_rgb == dk.desk_active_surface_rgb
+            assert tok.desk_active_ink_rgb == dk.desk_active_ink_rgb
+            assert tok.desk_accent_bar_rgb == dk.desk_accent_bar_rgb
 
+            // All text/semantic-ink roles >= 4.5:1 (AA Normal) on every desktop surface & active tint.
+            let surfaces: [u32; 14] = [
+                tok.desk_canvas_rgb,
+                tok.desk_rail_rgb,
+                tok.desk_inspector_rgb,
+                tok.desk_overlay_rgb,
+                tok.desk_overlay_nav_rgb,
+                tok.desk_input_rgb,
+                tok.desk_hover_rgb,
+                tok.desk_pressed_rgb,
+                tok.desk_tab_active_rgb,
+                tok.desk_active_surface_rgb,
+                tok.desk_active_surface_hover_rgb,
+                tok.desk_pv_best_rgb,
+                tok.desk_pv_best_hover_rgb,
+                tok.desk_keycap_rgb,
+            ]
+            let si = 0u64
+            while si < 14u64 {
+                let sf = surfaces[si]
+                assert meets_aa_normal(tok.ink_primary, sf)
+                assert meets_aa_normal(tok.ink_secondary, sf)
+                assert meets_aa_normal(tok.ink_muted, sf)
+                assert meets_aa_normal(tok.desk_active_ink_rgb, sf)
+                // Focus ring and control borders >= 3.0:1 (AA UI Components).
+                assert meets_aa_large(tok.focus_ring, sf)
+                assert meets_aa_large(tok.border_control, sf)
+                si = si + 1u64
+            }
+            assert meets_aa_normal(tok.destructive_text, tok.danger_surface)
+
+            // Tonal elevation L0 < L1 < L2 < L3 in both Dark and Porcelain Light.
+            assert relative_luminance(tok.desk_canvas_rgb) < relative_luminance(tok.desk_rail_rgb)
+            assert relative_luminance(tok.desk_rail_rgb) < relative_luminance(tok.desk_inspector_rgb)
+            assert relative_luminance(tok.desk_inspector_rgb) < relative_luminance(tok.desk_overlay_rgb)
+
+            // Active tints, nav, and recessed input remain distinct from their parent layer.
+            assert tok.desk_active_surface_rgb != tok.desk_inspector_rgb
+            assert tok.desk_active_surface_rgb != tok.desk_overlay_rgb
+            assert tok.desk_tab_active_rgb != tok.desk_inspector_rgb
+            assert tok.desk_pv_best_rgb != tok.desk_inspector_rgb
+            assert tok.desk_overlay_nav_rgb != tok.desk_overlay_rgb
+            assert tok.desk_input_rgb != tok.desk_overlay_rgb
+
+            // Every ChromeTheme has its own unmistakable atmosphere on every desktop role.
+            let tj = ti + 1u64
+            while tj < 5u64 {
+                let other = theme_tokens_for(themes[tj], is_light)
+                assert tok.desk_canvas_rgb != other.desk_canvas_rgb
+                assert tok.desk_rail_rgb != other.desk_rail_rgb
+                assert tok.desk_inspector_rgb != other.desk_inspector_rgb
+                assert tok.desk_overlay_rgb != other.desk_overlay_rgb
+                assert tok.desk_overlay_nav_rgb != other.desk_overlay_nav_rgb
+                assert tok.desk_input_rgb != other.desk_input_rgb
+                assert tok.desk_sep_rgb != other.desk_sep_rgb
+                assert tok.desk_active_surface_rgb != other.desk_active_surface_rgb
+                assert tok.desk_active_ink_rgb != other.desk_active_ink_rgb
+                assert tok.desk_pv_best_rgb != other.desk_pv_best_rgb
+                tj = tj + 1u64
+            }
+            mi = mi + 1u64
+        }
+        ti = ti + 1u64
+    }
+}
+
+test "desktop_surface_specs_popover_placement_two_pane_and_fuzzy_score" {
     // Surface specs & concentric radii
     let pop = surface_spec(SurfaceTier.Popover, 1280.0, 800.0, false)
     assert pop.max_w == 248.0 && pop.radius == 14.0 && pop.pad == 4.0 && !pop.has_scrim
