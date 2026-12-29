@@ -54,6 +54,8 @@ pub struct Session {
     pub last_cloud_eval_fen: str = ""
     pub dirty: bool = false
     pub fonts_bound: bool = false
+    pub reader_enabled: bool = false
+    pub reader_tree: Vec<u8> = Vec.new<u8>()
 }
 
 priv fn enqueue_uci_cmds(mut s: Session, move cmds: Vec<str>) {
@@ -870,6 +872,18 @@ pub fn blood_android_event(
             if ui_chess.android_handle_back(mut s.app) {
                 s.dirty = true
             }
+        } else if kind == ui.android.EV_ACCESS {
+            let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+            s.reader_enabled = s.surface.reader_enabled(ev)
+            s.reader_tree.clear()
+            if s.reader_enabled {
+                s.dirty = true
+            }
+        } else if kind == ui.android.EV_ACCESS_ACTION {
+            let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+            if s.surface.scroll_page(ev) {
+                s.dirty = true
+            }
         } else if kind == ui.engine.EV_RESIZE {
             // EV_RESIZE: update viewport & layout_mode BEFORE route() so the first rotated frame never renders stale orientation!
             if ui_chess.android_apply_resize(mut s.app, a, b) {
@@ -937,6 +951,10 @@ pub fn blood_android_event(
                     )
                 }
                 s.surface.frame(s.app, handle)
+                if s.reader_enabled {
+                    let actions = Vec.new<ui.android.ReaderAction>()
+                    s.reader_tree = s.surface.project_reader(actions.view_of())
+                }
             }
         } else {
             let prev_cursor = s.app.tree.cursor
@@ -1000,6 +1018,25 @@ pub fn blood_android_event(
         req
     }
     reply ?? 0u32
+}
+
+@export("blood_android_reader")
+pub fn blood_android_reader(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box<Session, u64>(handle) { s =>
+        let needed = s.reader_tree.len()
+        if out.len() >= needed {
+            let i = 0u64
+            while i < needed {
+                out[i] = s.reader_tree[i]
+                i = i + 1u64
+            }
+        }
+        needed
+    }
+    res ?? 0u64
 }
 
 @export("blood_android_snapshot")

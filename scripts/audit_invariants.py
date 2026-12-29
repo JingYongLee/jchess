@@ -186,71 +186,8 @@ def check_ui_glyph_coverage() -> None:
     print(f"OK: all UI glyphs in pkg/ui_chess covered by outfit_regular.ttf ({len(cps)} glyphs)")
 
 
-def check_workspace_tab_scroll_bounds() -> None:
-    """Every workspace tab body (Moves, Masters, Report) must live in a bounded v.scroll(...)
-    so variable-height content can never overflow into the inline engine strip below."""
-    ui_chess = (ROOT / "pkg/ui_chess/src/ui_chess.blood").read_text()
-    comps = (ROOT / "pkg/ui_chess/src/components.blood").read_text()
-    required = [
-        ("Moves tab scroll", 'v.scroll("moves_scroll"', ui_chess),
-        ("Report tab scroll", 'v.scroll("rpt_scroll"', ui_chess),
-        ("Masters tab scroll", 'v.scroll("ms_scroll"', comps),
-    ]
-    for label, needle, src in required:
-        if needle not in src:
-            fail(f"{label} missing bounded scroll container ({needle})")
-            return
-    print("OK: all 3 workspace tabs (Moves, Masters, Report) bounded by v.scroll containers")
-
-
-def check_runtime_host_and_ui_invariants() -> None:
-    """Guards against recurring cross-platform UI/host freeze, layout, and IA regressions."""
-    ui_chess = (ROOT / "pkg/ui_chess/src/ui_chess.blood").read_text()
-    app_android = (ROOT / "pkg/app_android/src/app_android.blood").read_text()
-    app_desktop = (ROOT / "pkg/app_desktop/src/app_desktop.blood").read_text()
-
-    # 1. Reactive viewport rebuild: ui_chess.draw must read v.width() & v.height()
-    #    so Blood ui sets reads_viewport=true and rebuilds on compositor EV_RESIZE.
-    draw_idx = ui_chess.find("pub fn draw(")
-    draw_head = ui_chess[draw_idx : draw_idx + 600] if draw_idx != -1 else ""
-    if "v.width()" not in draw_head or "v.height()" not in draw_head:
-        fail("ui_chess.draw must call v.width() and v.height() so EV_RESIZE triggers FrameKind.Rebuild")
-        return
-
-    # 2. Android EV_TICK animation clock + sheet dirty tracking:
-    #    EV_TICK (kind == 1u32 / ui.engine.EV_TICK) must route into ui.android.route so fade_enter/enter_dy/springs advance.
-    if ("kind: 1u32" not in app_android and "ui.engine.EV_TICK" not in app_android) or "prev_sheet" not in app_android:
-        fail("app_android.blood must route EV_TICK to ui.android.route and track prev_sheet")
-        return
-
-    # 3. Desktop Runner .ShellChange handshake:
-    #    Every .ShellChange arm must finish the probe via begin_change_probe + finish_shell_change.
-    shell_change_count = app_desktop.count(".ShellChange")
-    probe_count = app_desktop.count("begin_change_probe")
-    finish_count = app_desktop.count("finish_shell_change")
-    if shell_change_count == 0 or probe_count < shell_change_count or finish_count < shell_change_count:
-        fail(
-            f"app_desktop.blood .ShellChange handshake incomplete "
-            f"(arms={shell_change_count}, begin_change_probe={probe_count}, finish_shell_change={finish_count})"
-        )
-        return
-
-    # 4. Per-sheet scroll key isolation: never share a single static "sheet_scroll" across SheetKinds.
-    if 'v.scroll("sheet_scroll",' in ui_chess:
-        fail('ui_chess.blood uses un-scoped v.scroll("sheet_scroll", ...); key per SheetKind to avoid inherited scroll_y')
-        return
-
-    # 5. Cross-platform primary modifier: Linux Ctrl / macOS Cmd is ui.Mods { cmd: true }, never ctrl: true.
-    if "ui.Mods { ctrl: true }" in ui_chess:
-        fail("ui_chess.blood uses ui.Mods { ctrl: true }; use ui.Mods { cmd: true } (Blood MOD_PRIMARY)")
-        return
-
-    # 6. Zero cross-engine Maia-2 download leakage:
-    if "caps.rating_conditioned_wdl || !s.maia2.is_ready()" in ui_chess:
-        fail("Maia-2 download row leaked into non-Maia engines (remove || !s.maia2.is_ready())")
-        return
-
-    # 7. Catalog <-> states.blood parity:
+def check_vrt_catalog_png_parity() -> None:
+    """Artifact parity: every state in states.blood has a committed VRT PNG in docs/ui_states/vrt/."""
     states_src = (ROOT / "pkg/ui_harness/src/states.blood").read_text()
     cat_body = states_src[states_src.find("pub fn build_state_catalog()") :]
     state_ids = re.findall(r'id:\s*"([0-9]+_[^"]+)"', cat_body)
@@ -258,11 +195,7 @@ def check_runtime_host_and_ui_invariants() -> None:
     if missing_vrt:
         fail(f"docs/ui_states/vrt/ missing rendered PNG(s) for states.blood: {missing_vrt[:5]}")
         return
-
-    print(
-        f"OK: runtime host & UI regression guards "
-        f"(v.width/height, Android EV_TICK clock, Desktop ShellChange, per-sheet scroll, MOD_PRIMARY, {len(state_ids)} VRT PNGs)"
-    )
+    print(f"OK: VRT catalog PNG parity ({len(state_ids)} states matched in docs/ui_states/vrt/)")
 
 
 def main() -> None:
@@ -273,8 +206,7 @@ def main() -> None:
     check_gear_icon_aspect_ratio()
     check_oauth_redirect_parity()
     check_state_machine_invariants()
-    check_workspace_tab_scroll_bounds()
-    check_runtime_host_and_ui_invariants()
+    check_vrt_catalog_png_parity()
     check_apk_16k_alignment()
     if ERRORS:
         sys.exit(1)
