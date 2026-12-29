@@ -181,16 +181,7 @@ priv fn tick_desktop_frame(
     } else {
         0i64
     }
-    s.last_tick_ns = now_ns
-    if s.play.tick_resign_timeout(dt_ms) {
-        dirty = true
-    }
-    if s.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
-        let rem = s.play.ble_vs_splash_ms - dt_ms.to_i32()
-        s.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
-        dirty = true
-    }
-    if s.tick_pending_ai_move(dt_ms) {
+    if s.advance_play_time(now_ns, dt_ms) {
         dirty = true
     }
     if s.tick_sheet_settle(dt_ms) {
@@ -208,17 +199,6 @@ priv fn tick_desktop_frame(
         }
     }
     if jobs.poll(mut s, assets_dir, now_ns) {
-        dirty = true
-    }
-    if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
-        if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
-            s.play.result = flag_res
-            s.play.resign_armed = false
-            s.play.resign_arm_elapsed_ms = 0i64
-            s.push_effect(ui_chess.HostEffect.PlaySfx { name: "flag_fall" })
-        } else if s.play.clock.just_crossed_low {
-            s.push_effect(ui_chess.HostEffect.PlaySfx { name: "low_time" })
-        }
         dirty = true
     }
     let inv_violations = ui_chess.enforce_invariants(s, s.invariant_mode)

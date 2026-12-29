@@ -128,23 +128,44 @@ pub enum GameResult {
 }
 
 // Reason codes (avoids allocating strings in Copy enum):
-// 1 = checkmate, 2 = time, 3 = resignation, 4 = stalemate, 5 = agreement, 6 = repetition/50-move/material
+// 1 = checkmate, 2 = time, 3 = resignation, 4 = stalemate, 5 = agreement,
+// 6 = repetition/50-move/material, 7 = abandoned (claimed victory), 8 = abandoned (claimed draw)
+pub fn GameResult.reason_code(r: GameResult) -> u8 {
+    match r {
+        GameResult.Ongoing => 0u8,
+        GameResult.WhiteWins { reason } => reason,
+        GameResult.BlackWins { reason } => reason,
+        GameResult.Draw { reason } => reason,
+    }
+}
+
+pub fn GameResult.termination_tag(r: GameResult) -> str {
+    let code = r.reason_code()
+    if code == 0u8 { return "Unterminated" }
+    if code == 2u8 { return "Time forfeit" }
+    if code == 7u8 || code == 8u8 { return "Abandoned" }
+    "Normal"
+}
+
 pub fn GameResult.label(r: GameResult) -> str {
     match r {
         GameResult.Ongoing => "",
         GameResult.WhiteWins { reason } => {
             if reason == 2u8 { "White wins on time" }
             else if reason == 3u8 { "White wins · Black resigned" }
+            else if reason == 7u8 { "White wins · Opponent abandoned" }
             else { "White wins by checkmate" }
         },
         GameResult.BlackWins { reason } => {
             if reason == 2u8 { "Black wins on time" }
             else if reason == 3u8 { "Black wins · White resigned" }
+            else if reason == 7u8 { "Black wins · Opponent abandoned" }
             else { "Black wins by checkmate" }
         },
         GameResult.Draw { reason } => {
             if reason == 4u8 { "Draw by stalemate" }
             else if reason == 5u8 { "Draw by agreement" }
+            else if reason == 8u8 { "Draw · Opponent abandoned" }
             else { "Draw" }
         },
     }
@@ -164,6 +185,7 @@ pub struct ClockSnapshot {
     pub white_ms: i64
     pub black_ms: i64
     pub delay_remaining_ms: i64
+    pub turn_spent_ms: i64
 }
 
 @derive(Copy, Eq, Show)
@@ -202,7 +224,12 @@ pub fn ClockState.for_tc(tc: TimeControl) -> ClockState {
 }
 
 pub fn ClockState.snapshot(c: ClockState) -> ClockSnapshot {
-    ClockSnapshot { white_ms: c.white_ms, black_ms: c.black_ms, delay_remaining_ms: c.delay_remaining_ms }
+    ClockSnapshot {
+        white_ms: c.white_ms,
+        black_ms: c.black_ms,
+        delay_remaining_ms: c.delay_remaining_ms,
+        turn_spent_ms: c.turn_spent_ms,
+    }
 }
 
 pub fn ClockState.restore(mut c: ClockState, snap: ClockSnapshot) {
@@ -211,7 +238,7 @@ pub fn ClockState.restore(mut c: ClockState, snap: ClockSnapshot) {
     c.delay_remaining_ms = snap.delay_remaining_ms
     c.white_sub_ns = 0i32
     c.black_sub_ns = 0i32
-    c.turn_spent_ms = 0i64
+    c.turn_spent_ms = snap.turn_spent_ms
     c.white_replenish_ms = 0i32
     c.black_replenish_ms = 0i32
     c.replenish_ttl_ms = 0i32
@@ -396,6 +423,7 @@ pub struct PlaySession {
     pub premoves_enabled: bool = true
     pub resign_armed: bool = false
     pub resign_arm_elapsed_ms: i64 = 0i64
+    pub resign_arm_deadline_ns: u64 = 0u64
     pub draw_offered_by_peer: bool = false
     pub draw_offer_sent: bool = false
     pub pass_play_draw_armed: bool = false
@@ -458,6 +486,38 @@ pub fn PlaySession.is_active(p: PlaySession) -> bool {
     p.mode == AppMode.Playing
 }
 
+pub fn PlaySession.arm_resign(mut p: PlaySession, now_ns: u64) {
+    p.resign_armed = true
+    p.resign_arm_elapsed_ms = 0i64
+    p.resign_arm_deadline_ns = if now_ns > 0u64 {
+        now_ns + RESIGN_ARM_TIMEOUT_MS.to_u64() * 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+pub fn PlaySession.disarm_resign(mut p: PlaySession) {
+    p.resign_armed = false
+    p.resign_arm_elapsed_ms = 0i64
+    p.resign_arm_deadline_ns = 0u64
+}
+
+/// Advances resign-confirm auto-disarm timer (3s) using an absolute monotonic deadline when
+/// available (immune to frame-delta truncation), falling back to `dt_ms` in synthetic tests.
+pub fn PlaySession.tick_resign_at(mut p: PlaySession, now_ns: u64, dt_ms: i64) -> bool {
+    if !p.resign_armed {
+        return false
+    }
+    if p.resign_arm_deadline_ns > 0u64 && now_ns > 0u64 {
+        if now_ns >= p.resign_arm_deadline_ns {
+            p.disarm_resign()
+            return true
+        }
+        return false
+    }
+    p.tick_resign_timeout(dt_ms)
+}
+
 /// Advances resign-confirm auto-disarm timer (3s) alongside clock tick.
 pub fn PlaySession.tick_resign_timeout(mut p: PlaySession, dt_ms: i64) -> bool {
     if !p.resign_armed || dt_ms <= 0i64 {
@@ -465,8 +525,7 @@ pub fn PlaySession.tick_resign_timeout(mut p: PlaySession, dt_ms: i64) -> bool {
     }
     p.resign_arm_elapsed_ms = p.resign_arm_elapsed_ms + dt_ms
     if p.resign_arm_elapsed_ms >= RESIGN_ARM_TIMEOUT_MS {
-        p.resign_armed = false
-        p.resign_arm_elapsed_ms = 0i64
+        p.disarm_resign()
         return true
     }
     false

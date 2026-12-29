@@ -92,34 +92,11 @@ pub fn android_apply_resize(mut app: BoardApp, a: i32, b: i32) -> bool {
 /// sheet settle, and weight download animation clocks). Returns true if app state changed.
 /// Note: flag expiration also disarms `resign_armed` so game-over state stays consistent.
 pub fn android_tick_state(mut app: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
-    let dirty = false
-    app.last_tick_ns = now_ns
-    if app.play.tick_resign_timeout(dt_ms) {
-        dirty = true
-    }
-    if app.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
-        let rem = app.play.ble_vs_splash_ms - dt_ms.to_i32()
-        app.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
-        dirty = true
-    }
-    if app.tick_pending_ai_move(dt_ms) {
-        dirty = true
-    }
+    let dirty = app.advance_play_time(now_ns, dt_ms)
     if app.tick_sheet_settle(dt_ms) {
         dirty = true
     }
     if app.tick_downloads(dt_ms) {
-        dirty = true
-    }
-    if app.play.is_active() && app.play.result == GameResult.Ongoing && app.play.tc.base_ms > 0i64 {
-        if app.play.clock.tick(app.play.tc, app.current_position().side, now_ns) is .Some(flag_res) {
-            app.play.result = flag_res
-            app.play.resign_armed = false
-            app.play.resign_arm_elapsed_ms = 0i64
-            app.push_effect(HostEffect.PlaySfx { name: "flag_fall" })
-        } else if app.play.clock.just_crossed_low {
-            app.push_effect(HostEffect.PlaySfx { name: "low_time" })
-        }
         dirty = true
     }
     dirty

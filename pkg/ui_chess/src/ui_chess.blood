@@ -1837,12 +1837,10 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         }
     } else if payload == "BLE_DRAW_ACCEPT" {
         if s.play.is_active() && s.play.result == GameResult.Ongoing {
-            s.play.draw_offered_by_peer = false
-            s.play.draw_offer_sent = false
-            s.play.result = GameResult.Draw { reason: 5u8 }
             if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
                 s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
             }
+            s.finish_game(GameResult.Draw { reason: 5u8 })
         }
     } else if payload == "BLE_DRAW_DECLINE" {
         s.play.draw_offer_sent = false
@@ -1851,10 +1849,11 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         }
     } else if payload == "BLE_RESIGN" {
         if s.play.is_active() && s.play.result == GameResult.Ongoing {
-            s.play.result = match s.play.human_side {
+            let res = match s.play.human_side {
                 chess.Side.White => GameResult.WhiteWins { reason: 3u8 },
                 chess.Side.Black => GameResult.BlackWins { reason: 3u8 },
             }
+            s.finish_game(res)
         }
     } else if payload == "BLE_REMATCH" {
         s.play.mode = AppMode.Playing
@@ -2208,27 +2207,10 @@ priv fn BoardApp.after_move_played(
     if s.play.is_active() && s.play.result == GameResult.Ongoing {
         s.play.clock_history.push(s.play.clock.snapshot())
         s.play.clock.on_move_completed(s.play.tc, mover)
-        s.play.resign_armed = false
-        s.play.resign_arm_elapsed_ms = 0i64
+        s.play.disarm_resign()
         s.play.draw_offer_sent = false
         s.play.pass_play_draw_armed = false
-        match chess.outcome(next_pos) {
-            chess.GameOutcome.Checkmate { winner } => {
-                s.play.result = match winner {
-                    chess.Side.White => GameResult.WhiteWins { reason: 1u8 },
-                    chess.Side.Black => GameResult.BlackWins { reason: 1u8 },
-                }
-            },
-            chess.GameOutcome.Stalemate => { s.play.result = GameResult.Draw { reason: 4u8 } },
-            chess.GameOutcome.FiftyMoveRule | chess.GameOutcome.InsufficientMaterial => {
-                s.play.result = GameResult.Draw { reason: 6u8 }
-            },
-            chess.GameOutcome.Ongoing => {
-                if s.tree.repetition_level() == chess.RepetitionLevel.Fivefold {
-                    s.play.result = GameResult.Draw { reason: 6u8 }
-                }
-            },
-        }
+        // Transmit the move BEFORE terminal lock so mating/drawing moves always reach the peer.
         if s.play.opponent == PlayOpponent.BluetoothPeer && mover == s.play.human_side {
             let next_seq: u32 = 1u32
             if s.ble is BleSessionState.Playing { role, peer_name, seq, pending_offer } {
@@ -2238,8 +2220,95 @@ priv fn BoardApp.after_move_played(
             let payload_mv = "${s.play.ble_match_id}|${next_seq}|${uci}|${s.play.clock.white_ms}|${s.play.clock.black_ms}"
             s.push_effect(HostEffect.BleSendMove { uci: payload_mv })
         }
+        let term_res = match chess.outcome(next_pos) {
+            chess.GameOutcome.Checkmate { winner } => match winner {
+                chess.Side.White => GameResult.WhiteWins { reason: 1u8 },
+                chess.Side.Black => GameResult.BlackWins { reason: 1u8 },
+            },
+            chess.GameOutcome.Stalemate => GameResult.Draw { reason: 4u8 },
+            chess.GameOutcome.FiftyMoveRule | chess.GameOutcome.InsufficientMaterial => {
+                GameResult.Draw { reason: 6u8 }
+            },
+            chess.GameOutcome.Ongoing => {
+                if s.tree.repetition_level() == chess.RepetitionLevel.Fivefold {
+                    GameResult.Draw { reason: 6u8 }
+                } else {
+                    GameResult.Ongoing
+                }
+            },
+        }
+        if term_res != GameResult.Ongoing {
+            s.finish_game(term_res)
+        }
     }
     s.on_position_changed()
+}
+
+/// Clears all transient in-game offers, timers, premoves, and pending promotions.
+pub fn BoardApp.clear_pending_play_actions(mut s: BoardApp) {
+    s.play.disarm_resign()
+    s.play.draw_offered_by_peer = false
+    s.play.draw_offer_sent = false
+    s.play.pass_play_draw_armed = false
+    s.play.takeback_requested_by_peer = false
+    s.play.pending_ai_move = .None
+    s.play.pending_ai_remaining_ms = 0i32
+    s.play.ai_requested_cursor = .None
+    s.play.premove = .None
+    if s.interaction.pending_promotion().is_some() {
+        s.interaction = BoardInteraction.Idle
+    }
+}
+
+/// Single authoritative terminal transition for Play mode (idempotent).
+pub fn BoardApp.finish_game(mut s: BoardApp, result: GameResult) {
+    if !s.play.is_active() || s.play.result != GameResult.Ongoing || result == GameResult.Ongoing {
+        return
+    }
+    s.play.result = result
+    s.clear_pending_play_actions()
+    if result.reason_code() == 2u8 {
+        s.push_effect(HostEffect.PlaySfx { name: "flag_fall" })
+    }
+}
+
+/// Executes a queued Lichess-style single premove at 0.0s clock cost if legal on the human's turn.
+pub fn BoardApp.execute_queued_premove(mut s: BoardApp) -> bool {
+    if !s.play.allows_premove() || !s.play.is_human_turn(s.current_position().side) {
+        return false
+    }
+    if std.mem.take(mut s.play.premove) is .Some(pm) {
+        return try_move_squares(mut s, pm.from, pm.to)
+    }
+    false
+}
+
+/// Shared host-loop time advancement for Android, Desktop, and iOS.
+/// Enforces strict clock-before-AI ordering: elapsed time is charged and flags settle
+/// BEFORE any delayed AI move fires.
+pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
+    let dirty = false
+    s.last_tick_ns = now_ns
+    if s.play.tick_resign_at(now_ns, dt_ms) {
+        dirty = true
+    }
+    if s.play.ble_vs_splash_ms > 0i32 && dt_ms > 0i64 {
+        let rem = s.play.ble_vs_splash_ms - dt_ms.to_i32()
+        s.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
+        dirty = true
+    }
+    if s.play.is_active() && s.play.result == GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
+        if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
+            s.finish_game(flag_res)
+        } else if s.play.clock.just_crossed_low {
+            s.push_effect(HostEffect.PlaySfx { name: "low_time" })
+        }
+        dirty = true
+    }
+    if s.tick_pending_ai_move(dt_ms) {
+        dirty = true
+    }
+    dirty
 }
 
 /// Schedules an AI-generated move with natural human-like pacing (if enabled and not reduced_motion),
@@ -2363,12 +2432,7 @@ pub fn BoardApp.apply_external_uci_move(mut s: BoardApp, uci: str) -> bool {
             if ok {
                 s.interaction = BoardInteraction.Idle
                 s.after_move_played(pos.side, uci, was_cap, was_castle)
-                // Auto-execute queued Lichess-style single premove at 0.0s clock cost if legal
-                if s.play.allows_premove() && s.play.is_human_turn(s.current_position().side) {
-                    if std.mem.take(mut s.play.premove) is .Some(pm) {
-                        let _ = try_move_squares(mut s, pm.from, pm.to)
-                    }
-                }
+                let _ = s.execute_queued_premove()
                 return true
             }
         }
@@ -4262,8 +4326,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.PlayOfferDraw => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
-                s.play.resign_armed = false
-                s.play.resign_arm_elapsed_ms = 0i64
+                s.play.disarm_resign()
                 if s.play.opponent == PlayOpponent.BluetoothPeer {
                     if !s.play.draw_offer_sent {
                         s.play.draw_offer_sent = true
@@ -4273,15 +4336,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     if !s.play.pass_play_draw_armed {
                         s.play.pass_play_draw_armed = true
                     } else {
-                        s.play.pass_play_draw_armed = false
-                        s.play.result = GameResult.Draw { reason: 5u8 }
+                        s.finish_game(GameResult.Draw { reason: 5u8 })
                     }
                 } else {
                     // Repetition claim is always valid; otherwise require >= 40 actual plies AND a live valid eval
                     let plies = s.tree.branch_path().len() - 1u64
                     let near_equal = s.live_analysis.has_eval && s.live_analysis.white_win_pct >= 47.0 && s.live_analysis.white_win_pct <= 53.0
                     if s.tree.repetition_level() != chess.RepetitionLevel.None || (plies >= 40u64 && near_equal) {
-                        s.play.result = GameResult.Draw { reason: 5u8 }
+                        s.finish_game(GameResult.Draw { reason: 5u8 })
                     }
                 }
             }
@@ -4290,23 +4352,21 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 s.play.pass_play_draw_armed = false
                 if !s.play.resign_armed {
-                    s.play.resign_armed = true
-                    s.play.resign_arm_elapsed_ms = 0i64
+                    s.play.arm_resign(s.last_tick_ns)
                 } else {
-                    s.play.resign_armed = false
-                    s.play.resign_arm_elapsed_ms = 0i64
                     let loser = if s.play.opponent == PlayOpponent.PassAndPlay {
                         s.current_position().side
                     } else {
                         s.play.human_side
                     }
-                    s.play.result = match loser {
+                    let res = match loser {
                         chess.Side.White => GameResult.BlackWins { reason: 3u8 },
                         chess.Side.Black => GameResult.WhiteWins { reason: 3u8 },
                     }
                     if s.play.opponent == PlayOpponent.BluetoothPeer {
                         s.push_effect(HostEffect.BleCommand { cmd: "RESIGN" })
                     }
+                    s.finish_game(res)
                 }
             }
         },
@@ -4448,12 +4508,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.push_effect(HostEffect.BleCommand { cmd: "DISCONNECT" })
         },
         Msg.BleAcceptDraw => {
-            s.play.draw_offered_by_peer = false
-            s.play.result = GameResult.Draw { reason: 5u8 }
             if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
                 s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
             }
             s.push_effect(HostEffect.BleCommand { cmd: "DRAW_ACCEPT" })
+            s.finish_game(GameResult.Draw { reason: 5u8 })
         },
         Msg.BleDeclineDraw => {
             s.play.draw_offered_by_peer = false

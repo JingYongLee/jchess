@@ -1551,3 +1551,55 @@ test "play setup nearby host and challenge flow" {
     assert app.ble is BleSessionState.Idle
     assert check_invariants(app).is_empty()
 }
+
+test "slice1 clock before ai ordering, resign deadline, and snapshot preservation" {
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.Stockfish
+    app.play.human_side = chess.Side.White
+    app.play.tc = TimeControl { base_ms: 1000i64, bonus_ms: 2000i64, bonus_mode: BonusMode.SimpleDelay }
+    app.play.clock = ClockState.for_tc(app.play.tc)
+    app.play.clock.last_tick_ns = 1_000_000_000u64
+
+    // 1. ClockSnapshot preserves delay_remaining_ms and turn_spent_ms
+    let _ = app.play.clock.tick(app.play.tc, chess.Side.White, 3_200_000_000u64)
+    assert app.play.clock.delay_remaining_ms == 0i64
+    assert app.play.clock.turn_spent_ms == 200i64
+    let snap = app.play.clock.snapshot()
+    assert snap.turn_spent_ms == 200i64
+    assert snap.delay_remaining_ms == 0i64
+    app.play.clock.turn_spent_ms = 0i64
+    app.play.clock.restore(snap)
+    assert app.play.clock.turn_spent_ms == 200i64
+
+    // 2. Monotonic resign deadline: 2999ms stays armed, 3000ms disarms
+    app.last_tick_ns = 10_000_000_000u64
+    app.update(Msg.PlayResignTap)
+    assert app.play.resign_armed
+    assert !app.play.tick_resign_at(12_999_000_000u64, 1i64)
+    assert app.play.resign_armed
+    assert app.play.tick_resign_at(13_000_000_000u64, 1i64)
+    assert !app.play.resign_armed
+
+    // 3. Clock-before-AI ordering: AI has 50ms left and a pending move ready in 10ms.
+    // Advancing 100ms MUST flag Black BEFORE firing the pending AI move!
+    let _ = app.apply_external_uci_move("e2e4")
+    app.play.tc = TimeControl { base_ms: 1000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    app.play.clock.black_ms = 50i64
+    app.play.clock.last_tick_ns = 20_000_000_000u64
+    app.play.pending_ai_move = .Some("e7e5")
+    app.play.pending_ai_remaining_ms = 10i32
+    let _ = app.advance_play_time(20_100_000_000u64, 100i64)
+    assert app.play.result == GameResult.WhiteWins { reason: 2u8 }
+    assert app.tree.cursor == 1u64
+    assert app.play.pending_ai_move.is_none()
+
+    // 4. Abandoned claim reasons 7 & 8 labels and termination tags
+    let w_ab = GameResult.WhiteWins { reason: 7u8 }
+    let d_ab = GameResult.Draw { reason: 8u8 }
+    assert w_ab.label().contains("abandoned")
+    assert d_ab.label().contains("abandoned")
+    assert w_ab.termination_tag() == "Abandoned"
+    assert d_ab.termination_tag() == "Abandoned"
+    assert check_invariants(app).is_empty()
+}
