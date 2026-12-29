@@ -321,6 +321,7 @@ pub enum Msg {
     BleDeclineDraw
     BleAcceptRematch
     BleDeclineRematch
+    BleCancelRematch
     BleClaimVictory
     BleClaimDraw
     DismissVsSplash
@@ -1655,7 +1656,25 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             if s.play.opponent != PlayOpponent.BluetoothPeer {
                 return
             }
+            s.play.ble_last_rx_ns = s.last_tick_ns
+            s.play.ble_missed_pongs = 0u8
             let same_session = s.play.ble_match_id != 0u64 && pkt.match_id == s.play.ble_match_id && pkt.epoch == s.play.ble_epoch
+            if pkt.kind == "PING" {
+                if same_session {
+                    let pong = encode_j2(J2Packet {
+                        match_id: s.play.ble_match_id,
+                        epoch: s.play.ble_epoch,
+                        kind: "PONG",
+                        id: pkt.id,
+                        payload: "0",
+                    })
+                    s.push_effect(HostEffect.BleCommand { cmd: "J2:${pong}" })
+                }
+                return
+            }
+            if pkt.kind == "PONG" {
+                return
+            }
             if pkt.kind == "DRAW" {
                 if !same_session || !s.play.is_active() || s.play.result != GameResult.Ongoing || s.play.ble_recovery != BleRecoveryPhase.Connected {
                     return
@@ -1705,12 +1724,36 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
                     return
                 }
                 if pkt.payload == "REQ" {
-                    s.play.rematch_offered_by_peer = true
-                    s.play.rematch_pending_match_id = pkt.id
+                    if s.play.rematch_offer_sent {
+                        // Crossing rematch offers: deterministic Host tie-break
+                        let chosen = if s.play.ble_role == BleRole.Host {
+                            s.play.rematch_pending_match_id
+                        } else {
+                            pkt.id
+                        }
+                        let acc_pkt = encode_j2(J2Packet {
+                            match_id: s.play.ble_match_id,
+                            epoch: s.play.ble_epoch,
+                            kind: "REMATCH",
+                            id: chosen,
+                            payload: "ACC",
+                        })
+                        s.push_effect(HostEffect.BleCommand { cmd: "J2:${acc_pkt}" })
+                        s.start_ble_rematch_session(chosen)
+                    } else {
+                        s.play.rematch_offered_by_peer = true
+                        s.play.rematch_pending_match_id = pkt.id
+                        s.play.rematch_offer_deadline_ns = if s.last_tick_ns > 0u64 { s.last_tick_ns + BLE_REMATCH_TIMEOUT_NS } else { 0u64 }
+                    }
                 } else if pkt.payload == "DEC" {
                     if s.play.rematch_offer_sent && pkt.id == s.play.rematch_pending_match_id {
                         s.play.rematch_offer_sent = false
                         s.play.rematch_pending_match_id = 0u64
+                        s.play.rematch_offer_deadline_ns = 0u64
+                    } else if s.play.rematch_offered_by_peer && pkt.id == s.play.rematch_pending_match_id {
+                        s.play.rematch_offered_by_peer = false
+                        s.play.rematch_pending_match_id = 0u64
+                        s.play.rematch_offer_deadline_ns = 0u64
                     }
                 } else if pkt.payload == "ACC" {
                     if s.play.rematch_offer_sent && pkt.id == s.play.rematch_pending_match_id {
@@ -1790,6 +1833,13 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
                 }
                 s.checkpoint_active_match()
             }
+        } else if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer && s.play.result != GameResult.Ongoing {
+            // Peer left after game over: cancel any uncommitted rematch offer and mark peer Offline
+            s.play.rematch_offer_sent = false
+            s.play.rematch_offered_by_peer = false
+            s.play.rematch_pending_match_id = 0u64
+            s.play.rematch_offer_deadline_ns = 0u64
+            s.ble = BleSessionState.Idle
         } else if s.ble is BleSessionState.Hosting { .. } || s.ble is BleSessionState.Connecting {
             s.ble = BleSessionState.Idle
         }
@@ -2006,6 +2056,8 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             .None
         }
         if s.apply_external_uci_move_with_clocks(uci, peer_clocks) {
+            s.play.ble_last_rx_ns = s.last_tick_ns
+            s.play.ble_missed_pongs = 0u8
             if s.ble is BleSessionState.Playing { role, peer_name, seq, pending_offer } {
                 s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq: seq + 1u32, pending_offer }
             }
@@ -2723,12 +2775,18 @@ pub fn BoardApp.execute_queued_premove(mut s: BoardApp) -> bool {
 priv fn BoardApp.start_ble_rematch_session(mut s: BoardApp, new_match_id: u64) {
     s.play.mode = AppMode.Playing
     s.play.result = GameResult.Ongoing
+    s.play.human_side = s.play.human_side.other()
+    s.flipped = s.play.human_side == chess.Side.Black
     s.play.ble_match_id = new_match_id
     s.play.ble_epoch = 1u32
     s.play.ble_recovery = BleRecoveryPhase.Connected
     s.play.rematch_offered_by_peer = false
     s.play.rematch_offer_sent = false
     s.play.rematch_pending_match_id = 0u64
+    s.play.rematch_offer_deadline_ns = 0u64
+    s.play.ble_last_ping_sent_ns = s.last_tick_ns
+    s.play.ble_last_rx_ns = s.last_tick_ns
+    s.play.ble_missed_pongs = 0u8
     s.clear_pending_play_actions()
     s.play.ble_vs_splash_ms = if s.reduced_motion { 0i32 } else { 2200i32 }
     s.play.clock = ClockState.for_tc(s.play.tc)
@@ -2808,6 +2866,44 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
     }
     if s.tick_pending_ai_move(dt_ms) {
         dirty = true
+    }
+    // Rematch 30s timeout after Game Over
+    if s.play.is_active() && s.play.result != GameResult.Ongoing && s.play.opponent == PlayOpponent.BluetoothPeer {
+        if (s.play.rematch_offer_sent || s.play.rematch_offered_by_peer) && s.play.rematch_offer_deadline_ns > 0u64 && now_ns >= s.play.rematch_offer_deadline_ns {
+            s.play.rematch_offer_sent = false
+            s.play.rematch_offered_by_peer = false
+            s.play.rematch_pending_match_id = 0u64
+            s.play.rematch_offer_deadline_ns = 0u64
+            dirty = true
+        }
+    }
+    // 5s BLE heartbeat (active during Ongoing AND after Game Over while peer stays connected)
+    if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer && s.play.ble_match_id != 0u64 && s.ble is BleSessionState.Playing { .. } && s.play.ble_recovery == BleRecoveryPhase.Connected && now_ns > 0u64 {
+        if s.play.ble_last_ping_sent_ns == 0u64 {
+            s.play.ble_last_ping_sent_ns = now_ns
+            if s.play.ble_last_rx_ns == 0u64 {
+                s.play.ble_last_rx_ns = now_ns
+            }
+        } else if now_ns >= s.play.ble_last_ping_sent_ns + BLE_HEARTBEAT_INTERVAL_NS {
+            if s.play.ble_last_rx_ns < s.play.ble_last_ping_sent_ns {
+                s.play.ble_missed_pongs = s.play.ble_missed_pongs + 1u8
+            }
+            if s.play.ble_missed_pongs >= 3u8 {
+                s.apply_ble_payload("BLE_LINK_LOST|heartbeat_timeout")
+                dirty = true
+            } else {
+                s.play.ble_last_ping_sent_ns = now_ns
+                s.play.ble_ping_seq = s.play.ble_ping_seq + 1u64
+                let ping_pkt = encode_j2(J2Packet {
+                    match_id: s.play.ble_match_id,
+                    epoch: s.play.ble_epoch,
+                    kind: "PING",
+                    id: s.play.ble_ping_seq,
+                    payload: "0",
+                })
+                s.push_effect(HostEffect.BleCommand { cmd: "J2:${ping_pkt}" })
+            }
+        }
     }
     dirty
 }
@@ -5091,6 +5187,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let next_mid = if s.play.ble_match_id != 0u64 { s.play.ble_match_id + 1u64 } else { (s.last_tick_ns % 999_999u64) + 1u64 }
                 s.play.rematch_offer_sent = true
                 s.play.rematch_pending_match_id = next_mid
+                s.play.rematch_offer_deadline_ns = if s.last_tick_ns > 0u64 { s.last_tick_ns + BLE_REMATCH_TIMEOUT_NS } else { 0u64 }
                 let pkt = encode_j2(J2Packet {
                     match_id: s.play.ble_match_id,
                     epoch: s.play.ble_epoch,
@@ -5287,6 +5384,24 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             let next_mid = s.play.rematch_pending_match_id
             s.play.rematch_offered_by_peer = false
             s.play.rematch_pending_match_id = 0u64
+            s.play.rematch_offer_deadline_ns = 0u64
+            let pkt = encode_j2(J2Packet {
+                match_id: s.play.ble_match_id,
+                epoch: s.play.ble_epoch,
+                kind: "REMATCH",
+                id: next_mid,
+                payload: "DEC",
+            })
+            s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+        },
+        Msg.BleCancelRematch => {
+            if !s.play.is_active() || s.play.result == GameResult.Ongoing || s.play.opponent != PlayOpponent.BluetoothPeer || !s.play.rematch_offer_sent {
+                return
+            }
+            let next_mid = s.play.rematch_pending_match_id
+            s.play.rematch_offer_sent = false
+            s.play.rematch_pending_match_id = 0u64
+            s.play.rematch_offer_deadline_ns = 0u64
             let pkt = encode_j2(J2Packet {
                 match_id: s.play.ble_match_id,
                 epoch: s.play.ble_epoch,
@@ -5796,6 +5911,71 @@ priv fn review_badge_for_ply(s: BoardApp, ply: u64) -> str {
     ""
 }
 
+priv fn draw_game_over_card(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp, board_px: f32) {
+    let caps = play_capabilities(s)
+    let presence = derive_peer_presence(s)
+    let res_card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface, 0.96)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.accent, 0.70)),
+        corners: ui.CornerShape.Squircle,
+        radius: 16.0,
+        shadow_blur: 20.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.45,
+        pad: ui.Insets.all(14.0),
+    })
+    let disabled_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_l3, 0.45)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, 0.45)),
+        corners: ui.CornerShape.Squircle,
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+        color: .Some(ui.Color.from_rgb(pal.ink_muted, 0.75)),
+        text_align: .Some(ui.TextAlign.Center),
+    })
+    let offline_dot_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x888E99u32, 0.72)),
+        radius: 4.0,
+    })
+    v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
+        v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 24.0, 292.0)), h: .Hug, gap: 10.0, align: .Center, style: res_card_st }) { mut v =>
+            v.text("res_t", s.play.result.label(), kit.text_heading)
+            if s.play.opponent == PlayOpponent.BluetoothPeer {
+                let dot_st = match presence {
+                    PeerPresence.Online => kit.eng_dot_live,
+                    PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => kit.eng_dot_paused,
+                    _ => offline_dot_st,
+                }
+                v.row("res_pres", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                    v.rect("res_pdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
+                    v.text("res_plbl", presence.label(s.play.ble_peer_name), kit.text_muted)
+                }
+            }
+            if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.rematch_offered_by_peer && caps.can_respond_rematch {
+                let who = if s.play.ble_peer_name.is_empty() { "Opponent" } else { s.play.ble_peer_name }
+                v.text("res_rm_q", "${who} wants a rematch", kit.text_primary)
+                draw_action_pair(mut v, kit, "res_rm_b", "res_rm_ok", "Accept", ui_kit.ButtonKind.Primary, Msg.BleAcceptRematch, "res_rm_no", "Decline", ui_kit.ButtonKind.Secondary, Msg.BleDeclineRematch)
+                ui_kit.fill_button(mut v, kit.base, "res_an_sub", "Analyze Game", ui_kit.ButtonKind.Secondary, Msg.PlayAnalyzeAfterGame)
+            } else if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.rematch_offer_sent {
+                let who = if s.play.ble_peer_name.is_empty() { "opponent" } else { s.play.ble_peer_name }
+                v.text("res_rm_w", "Waiting for ${who}...", kit.text_muted)
+                draw_action_pair(mut v, kit, "res_b", "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame, "res_rm_c", "Cancel", ui_kit.ButtonKind.Secondary, Msg.BleCancelRematch)
+            } else if caps.can_request_rematch {
+                draw_action_pair(mut v, kit, "res_b", "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame, "res_rm", "Rematch", ui_kit.ButtonKind.Secondary, Msg.PlayRematch)
+            } else {
+                v.row("res_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui_kit.fill_button(mut v, kit.base, "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame)
+                    v.row("res_rm_dis", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, style: disabled_btn_st }) { mut v =>
+                        v.text("res_rm_dt", "Rematch", kit.text_muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Iterative DFS traversal modeled on DroidChess's `AnalysisTree.tokens()`:
 /// renders 100% of mainline moves and arbitrary-depth nested variations (no row/ply caps),
 /// capping visual indentation at 4 levels so deep trees stay legible on mobile.
@@ -6120,15 +6300,6 @@ priv fn draw_desktop_split_workbench(
                         v.button_styled("dr_no", "Decline", kit.desk_tab_idle, Msg.BleDeclineDraw)
                     }
                 }
-                if s.play.rematch_offered_by_peer {
-                    v.row("rmch_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
-                        v.row("rmch_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            v.text("rmch_t", "Opponent wants a rematch", kit.text_primary)
-                        }
-                        v.button_styled("rmch_ok", "Accept Rematch", kit.btn_active, Msg.BleAcceptRematch)
-                        v.button_styled("rmch_no", "Decline", kit.desk_tab_idle, Msg.BleDeclineRematch)
-                    }
-                }
                 if s.play.is_active() && s.play.result == GameResult.Ongoing {
                     match s.play.ble_recovery {
                         BleRecoveryPhase.Reconnecting { remaining_sec, .. } => {
@@ -6328,15 +6499,6 @@ priv fn draw_two_tab_workspace(
                 }
                 v.button_styled("dr_ok", "Accept", kit.tape_active, Msg.BleAcceptDraw)
                 v.button_styled("dr_no", "Decline", kit.tape_chip, Msg.BleDeclineDraw)
-            }
-        }
-        if s.play.rematch_offered_by_peer {
-            v.row("rmch_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
-                v.row("rmch_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("rmch_t", "Rematch requested", kit.text_primary)
-                }
-                v.button_styled("rmch_ok", "Accept", kit.btn_active, Msg.BleAcceptRematch)
-                v.button_styled("rmch_no", "Decline", kit.tape_chip, Msg.BleDeclineRematch)
             }
         }
         if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -7117,23 +7279,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                         if s.play.is_active() && s.play.result != GameResult.Ongoing {
-                            let res_card_st = v.style(ui.Style {
-                                bg: .Some(ui.Color.from_rgb(pal.surface, 0.96)),
-                                border_w: 1.0,
-                                border: .Some(ui.Color.from_rgb(pal.accent, 0.70)),
-                                corners: ui.CornerShape.Squircle,
-                                radius: 16.0,
-                                shadow_blur: 20.0,
-                                shadow_dy: 6.0,
-                                shadow_alpha: 0.45,
-                                pad: ui.Insets.all(14.0),
-                            })
-                            v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
-                                v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 24.0, 276.0)), h: .Hug, gap: 12.0, align: .Center, style: res_card_st }) { mut v =>
-                                    v.text("res_t", s.play.result.label(), kit.text_heading)
-                                    draw_action_pair(mut v, kit, "res_b", "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame, "res_rm", "Rematch", ui_kit.ButtonKind.Secondary, Msg.PlayRematch)
-                                }
-                            }
+                            draw_game_over_card(mut v, kit, pal, s, board_px)
                         }
                         if s.interaction is BoardInteraction.Dragging { from, x, y } {
                             if pos.piece_at(from) is .Some(drag_pc) {
@@ -7445,23 +7591,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                         if s.play.is_active() && s.play.result != GameResult.Ongoing {
-                            let res_card_st = v.style(ui.Style {
-                                bg: .Some(ui.Color.from_rgb(pal.surface, 0.96)),
-                                border_w: 1.0,
-                                border: .Some(ui.Color.from_rgb(pal.accent, 0.70)),
-                                corners: ui.CornerShape.Squircle,
-                                radius: 16.0,
-                                shadow_blur: 20.0,
-                                shadow_dy: 6.0,
-                                shadow_alpha: 0.45,
-                                pad: ui.Insets.all(14.0),
-                            })
-                            v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
-                                v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 24.0, 276.0)), h: .Hug, gap: 12.0, align: .Center, style: res_card_st }) { mut v =>
-                                    v.text("res_t", s.play.result.label(), kit.text_heading)
-                                    draw_action_pair(mut v, kit, "res_b", "res_an", "Analyze", ui_kit.ButtonKind.Primary, Msg.PlayAnalyzeAfterGame, "res_rm", "Rematch", ui_kit.ButtonKind.Secondary, Msg.PlayRematch)
-                                }
-                            }
+                            draw_game_over_card(mut v, kit, pal, s, board_px)
                         }
                         if s.interaction is BoardInteraction.Dragging { from, x, y } {
                             if pos.piece_at(from) is .Some(drag_pc) {

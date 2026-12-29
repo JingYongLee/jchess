@@ -183,6 +183,11 @@ class BleChessTransport(
                     bleExecutor.execute {
                         if (connGen.get() != gen) return@execute
                         txInFlight = false
+                        if (status != BluetoothGatt.GATT_SUCCESS && connectedGuest != null) {
+                            txQueue.clear()
+                            onEvent("BLE_LINK_LOST|notify_err_$status")
+                            return@execute
+                        }
                         drainTxQueueLocked()
                     }
                 }
@@ -370,6 +375,11 @@ class BleChessTransport(
                     bleExecutor.execute {
                         if (connGen.get() != gen) return@execute
                         txInFlight = false
+                        if (status != BluetoothGatt.GATT_SUCCESS && clientGatt != null) {
+                            txQueue.clear()
+                            onEvent("BLE_LINK_LOST|write_err_$status")
+                            return@execute
+                        }
                         drainTxQueueLocked()
                     }
                 }

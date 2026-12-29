@@ -176,14 +176,16 @@ pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.
             }
         }
         if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer {
-            let ble_lbl = match s.ble {
-                BleSessionState.Reconnecting { .. } => "Reconnecting...",
-                _ => "vs. ${s.play.ble_peer_name}",
+            let presence = derive_peer_presence(s)
+            let ble_lbl = presence.label(s.play.ble_peer_name)
+            let dot_st = match presence {
+                PeerPresence.Online => kit.eng_dot_live,
+                PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => kit.eng_dot_paused,
+                _ => v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x888E99u32, 0.72)), radius: 4.0 }),
             }
-            let ble_live = !(s.ble is BleSessionState.Reconnecting { .. })
             v.row("btn_eng_pill", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, style: kit.engine_chip }) { mut v =>
                 v.on_click(Msg.OpenSheet { kind: SheetKind.BluetoothPlay })
-                v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if ble_live { kit.eng_dot_live } else { kit.eng_dot_paused } })
+                v.rect("eng_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
                 v.text("eng_t", ble_lbl, kit.text_primary)
             }
         } else if s.play.is_active() && s.play.opponent == PlayOpponent.PassAndPlay {

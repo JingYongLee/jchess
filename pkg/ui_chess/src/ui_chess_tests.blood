@@ -2050,3 +2050,72 @@ test "slice1_transition_safety_caps_and_p0_guards" {
     assert derive_peer_presence(g).label("Host") == "Host online"
     assert check_invariants(g).is_empty()
 }
+
+test "slice2_live_presence_heartbeat_and_rematch_ux" {
+    // 1. 5s BLE heartbeat PING/PONG keeps peer online; 3 missed pongs triggers link loss
+    let h = BoardApp.new()
+    h.play.mode = AppMode.Playing
+    h.play.opponent = PlayOpponent.BluetoothPeer
+    h.play.human_side = chess.Side.White
+    h.play.ble_match_id = 600u64
+    h.play.ble_epoch = 1u32
+    h.play.ble_role = BleRole.Host
+    h.play.ble_peer_name = "Alex"
+    h.play.result = GameResult.WhiteWins { reason: 3u8 }
+    h.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 6u32, pending_offer: false }
+
+    // Peer online at game over -> can request rematch
+    assert derive_peer_presence(h) == PeerPresence.Online
+    assert play_capabilities(h).can_request_rematch
+
+    // Send rematch offer -> Cancel sends DEC and clears pending state
+    h.last_tick_ns = 10_000_000_000u64
+    let _ = h.drain_host_effects()
+    h.update(Msg.PlayRematch)
+    assert h.play.rematch_offer_sent
+    assert h.play.rematch_offer_deadline_ns == 40_000_000_000u64
+    h.update(Msg.BleCancelRematch)
+    assert !h.play.rematch_offer_sent
+    let c_fx = h.drain_host_effects()
+    assert c_fx.len() == 2u64 // REQ + DEC
+
+    // Crossing rematch offers: Host and Guest both request -> deterministic Host match_id wins + color swap!
+    h.chess960 = true
+    h.new_game_960_num = 123u32
+    h.update(Msg.PlayRematch)
+    assert h.play.rematch_pending_match_id == 601u64
+    h.apply_ble_payload("J2|600|1|REMATCH|999|REQ")
+    assert h.play.result == GameResult.Ongoing
+    assert h.play.ble_match_id == 601u64
+    assert h.play.human_side == chess.Side.Black // swapped!
+    assert h.chess960 && h.new_game_960_num == 123u32
+
+    // 2. 30s rematch timeout & 3-miss heartbeat after game over transitions peer Offline
+    h.play.result = GameResult.BlackWins { reason: 1u8 }
+    h.last_tick_ns = 100_000_000_000u64
+    h.play.ble_last_ping_sent_ns = 0u64
+    h.play.ble_last_rx_ns = 0u64
+    h.play.ble_missed_pongs = 0u8
+    h.update(Msg.PlayRematch)
+    assert h.play.rematch_offer_sent
+    // Init heartbeat at 100s
+    let _ = h.advance_play_time(100_000_000_000u64, 16i64)
+    // 105s -> PING 1 (0 missed)
+    let _ = h.advance_play_time(105_000_000_000u64, 5000i64)
+    assert h.play.ble_missed_pongs == 0u8
+    // 110s -> missed 1, PING 2
+    let _ = h.advance_play_time(110_000_000_000u64, 5000i64)
+    assert h.play.ble_missed_pongs == 1u8
+    // PONG resets missed counter
+    h.apply_ble_payload("J2|601|1|PONG|2|0")
+    assert h.play.ble_missed_pongs == 0u8
+    // 3 consecutive missed pongs -> link lost -> peer Offline + rematch cancelled & disabled!
+    let _ = h.advance_play_time(115_000_000_000u64, 5000i64)
+    let _ = h.advance_play_time(120_000_000_000u64, 5000i64)
+    let _ = h.advance_play_time(125_000_000_000u64, 5000i64)
+    let _ = h.advance_play_time(130_000_000_000u64, 5000i64)
+    assert derive_peer_presence(h) == PeerPresence.Offline
+    assert !h.play.rematch_offer_sent
+    assert !play_capabilities(h).can_request_rematch
+    assert check_invariants(h).is_empty()
+}
