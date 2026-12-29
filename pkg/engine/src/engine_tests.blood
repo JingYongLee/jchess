@@ -374,3 +374,56 @@ test "multi_engine_coordinator_mobile_single_vs_desktop_concurrent" {
     assert e2.len() == 3u64
     assert desk.active_searching_count() == 3u64
 }
+
+test "desktop_budget_planner_cpu_split_leases_and_gpu_headroom" {
+    // 1. UI core reservation: ceil(C * 0.15) clamped 1..=4
+    assert ui_reserved_cores(1u32) == 0u32
+    assert ui_reserved_cores(4u32) == 1u32
+    assert ui_reserved_cores(8u32) == 2u32
+    assert ui_reserved_cores(16u32) == 3u32
+    assert ui_reserved_cores(32u32) == 4u32
+
+    // 2. Max concurrent slots: default 3, hard cap 4 opt-in on >=8c / >=16GB
+    let small_host = HostCaps { cpus: 6u32, ram_mb: 8192u64, vram_mb: 0u64 }
+    let big_host = HostCaps { cpus: 12u32, ram_mb: 32768u64, vram_mb: 4096u64 }
+    assert max_concurrent_slots(small_host, BudgetPolicy { allow_four: true }) == 3u32
+    assert max_concurrent_slots(big_host, BudgetPolicy { allow_four: false }) == 3u32
+    assert max_concurrent_slots(big_host, BudgetPolicy { allow_four: true }) == 4u32
+
+    // 3. 2:1 Primary:Kibitzer CPU split + Lc0 GPU VRAM headroom & 2M node cap
+    let reqs = Vec.new<SlotRequest>()
+    reqs.push(SlotRequest { engine_id: "stockfish", role: Role.Primary, class: engine_class_for_id("stockfish"), want_threads: 10u32, want_hash_mb: 1024u32, want_multipv: 3u32 })
+    reqs.push(SlotRequest { engine_id: "berserk", role: Role.Kibitzer, class: engine_class_for_id("berserk"), want_threads: 8u32, want_hash_mb: 512u32, want_multipv: 3u32 })
+    reqs.push(SlotRequest { engine_id: "lc0", role: Role.Kibitzer, class: engine_class_for_id("lc0"), want_threads: 2u32, want_hash_mb: 256u32, want_multipv: 2u32 })
+    let plans = plan_desktop_budget(big_host, BudgetPolicy {}, Lease.None, reqs.view_of())
+    assert plans.len() == 3u64
+    assert plans[0u64].status == SlotStatus.Active
+    assert plans[1u64].status == SlotStatus.Active
+    assert plans[2u64].status == SlotStatus.Active
+    // 12 cores -> 2 reserved -> 10 pool -> Primary gets 2/3 = 6, Kibitzer gets 4
+    assert plans[0u64].threads == 6u32
+    assert plans[1u64].threads == 4u32
+    assert plans[1u64].multipv == 2u32
+    assert plans[2u64].use_gpu
+    assert plans[2u64].node_cap == .Some(2_000_000u64)
+
+    // 4. Review lease pauses kibitzers and grants Primary full CPU pool + MultiPV 1
+    let rev_plans = plan_desktop_budget(big_host, BudgetPolicy {}, Lease.ReviewPrimary, reqs.view_of())
+    assert rev_plans[0u64].status == SlotStatus.Active
+    assert rev_plans[0u64].threads == 10u32
+    assert rev_plans[0u64].multipv == 1u32
+    assert rev_plans[1u64].status == SlotStatus.PausedByLease
+    assert rev_plans[2u64].status == SlotStatus.PausedByLease
+
+    // 5. Insufficient VRAM queues Lc0 unless CPU fallback is explicitly enabled
+    let no_vram = HostCaps { cpus: 8u32, ram_mb: 16384u64, vram_mb: 1024u64 }
+    let q_plans = plan_desktop_budget(no_vram, BudgetPolicy { allow_lc0_cpu_fallback: false }, Lease.None, reqs.view_of())
+    assert q_plans[2u64].status is SlotStatus.Queued { .. }
+    let fb_plans = plan_desktop_budget(no_vram, BudgetPolicy { allow_lc0_cpu_fallback: true }, Lease.None, reqs.view_of())
+    assert fb_plans[2u64].status == SlotStatus.Active
+    assert !fb_plans[2u64].use_gpu
+
+    // 6. LineOutcome & PumpOutcome variants
+    assert LineOutcome.Timeout != LineOutcome.Eof
+    assert PumpOutcome.Lines { count: 3u64 } != PumpOutcome.Eof
+}

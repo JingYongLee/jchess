@@ -8,23 +8,9 @@ priv fn env_or_default(name: str, fallback: str) -> str needs { std.sys.Env } {
 }
 
 priv struct DesktopSyncState {
-    pub last_gen: Option<u64> = .None
-    pub synced_paused: bool = false
-    pub synced_threads: u32 = 4u32
-    pub synced_hash_mb: u32 = 256u32
-    pub synced_multipv: u32 = 3u32
-    pub synced_skill_level: u32 = 20u32
-    pub synced_uci_elo_enabled: bool = false
-    pub synced_uci_elo: u32 = 2000u32
-    pub review_multipv_overridden: bool = false
-    pub review_active_gen: u64 = 0u64
     pub last_explorer_key: str = ""
     pub last_cloud_fen: str = ""
     pub last_dl_poll_ns: u64 = 0u64
-}
-
-priv fn send_raw_uci(mut eng: engine.SubprocessEngine, line: str) {
-    let _ = try { eng.send_raw(line)?; true } catch { engine.TransportError { .. } => false }
 }
 
 priv fn sync_desktop_auto_queries(mut app: ui_chess.BoardApp, mut st: DesktopSyncState) {
@@ -54,181 +40,6 @@ priv fn sync_desktop_auto_queries(mut app: ui_chess.BoardApp, mut st: DesktopSyn
             }
         }
     }
-}
-
-priv fn step_live_engine(
-    mut eng: engine.SubprocessEngine,
-    mut app: ui_chess.BoardApp,
-    mut st: DesktopSyncState,
-) -> bool {
-    let dirty = false
-    // 1. Live engine option sync (Threads / Hash / MultiPV / Skill Level / UCI_Elo)
-    let opts_changed = app.engine_threads != st.synced_threads
-        || app.engine_hash_mb != st.synced_hash_mb
-        || app.multipv != st.synced_multipv
-        || app.engine_skill_level != st.synced_skill_level
-        || app.uci_elo_enabled != st.synced_uci_elo_enabled
-        || app.uci_elo != st.synced_uci_elo
-    if opts_changed {
-        st.synced_threads = app.engine_threads
-        st.synced_hash_mb = app.engine_hash_mb
-        st.synced_multipv = app.multipv
-        st.synced_skill_level = app.engine_skill_level
-        st.synced_uci_elo_enabled = app.uci_elo_enabled
-        st.synced_uci_elo = app.uci_elo
-        let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
-        send_raw_uci(mut eng, "setoption name Threads value ${st.synced_threads}")
-        send_raw_uci(mut eng, "setoption name Hash value ${st.synced_hash_mb}")
-        if !st.review_multipv_overridden {
-            send_raw_uci(mut eng, "setoption name MultiPV value ${st.synced_multipv}")
-        }
-        let sf_skill = std.num.min(st.synced_skill_level, 20u32)
-        send_raw_uci(mut eng, "setoption name Skill Level value ${sf_skill}")
-        let lim = if st.synced_uci_elo_enabled { "true" } else { "false" }
-        send_raw_uci(mut eng, "setoption name UCI_LimitStrength value ${lim}")
-        if st.synced_uci_elo_enabled {
-            send_raw_uci(mut eng, "setoption name UCI_Elo value ${st.synced_uci_elo}")
-        }
-        st.last_gen = .None
-        dirty = true
-    }
-
-    // 2. Live pause/resume sync (never blocks Game Report or AI turns)
-    if app.engine_paused != st.synced_paused {
-        st.synced_paused = app.engine_paused
-        if st.synced_paused
-            && !(app.review_state is ui_chess.ReviewState.Running { .. })
-            && !app.play.is_ai_turn(app.current_position().side)
-        {
-            let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
-            return true
-        } else if !st.synced_paused {
-            st.last_gen = .None
-            dirty = true
-        }
-    }
-
-    // 3. Full-game review queue driver (`ReviewState.Running`)
-    let review_running = false
-    let prev_rev = app.review_state
-    app.review_state = ui_chess.ReviewState.Idle
-    match move prev_rev {
-        ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
-            review_running = true
-            if !st.review_multipv_overridden {
-                st.review_multipv_overridden = true
-                let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
-                send_raw_uci(mut eng, "setoption name MultiPV value 1")
-            }
-            let cur_idx = idx
-            while cur_idx < queue.len() && app.has_node_eval(queue[cur_idx]) {
-                cur_idx = cur_idx + 1u64
-            }
-            if cur_idx >= queue.len() {
-                if st.review_multipv_overridden {
-                    st.review_multipv_overridden = false
-                    send_raw_uci(mut eng, "setoption name MultiPV value ${st.synced_multipv}")
-                }
-                st.review_active_gen = 0u64
-                app.run_game_review()
-                st.last_gen = .None
-                dirty = true
-            } else if sent_idx != .Some(cur_idx) {
-                let nid = queue[cur_idx]
-                if nid < app.tree.nodes.len() {
-                    let node_pos = app.tree.nodes[nid].pos
-                    let next_gen = eng.session.focus_gen + 1u64
-                    st.review_active_gen = next_gen
-                    let req = engine.SearchRequest {
-                        gen: next_gen,
-                        root_fen: node_pos.to_fen(),
-                        moves_uci: Vec.new<str>(),
-                        side_to_move: node_pos.side,
-                        movetime_ms: .None,
-                        nodes: .Some(15000u64),
-                    }
-                    let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
-                    let next_sent: Option<u64> = if ok { .Some(cur_idx) } else { sent_idx }
-                    app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: next_sent }
-                    dirty = true
-                } else {
-                    if st.review_multipv_overridden {
-                        st.review_multipv_overridden = false
-                        send_raw_uci(mut eng, "setoption name MultiPV value ${st.synced_multipv}")
-                    }
-                    st.review_active_gen = 0u64
-                    app.run_game_review()
-                    st.last_gen = .None
-                    dirty = true
-                }
-            } else {
-                app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
-            }
-        },
-        other => {
-            app.review_state = move other
-            if st.review_multipv_overridden {
-                st.review_multipv_overridden = false
-                let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
-                send_raw_uci(mut eng, "setoption name MultiPV value ${st.synced_multipv}")
-                st.review_active_gen = 0u64
-                st.last_gen = .None
-            }
-        },
-    }
-
-    // 4. Normal live / AI search when not running full-game review
-    if !review_running && (!st.synced_paused || app.play.is_ai_turn(app.current_position().side)) {
-        let want_gen = app.analysis_inbox.focus_gen
-        if st.last_gen != .Some(want_gen) {
-            let req = app.current_search_request()
-            let ok = try {
-                eng.request_search(move req)?
-                true
-            } catch {
-                engine.TransportError { .. } => false
-            }
-            if ok {
-                st.last_gen = .Some(want_gen)
-                dirty = true
-            }
-        }
-    }
-
-    let lines = try {
-        eng.pump(0u64, 64u64)?
-    } catch {
-        engine.TransportError { .. } => 0u64
-    }
-    if lines > 0u64 {
-        if st.review_active_gen > 0u64 && eng.session.snapshot.gen == st.review_active_gen {
-            if eng.session.snapshot.bestmove is .Some(bm) {
-                let sc = if !eng.session.snapshot.pvs.is_empty() {
-                    eng.session.snapshot.pvs[0u64].score
-                } else {
-                    engine.Score.Cp { white_cp: 0i32 }
-                }
-                if app.review_state is ui_chess.ReviewState.Running { queue, idx, .. } {
-                    if idx < queue.len() {
-                        app.record_node_eval(queue[idx], sc, bm)
-                        dirty = true
-                    }
-                }
-            }
-        } else if !eng.session.snapshot.pvs.is_empty() {
-            let snap = eng.session.snapshot.duplicate()
-            let _ = app.analysis_inbox.post_snapshot(move snap)
-            let _ = app.pump_analysis()
-            dirty = true
-        }
-    }
-    if !review_running && eng.session.snapshot.bestmove is .Some(bm) {
-        if app.play.is_ai_turn(app.current_position().side) && !app.play.pending_ai_move.is_some() {
-            let _ = app.enqueue_ai_move(bm)
-            dirty = true
-        }
-    }
-    dirty
 }
 
 priv fn sync_desktop_viewport_dims(mut s: ui_chess.BoardApp, w: f32, h: f32) -> bool {
@@ -404,135 +215,16 @@ priv fn tick_desktop_frame(
     dirty
 }
 
-priv fn run_desktop_with_engine(
+priv fn run_desktop(
     move state: ui_chess.BoardApp,
-    move engine_proc: engine.SubprocessEngine,
+    move engine_host: DesktopEngineHost,
     assets_dir: str,
 ) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
     r.set_idle_wait_ms(33u64)
     let s = move state
-    let eng = move engine_proc
-    let opened = false
-    let initial_sync_frames: u8 = 0u8
-    let clean = true
-    let jobs = DesktopAsyncJobs {}
-    defer jobs.shutdown()
-    let sync_st = DesktopSyncState {
-        synced_threads: s.engine_threads,
-        synced_hash_mb: s.engine_hash_mb,
-        synced_multipv: s.multipv,
-        synced_skill_level: s.engine_skill_level,
-        synced_uci_elo_enabled: s.uci_elo_enabled,
-        synced_uci_elo: s.uci_elo,
-    }
-    defer { if !clean { r.abort_turn() } }
-
-    let exit_code = 0u8
-    while !r.should_exit() {
-        clean = false
-        r.sh.clear()
-        r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
-        if initial_sync_frames < 10u8 {
-            r.sh.frame()
-        }
-        r.reconcile_windows()
-        if !opened {
-            if !r.is_open(ui.app.MAIN) {
-                clean = true
-                exit_code = 2u8
-                break
-            }
-            opened = true
-        } else if initial_sync_frames < 10u8 {
-            initial_sync_frames = initial_sync_frames + 1u8
-        }
-
-        let dirty = sync_main_slot_metrics(mut r, mut s)
-        if tick_desktop_frame(mut s, mut sync_st, mut jobs, assets_dir) {
-            dirty = true
-        }
-        if step_live_engine(mut eng, mut s, mut sync_st) {
-            dirty = true
-        }
-        if dirty {
-            invalidate_main_slot(mut r)
-        }
-
-        let pump = r.begin_pre_shell()
-        let want_quit = false
-        loop {
-            match move pump {
-                .Done => {
-                    if r.is_post_route() { break }
-                    if r.take_shell_then_step() {
-                        let sp = r.begin_step()
-                        if !(sp is .Done) {
-                            pump = move sp
-                            continue
-                        }
-                    }
-                    if r.check_quit_after_step() {
-                        want_quit = true
-                        break
-                    }
-                    let qp = r.maybe_queue_quit()
-                    if !(qp is .Done) {
-                        pump = move qp
-                        continue
-                    }
-                    r.reconcile_wakes()
-                    r.begin_post_route()
-                    pump = r.poll_and_begin_route()
-                }
-                .Draw { slot } => {
-                    let info_opt = r.window(ui.app.MAIN)
-                    let leased = r.take_slot(slot)
-                    if move leased is .Some(lw) {
-                        defer r.restore_slot(slot, move lw)
-                        let _ = sync_desktop_window_metrics(mut s, lw.sh, info_opt)
-                        sync_desktop_assets(mut s, mut lw.sh, assets_dir)
-                        ui_chess.draw(s, mut lw.session.scene.draft)
-                    }
-                    pump = r.after_draw()
-                }
-                .On { slot, msg } => {
-                    let sink = r.begin_on_any(slot)
-                    ui_chess.on(mut s, msg, mut sink)
-                    let _ = drain_desktop_host_effects(mut s, mut jobs, assets_dir, std.sys.Clock.now())
-                    let _ = s.flush_auto_save()
-                    pump = r.end_on_any(slot, move sink)
-                }
-                .ShellChange { slot, info } => {
-                    if sync_desktop_viewport(mut s, info) {
-                        invalidate_main_slot(mut r)
-                    }
-                    r.sh.begin_change_probe(r.slot_id(slot), info)
-                    r.sh.window(ui.app.MAIN, "jchess", 1120.0, 720.0)
-                    pump = r.finish_shell_change(slot, info)
-                }
-            }
-        }
-        clean = true
-        if want_quit {
-            break
-        }
-    }
-
-    let _ = s.flush_auto_save()
-    eng.shutdown()
-    exit_code
-}
-
-priv fn run_desktop_no_engine(
-    move state: ui_chess.BoardApp,
-    assets_dir: str,
-) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
-    defer r.close()
-    r.set_idle_wait_ms(33u64)
-    let s = move state
+    let host = move engine_host
     let opened = false
     let initial_sync_frames: u8 = 0u8
     let clean = true
@@ -565,6 +257,9 @@ priv fn run_desktop_no_engine(
         if tick_desktop_frame(mut s, mut sync_st, mut jobs, assets_dir) {
             dirty = true
         }
+        if host.step(mut s) {
+            dirty = true
+        }
         if dirty {
             invalidate_main_slot(mut r)
         }
@@ -630,6 +325,7 @@ priv fn run_desktop_no_engine(
     }
 
     let _ = s.flush_auto_save()
+    host.shutdown()
     exit_code
 }
 
@@ -818,6 +514,7 @@ pub fn main() -> u8 {
     }
     provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
         init_desktop_lichess_auth(mut app, assets_dir)
+        let host_caps = parse_host_caps(run_helper_sync(assets_dir, ["sys_caps"]))
         let spawned: Option<engine.SubprocessEngine> = try {
             let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
             let started = try {
@@ -835,24 +532,38 @@ pub fn main() -> u8 {
         } catch {
             engine.TransportError { .. } => .None
         }
-        match move spawned {
-            .Some(eng) => {
-                let (running_id, running_lbl) = if engine_bin.contains("lc0") {
-                    ("lc0", "Leela (Lc0)")
-                } else if engine_bin.contains("patricia") {
-                    ("patricia", "Patricia")
-                } else if engine_bin.contains("berserk") {
-                    ("berserk", "Berserk")
-                } else if engine_bin.contains("plenty") {
-                    ("plentychess", "PlentyChess")
-                } else {
-                    ("stockfish", "Stockfish 19")
-                }
-                app.running_engine_name = running_lbl
-                app.active_engine_id = running_id
-                run_desktop_with_engine(move app, move eng, assets_dir)
-            },
-            .None => run_desktop_no_engine(move app, assets_dir),
+        let (running_id, running_lbl) = if engine_bin.contains("lc0") {
+            ("lc0", "Leela (Lc0)")
+        } else if engine_bin.contains("patricia") {
+            ("patricia", "Patricia")
+        } else if engine_bin.contains("berserk") {
+            ("berserk", "Berserk")
+        } else if engine_bin.contains("plenty") {
+            ("plentychess", "PlentyChess")
+        } else {
+            ("stockfish", "Stockfish 19")
         }
+        if spawned.is_some() {
+            app.running_engine_name = running_lbl.clone()
+            app.active_engine_id = running_id.clone()
+        }
+        let eng_host = DesktopEngineHost.new(
+            host_caps,
+            PrimaryEngineLaunch {
+                id: running_id,
+                label: running_lbl,
+                bin: engine_bin,
+                syzygy_path: app.syzygy_path.clone(),
+            },
+            move engine_args,
+            move spawned,
+            app.engine_threads,
+            app.engine_hash_mb,
+            app.multipv,
+            app.engine_skill_level,
+            app.uci_elo_enabled,
+            app.uci_elo,
+        )
+        run_desktop(move app, move eng_host, assets_dir)
     }
 }

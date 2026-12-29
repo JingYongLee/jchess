@@ -196,6 +196,10 @@ pub enum Msg {
     NewGameTab
     CloseGameTab { index: u64 }
     ToggleKibitzer { index: u64 }
+    AddKibitzer { engine_id: str }
+    RemoveKibitzer { index: u64 }
+    ToggleAddEnginePopover
+    ToggleArrowSolo { engine_id: str }
     ToggleDesktopSidebar
     CloseDesktopSidebar
     SelectDesktopSidebar { tab: u8 }
@@ -332,6 +336,8 @@ pub struct BoardApp {
     pub game_tabs: Vec<GameTab> = Vec.new<GameTab>()
     pub active_game_tab: u64 = 0u64
     pub kibitzers: Vec<KibitzerSlot> = Vec.new<KibitzerSlot>()
+    pub arrow_solo_engine: str = ""
+    pub add_engine_popover_open: bool = false
     pub desktop_sidebar_open: bool = false
     pub desktop_sidebar_tab: u8 = 0u8
     pub desktop_top_tab: u8 = 0u8
@@ -2667,7 +2673,82 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.ToggleKibitzer { index } => {
             if index < s.kibitzers.len() {
                 s.kibitzers[index].enabled = !s.kibitzers[index].enabled
+                s.arrow_overlay_key = ""
             }
+        },
+        Msg.AddKibitzer { engine_id } => {
+            s.add_engine_popover_open = false
+            // If already present, enable it; otherwise append up to 3 kibitzers
+            let existing = false
+            let ki = 0u64
+            while ki < s.kibitzers.len() {
+                if s.kibitzers[ki].engine_id == engine_id {
+                    s.kibitzers[ki].enabled = true
+                    existing = true
+                    break
+                }
+                ki = ki + 1u64
+            }
+            if !existing && s.kibitzers.len() < 3u64 {
+                let lbl = if engine_id == "stockfish" {
+                    "Stockfish"
+                } else if engine_id == "lc0" {
+                    "Leela"
+                } else if engine_id == "patricia" {
+                    "Patricia"
+                } else if engine_id == "berserk" {
+                    "Berserk"
+                } else if engine_id == "plentychess" {
+                    "PlentyChess"
+                } else if engine_id == "maia2" {
+                    "Maia-2"
+                } else {
+                    engine_id.clone()
+                }
+                s.kibitzers.push(KibitzerSlot {
+                    engine_id: engine_id.clone(),
+                    label: lbl,
+                    enabled: true,
+                })
+            }
+            s.arrow_overlay_key = ""
+        },
+        Msg.RemoveKibitzer { index } => {
+            if index < s.kibitzers.len() {
+                let next_k = Vec.with_capacity<KibitzerSlot>(s.kibitzers.len() - 1u64)
+                let ki = 0u64
+                while ki < s.kibitzers.len() {
+                    if ki != index {
+                        let k = s.kibitzers[ki]
+                        next_k.push(KibitzerSlot {
+                            engine_id: k.engine_id.clone(),
+                            label: k.label.clone(),
+                            depth: k.depth,
+                            eval_cp: k.eval_cp,
+                            best_uci: k.best_uci.clone(),
+                            pv_san: k.pv_san.clone(),
+                            wdl_text: k.wdl_text.clone(),
+                            enabled: k.enabled,
+                            status_note: k.status_note.clone(),
+                            paused_by_lease: k.paused_by_lease,
+                        })
+                    }
+                    ki = ki + 1u64
+                }
+                s.kibitzers = next_k
+                s.arrow_overlay_key = ""
+            }
+        },
+        Msg.ToggleAddEnginePopover => {
+            s.add_engine_popover_open = !s.add_engine_popover_open
+        },
+        Msg.ToggleArrowSolo { engine_id } => {
+            if engine_id.is_empty() || s.arrow_solo_engine == engine_id {
+                s.arrow_solo_engine = ""
+            } else {
+                s.arrow_solo_engine = engine_id.clone()
+            }
+            s.arrow_overlay_key = ""
         },
         Msg.ToggleDesktopSidebar => {
             if s.viewport_w >= 1280.0 {
@@ -4423,6 +4504,7 @@ priv fn draw_desktop_split_workbench(
                                 }
                                 v.text("de_sub", meta_s, kit.desk_move_num)
                             }
+                            v.button_box("de_add", "+ Eng", .Fixed(52.0), .Fixed(30.0), if s.add_engine_popover_open { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleAddEnginePopover)
                             v.button_box("de_pause", if s.engine_paused { "Resume" } else { "Pause" }, .Fixed(64.0), .Fixed(30.0), if s.engine_paused { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleEnginePause)
                             if s.icon_atlas.get(6u64) is .Some(g_id) {
                                 v.row("de_cfg", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: kit.desk_icon_btn }) { mut v =>
@@ -4467,6 +4549,7 @@ priv fn draw_desktop_split_workbench(
                                 v.text("de_mt", maia_strip, kit.desk_move_num)
                             }
                         }
+                        draw_desktop_add_engine_popover(mut v, kit, s)
                         draw_desktop_kibitzer_dock(mut v, kit, s)
                     }
                 } else if top_tab == 1u8 {
@@ -5495,6 +5578,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         } else if !budget.show_rail && !bot_cast_lbl.is_empty() {
                             v.text("bot_cast", bot_cast_lbl, text_side_muted)
                         }
+                    }
+                    if budget.desktop_chrome {
+                        draw_desktop_arrow_legend(mut v, kit, s, board_px)
                     }
                 }
 

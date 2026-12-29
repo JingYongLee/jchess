@@ -729,6 +729,50 @@ def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
     return "\n".join(lines)
 
 
+def cmd_sys_caps() -> str:
+    cpus = max(1, int(os.cpu_count() or 4))
+    ram_mb = 8192
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        ram_mb = max(512, int(parts[1]) // 1024)
+                    break
+        except Exception:
+            pass
+    elif sys.platform == "darwin" and shutil.which("sysctl"):
+        res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            ram_mb = max(512, int(res.stdout.strip()) // (1024 * 1024))
+
+    vram_mb = 0
+    drm = Path("/sys/class/drm")
+    if drm.exists():
+        try:
+            for p in drm.glob("card*/device/mem_info_vram_total"):
+                raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.isdigit():
+                    vram_mb = max(vram_mb, int(raw) // (1024 * 1024))
+        except Exception:
+            pass
+    if vram_mb == 0 and shutil.which("nvidia-smi"):
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                s = line.strip()
+                if s.isdigit():
+                    vram_mb = max(vram_mb, int(s))
+    return f"{cpus}|{ram_mb}|{vram_mb}"
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         return 1
@@ -778,6 +822,8 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(cmd_download_cancel(argv[2]))
     elif cmd == "download_worker" and len(argv) >= 3:
         cmd_download_worker(argv[2])
+    elif cmd == "sys_caps":
+        sys.stdout.write(cmd_sys_caps())
     return 0
 
 

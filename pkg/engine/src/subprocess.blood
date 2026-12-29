@@ -88,14 +88,27 @@ priv fn pop_queued_line(mut t: SubprocessTransport) -> Option<str> {
     .None
 }
 
+@derive(Eq, Show)
+pub enum LineOutcome {
+    Line { text: str }
+    Timeout
+    Eof
+}
+
+@derive(Copy, Eq, Show)
+pub enum PumpOutcome {
+    Lines { count: u64 }
+    Eof
+}
+
 /// Reads the next complete line from the engine's stdout pipe, waiting at most `timeout_ns`.
-/// Returns `.None` on timeout or clean EOF when no complete line is ready.
-pub fn SubprocessTransport.recv_line_within(
+/// Drains any buffered complete lines before returning `Eof` so final output before exit is never lost.
+pub fn SubprocessTransport.poll_line(
     mut t: SubprocessTransport,
     timeout_ns: u64,
-) -> Option<str> fails { TransportError } {
+) -> LineOutcome fails { TransportError } {
     if pop_queued_line(mut t) is .Some(line) {
-        return .Some(line)
+        return LineOutcome.Line { text: line }
     }
 
     t.read_buf.clear()
@@ -104,17 +117,25 @@ pub fn SubprocessTransport.recv_line_within(
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind == std.sys.IoKind.TimedOut {
-                return .None
+                return LineOutcome.Timeout
             }
             fail TransportError { msg: "read_stdout_within failed" }
         }
     }
     if n == 0u64 {
-        return .None
+        if !t.partial.is_empty() {
+            let tail = std.text.trim_end(t.partial)
+            t.partial = ""
+            return LineOutcome.Line { text: tail }
+        }
+        return LineOutcome.Eof
     }
     let chunk = std.text.from_utf8_lossy(t.read_buf.view_of())
     push_chunk_lines(mut t, chunk)
-    pop_queued_line(mut t)
+    match pop_queued_line(mut t) {
+        .Some(line) => LineOutcome.Line { text: line },
+        .None => LineOutcome.Timeout,
+    }
 }
 
 /// Gracefully requests `quit`, closes stdin, and aborts/reaps the child process so
@@ -182,6 +203,30 @@ pub fn SubprocessEngine.send_raw(mut eng: SubprocessEngine, line: str) fails { T
     eng.transport.send_line(line)?
 }
 
+/// Pumps up to `max_lines` available stdout lines within `timeout_ns`, distinguishing
+/// timeout (`PumpOutcome.Lines`) from subprocess exit (`PumpOutcome.Eof`).
+pub fn SubprocessEngine.pump_checked(
+    mut eng: SubprocessEngine,
+    timeout_ns: u64,
+    max_lines: u64,
+) -> PumpOutcome fails { TransportError } {
+    let count = 0u64
+    let wait_ns = timeout_ns
+    while count < max_lines {
+        match eng.transport.poll_line(wait_ns)? {
+            LineOutcome.Line { text } => {
+                let cmds = eng.session.on_line(text)
+                flush_commands(mut eng, cmds.view_of())?
+                count = count + 1u64
+                wait_ns = 0u64
+            },
+            LineOutcome.Timeout => break,
+            LineOutcome.Eof => return PumpOutcome.Eof,
+        }
+    }
+    PumpOutcome.Lines { count }
+}
+
 /// Pumps up to `max_lines` available stdout lines within `timeout_ns` (first read waits up to
 /// `timeout_ns`; subsequent lines in the same burst drain with `0ns` timeout so UI frames stay
 /// non-blocking). Returns the number of lines processed.
@@ -190,20 +235,10 @@ pub fn SubprocessEngine.pump(
     timeout_ns: u64,
     max_lines: u64,
 ) -> u64 fails { TransportError } {
-    let count = 0u64
-    let wait_ns = timeout_ns
-    while count < max_lines {
-        match eng.transport.recv_line_within(wait_ns)? {
-            .Some(line) => {
-                let cmds = eng.session.on_line(line)
-                flush_commands(mut eng, cmds.view_of())?
-                count = count + 1u64
-                wait_ns = 0u64
-            },
-            .None => break,
-        }
+    match eng.pump_checked(timeout_ns, max_lines)? {
+        PumpOutcome.Lines { count } => count,
+        PumpOutcome.Eof => 0u64,
     }
-    count
 }
 
 /// Terminates the subprocess cleanly and consumes the linear `SubprocessEngine`.

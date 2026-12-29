@@ -140,9 +140,48 @@ pub struct KibitzerSlot {
     pub label: str
     pub depth: u32 = 0u32
     pub eval_cp: i32 = 0i32
+    pub best_uci: str = ""
     pub pv_san: str = ""
     pub wdl_text: str = ""
     pub enabled: bool = false
+    pub status_note: str = ""
+    pub paused_by_lease: bool = false
+}
+
+/// Stable 24-bit RGB accent per engine for 3px engine cards & arrow legend chips.
+pub fn engine_accent_rgb(engine_id: str) -> u32 {
+    if engine_id == "stockfish" { return 0x38BDF8u32 }
+    if engine_id == "lc0" { return 0xA78BFAu32 }
+    if engine_id == "maia2" { return 0x14B8A6u32 }
+    if engine_id == "patricia" { return 0xF97316u32 }
+    if engine_id == "berserk" { return 0xF59E0Bu32 }
+    if engine_id == "plentychess" { return 0xF43F5Eu32 }
+    0x1F8A70u32
+}
+
+/// Pure multi-engine disagreement badge gated on `kib_depth >= 8` (zero noise at shallow plies).
+pub fn disagreement_badge(
+    primary_uci: str,
+    primary_cp: i32,
+    kib_uci: str,
+    kib_cp: i32,
+    kib_depth: u32,
+) -> Option<str> {
+    if kib_depth < 8u32 {
+        return .None
+    }
+    let gap = if primary_cp >= kib_cp { primary_cp - kib_cp } else { kib_cp - primary_cp }
+    if gap >= 100i32 {
+        let whole = gap / 100i32
+        let rem = gap % 100i32
+        let tenths = rem / 10i32
+        let hundredths = rem % 10i32
+        return .Some("Eval gap · ${whole}.${tenths}${hundredths}")
+    }
+    if !primary_uci.is_empty() && !kib_uci.is_empty() && primary_uci != kib_uci {
+        return .Some("Alt move")
+    }
+    .None
 }
 
 /// Entry in the Local Reference Database (`jchess_db.sqlite` Zobrist exact-position lookup).
@@ -503,45 +542,137 @@ pub fn draw_desktop_icon_rail(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, can_
     }
 }
 
-/// Renders concurrent secondary/tertiary engine kibitzers with disagreement highlights on Desktop.
+/// Renders concurrent secondary/tertiary engine kibitzer cards with 3px stable engine-color
+/// accent bars, disagreement badges (`Alt move` / `Eval gap · ΔX.XX`), and lease/status notes.
 pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     if s.kibitzers.is_empty() {
         return
     }
-    let primary_cp: Option<i32> = if !s.live_analysis.pvs.is_empty() {
+    let primary_uci = s.live_analysis.best_uci ?? ""
+    let primary_cp: i32 = if !s.live_analysis.pvs.is_empty() {
         match s.live_analysis.pvs[0u64].score {
-            engine.Score.Cp { white_cp } => .Some(white_cp),
-            engine.Score.Mate { white_mate } => .Some(if white_mate > 0i32 { 9999i32 } else { -9999i32 }),
+            engine.Score.Cp { white_cp } => white_cp,
+            engine.Score.Mate { white_mate } => if white_mate > 0i32 { 9999i32 } else { -9999i32 },
         }
     } else {
-        .None
+        0i32
     }
-    v.col("kib_dock", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.col("kib_dock", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         let ki = 0u64
         while ki < s.kibitzers.len() {
             let k = s.kibitzers[ki]
-            if k.enabled {
-                let disagree = match primary_cp {
-                    .Some(pcp) => {
-                        let diff = if pcp >= k.eval_cp { pcp - k.eval_cp } else { k.eval_cp - pcp }
-                        diff >= 100i32 && k.depth > 0u32
-                    },
-                    .None => false,
+            let accent_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(engine_accent_rgb(k.engine_id), if k.enabled && !k.paused_by_lease { 1.0 } else { 0.35 })),
+                radius: 2.0,
+            })
+            let badge: Option<str> = if k.enabled && !k.paused_by_lease && !s.live_analysis.pvs.is_empty() {
+                disagreement_badge(primary_uci, primary_cp, k.best_uci, k.eval_cp, k.depth)
+            } else {
+                .None
+            }
+            v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
+                v.rect("k_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0), style: accent_st })
+                let meta_lbl = if !k.enabled {
+                    "${k.label} · Off"
+                } else if k.paused_by_lease {
+                    "${k.label} · Paused"
+                } else if !k.status_note.is_empty() && k.depth == 0u32 {
+                    "${k.label} · ${k.status_note}"
+                } else {
+                    "${k.label} · d${k.depth}"
                 }
-                v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
-                    v.text("k_nm", "${k.label} · d${k.depth}", kit.desk_move_num)
+                v.text("k_nm", meta_lbl, kit.desk_move_num)
+                if k.enabled && !k.paused_by_lease && k.depth > 0u32 {
                     let ev_s = format_desktop_eval_2dp(engine.Score.Cp { white_cp: k.eval_cp })
                     v.text("k_ev", ev_s, kit.desk_eval_col)
-                    v.row("k_pv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        let pv_t = if !k.pv_san.is_empty() { k.pv_san } else { "Analyzing..." }
-                        v.text("k_pvt", pv_t, kit.text_primary)
-                    }
-                    if disagree {
-                        v.text("k_dis", "Diff", kit.text_destructive)
-                    }
                 }
+                v.row("k_pv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    let pv_t = if !k.enabled {
+                        "Click to enable"
+                    } else if k.paused_by_lease {
+                        "Paused for primary lease"
+                    } else if !k.pv_san.is_empty() {
+                        k.pv_san
+                    } else if !k.status_note.is_empty() {
+                        k.status_note
+                    } else {
+                        "Analyzing..."
+                    }
+                    v.text("k_pvt", pv_t, if k.enabled && !k.paused_by_lease { kit.text_primary } else { kit.text_side_muted })
+                }
+                if badge is .Some(b_txt) {
+                    v.text("k_dis", b_txt, kit.text_destructive)
+                }
+                v.button_styled("k_tog_${ki}", if k.enabled { "On" } else { "Off" }, if k.enabled { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleKibitzer { index: ki })
+                v.button_box("k_rm_${ki}", "×", .Fixed(22.0), .Fixed(22.0), kit.desk_tab_idle, Msg.RemoveKibitzer { index: ki })
             }
             ki = ki + 1u64
+        }
+    }
+}
+
+/// Inline `+ Add engine` selector strip for adding secondary kibitzers to Desktop Analysis.
+pub fn draw_desktop_add_engine_popover(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if !s.add_engine_popover_open {
+        return
+    }
+    let ids: [str; 6] = ["stockfish", "lc0", "patricia", "berserk", "plentychess", "maia2"]
+    let lbls: [str; 6] = ["Stockfish", "Lc0", "Patricia", "Berserk", "PlentyChess", "Maia-2"]
+    v.row("add_eng_pop", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_best }) { mut v =>
+        v.text("aep_h", "Add:", kit.desk_move_num)
+        let i = 0u64
+        while i < 6u64 {
+            let eid = ids[i].clone()
+            if eid != s.active_engine_id {
+                v.button_styled("aep_${eid}", "+ ${lbls[i]}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: eid.clone() })
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+/// 24dp Arrow Legend strip below the Desktop board when 2+ engine arrow sources are active.
+/// Clicking a chip solos/unsolos that engine's board arrow.
+pub fn draw_desktop_arrow_legend(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, width_px: f32) {
+    let active_ids = Vec.new<str>()
+    let active_lbls = Vec.new<str>()
+    if s.show_arrows && !(s.play.is_active() && s.play.hide_eval_during_play) {
+        if s.live_analysis.best_uci.is_some() {
+            active_ids.push(s.active_engine_id.clone())
+            active_lbls.push(engine_short_tag(s.active_engine_id))
+        }
+        let ki = 0u64
+        while ki < s.kibitzers.len() {
+            let k = s.kibitzers[ki]
+            if k.enabled && !k.paused_by_lease && !k.best_uci.is_empty() {
+                active_ids.push(k.engine_id.clone())
+                active_lbls.push(engine_short_tag(k.engine_id))
+            }
+            ki = ki + 1u64
+        }
+    }
+    if active_ids.len() < 2u64 {
+        return
+    }
+    v.row("arrow_legend", ui.Box { w: .Fixed(width_px), h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+        v.text("al_lbl", "Arrows:", kit.desk_move_num)
+        let ai = 0u64
+        while ai < active_ids.len() {
+            let eid = active_ids[ai]
+            let is_solo = s.arrow_solo_engine == eid
+            let dot_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(engine_accent_rgb(eid), 1.0)),
+                radius: 4.0,
+            })
+            v.row_at("al_chip", ai, ui.Box { w: .Hug, h: .Fixed(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: if is_solo { kit.desk_icon_btn_active } else { kit.desk_tab_idle } }) { mut v =>
+                v.on_click(Msg.ToggleArrowSolo { engine_id: eid.clone() })
+                v.rect("al_dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st })
+                v.text("al_t", active_lbls[ai], if is_solo { kit.text_side_active } else { kit.text_side_muted })
+            }
+            ai = ai + 1u64
+        }
+        if !s.arrow_solo_engine.is_empty() {
+            v.button_styled("al_all", "All", kit.desk_tab_idle, Msg.ToggleArrowSolo { engine_id: "" })
         }
     }
 }

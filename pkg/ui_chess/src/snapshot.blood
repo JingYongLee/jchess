@@ -247,11 +247,185 @@ priv fn arrow_sq_center(sq: chess.Square, flipped: bool) -> (f64, f64) {
     (col * 64.0 + 32.0, row * 64.0 + 32.0)
 }
 
-priv fn straight_arrow_polygon(from: chess.Square, to: chess.Square, flipped: bool, fill_hex: str, opacity: str) -> str {
-    let (fx, fy) = arrow_sq_center(from, flipped)
-    let (tx, ty) = arrow_sq_center(to, flipped)
-    let dx = tx - fx
-    let dy = ty - fy
+/// Stable per-engine accent hex for multi-engine cards, arrows, and legend chips.
+pub fn engine_accent_hex(engine_id: str) -> str {
+    if engine_id == "stockfish" { return "#38BDF8" }
+    if engine_id == "lc0" { return "#A78BFA" }
+    if engine_id == "maia2" { return "#14B8A6" }
+    if engine_id == "patricia" { return "#F97316" }
+    if engine_id == "berserk" { return "#F59E0B" }
+    if engine_id == "plentychess" { return "#F43F5E" }
+    "#1F8A70"
+}
+
+/// Short 2-4 char tag for arrow origin badges and compact chips.
+pub fn engine_short_tag(engine_id: str) -> str {
+    if engine_id == "stockfish" { return "SF" }
+    if engine_id == "lc0" { return "Lc0" }
+    if engine_id == "maia2" { return "Maia" }
+    if engine_id == "patricia" { return "Pat" }
+    if engine_id == "berserk" { return "Ber" }
+    if engine_id == "plentychess" { return "Pln" }
+    "Eng"
+}
+
+/// Pure, testable descriptor for a rendered board arrow (engine, agreement, threat, or trap).
+pub struct BoardArrowSpec {
+    pub from: chess.Square
+    pub to: chess.Square
+    pub color_hex: str
+    pub secondary_hex: str = ""
+    pub opacity: str = "0.86"
+    pub perp_offset_sq: f64 = 0.0
+    pub badge: str = ""
+    pub source_id: str = ""
+    pub dashed: bool = false
+}
+
+/// Pure multi-engine arrow planner:
+/// - Single active engine keeps the classic emerald `#1F8A70` best-move arrow.
+/// - 2+ active engines use stable per-engine colors (`engine_accent_hex`).
+/// - Rank-1 only; merges agreeing engines into a split-head agreement arrow with count badge.
+/// - Offsets colliding differing arrows perpendicularly (`±0.08` sq) so none completely hide another.
+/// - Respects `s.arrow_solo_engine` when a legend chip is soloed.
+pub fn build_board_arrow_specs(s: BoardApp) -> Vec<BoardArrowSpec> {
+    let out = Vec.new<BoardArrowSpec>()
+    let hide_play = s.play.is_active() && s.play.hide_eval_during_play
+    if hide_play {
+        return out
+    }
+
+    // Collect rank-1 engine candidate moves: (source_id, uci)
+    let eng_ids = Vec.new<str>()
+    let eng_ucis = Vec.new<str>()
+    if s.show_arrows {
+        let best_s = s.live_analysis.best_uci ?? ""
+        if !best_s.is_empty() {
+            eng_ids.push(s.active_engine_id.clone())
+            eng_ucis.push(best_s.clone())
+        }
+        let ki = 0u64
+        while ki < s.kibitzers.len() {
+            let k = s.kibitzers[ki]
+            if k.enabled && !k.paused_by_lease && !k.best_uci.is_empty() {
+                eng_ids.push(k.engine_id.clone())
+                eng_ucis.push(k.best_uci.clone())
+            }
+            ki = ki + 1u64
+        }
+    }
+
+    let multi_mode = eng_ids.len() >= 2u64
+    let solo = s.arrow_solo_engine
+
+    // Group agreeing moves (same from & to)
+    let ei = 0u64
+    while ei < eng_ids.len() {
+        let eid = eng_ids[ei]
+        let uci = eng_ucis[ei]
+        if !solo.is_empty() && solo != eid {
+            ei = ei + 1u64
+            continue
+        }
+        if parse_uci_squares(uci) is .Some((fr, to)) {
+            let col_hex = if multi_mode { engine_accent_hex(eid) } else { "#1F8A70" }
+            let merged = false
+            let oi = 0u64
+            while oi < out.len() {
+                if out[oi].from == fr && out[oi].to == to {
+                    if out[oi].secondary_hex.is_empty() && out[oi].color_hex != col_hex {
+                        out[oi].secondary_hex = col_hex.clone()
+                    }
+                    let prev_n: u64 = if out[oi].badge == "2x" {
+                        2u64
+                    } else if out[oi].badge == "3x" {
+                        3u64
+                    } else if out[oi].badge == "4x" {
+                        4u64
+                    } else {
+                        1u64
+                    }
+                    out[oi].badge = "${prev_n + 1u64}x"
+                    merged = true
+                    break
+                }
+                oi = oi + 1u64
+            }
+            if !merged {
+                out.push(BoardArrowSpec {
+                    from: fr,
+                    to,
+                    color_hex: col_hex,
+                    secondary_hex: "",
+                    opacity: if ei == 0u64 { "0.88" } else { "0.82" },
+                    perp_offset_sq: 0.0,
+                    badge: if multi_mode { engine_short_tag(eid) } else { "" },
+                    source_id: eid.clone(),
+                    dashed: eid == "maia2",
+                })
+            }
+        }
+        ei = ei + 1u64
+    }
+
+    // Offset colliding differing arrows perpendicularly (~0.08 sq) when they share an endpoint
+    let ai = 0u64
+    while ai < out.len() {
+        let aj = ai + 1u64
+        while aj < out.len() {
+            let shares_end = out[ai].from == out[aj].from
+                || out[ai].to == out[aj].to
+                || (out[ai].from == out[aj].to && out[ai].to == out[aj].from)
+            if shares_end {
+                if out[ai].perp_offset_sq == 0.0 {
+                    out[ai].perp_offset_sq = -0.08
+                }
+                if out[aj].perp_offset_sq == 0.0 {
+                    out[aj].perp_offset_sq = 0.08
+                }
+            }
+            aj = aj + 1u64
+        }
+        ai = ai + 1u64
+    }
+
+    // Auxiliary overlays (threat & human trap)
+    if s.show_threat && solo.is_empty() {
+        let threat_s = s.live_analysis.threat_uci ?? ""
+        if !threat_s.is_empty() {
+            if parse_uci_squares(threat_s) is .Some((fr, to)) {
+                out.push(BoardArrowSpec {
+                    from: fr,
+                    to,
+                    color_hex: "#E11D48",
+                    opacity: "0.82",
+                    source_id: "threat",
+                })
+            }
+        }
+    }
+    if s.show_arrows && solo.is_empty() {
+        let trap_s = s.human_trap_uci ?? ""
+        if !trap_s.is_empty() {
+            if parse_uci_squares(trap_s) is .Some((fr, to)) {
+                out.push(BoardArrowSpec {
+                    from: fr,
+                    to,
+                    color_hex: "#F97316",
+                    opacity: "0.86",
+                    source_id: "trap",
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn straight_arrow_svg(spec: BoardArrowSpec, flipped: bool) -> str {
+    let (fx0, fy0) = arrow_sq_center(spec.from, flipped)
+    let (tx0, ty0) = arrow_sq_center(spec.to, flipped)
+    let dx = tx0 - fx0
+    let dy = ty0 - fy0
     let len = std.f64.sqrt(dx * dx + dy * dy)
     if len < 4.0 {
         return ""
@@ -260,6 +434,11 @@ priv fn straight_arrow_polygon(from: chess.Square, to: chess.Square, flipped: bo
     let uy = dy / len
     let px = -uy
     let py = ux
+    let off = spec.perp_offset_sq * 64.0
+    let fx = fx0 + px * off
+    let fy = fy0 + py * off
+    let tx = tx0 + px * off
+    let ty = ty0 + py * off
     // Lichess-style 26% origin inset, crisp shaft + triangular head
     let sx = fx + ux * 16.5
     let sy = fy + uy * 16.5
@@ -284,11 +463,27 @@ priv fn straight_arrow_polygon(from: chess.Square, to: chess.Square, flipped: bo
     let p6y = (by - py * sw).to_i64()
     let p7x = (sx - px * sw).to_i64()
     let p7y = (sy - py * sw).to_i64()
-    "<polygon points=\"${p1x},${p1y} ${p2x},${p2y} ${p3x},${p3y} ${p4x},${p4y} ${p5x},${p5y} ${p6x},${p6y} ${p7x},${p7y}\" fill=\"${fill_hex}\" fill-opacity=\"${opacity}\" stroke=\"#0F172A\" stroke-opacity=\"0.35\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/>"
+    let dash_attr = if spec.dashed { " stroke-dasharray=\"6,4\"" } else { "" }
+    let main_poly = "<polygon points=\"${p1x},${p1y} ${p2x},${p2y} ${p3x},${p3y} ${p4x},${p4y} ${p5x},${p5y} ${p6x},${p6y} ${p7x},${p7y}\" fill=\"${spec.color_hex}\" fill-opacity=\"${spec.opacity}\" stroke=\"#0F172A\" stroke-opacity=\"0.35\" stroke-width=\"1.6\" stroke-linejoin=\"round\"${dash_attr}/>"
+    let split_half = if !spec.secondary_hex.is_empty() {
+        let mid_bx = bx.to_i64()
+        let mid_by = by.to_i64()
+        "<polygon points=\"${mid_bx},${mid_by} ${p4x},${p4y} ${p5x},${p5y} ${p6x},${p6y}\" fill=\"${spec.secondary_hex}\" fill-opacity=\"0.92\"/>"
+    } else {
+        ""
+    }
+    let badge_svg = if !spec.badge.is_empty() {
+        let cx = (fx + ux * 12.0).to_i64()
+        let cy = (fy + uy * 12.0).to_i64()
+        "<circle cx=\"${cx}\" cy=\"${cy}\" r=\"9\" fill=\"#0F172A\" fill-opacity=\"0.88\" stroke=\"${spec.color_hex}\" stroke-width=\"1.5\"/>"
+    } else {
+        ""
+    }
+    "${main_poly}${split_half}${badge_svg}"
 }
 
 /// Rasterizes and uploads a transparent straight Lichess-style vector arrow overlay
-/// directly to the `ui.WindowHost` handle whenever the active best/threat arrow or flip changes.
+/// directly to the `ui.WindowHost` handle whenever active engine/agreement/threat arrows or flip change.
 pub fn BoardApp.sync_arrow_overlay_to_host(
     mut s: BoardApp,
     host_handle: u64,
@@ -297,44 +492,25 @@ pub fn BoardApp.sync_arrow_overlay_to_host(
     if host_handle == 0u64 {
         return false
     }
-    let hide_play = s.play.is_active() && s.play.hide_eval_during_play
-    let best_s = if s.show_arrows && !hide_play { s.live_analysis.best_uci ?? "" } else { "" }
-    let threat_s = if s.show_threat && !hide_play { s.live_analysis.threat_uci ?? "" } else { "" }
-    let trap_s = if s.show_arrows && !hide_play { s.human_trap_uci ?? "" } else { "" }
-    let lc0_s = if s.show_arrows && !hide_play && s.lc0_verbose_move_stats && !s.live_analysis.lc0_stats.is_empty() {
-        s.live_analysis.lc0_stats[0u64].uci_move.clone()
-    } else {
-        ""
-    }
+    let specs = build_board_arrow_specs(s)
     let flip_s = if s.flipped { "1" } else { "0" }
-    let key = "${best_s}|${threat_s}|${trap_s}|${lc0_s}|${flip_s}"
+    let key = "${flip_s}|${s.arrow_solo_engine}"
+    let si = 0u64
+    while si < specs.len() {
+        let sp = specs[si]
+        key = "${key}|${sp.from.file},${sp.from.rank}-${sp.to.file},${sp.to.rank}:${sp.color_hex}:${sp.secondary_hex}:${sp.badge}"
+        si = si + 1u64
+    }
     if key == s.arrow_overlay_key && s.arrow_overlay_id.is_some() {
         return false
     }
     let body = ""
-    if !lc0_s.is_empty() && lc0_s != best_s {
-        if parse_uci_squares(lc0_s) is .Some((fr, to)) {
-            let p = straight_arrow_polygon(fr, to, s.flipped, "#38BDF8", "0.80")
-            body = "${body}${p}"
-        }
-    }
-    if !trap_s.is_empty() {
-        if parse_uci_squares(trap_s) is .Some((fr, to)) {
-            let p = straight_arrow_polygon(fr, to, s.flipped, "#F97316", "0.86")
-            body = "${body}${p}"
-        }
-    }
-    if !threat_s.is_empty() {
-        if parse_uci_squares(threat_s) is .Some((fr, to)) {
-            let p = straight_arrow_polygon(fr, to, s.flipped, "#E11D48", "0.82")
-            body = "${body}${p}"
-        }
-    }
-    if !best_s.is_empty() {
-        if parse_uci_squares(best_s) is .Some((fr, to)) {
-            let p = straight_arrow_polygon(fr, to, s.flipped, "#1F8A70", "0.88")
-            body = "${body}${p}"
-        }
+    // Draw auxiliary/secondary arrows first so primary/agreement arrows stay crisp on top
+    let bi = specs.len()
+    while bi > 0u64 {
+        bi = bi - 1u64
+        let p = straight_arrow_svg(specs[bi], s.flipped)
+        body = "${body}${p}"
     }
     let markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 512\">${body}</svg>"
     let surf = svg.render(std.bytes.of_str(markup).view_of(), size_px, size_px)?

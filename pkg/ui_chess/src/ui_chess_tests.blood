@@ -1327,3 +1327,52 @@ test "phase_c_board_right_click_annotations_context_menu_and_tabs" {
     assert app.game_tabs[1u64].title == "Tab 3"
     assert check_invariants(app).is_empty()
 }
+
+test "phase_d_multi_engine_arrows_agreement_solo_and_disagreement_badges" {
+    let app = BoardApp.new()
+    app.active_engine_id = "stockfish"
+    app.live_analysis.best_uci = .Some("e2e4")
+
+    // 1. Single active engine keeps classic emerald arrow
+    let single = build_board_arrow_specs(app)
+    assert single.len() == 1u64
+    assert single[0u64].color_hex == "#1F8A70"
+    assert single[0u64].badge.is_empty()
+
+    // 2. Add agreeing kibitzer -> merges into split-head agreement arrow with "2x" badge
+    app.update(Msg.AddKibitzer { engine_id: "lc0" })
+    assert app.kibitzers.len() == 1u64
+    app.kibitzers[0u64].best_uci = "e2e4"
+    app.kibitzers[0u64].depth = 12u32
+    let agreed = build_board_arrow_specs(app)
+    assert agreed.len() == 1u64
+    assert agreed[0u64].color_hex == "#38BDF8"
+    assert agreed[0u64].secondary_hex == "#A78BFA"
+    assert agreed[0u64].badge == "2x"
+
+    // 3. Differing colliding arrow (same origin e2) -> offsets perpendicularly (±0.08 sq)
+    app.kibitzers[0u64].best_uci = "e2e3"
+    let diff_arrows = build_board_arrow_specs(app)
+    assert diff_arrows.len() == 2u64
+    assert diff_arrows[0u64].perp_offset_sq < 0.0
+    assert diff_arrows[1u64].perp_offset_sq > 0.0
+
+    // 4. Soloing an engine filters arrows strictly to that engine; toggling again restores All
+    app.update(Msg.ToggleArrowSolo { engine_id: "lc0" })
+    let solo_arrows = build_board_arrow_specs(app)
+    assert solo_arrows.len() == 1u64
+    assert solo_arrows[0u64].source_id == "lc0"
+    app.update(Msg.ToggleArrowSolo { engine_id: "lc0" })
+    assert app.arrow_solo_engine.is_empty()
+
+    // 5. Disagreement badge: gated on depth >= 8, distinguishes Eval gap vs Alt move
+    assert disagreement_badge("e2e4", 35i32, "d2d4", 30i32, 7u32).is_none()
+    assert disagreement_badge("e2e4", 35i32, "e2e4", 40i32, 12u32).is_none()
+    assert disagreement_badge("e2e4", 35i32, "d2d4", 25i32, 12u32) == .Some("Alt move")
+    assert disagreement_badge("e2e4", 180i32, "e2e4", 45i32, 12u32) == .Some("Eval gap · 1.35")
+
+    // 6. RemoveKibitzer cleanly removes slot
+    app.update(Msg.RemoveKibitzer { index: 0u64 })
+    assert app.kibitzers.is_empty()
+    assert check_invariants(app).is_empty()
+}

@@ -1,0 +1,705 @@
+namespace app_desktop
+
+/// Parses `cpus|ram_mb|vram_mb` returned by `desktop_host_helper.py sys_caps`.
+pub fn parse_host_caps(raw: str) -> engine.HostCaps {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return engine.HostCaps {}
+    }
+    let parts = std.text.split(trimmed, "|")
+    if parts.len() < 3u64 {
+        return engine.HostCaps {}
+    }
+    let cpus: u32 = try {
+        std.num.clamp(std.text.parse_u64(parts[0u64])?, 1u64, 256u64).to_u32()
+    } catch {
+        std.Overflow | std.Malformed => 4u32
+    }
+    let ram_mb: u64 = try {
+        std.num.clamp(std.text.parse_u64(parts[1u64])?, 512u64, 2_097_152u64)
+    } catch {
+        std.Overflow | std.Malformed => 8192u64
+    }
+    let vram_mb: u64 = try {
+        std.text.parse_u64(parts[2u64])?
+    } catch {
+        std.Overflow | std.Malformed => 0u64
+    }
+    engine.HostCaps { cpus, ram_mb, vram_mb }
+}
+
+priv fn resolve_kibitzer_bin(engine_id: str, fallback_primary_bin: str) -> str needs { std.sys.Env } {
+    if engine_id == "stockfish" {
+        return env_or_default("JCHESS_ENGINE_STOCKFISH", fallback_primary_bin)
+    }
+    if engine_id == "lc0" {
+        return env_or_default("JCHESS_ENGINE_LC0", "lc0")
+    }
+    if engine_id == "patricia" {
+        return env_or_default("JCHESS_ENGINE_PATRICIA", "patricia")
+    }
+    if engine_id == "berserk" {
+        return env_or_default("JCHESS_ENGINE_BERSERK", "berserk")
+    }
+    if engine_id == "plentychess" {
+        return env_or_default("JCHESS_ENGINE_PLENTYCHESS", "plentychess")
+    }
+    engine_id.clone()
+}
+
+priv fn shutdown_eng_opt(move opt: Option<engine.SubprocessEngine>) needs { std.sys.Process } {
+    match move opt {
+        .Some(eng) => eng.shutdown(),
+        .None => {},
+    }
+}
+
+priv fn send_raw_safe(mut eng: engine.SubprocessEngine, line: str) {
+    let _ = try { eng.send_raw(line)?; true } catch { engine.TransportError { .. } => false }
+}
+
+priv fn stop_safe(mut eng: engine.SubprocessEngine) {
+    let _ = try { eng.stop()?; true } catch { engine.TransportError { .. } => false }
+}
+
+pub struct PrimaryEngineLaunch {
+    pub id: str
+    pub label: str
+    pub bin: str
+    pub syzygy_path: str
+}
+
+/// Metadata & UCI option-sync state for one managed desktop engine slot (Primary or Kibitzer).
+/// Live linear `SubprocessEngine` handles are stored in `DesktopEngineHost.eng0..eng3`.
+pub struct DesktopEngineSlot {
+    pub engine_id: str
+    pub label: str
+    pub role: engine.Role
+    pub bin_path: str
+    pub args: Vec<str>
+    pub spawn_attempted: bool = false
+    pub faulted: bool = false
+    pub status_note: str = ""
+    pub last_gen: Option<u64> = .None
+    pub synced_threads: u32 = 4u32
+    pub synced_hash_mb: u32 = 256u32
+    pub synced_multipv: u32 = 3u32
+    pub synced_skill: u32 = 20u32
+    pub synced_elo_en: bool = false
+    pub synced_elo: u32 = 2000u32
+    pub want_threads: u32 = 4u32
+    pub want_hash_mb: u32 = 256u32
+    pub want_multipv: u32 = 3u32
+    pub want_skill: u32 = 20u32
+    pub want_elo_en: bool = false
+    pub want_elo: u32 = 2000u32
+    pub pending_opts_sync: bool = false
+    pub synced_paused: bool = false
+}
+
+/// Multi-engine desktop runtime owning up to 4 live UCI subprocesses (Primary + 3 Kibitzers),
+/// enforcing `plan_desktop_budget`, Review/Play leases, and bounded round-robin 0ns pumping.
+pub struct DesktopEngineHost {
+    pub slots: Vec<DesktopEngineSlot>
+    priv eng0: Option<engine.SubprocessEngine> = .None
+    priv eng1: Option<engine.SubprocessEngine> = .None
+    priv eng2: Option<engine.SubprocessEngine> = .None
+    priv eng3: Option<engine.SubprocessEngine> = .None
+    pub caps: engine.HostCaps
+    pub policy: engine.BudgetPolicy = engine.BudgetPolicy {}
+    pub primary_bin: str
+    pub syzygy_path: str = ""
+    pub review_multipv_overridden: bool = false
+    pub review_active_gen: u64 = 0u64
+    pub rr_cursor: u64 = 0u64
+}
+
+priv fn take_host_eng(mut host: DesktopEngineHost, idx: u64) -> Option<engine.SubprocessEngine> {
+    if idx == 0u64 { return std.mem.replace(mut host.eng0, .None) }
+    if idx == 1u64 { return std.mem.replace(mut host.eng1, .None) }
+    if idx == 2u64 { return std.mem.replace(mut host.eng2, .None) }
+    if idx == 3u64 { return std.mem.replace(mut host.eng3, .None) }
+    .None
+}
+
+priv fn put_host_eng(mut host: DesktopEngineHost, idx: u64, move opt: Option<engine.SubprocessEngine>) needs { std.sys.Process } {
+    if idx == 0u64 {
+        let prev = std.mem.replace(mut host.eng0, move opt)
+        shutdown_eng_opt(move prev)
+    } else if idx == 1u64 {
+        let prev = std.mem.replace(mut host.eng1, move opt)
+        shutdown_eng_opt(move prev)
+    } else if idx == 2u64 {
+        let prev = std.mem.replace(mut host.eng2, move opt)
+        shutdown_eng_opt(move prev)
+    } else if idx == 3u64 {
+        let prev = std.mem.replace(mut host.eng3, move opt)
+        shutdown_eng_opt(move prev)
+    } else {
+        shutdown_eng_opt(move opt)
+    }
+}
+
+priv fn has_host_eng(host: DesktopEngineHost, idx: u64) -> bool {
+    if idx == 0u64 { return host.eng0.is_some() }
+    if idx == 1u64 { return host.eng1.is_some() }
+    if idx == 2u64 { return host.eng2.is_some() }
+    if idx == 3u64 { return host.eng3.is_some() }
+    false
+}
+
+pub fn DesktopEngineHost.new(
+    caps: engine.HostCaps,
+    launch: PrimaryEngineLaunch,
+    move primary_args: Vec<str>,
+    move primary_eng: Option<engine.SubprocessEngine>,
+    threads: u32,
+    hash_mb: u32,
+    multipv: u32,
+    skill: u32,
+    elo_en: bool,
+    elo: u32,
+) -> DesktopEngineHost {
+    let slots = Vec.with_capacity<DesktopEngineSlot>(4u64)
+    let has_primary = primary_eng.is_some()
+    slots.push(DesktopEngineSlot {
+        engine_id: launch.id.clone(),
+        label: launch.label.clone(),
+        role: engine.Role.Primary,
+        bin_path: launch.bin.clone(),
+        args: move primary_args,
+        spawn_attempted: true,
+        faulted: !has_primary,
+        status_note: if has_primary { "" } else { "Engine unavailable" },
+        synced_threads: threads,
+        synced_hash_mb: hash_mb,
+        synced_multipv: multipv,
+        synced_skill: skill,
+        synced_elo_en: elo_en,
+        synced_elo: elo,
+        want_threads: threads,
+        want_hash_mb: hash_mb,
+        want_multipv: multipv,
+        want_skill: skill,
+        want_elo_en: elo_en,
+        want_elo: elo,
+    })
+    DesktopEngineHost {
+        slots: move slots,
+        eng0: move primary_eng,
+        caps,
+        policy: engine.BudgetPolicy {},
+        primary_bin: launch.bin.clone(),
+        syzygy_path: launch.syzygy_path.clone(),
+    }
+}
+
+/// Gracefully shuts down every live engine subprocess, leaving zero orphan processes.
+pub fn DesktopEngineHost.shutdown(move host: DesktopEngineHost) needs { std.sys.Process } {
+    let DesktopEngineHost { eng0, eng1, eng2, eng3, .. } = move host
+    shutdown_eng_opt(move eng0)
+    shutdown_eng_opt(move eng1)
+    shutdown_eng_opt(move eng2)
+    shutdown_eng_opt(move eng3)
+}
+
+priv fn maybe_lazy_spawn_slot(
+    mut host: DesktopEngineHost,
+    si: u64,
+    plan: engine.SlotPlan,
+) -> bool needs { std.sys.Process } {
+    if si >= host.slots.len() || has_host_eng(host, si) || host.slots[si].spawn_attempted || host.slots[si].faulted {
+        return false
+    }
+    if plan.status != engine.SlotStatus.Active {
+        return false
+    }
+    if engine.engine_class_for_id(host.slots[si].engine_id) == engine.Class.OnnxCompanion {
+        host.slots[si].spawn_attempted = true
+        host.slots[si].status_note = "Human lens"
+        return false
+    }
+    host.slots[si].spawn_attempted = true
+    let cfg = engine.Config {
+        hash_mb: plan.hash_mb,
+        threads: plan.threads,
+        multipv: plan.multipv,
+        mobile_profile: false,
+        syzygy_path: host.syzygy_path.clone(),
+    }
+    let spawned: Option<engine.SubprocessEngine> = try {
+        let eng = engine.SubprocessEngine.spawn(host.slots[si].bin_path, host.slots[si].args.view_of(), "", move cfg)?
+        let ok = try { eng.start()?; true } catch { engine.TransportError { .. } => false }
+        if ok {
+            .Some(move eng)
+        } else {
+            eng.shutdown()
+            .None
+        }
+    } catch {
+        engine.TransportError { .. } => .None
+    }
+    match move spawned {
+        .Some(eng) => {
+            put_host_eng(mut host, si, .Some(move eng))
+            host.slots[si].synced_threads = plan.threads
+            host.slots[si].synced_hash_mb = plan.hash_mb
+            host.slots[si].synced_multipv = plan.multipv
+            host.slots[si].want_threads = plan.threads
+            host.slots[si].want_hash_mb = plan.hash_mb
+            host.slots[si].want_multipv = plan.multipv
+            host.slots[si].status_note = ""
+            true
+        },
+        .None => {
+            host.slots[si].faulted = true
+            host.slots[si].status_note = "Not installed"
+            true
+        },
+    }
+}
+
+/// Strictly gates UCI `setoption` commands on `eng.session.state == engine.State.Ready`
+/// so options are never emitted while a search is still stopping/draining `bestmove`.
+priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.SubprocessEngine) -> bool {
+    if !slot.pending_opts_sync {
+        return false
+    }
+    if eng.session.state == engine.State.Starting || eng.session.state == engine.State.Idle || eng.session.state == engine.State.Faulted {
+        return false
+    }
+    if eng.session.state is engine.State.Searching { .. } {
+        stop_safe(mut eng)
+        return true
+    }
+    if eng.session.state != engine.State.Ready {
+        // Still draining `bestmove` in `State.Stopping`: wait for Ready!
+        return false
+    }
+    if slot.want_threads != slot.synced_threads {
+        slot.synced_threads = slot.want_threads
+        send_raw_safe(mut eng, "setoption name Threads value ${slot.synced_threads}")
+    }
+    if slot.want_hash_mb != slot.synced_hash_mb {
+        slot.synced_hash_mb = slot.want_hash_mb
+        send_raw_safe(mut eng, "setoption name Hash value ${slot.synced_hash_mb}")
+    }
+    if slot.want_multipv != slot.synced_multipv {
+        slot.synced_multipv = slot.want_multipv
+        send_raw_safe(mut eng, "setoption name MultiPV value ${slot.synced_multipv}")
+    }
+    if slot.role == engine.Role.Primary {
+        if slot.want_skill != slot.synced_skill {
+            slot.synced_skill = slot.want_skill
+            let sf_skill = std.num.min(slot.synced_skill, 20u32)
+            send_raw_safe(mut eng, "setoption name Skill Level value ${sf_skill}")
+        }
+        if slot.want_elo_en != slot.synced_elo_en || slot.want_elo != slot.synced_elo {
+            slot.synced_elo_en = slot.want_elo_en
+            slot.synced_elo = slot.want_elo
+            let lim = if slot.synced_elo_en { "true" } else { "false" }
+            send_raw_safe(mut eng, "setoption name UCI_LimitStrength value ${lim}")
+            if slot.synced_elo_en {
+                send_raw_safe(mut eng, "setoption name UCI_Elo value ${slot.synced_elo}")
+            }
+        }
+    }
+    slot.pending_opts_sync = false
+    slot.last_gen = .None
+    true
+}
+
+priv fn sync_kibitzer_slots(
+    mut host: DesktopEngineHost,
+    app: ui_chess.BoardApp,
+) needs { std.sys.Process, std.sys.Env } {
+    // Shut down and remove any kibitzer slot that was removed from `app.kibitzers`
+    while host.slots.len() > app.kibitzers.len() + 1u64 {
+        let drop_idx = host.slots.len() - 1u64
+        put_host_eng(mut host, drop_idx, .None)
+        let _ = try { let _ = host.slots.pop()?; true } catch { std.NotFound => false }
+    }
+    let ki = 0u64
+    while ki < app.kibitzers.len() && ki < 3u64 {
+        let k = app.kibitzers[ki]
+        let si = ki + 1u64
+        if si >= host.slots.len() {
+            host.slots.push(DesktopEngineSlot {
+                engine_id: k.engine_id.clone(),
+                label: k.label.clone(),
+                role: engine.Role.Kibitzer,
+                bin_path: resolve_kibitzer_bin(k.engine_id, host.primary_bin),
+                args: Vec.new<str>(),
+            })
+        } else if host.slots[si].engine_id != k.engine_id {
+            put_host_eng(mut host, si, .None)
+            host.slots[si].engine_id = k.engine_id.clone()
+            host.slots[si].label = k.label.clone()
+            host.slots[si].bin_path = resolve_kibitzer_bin(k.engine_id, host.primary_bin)
+            host.slots[si].spawn_attempted = false
+            host.slots[si].faulted = false
+            host.slots[si].status_note = ""
+            host.slots[si].last_gen = .None
+        }
+        ki = ki + 1u64
+    }
+}
+
+priv fn build_budget_requests(host: DesktopEngineHost, app: ui_chess.BoardApp) -> Vec<engine.SlotRequest> {
+    let reqs = Vec.with_capacity<engine.SlotRequest>(host.slots.len())
+    if !host.slots.is_empty() {
+        let p_id = host.slots[0u64].engine_id.clone()
+        reqs.push(engine.SlotRequest {
+            engine_id: p_id.clone(),
+            role: engine.Role.Primary,
+            class: engine.engine_class_for_id(p_id),
+            enabled: true,
+            want_threads: app.engine_threads,
+            want_hash_mb: app.engine_hash_mb,
+            want_multipv: app.multipv,
+        })
+    }
+    let ki = 0u64
+    while ki < app.kibitzers.len() {
+        let k = app.kibitzers[ki]
+        reqs.push(engine.SlotRequest {
+            engine_id: k.engine_id.clone(),
+            role: engine.Role.Kibitzer,
+            class: engine.engine_class_for_id(k.engine_id),
+            enabled: k.enabled,
+            want_threads: std.num.max(1u32, app.engine_threads / 2u32),
+            want_hash_mb: std.num.max(64u32, app.engine_hash_mb / 2u32),
+            want_multipv: 1u32,
+        })
+        ki = ki + 1u64
+    }
+    reqs
+}
+
+priv fn format_kibitzer_pv(move pos: chess.Position, pv_uci: [str]) -> str {
+    let p = move pos
+    let out = ""
+    let lim = std.num.min(pv_uci.len(), 6u64)
+    let i = 0u64
+    while i < lim {
+        let u = pv_uci[i]
+        let mv_opt: Option<chess.Move> = try {
+            .Some(chess.parse_uci_move(p, u)?)
+        } catch {
+            chess.NotationError { .. } => .None
+        }
+        if mv_opt is .Some(mv) {
+            let san = chess.move_to_san(p, mv)
+            out = if out.is_empty() { san } else { "${out} ${san}" }
+            p = chess.apply_move_unchecked(p, mv)
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Steps all managed desktop engines (budgeting, Ready-gated `setoption`, Review queue,
+/// live/AI search, kibitzer fan-out, and bounded round-robin 0ns stdout pumping).
+pub fn DesktopEngineHost.step(
+    mut host: DesktopEngineHost,
+    mut app: ui_chess.BoardApp,
+) -> bool needs { std.sys.Process, std.sys.Env } {
+    let dirty = false
+    sync_kibitzer_slots(mut host, app)
+
+    let lease = if app.review_state is ui_chess.ReviewState.Running { .. } {
+        engine.Lease.ReviewPrimary
+    } else if app.play.is_active() && app.play.result == ui_chess.GameResult.Ongoing {
+        engine.Lease.PlayPrimary
+    } else {
+        engine.Lease.None
+    }
+
+    let reqs = build_budget_requests(host, app)
+    let plans = engine.plan_desktop_budget(host.caps, host.policy, lease, reqs.view_of())
+
+    // 1. Apply planned budgets, lazy spawn enabled kibitzers, and sync Ready-gated options
+    let si = 0u64
+    while si < host.slots.len() && si < plans.len() {
+        let plan = plans[si]
+        if si > 0u64 {
+            let ki = si - 1u64
+            if ki < app.kibitzers.len() {
+                app.kibitzers[ki].paused_by_lease = plan.status == engine.SlotStatus.PausedByLease
+                if plan.status is engine.SlotStatus.Queued { reason } {
+                    app.kibitzers[ki].status_note = reason.clone()
+                } else if !host.slots[si].status_note.is_empty() {
+                    app.kibitzers[ki].status_note = host.slots[si].status_note.clone()
+                } else {
+                    app.kibitzers[ki].status_note = ""
+                }
+            }
+        }
+        if maybe_lazy_spawn_slot(mut host, si, plan) {
+            dirty = true
+        }
+        if plan.status == engine.SlotStatus.Active {
+            let want_mpv = if si == 0u64 && host.review_multipv_overridden { 1u32 } else { plan.multipv }
+            if host.slots[si].want_threads != plan.threads
+                || host.slots[si].want_hash_mb != plan.hash_mb
+                || host.slots[si].want_multipv != want_mpv
+                || (si == 0u64 && (host.slots[si].want_skill != app.engine_skill_level
+                    || host.slots[si].want_elo_en != app.uci_elo_enabled
+                    || host.slots[si].want_elo != app.uci_elo))
+            {
+                host.slots[si].want_threads = plan.threads
+                host.slots[si].want_hash_mb = plan.hash_mb
+                host.slots[si].want_multipv = want_mpv
+                if si == 0u64 {
+                    host.slots[si].want_skill = app.engine_skill_level
+                    host.slots[si].want_elo_en = app.uci_elo_enabled
+                    host.slots[si].want_elo = app.uci_elo
+                }
+                host.slots[si].pending_opts_sync = true
+            }
+        }
+        let eng_opt = take_host_eng(mut host, si)
+        if move eng_opt is .Some(eng) {
+            if plan.status != engine.SlotStatus.Active {
+                if eng.session.state is engine.State.Searching { .. } {
+                    stop_safe(mut eng)
+                    dirty = true
+                }
+                host.slots[si].last_gen = .None
+            } else if flush_ready_options(mut host.slots[si], mut eng) {
+                dirty = true
+            }
+            put_host_eng(mut host, si, .Some(move eng))
+        }
+        si = si + 1u64
+    }
+
+    // 2. Primary slot (slot 0): pause sync, full-game review driver, and live/AI search dispatch
+    if !host.slots.is_empty() {
+        let p_eng_opt = take_host_eng(mut host, 0u64)
+        if move p_eng_opt is .Some(eng) {
+            let p_paused_changed = app.engine_paused != host.slots[0u64].synced_paused
+            if p_paused_changed {
+                host.slots[0u64].synced_paused = app.engine_paused
+                if app.engine_paused
+                    && !(app.review_state is ui_chess.ReviewState.Running { .. })
+                    && !app.play.is_ai_turn(app.current_position().side)
+                {
+                    stop_safe(mut eng)
+                    dirty = true
+                } else if !app.engine_paused {
+                    host.slots[0u64].last_gen = .None
+                    dirty = true
+                }
+            }
+
+            // Full-game review driver
+            let review_running = false
+            let prev_rev = app.review_state
+            app.review_state = ui_chess.ReviewState.Idle
+            match move prev_rev {
+                ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
+                    review_running = true
+                    if !host.review_multipv_overridden {
+                        host.review_multipv_overridden = true
+                        host.slots[0u64].want_multipv = 1u32
+                        host.slots[0u64].pending_opts_sync = true
+                        let _ = flush_ready_options(mut host.slots[0u64], mut eng)
+                    }
+                    let cur_idx = idx
+                    while cur_idx < queue.len() && app.has_node_eval(queue[cur_idx]) {
+                        cur_idx = cur_idx + 1u64
+                    }
+                    if cur_idx >= queue.len() {
+                        if host.review_multipv_overridden {
+                            host.review_multipv_overridden = false
+                            host.slots[0u64].want_multipv = app.multipv
+                            host.slots[0u64].pending_opts_sync = true
+                        }
+                        host.review_active_gen = 0u64
+                        app.run_game_review()
+                        host.slots[0u64].last_gen = .None
+                        dirty = true
+                    } else if sent_idx != .Some(cur_idx) && !host.slots[0u64].pending_opts_sync {
+                        let nid = queue[cur_idx]
+                        if nid < app.tree.nodes.len() {
+                            let node_pos = app.tree.nodes[nid].pos
+                            let next_gen = eng.session.focus_gen + 1u64
+                            host.review_active_gen = next_gen
+                            let req = engine.SearchRequest {
+                                gen: next_gen,
+                                root_fen: node_pos.to_fen(),
+                                moves_uci: Vec.new<str>(),
+                                side_to_move: node_pos.side,
+                                movetime_ms: .None,
+                                nodes: .Some(15000u64),
+                            }
+                            let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
+                            let next_sent: Option<u64> = if ok { .Some(cur_idx) } else { sent_idx }
+                            app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: next_sent }
+                            dirty = true
+                        } else {
+                            host.review_multipv_overridden = false
+                            host.review_active_gen = 0u64
+                            app.run_game_review()
+                            host.slots[0u64].last_gen = .None
+                            dirty = true
+                        }
+                    } else {
+                        app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
+                    }
+                },
+                other => {
+                    app.review_state = move other
+                    if host.review_multipv_overridden {
+                        host.review_multipv_overridden = false
+                        host.slots[0u64].want_multipv = app.multipv
+                        host.slots[0u64].pending_opts_sync = true
+                        host.review_active_gen = 0u64
+                        host.slots[0u64].last_gen = .None
+                    }
+                },
+            }
+
+            // Normal live / AI search when not in review and options are synced
+            if !review_running
+                && !host.slots[0u64].pending_opts_sync
+                && (!app.engine_paused || app.play.is_ai_turn(app.current_position().side))
+            {
+                let want_gen = app.analysis_inbox.focus_gen
+                if host.slots[0u64].last_gen != .Some(want_gen) {
+                    let req = app.current_search_request()
+                    let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
+                    if ok {
+                        host.slots[0u64].last_gen = .Some(want_gen)
+                        dirty = true
+                    }
+                }
+            }
+            put_host_eng(mut host, 0u64, .Some(move eng))
+        }
+    }
+
+    // 3. Kibitzer slots (1..N): dispatch search on focus_gen when active & not paused
+    if !app.engine_paused && lease == engine.Lease.None {
+        let want_gen = app.analysis_inbox.focus_gen
+        let si2 = 1u64
+        while si2 < host.slots.len() && si2 < plans.len() {
+            if plans[si2].status == engine.SlotStatus.Active && !host.slots[si2].pending_opts_sync {
+                let k_eng_opt = take_host_eng(mut host, si2)
+                if move k_eng_opt is .Some(eng) {
+                    if host.slots[si2].last_gen != .Some(want_gen) {
+                        let base_req = app.current_search_request()
+                        let req = engine.SearchRequest {
+                            gen: base_req.gen,
+                            root_fen: base_req.root_fen,
+                            moves_uci: base_req.moves_uci,
+                            side_to_move: base_req.side_to_move,
+                            movetime_ms: .None,
+                            nodes: plans[si2].node_cap,
+                        }
+                        let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
+                        if ok {
+                            host.slots[si2].last_gen = .Some(want_gen)
+                            dirty = true
+                        }
+                    }
+                    put_host_eng(mut host, si2, .Some(move eng))
+                }
+            }
+            si2 = si2 + 1u64
+        }
+    }
+
+    // 4. Bounded round-robin 0ns stdout pump across all live slots (24 lines/slot, 96 global cap)
+    let n_slots = host.slots.len()
+    if n_slots > 0u64 {
+        let global_lines = 0u64
+        let stepped = 0u64
+        let start_idx = host.rr_cursor % n_slots
+        let cur_pos = app.current_position()
+        while stepped < n_slots && global_lines < 96u64 {
+            let idx = (start_idx + stepped) % n_slots
+            let per_slot_cap = std.num.min(24u64, 96u64 - global_lines)
+            let p_opt = take_host_eng(mut host, idx)
+            if move p_opt is .Some(eng) {
+                let outcome = try {
+                    eng.pump_checked(0u64, per_slot_cap)?
+                } catch {
+                    engine.TransportError { .. } => engine.PumpOutcome.Eof
+                }
+                match outcome {
+                    engine.PumpOutcome.Eof => {
+                        eng.shutdown()
+                        host.slots[idx].faulted = true
+                        host.slots[idx].status_note = "Engine exited"
+                        if idx > 0u64 && idx - 1u64 < app.kibitzers.len() {
+                            app.kibitzers[idx - 1u64].status_note = "Engine exited"
+                        }
+                        dirty = true
+                    },
+                    engine.PumpOutcome.Lines { count } => {
+                        global_lines = global_lines + count
+                        if count > 0u64 {
+                            if idx == 0u64 {
+                                if host.review_active_gen > 0u64 && eng.session.snapshot.gen == host.review_active_gen {
+                                    if eng.session.snapshot.bestmove is .Some(bm) {
+                                        let sc = if !eng.session.snapshot.pvs.is_empty() {
+                                            eng.session.snapshot.pvs[0u64].score
+                                        } else {
+                                            engine.Score.Cp { white_cp: 0i32 }
+                                        }
+                                        if app.review_state is ui_chess.ReviewState.Running { queue, idx: ridx, .. } {
+                                            if ridx < queue.len() {
+                                                app.record_node_eval(queue[ridx], sc, bm)
+                                                dirty = true
+                                            }
+                                        }
+                                    }
+                                } else if !eng.session.snapshot.pvs.is_empty() {
+                                    let snap = eng.session.snapshot.duplicate()
+                                    let _ = app.analysis_inbox.post_snapshot(move snap)
+                                    let _ = app.pump_analysis()
+                                    dirty = true
+                                }
+                            } else {
+                                let ki = idx - 1u64
+                                if ki < app.kibitzers.len() && !eng.session.snapshot.pvs.is_empty() {
+                                    let top = eng.session.snapshot.pvs[0u64]
+                                    app.kibitzers[ki].depth = top.depth
+                                    app.kibitzers[ki].eval_cp = match top.score {
+                                        engine.Score.Cp { white_cp } => white_cp,
+                                        engine.Score.Mate { white_mate } => if white_mate > 0i32 { 9999i32 } else { -9999i32 },
+                                    }
+                                    if !top.pv_uci.is_empty() {
+                                        app.kibitzers[ki].best_uci = top.pv_uci[0u64].clone()
+                                        app.kibitzers[ki].pv_san = format_kibitzer_pv(cur_pos.clone(), top.pv_uci.view_of())
+                                    }
+                                    if top.wdl is .Some(w) {
+                                        app.kibitzers[ki].wdl_text = "${w.win / 10u16}/${w.draw / 10u16}/${w.loss / 10u16}"
+                                    }
+                                    dirty = true
+                                }
+                            }
+                        }
+                        if idx == 0u64 && !(app.review_state is ui_chess.ReviewState.Running { .. }) {
+                            if eng.session.snapshot.bestmove is .Some(bm) {
+                                if app.play.is_ai_turn(cur_pos.side) && !app.play.pending_ai_move.is_some() {
+                                    let _ = app.enqueue_ai_move(bm)
+                                    dirty = true
+                                }
+                            }
+                        }
+                        put_host_eng(mut host, idx, .Some(move eng))
+                    },
+                }
+            }
+            stepped = stepped + 1u64
+        }
+        host.rr_cursor = (start_idx + 1u64) % n_slots
+    }
+
+    dirty
+}

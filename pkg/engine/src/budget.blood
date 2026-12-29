@@ -1,0 +1,299 @@
+namespace engine
+
+/// Detected desktop hardware capabilities for multi-engine resource planning.
+@derive(Copy, Eq, Show)
+pub struct HostCaps {
+    pub cpus: u32 = 4u32
+    pub ram_mb: u64 = 8192u64
+    pub vram_mb: u64 = 0u64
+}
+
+/// User / desktop scheduling policy for concurrent engines.
+@derive(Copy, Eq, Show)
+pub struct BudgetPolicy {
+    pub default_cap: u32 = 3u32
+    pub allow_four: bool = false
+    pub allow_lc0_cpu_fallback: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    Primary
+    Kibitzer
+    HumanLens
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Class {
+    CpuUci
+    GpuHeavy
+    OnnxCompanion
+}
+
+/// Exclusive compute leases that temporarily pause secondary kibitzers so
+/// primary analysis (full-game review or live AI play) gets the full CPU pool.
+@derive(Copy, Eq, Hash, Show)
+pub enum Lease {
+    None
+    ReviewPrimary
+    PlayPrimary
+}
+
+pub struct SlotRequest {
+    pub engine_id: str
+    pub role: Role
+    pub class: Class
+    pub enabled: bool = true
+    pub want_threads: u32 = 4u32
+    pub want_hash_mb: u32 = 256u32
+    pub want_multipv: u32 = 3u32
+}
+
+@derive(Eq, Show)
+pub enum SlotStatus {
+    Active
+    PausedByLease
+    Queued { reason: str }
+    Disabled
+}
+
+pub struct SlotPlan {
+    pub engine_id: str
+    pub role: Role
+    pub status: SlotStatus
+    pub threads: u32 = 1u32
+    pub hash_mb: u32 = 64u32
+    pub multipv: u32 = 1u32
+    pub node_cap: Option<u64> = .None
+    pub use_gpu: bool = false
+}
+
+/// Maps a canonical engine id to its compute class.
+pub fn engine_class_for_id(id: str) -> Class {
+    if id == "lc0" {
+        return Class.GpuHeavy
+    }
+    if id == "maia2" {
+        return Class.OnnxCompanion
+    }
+    Class.CpuUci
+}
+
+/// Reserves `clamp(ceil(C * 0.15), 1, 4)` cores for the UI/compositor thread on multi-core hosts.
+pub fn ui_reserved_cores(cpus: u32) -> u32 {
+    if cpus <= 1u32 {
+        return 0u32
+    }
+    let ceil_15 = (cpus * 15u32 + 99u32) / 100u32
+    let clamped = std.num.clamp(ceil_15, 1u32, 4u32)
+    if clamped >= cpus {
+        cpus - 1u32
+    } else {
+        clamped
+    }
+}
+
+/// Maximum concurrent active engine slots permitted on this host (default cap 3, hard cap 4 opt-in on >=8c / >=16GB).
+pub fn max_concurrent_slots(caps: HostCaps, policy: BudgetPolicy) -> u32 {
+    if policy.allow_four && caps.cpus >= 8u32 && caps.ram_mb >= 16384u64 {
+        return 4u32
+    }
+    std.num.clamp(policy.default_cap, 1u32, 3u32)
+}
+
+/// Pure deterministic desktop multi-engine budget planner.
+/// Allocates CPU threads (2:1 Primary:Kibitzer), RAM hash caps, single-GPU VRAM headroom
+/// (`vram_mb - 768 >= 1536` for Lc0), and exclusive Review/Play leases.
+pub fn plan_desktop_budget(
+    caps: HostCaps,
+    policy: BudgetPolicy,
+    lease: Lease,
+    slots: [SlotRequest],
+) -> Vec<SlotPlan> {
+    let out = Vec.with_capacity<SlotPlan>(slots.len())
+    let safe_cpus = if caps.cpus == 0u32 { 1u32 } else { caps.cpus }
+    let ui_cores = ui_reserved_cores(safe_cpus)
+    let cpu_pool = std.num.max(1u32, safe_cpus - ui_cores)
+    let ram_pool_mb: u32 = std.num.clamp((caps.ram_mb / 4u64).to_u32(), 128u32, 4096u32)
+    let max_slots = max_concurrent_slots(caps, policy)
+    let gpu_vram_ok = caps.vram_mb >= 2304u64
+
+    // Count enabled CPU kibitzers for 2:1 Primary:Kibitzer weighting when no exclusive lease is held
+    let enabled_cpu_kibs = 0u32
+    if lease == Lease.None {
+        for req in slots {
+            if req.enabled && req.role == Role.Kibitzer && req.class == Class.CpuUci {
+                enabled_cpu_kibs = enabled_cpu_kibs + 1u32
+            }
+        }
+    }
+
+    let active_count = 0u32
+    let gpu_in_use = false
+    let remaining_cpus = cpu_pool
+    let remaining_hash = ram_pool_mb
+
+    for req in slots {
+        if !req.enabled {
+            out.push(SlotPlan {
+                engine_id: req.engine_id.clone(),
+                role: req.role,
+                status: SlotStatus.Disabled,
+                threads: 0u32,
+                hash_mb: 0u32,
+                multipv: 0u32,
+                node_cap: .None,
+                use_gpu: false,
+            })
+            continue
+        }
+
+        // Exclusive Review / Play lease pauses all non-primary slots and grants primary the full CPU pool
+        if lease != Lease.None && req.role != Role.Primary {
+            out.push(SlotPlan {
+                engine_id: req.engine_id.clone(),
+                role: req.role,
+                status: SlotStatus.PausedByLease,
+                threads: 0u32,
+                hash_mb: 0u32,
+                multipv: 0u32,
+                node_cap: .None,
+                use_gpu: false,
+            })
+            continue
+        }
+
+        if active_count >= max_slots {
+            out.push(SlotPlan {
+                engine_id: req.engine_id.clone(),
+                role: req.role,
+                status: SlotStatus.Queued { reason: "Slot cap reached (${max_slots} max)" },
+                threads: 0u32,
+                hash_mb: 0u32,
+                multipv: 0u32,
+                node_cap: .None,
+                use_gpu: false,
+            })
+            continue
+        }
+
+        match req.class {
+            Class.OnnxCompanion => {
+                // Lightweight neural human companion: runs CPU-only whenever a GPU engine is active
+                active_count = active_count + 1u32
+                out.push(SlotPlan {
+                    engine_id: req.engine_id.clone(),
+                    role: req.role,
+                    status: SlotStatus.Active,
+                    threads: 1u32,
+                    hash_mb: 0u32,
+                    multipv: 1u32,
+                    node_cap: .None,
+                    use_gpu: false,
+                })
+            },
+            Class.GpuHeavy => {
+                if gpu_in_use {
+                    out.push(SlotPlan {
+                        engine_id: req.engine_id.clone(),
+                        role: req.role,
+                        status: SlotStatus.Queued { reason: "Another GPU engine is active" },
+                        threads: 0u32,
+                        hash_mb: 0u32,
+                        multipv: 0u32,
+                        node_cap: .None,
+                        use_gpu: false,
+                    })
+                } else if gpu_vram_ok {
+                    gpu_in_use = true
+                    active_count = active_count + 1u32
+                    let h = std.num.clamp(req.want_hash_mb, 32u32, std.num.max(32u32, remaining_hash))
+                    remaining_hash = if remaining_hash > h { remaining_hash - h } else { 0u32 }
+                    let ncap: Option<u64> = if req.role == Role.Kibitzer { .Some(2_000_000u64) } else { .None }
+                    let mpv = if lease == Lease.ReviewPrimary { 1u32 } else { std.num.clamp(req.want_multipv, 1u32, 5u32) }
+                    out.push(SlotPlan {
+                        engine_id: req.engine_id.clone(),
+                        role: req.role,
+                        status: SlotStatus.Active,
+                        threads: std.num.clamp(req.want_threads, 1u32, 2u32),
+                        hash_mb: h,
+                        multipv: mpv,
+                        node_cap: ncap,
+                        use_gpu: true,
+                    })
+                } else if policy.allow_lc0_cpu_fallback {
+                    active_count = active_count + 1u32
+                    let t = std.num.clamp(req.want_threads, 1u32, std.num.max(1u32, remaining_cpus))
+                    remaining_cpus = if remaining_cpus > t { remaining_cpus - t } else { 0u32 }
+                    let h = std.num.clamp(req.want_hash_mb, 32u32, std.num.max(32u32, remaining_hash))
+                    remaining_hash = if remaining_hash > h { remaining_hash - h } else { 0u32 }
+                    let ncap: Option<u64> = if req.role == Role.Kibitzer { .Some(2_000_000u64) } else { .None }
+                    let mpv = if lease == Lease.ReviewPrimary { 1u32 } else { std.num.clamp(req.want_multipv, 1u32, 5u32) }
+                    out.push(SlotPlan {
+                        engine_id: req.engine_id.clone(),
+                        role: req.role,
+                        status: SlotStatus.Active,
+                        threads: t,
+                        hash_mb: h,
+                        multipv: mpv,
+                        node_cap: ncap,
+                        use_gpu: false,
+                    })
+                } else {
+                    out.push(SlotPlan {
+                        engine_id: req.engine_id.clone(),
+                        role: req.role,
+                        status: SlotStatus.Queued { reason: "Needs >= 2304 MB VRAM (or enable CPU fallback)" },
+                        threads: 0u32,
+                        hash_mb: 0u32,
+                        multipv: 0u32,
+                        node_cap: .None,
+                        use_gpu: false,
+                    })
+                }
+            },
+            Class.CpuUci => {
+                active_count = active_count + 1u32
+                let target_t: u32 = if req.role == Role.Primary {
+                    if lease != Lease.None || enabled_cpu_kibs == 0u32 {
+                        cpu_pool
+                    } else {
+                        let denom = 2u32 + enabled_cpu_kibs
+                        let share = (cpu_pool * 2u32) / denom
+                        std.num.max(1u32, share)
+                    }
+                } else {
+                    let per_kib = if enabled_cpu_kibs > 0u32 { remaining_cpus / enabled_cpu_kibs } else { 1u32 }
+                    std.num.max(1u32, per_kib)
+                }
+                let t = std.num.clamp(std.num.min(req.want_threads, target_t), 1u32, std.num.max(1u32, remaining_cpus))
+                remaining_cpus = if remaining_cpus > t { remaining_cpus - t } else { 0u32 }
+                let hash_share = if req.role == Role.Primary && lease == Lease.None && enabled_cpu_kibs > 0u32 {
+                    std.num.max(64u32, (ram_pool_mb * 2u32) / (2u32 + enabled_cpu_kibs))
+                } else {
+                    remaining_hash
+                }
+                let h = std.num.clamp(std.num.min(req.want_hash_mb, hash_share), 32u32, std.num.max(32u32, remaining_hash))
+                remaining_hash = if remaining_hash > h { remaining_hash - h } else { 0u32 }
+                let mpv = if lease == Lease.ReviewPrimary {
+                    1u32
+                } else if req.role == Role.Kibitzer {
+                    std.num.clamp(req.want_multipv, 1u32, 2u32)
+                } else {
+                    std.num.clamp(req.want_multipv, 1u32, 5u32)
+                }
+                out.push(SlotPlan {
+                    engine_id: req.engine_id.clone(),
+                    role: req.role,
+                    status: SlotStatus.Active,
+                    threads: t,
+                    hash_mb: h,
+                    multipv: mpv,
+                    node_cap: .None,
+                    use_gpu: false,
+                })
+            },
+        }
+    }
+    out
+}
