@@ -441,37 +441,127 @@ test "clock_fischer_delay_and_premove_replacement_lifecycle" {
     assert app.play.premove.is_none()
 }
 
-// --- Slice 7: Formal 2-Peer BLE Protocol + Disconnect/Rejoin/Draw/Claim Model ---
+// --- Slice 4: Real-Reducer BLE Protocol, Running-Clock Recovery & Presence Formal Proof ---
 
 @derive(Copy, Eq, Hash, Show)
 struct BleTwoPeerState {
-    host_ply: u8
-    guest_ply: u8
-    host_phase: u8    // 0=Connected, 1=Reconnecting, 2=Claimable, 3=Finished
-    guest_phase: u8   // 0=Connected, 1=Reconnecting, 2=Claimable, 3=Finished
-    host_offer_sent: bool
-    host_offer_revoked: bool
-    guest_saw_offer: bool
-    clocks_frozen: bool
-    saved_archived: bool
+    phase: u8            // 0=Connected, 1=Reconnecting, 2=Synchronizing, 3=Claimable, 4=FinishedOnline, 5=FinishedOffline, 6=FinishedAbandoned
+    peer_turn: bool      // false=local White's turn, true=peer Black's turn
+    offer_sent: bool
+    offer_revoked: bool
+    rematch_sent: bool
+    rematch_from_peer: bool
+    ghost_loss: bool
+    illegal_rematch: bool
+    illegal_board_move: bool
+    invariants_ok: bool
 }
 
 @derive(Copy, Eq, Hash, Show)
 enum BleTwoPeerAction {
-    HostPlayMove
-    DeliverMoveToGuest
-    DuplicateMoveToGuest
-    HostOfferDraw
-    DeliverOfferToGuest
-    HostRevokeDraw
-    DeliverRevokeToGuest
-    GuestLateAcceptAfterRevoke
+    PlayWhiteMove
+    OfferDraw
+    RevokeDraw
+    LateAcceptRevokedDraw
     LinkDrop
-    DuplicateLinkDrop
+    ReconnectResume
+    SyncComplete
     GraceExpire60s
-    ReconnectSync
-    HostClaimWin
-    GuestClaimDraw
+    TickClockToZero
+    ClaimVictory
+    NormalResign
+    PostGameLinkDrop
+    RequestRematch
+    PeerRequestRematch
+    AcceptRematch
+    DeclineRematch
+}
+
+priv fn hydrate_real_ble_app(s: BleTwoPeerState) -> BoardApp {
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.BluetoothPeer
+    app.play.human_side = chess.Side.White
+    app.play.ble_match_id = 500u64
+    app.play.ble_epoch = 1u32
+    app.play.ble_role = BleRole.Host
+    app.play.ble_peer_name = "Alex"
+    app.play.tc = TimeControl { base_ms: 20_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    app.play.clock = ClockState.for_tc(app.play.tc)
+    app.last_tick_ns = 10_000_000_000u64
+    app.play.clock.last_tick_ns = 10_000_000_000u64
+    app.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 0u32, pending_offer: false }
+    if s.peer_turn {
+        let _ = app.apply_external_uci_move("e2e4")
+    }
+    if s.offer_sent {
+        app.play.draw_offer_sent = true
+        app.play.draw_offer_id = 1u64
+    }
+    if s.offer_revoked {
+        app.play.revoked_draw_offer_id = 1u64
+    }
+    if s.phase == 1u8 {
+        app.play.ble_recovery = BleRecoveryPhase.Reconnecting { deadline_ns: 70_000_000_000u64, remaining_sec: 60i32 }
+        app.ble = BleSessionState.Reconnecting { peer_name: "Alex" }
+    } else if s.phase == 2u8 {
+        app.play.ble_recovery = BleRecoveryPhase.Synchronizing { deadline_ns: 70_000_000_000u64, remaining_sec: 45i32 }
+        app.ble = BleSessionState.Reconnecting { peer_name: "Alex" }
+    } else if s.phase == 3u8 {
+        app.play.ble_recovery = BleRecoveryPhase.Claimable
+        app.ble = BleSessionState.Reconnecting { peer_name: "Alex" }
+    } else if s.phase == 4u8 {
+        app.play.result = GameResult.WhiteWins { reason: 3u8 }
+        app.play.rematch_offer_sent = s.rematch_sent
+        app.play.rematch_offered_by_peer = s.rematch_from_peer
+        if s.rematch_sent || s.rematch_from_peer {
+            app.play.rematch_pending_match_id = 501u64
+        }
+    } else if s.phase == 5u8 {
+        app.play.result = GameResult.WhiteWins { reason: 3u8 }
+        app.ble = BleSessionState.Idle
+    } else if s.phase == 6u8 {
+        app.play.result = GameResult.WhiteWins { reason: 7u8 }
+        app.ble = BleSessionState.Reconnecting { peer_name: "Alex" }
+    }
+    app
+}
+
+priv fn project_real_ble_app(app: BoardApp, was_disconnected: bool) -> BleTwoPeerState {
+    let caps = play_capabilities(app)
+    let pres = derive_peer_presence(app)
+    let phase: u8 = if app.play.result != GameResult.Ongoing {
+        let code = app.play.result.reason_code()
+        if code == 7u8 || code == 8u8 {
+            6u8
+        } else if pres == PeerPresence.Online {
+            4u8
+        } else {
+            5u8
+        }
+    } else {
+        match app.play.ble_recovery {
+            BleRecoveryPhase.Connected => 0u8,
+            BleRecoveryPhase.Reconnecting { .. } => 1u8,
+            BleRecoveryPhase.Synchronizing { .. } => 2u8,
+            BleRecoveryPhase.Claimable => 3u8,
+        }
+    }
+    let ghost_loss = was_disconnected && app.play.result == GameResult.BlackWins { reason: 2u8 }
+    let illegal_rematch = caps.can_request_rematch && (app.play.result == GameResult.Ongoing || pres != PeerPresence.Online)
+    let illegal_board_move = caps.can_move_board && (app.play.result != GameResult.Ongoing || app.play.ble_recovery != BleRecoveryPhase.Connected)
+    BleTwoPeerState {
+        phase,
+        peer_turn: app.current_position().side != app.play.human_side,
+        offer_sent: app.play.draw_offer_sent,
+        offer_revoked: app.play.revoked_draw_offer_id != 0u64,
+        rematch_sent: app.play.rematch_offer_sent,
+        rematch_from_peer: app.play.rematch_offered_by_peer,
+        ghost_loss,
+        illegal_rematch,
+        illegal_board_move,
+        invariants_ok: check_invariants(app).is_empty(),
+    }
 }
 
 @derive(Copy)
@@ -479,129 +569,123 @@ struct BleTwoPeerModel {}
 
 impl verify.Model<BleTwoPeerState, BleTwoPeerAction> for BleTwoPeerModel {
     fn init(_m: BleTwoPeerModel, mut out: Vec<BleTwoPeerState>) {
-        out.push(BleTwoPeerState {
-            host_ply: 0u8,
-            guest_ply: 0u8,
-            host_phase: 0u8,
-            guest_phase: 0u8,
-            host_offer_sent: false,
-            host_offer_revoked: false,
-            guest_saw_offer: false,
-            clocks_frozen: false,
-            saved_archived: false,
+        let app = hydrate_real_ble_app(BleTwoPeerState {
+            phase: 0u8,
+            peer_turn: false,
+            offer_sent: false,
+            offer_revoked: false,
+            rematch_sent: false,
+            rematch_from_peer: false,
+            ghost_loss: false,
+            illegal_rematch: false,
+            illegal_board_move: false,
+            invariants_ok: true,
         })
+        out.push(project_real_ble_app(app, false))
     }
 
     fn actions(_m: BleTwoPeerModel, s: BleTwoPeerState, mut out: Vec<BleTwoPeerAction>) {
-        if s.host_phase == 0u8 && s.host_ply < 2u8 && s.host_ply == s.guest_ply {
-            out.push(BleTwoPeerAction.HostPlayMove)
-        }
-        if s.guest_ply < s.host_ply && s.guest_phase == 0u8 {
-            out.push(BleTwoPeerAction.DeliverMoveToGuest)
-        }
-        if s.guest_ply > 0u8 && s.guest_phase == 0u8 {
-            out.push(BleTwoPeerAction.DuplicateMoveToGuest)
-        }
-        if s.host_phase == 0u8 && !s.host_offer_sent && !s.host_offer_revoked {
-            out.push(BleTwoPeerAction.HostOfferDraw)
-        }
-        if s.host_offer_sent && !s.guest_saw_offer && s.guest_phase == 0u8 {
-            out.push(BleTwoPeerAction.DeliverOfferToGuest)
-        }
-        if s.host_offer_sent && s.host_phase == 0u8 {
-            out.push(BleTwoPeerAction.HostRevokeDraw)
-        }
-        if s.host_offer_revoked && s.guest_saw_offer && s.guest_phase == 0u8 {
-            out.push(BleTwoPeerAction.DeliverRevokeToGuest)
-            out.push(BleTwoPeerAction.GuestLateAcceptAfterRevoke)
-        }
-        if s.host_phase == 0u8 {
+        if s.phase == 0u8 {
+            if !s.peer_turn { out.push(BleTwoPeerAction.PlayWhiteMove) }
+            if !s.offer_sent && !s.offer_revoked { out.push(BleTwoPeerAction.OfferDraw) }
+            if s.offer_sent { out.push(BleTwoPeerAction.RevokeDraw) }
+            if s.offer_revoked { out.push(BleTwoPeerAction.LateAcceptRevokedDraw) }
             out.push(BleTwoPeerAction.LinkDrop)
-        }
-        if s.host_phase == 1u8 {
-            out.push(BleTwoPeerAction.DuplicateLinkDrop)
+            out.push(BleTwoPeerAction.NormalResign)
+        } else if s.phase == 1u8 {
+            out.push(BleTwoPeerAction.ReconnectResume)
             out.push(BleTwoPeerAction.GraceExpire60s)
-            out.push(BleTwoPeerAction.ReconnectSync)
-        }
-        if s.host_phase == 2u8 {
-            out.push(BleTwoPeerAction.HostClaimWin)
-        }
-        if s.guest_phase == 2u8 {
-            out.push(BleTwoPeerAction.GuestClaimDraw)
+            out.push(BleTwoPeerAction.TickClockToZero)
+        } else if s.phase == 2u8 {
+            out.push(BleTwoPeerAction.SyncComplete)
+            out.push(BleTwoPeerAction.GraceExpire60s)
+        } else if s.phase == 3u8 {
+            out.push(BleTwoPeerAction.ClaimVictory)
+            out.push(BleTwoPeerAction.TickClockToZero)
+        } else if s.phase == 4u8 {
+            if !s.rematch_sent && !s.rematch_from_peer {
+                out.push(BleTwoPeerAction.RequestRematch)
+                out.push(BleTwoPeerAction.PeerRequestRematch)
+            }
+            if s.rematch_from_peer {
+                out.push(BleTwoPeerAction.AcceptRematch)
+                out.push(BleTwoPeerAction.DeclineRematch)
+            }
+            out.push(BleTwoPeerAction.PostGameLinkDrop)
         }
     }
 
     fn step(_m: BleTwoPeerModel, s: BleTwoPeerState, a: BleTwoPeerAction) -> Option<BleTwoPeerState> {
-        let next = s
+        let app = hydrate_real_ble_app(s)
+        let was_disc = s.phase == 1u8 || s.phase == 2u8 || s.phase == 3u8
         match a {
-            BleTwoPeerAction.HostPlayMove => {
-                next.host_ply = s.host_ply + 1u8
-                next.host_offer_sent = false
-                next.guest_saw_offer = false
+            BleTwoPeerAction.PlayWhiteMove => {
+                let _ = app.apply_external_uci_move("e2e4")
             },
-            BleTwoPeerAction.DeliverMoveToGuest => {
-                next.guest_ply = s.host_ply
+            BleTwoPeerAction.OfferDraw => {
+                app.update(Msg.PlayOfferDraw)
             },
-            BleTwoPeerAction.DuplicateMoveToGuest => {
-                // Idempotent: duplicate move packet never advances guest_ply
+            BleTwoPeerAction.RevokeDraw => {
+                app.update(Msg.PlayCancelDraw)
             },
-            BleTwoPeerAction.HostOfferDraw => {
-                next.host_offer_sent = true
-            },
-            BleTwoPeerAction.DeliverOfferToGuest => {
-                next.guest_saw_offer = true
-            },
-            BleTwoPeerAction.HostRevokeDraw => {
-                next.host_offer_sent = false
-                next.host_offer_revoked = true
-            },
-            BleTwoPeerAction.DeliverRevokeToGuest => {
-                next.guest_saw_offer = false
-            },
-            BleTwoPeerAction.GuestLateAcceptAfterRevoke => {
-                // Host rejects stale accept for revoked offer: remains Ongoing (phase 0)
+            BleTwoPeerAction.LateAcceptRevokedDraw => {
+                app.apply_ble_payload("J2|500|1|DRAW|1|ACCEPT")
             },
             BleTwoPeerAction.LinkDrop => {
-                next.host_phase = 1u8
-                if s.guest_phase == 0u8 { next.guest_phase = 1u8 }
-                next.clocks_frozen = true
+                app.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
             },
-            BleTwoPeerAction.DuplicateLinkDrop => {
-                // Idempotent: stays in Reconnecting with clocks frozen
+            BleTwoPeerAction.ReconnectResume => {
+                app.apply_ble_payload("BLE_LINK_RECONNECTED")
+            },
+            BleTwoPeerAction.SyncComplete => {
+                app.apply_ble_payload("J2|500|1|SYNC|0|0|0|18000|18000|0|0")
             },
             BleTwoPeerAction.GraceExpire60s => {
-                next.host_phase = 2u8
-                if s.guest_phase == 1u8 { next.guest_phase = 2u8 }
-                next.clocks_frozen = true
+                // Keep clock alive (500s) so grace expires cleanly before flag
+                app.play.clock.white_ms = 500_000i64
+                app.play.clock.black_ms = 500_000i64
+                let _ = app.advance_play_time(70_000_000_000u64, 60_000i64)
             },
-            BleTwoPeerAction.ReconnectSync => {
-                next.host_phase = 0u8
-                if s.guest_phase == 1u8 { next.guest_phase = 0u8 }
-                next.guest_ply = s.host_ply
-                next.clocks_frozen = false
+            BleTwoPeerAction.TickClockToZero => {
+                let _ = app.advance_play_time(30_000_000_000u64, 20_000i64)
             },
-            BleTwoPeerAction.HostClaimWin => {
-                next.host_phase = 3u8
-                next.clocks_frozen = false
-                next.saved_archived = true
+            BleTwoPeerAction.ClaimVictory => {
+                app.update(Msg.BleClaimVictory)
             },
-            BleTwoPeerAction.GuestClaimDraw => {
-                next.guest_phase = 3u8
-                next.saved_archived = true
+            BleTwoPeerAction.NormalResign => {
+                app.apply_ble_payload("J2|500|1|END|0|RESIGN")
+            },
+            BleTwoPeerAction.PostGameLinkDrop => {
+                app.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
+            },
+            BleTwoPeerAction.RequestRematch => {
+                app.update(Msg.PlayRematch)
+            },
+            BleTwoPeerAction.PeerRequestRematch => {
+                app.apply_ble_payload("J2|500|1|REMATCH|501|REQ")
+            },
+            BleTwoPeerAction.AcceptRematch => {
+                app.update(Msg.BleAcceptRematch)
+            },
+            BleTwoPeerAction.DeclineRematch => {
+                app.update(Msg.BleDeclineRematch)
             },
         }
-        .Some(next)
+        .Some(project_real_ble_app(app, was_disc))
     }
 
     fn check(_m: BleTwoPeerModel, s: BleTwoPeerState, mut broken: Vec<verify.FailureId>) {
-        if s.guest_ply > s.host_ply {
-            broken.push(verify.FailureId.invariant("ble_2p", verify.FailureKind.Custom("guest_ahead_of_host")))
+        if s.ghost_loss {
+            broken.push(verify.FailureId.invariant("ble_real", verify.FailureKind.Custom("absent_peer_won_on_time_by_ghosting")))
         }
-        if (s.host_phase == 1u8 || s.host_phase == 2u8) && !s.clocks_frozen {
-            broken.push(verify.FailureId.invariant("ble_2p", verify.FailureKind.Custom("clocks_not_frozen_in_recovery")))
+        if s.illegal_rematch {
+            broken.push(verify.FailureId.invariant("ble_real", verify.FailureKind.Custom("rematch_allowed_when_offline_or_ongoing")))
         }
-        if (s.host_phase == 3u8 || s.guest_phase == 3u8) && !s.saved_archived {
-            broken.push(verify.FailureId.invariant("ble_2p", verify.FailureKind.Custom("terminal_claim_not_archived")))
+        if s.illegal_board_move {
+            broken.push(verify.FailureId.invariant("ble_real", verify.FailureKind.Custom("board_move_allowed_during_recovery_or_terminal")))
+        }
+        if !s.invariants_ok {
+            broken.push(verify.FailureId.invariant("ble_real", verify.FailureKind.Custom("runtime_invariants_violated")))
         }
     }
 }
@@ -610,5 +694,58 @@ test "ble_two_peer_protocol_and_recovery_formal_proof" {
     let sp = verify.spec<BleTwoPeerModel, BleTwoPeerState, BleTwoPeerAction>(BleTwoPeerModel {})
     let res = sp.explore(verify.ExploreOptions {})
     assert res.is_exhausted()
-    assert res.states_len() >= 20u64
+    assert res.states_len() >= 15u64
+}
+
+test "slice4_action_caps_exhaustive_consistency" {
+    // Verify every disabled action in ActionCaps emits ZERO HostEffects across all 7 BLE phases!
+    let checked = 0u32
+    let p = 0u8
+    while p <= 6u8 {
+        let st = BleTwoPeerState {
+            phase: p,
+            peer_turn: false,
+            offer_sent: false,
+            offer_revoked: false,
+            rematch_sent: false,
+            rematch_from_peer: false,
+            ghost_loss: false,
+            illegal_rematch: false,
+            illegal_board_move: false,
+            invariants_ok: true,
+        }
+        let app = hydrate_real_ble_app(st)
+        let caps = play_capabilities(app)
+        let _ = app.drain_host_effects()
+        if !caps.can_request_rematch {
+            app.update(Msg.PlayRematch)
+            assert app.drain_host_effects().is_empty()
+            checked = checked + 1u32
+        }
+        if !caps.can_respond_rematch {
+            app.update(Msg.BleAcceptRematch)
+            app.update(Msg.BleDeclineRematch)
+            assert app.drain_host_effects().is_empty()
+            checked = checked + 1u32
+        }
+        if !caps.can_respond_draw {
+            app.update(Msg.BleAcceptDraw)
+            app.update(Msg.BleDeclineDraw)
+            assert app.drain_host_effects().is_empty()
+            checked = checked + 1u32
+        }
+        if !caps.can_claim_abandon {
+            app.update(Msg.BleClaimVictory)
+            app.update(Msg.BleClaimDraw)
+            assert app.drain_host_effects().is_empty()
+            checked = checked + 1u32
+        }
+        if !caps.can_analyze_after_game {
+            app.update(Msg.PlayAnalyzeAfterGame)
+            assert app.play.is_active()
+            checked = checked + 1u32
+        }
+        p = p + 1u8
+    }
+    assert checked >= 20u32
 }
