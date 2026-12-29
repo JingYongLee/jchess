@@ -62,7 +62,8 @@ test "catalog_build_all_position_presets" {
     }
 }
 
-test "catalog_all_101_states_pass_runtime_invariants" {
+@tag("native_ui")
+test "catalog_all_states_pass_runtime_invariants" {
     let specs = build_state_catalog()
     let violations = 0u64
     let i = 0u64
@@ -72,8 +73,67 @@ test "catalog_all_101_states_pass_runtime_invariants" {
         violations = violations + vs.len()
         i = i + 1u64
     }
-    assert specs.len() >= 101u64
+    assert specs.len() >= 116u64
     assert violations == 0u64
+}
+
+test "catalog_new_states_102_to_116_fixture_witnesses" {
+    let specs = build_state_catalog()
+    assert specs.len() >= 116u64
+
+    // 102: Command Palette with query
+    let a102 = build_app(specs[101u64])
+    assert a102.sheet == (ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandPalette })
+    assert a102.palette_query == "an"
+    assert ui_chess.check_invariants(a102).is_empty()
+
+    // 105: Pebble piece theme in Appearance
+    let a105 = build_app(specs[104u64])
+    assert a105.piece_theme == assets_svg.PieceTheme.Pebble
+    assert ui_chess.check_invariants(a105).is_empty()
+
+    // 106: Right-click context menu on MoveNode
+    let a106 = build_app(specs[105u64])
+    assert a106.context_menu.is_some()
+    assert ui_chess.check_invariants(a106).is_empty()
+
+    // 107: Multi-engine + Lc0 bars + Maia-2 ready
+    let a107 = build_app(specs[106u64])
+    assert a107.kibitzers.len() == 2u64
+    assert a107.lc0_stats_expanded
+    assert a107.live_analysis.lc0_stats.len() == 3u64
+    assert a107.maia2.is_ready()
+    assert ui_chess.check_invariants(a107).is_empty()
+
+    // 108: Multi-tab bar
+    let a108 = build_app(specs[107u64])
+    assert a108.game_tabs.len() == 3u64
+    assert a108.game_tabs[0u64].pinned
+    assert ui_chess.check_invariants(a108).is_empty()
+
+    // 111 & 112: Explorer -> My Games -> Chess.com loaded
+    let a111 = build_app(specs[110u64])
+    assert a111.explorer_source == 2u8
+    assert a111.my_games_platform == 1u8
+    assert a111.chesscom_games.len() == 2u64
+    assert ui_chess.check_invariants(a111).is_empty()
+
+    // 113: Android IME inset on ChessComImport
+    let a113 = build_app(specs[112u64])
+    assert a113.inset_ime_bottom == 290.0
+    assert a113.chesscom_input == "Hikaru"
+    assert ui_chess.check_invariants(a113).is_empty()
+
+    // 114: Nearby custom handle validation error
+    let a114 = build_app(specs[113u64])
+    assert a114.player_handle_error.is_some()
+    assert ui_chess.check_invariants(a114).is_empty()
+
+    // 116: Hover PV board preview active
+    let a116 = build_app(specs[115u64])
+    assert a116.hover_pv_preview_pos.is_some()
+    assert a116.hover_pv_preview_san == "4... Nf6"
+    assert ui_chess.check_invariants(a116).is_empty()
 }
 
 @tag("native_ui")

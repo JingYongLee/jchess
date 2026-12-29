@@ -81,6 +81,15 @@ pub struct UiStateSpec {
     pub cloud_eval_active: bool = false
     pub untimed_setup: bool = false
     pub desktop_sidebar_open: bool = false
+    pub my_games_platform: u8 = 0u8
+    pub chesscom_loaded: bool = false
+    pub ime_bottom_dp: f32 = 0.0
+    pub nearby_handle_error: bool = false
+    pub multi_engine_desktop: bool = false
+    pub multi_tab_desktop: bool = false
+    pub context_menu_move: bool = false
+    pub hover_pv_preview: bool = false
+    pub palette_query: str = ""
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -377,6 +386,111 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
     if spec.cloud_eval_active {
         app.cloud_eval_enabled = true
         app.cloud_eval_active = true
+    }
+    app.my_games_platform = spec.my_games_platform
+    if !spec.palette_query.is_empty() {
+        app.palette_query = spec.palette_query.clone()
+    }
+    if spec.chesscom_loaded {
+        app.chesscom_username = "hikaru"
+        app.chesscom_input = "hikaru"
+        app.chesscom_archives.push("2026/12")
+        app.chesscom_archives.push("2026/11")
+        app.chesscom_selected_month = "2026/12"
+        app.chesscom_status = ui_chess.ChessComLoadStatus.Ready
+        app.chesscom_games.push(ui_chess.ChessComGameItem {
+            external_id: "cc_1001",
+            white: "Hikaru",
+            white_elo: "3285",
+            black: "MagnusCarlsen",
+            black_elo: "3310",
+            result: "1-0",
+            time_class: "blitz",
+            rules: "chess",
+            end_date: "2026-12-28",
+            pgn: "1. e4 c5 2. Nf3 d6 *",
+            saved_locally: false,
+        })
+        app.chesscom_games.push(ui_chess.ChessComGameItem {
+            external_id: "cc_1002",
+            white: "Firouzja2003",
+            white_elo: "3240",
+            black: "Hikaru",
+            black_elo: "3285",
+            result: "1/2-1/2",
+            time_class: "rapid",
+            rules: "chess",
+            end_date: "2026-12-27",
+            pgn: "1. d4 Nf6 2. c4 e6 *",
+            saved_locally: true,
+        })
+    }
+    if spec.ime_bottom_dp > 0.0 {
+        app.inset_ime_bottom = spec.ime_bottom_dp
+        app.chesscom_input = "Hikaru"
+        app.chesscom_input_anchor = 6u64
+        app.chesscom_input_caret = 6u64
+    }
+    if spec.nearby_handle_error {
+        app.player_handle = "bad|name"
+        app.player_handle_anchor = 8u64
+        app.player_handle_caret = 8u64
+        app.player_handle_error = ui_chess.validate_player_handle("bad|name")
+    }
+    if spec.multi_engine_desktop {
+        app.kibitzers.push(ui_chess.KibitzerSlot {
+            engine_id: "lc0",
+            label: "Lc0",
+            depth: 14u32,
+            eval_cp: 42i32,
+            best_uci: "g8f6",
+            pv_san: "4... Nf6 5. Nc3 a6",
+            wdl_text: "W41 D48 L11",
+            enabled: true,
+        })
+        app.kibitzers.push(ui_chess.KibitzerSlot {
+            engine_id: "maia2",
+            label: "Maia-2",
+            depth: 1u32,
+            eval_cp: 35i32,
+            best_uci: "b8c6",
+            pv_san: "4... Nc6",
+            wdl_text: "42% human",
+            enabled: true,
+        })
+        app.apply_maia2_payload("MAIA2_OK|1600|52|g8f6:430,b8c6:290,e7e5:150")
+        app.lc0_stats_expanded = true
+        app.live_analysis.lc0_stats.push(engine.Lc0MoveStat { uci_move: "g8f6", visits: 4200u64, policy_pct: 48.2, q_val: 0.14, d_val: 0.36 })
+        app.live_analysis.lc0_stats.push(engine.Lc0MoveStat { uci_move: "b8c6", visits: 2100u64, policy_pct: 29.5, q_val: 0.08, d_val: 0.38 })
+        app.live_analysis.lc0_stats.push(engine.Lc0MoveStat { uci_move: "a7a6", visits: 980u64, policy_pct: 14.1, q_val: 0.04, d_val: 0.39 })
+    }
+    if spec.multi_tab_desktop {
+        app.game_tabs.clear()
+        app.game_tabs.push(ui_chess.GameTab { title: "Sicilian Najdorf", pgn: "1. e4 c5 *", cursor: 0u64, pinned: true })
+        app.game_tabs.push(ui_chess.GameTab { title: "Ruy Lopez", pgn: "1. e4 e5 2. Nf3 Nc6 3. Bb5 *", cursor: 0u64, pinned: false })
+        app.game_tabs.push(ui_chess.GameTab { title: "Endgame Study", pgn: "*", cursor: 0u64, pinned: false })
+        app.active_game_tab = 1u64
+    }
+    if spec.context_menu_move {
+        app.context_menu = .Some(ui_chess.ContextMenuState {
+            target: ui_chess.ContextTarget.MoveNode { node_id: app.tree.cursor },
+            anchor_x: 820.0,
+            anchor_y: 420.0,
+            highlighted: 0u64,
+            opened_by_keyboard: false,
+        })
+    }
+    if spec.hover_pv_preview {
+        let pv_pos = app.current_position().duplicate()
+        let next_opt: Option<chess.Position> = try {
+            let mv = chess.parse_uci_move(pv_pos, "g8f6")?
+            .Some(chess.apply_move_unchecked(pv_pos, mv))
+        } catch {
+            chess.NotationError { .. } => .None
+        }
+        app.hover_pv_target = .Some(0u64)
+        app.hover_pv_preview_pos = next_opt
+        app.hover_pv_preview_san = "4... Nf6"
     }
     app
 }
@@ -1364,6 +1478,152 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.Green,
         desktop_sidebar_open: true,
+    })
+
+    // --- Group 13: Desktop Phases A-E, Explorer Chess.com, Android IME & Pebble Light (102-116) ---
+    out.push(UiStateSpec {
+        id: "102_desktop_command_palette",
+        label: "Desktop Command Palette (Ctrl+K Filtered)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandPalette },
+        palette_query: "an",
+    })
+    out.push(UiStateSpec {
+        id: "103_desktop_two_pane_settings",
+        label: "Desktop Two-Pane Settings (Dark)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
+    })
+    out.push(UiStateSpec {
+        id: "104_desktop_two_pane_settings_light",
+        label: "Desktop Two-Pane Settings (Porcelain Light)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
+    })
+    out.push(UiStateSpec {
+        id: "105_desktop_appearance_pebble",
+        label: "Desktop Appearance Swatches (Pebble Pieces)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.SlateBlue,
+        piece_theme: assets_svg.PieceTheme.Pebble,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Appearance },
+    })
+    out.push(UiStateSpec {
+        id: "106_desktop_context_menu_move",
+        label: "Desktop Right-Click Move Context Menu",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        context_menu_move: true,
+    })
+    out.push(UiStateSpec {
+        id: "107_desktop_multi_engine_agreement",
+        label: "Desktop Multi-Engine Kibitzers + Lc0 Bars + Maia-2 Lens",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        multi_engine_desktop: true,
+    })
+    out.push(UiStateSpec {
+        id: "108_desktop_multi_tab_bar",
+        label: "Desktop Multi-Tab Document Bar (Pinned + Closable Tabs)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        multi_tab_desktop: true,
+    })
+    out.push(UiStateSpec {
+        id: "109_desktop_standard_light",
+        label: "Desktop Tier-3 Standard Workbench (Porcelain Light)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+    })
+    out.push(UiStateSpec {
+        id: "110_desktop_tiled_light",
+        label: "Desktop Tier-1 Tiled Narrow (Porcelain Light)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopTiled,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+    })
+    out.push(UiStateSpec {
+        id: "111_portrait_my_games_chesscom",
+        label: "Portrait Explorer -> My Games -> Chess.com Archive",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        explorer_source: 2u8,
+        my_games_platform: 1u8,
+        chesscom_loaded: true,
+    })
+    out.push(UiStateSpec {
+        id: "112_desktop_my_games_chesscom",
+        label: "Desktop Explorer -> My Games -> Chess.com Archive",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        explorer_source: 2u8,
+        my_games_platform: 1u8,
+        chesscom_loaded: true,
+    })
+    out.push(UiStateSpec {
+        id: "113_portrait_chesscom_ime_sheet",
+        label: "Portrait Chess.com Username Input + Android IME Inset",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.ChessComImport },
+        ime_bottom_dp: 290.0,
+    })
+    out.push(UiStateSpec {
+        id: "114_portrait_nearby_custom_name_error",
+        label: "Portrait Nearby Match Custom Handle + Validation Error",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_hub_mode: 2u8,
+        nearby_handle_error: true,
+    })
+    out.push(UiStateSpec {
+        id: "115_portrait_pebble_light",
+        label: "Portrait Porcelain Light + Pebble Pieces",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+        piece_theme: assets_svg.PieceTheme.Pebble,
+    })
+    out.push(UiStateSpec {
+        id: "116_desktop_hover_pv_preview",
+        label: "Desktop Hover PV Board Preview Overlay",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        hover_pv_preview: true,
     })
 
     out
