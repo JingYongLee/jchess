@@ -4427,6 +4427,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 PlaySideChoice.Random => "random",
             }
             s.ble = BleSessionState.Hosting { tc_label: tc_lbl.clone() }
+            s.play_setup_step = 0u8
             let hdl = s.safe_player_handle()
             s.push_effect(HostEffect.BleCommand { cmd: "HOST:${hdl}|${tc_lbl}|${var_s}|${side_s}" })
         },
@@ -6883,7 +6884,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             v.row("cc_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                                                 v.col("cc_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                                     v.text("cc_acc_l", "Chess.com · @${s.chesscom_username}", kit.text_primary)
-                                                    v.text("cc_acc_s", "Public username · Browse in Explorer -> My Games", kit.text_side_muted)
+                                                    v.text("cc_acc_s", "Public username · Explorer", kit.text_side_muted)
                                                 }
                                                 v.button_styled("cc_chg", "Change", kit.tape_chip, Msg.PushSheet { kind: SheetKind.ChessComImport })
                                                 v.button_styled("cc_fgt", "Forget", kit.btn_destructive, Msg.ChessComForgetUsername)
@@ -7315,7 +7316,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     v.row("cc_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                                         v.col("cc_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                             v.text("cc_acc_l", "Chess.com · @${s.chesscom_username}", kit.text_primary)
-                                            v.text("cc_acc_s", "Public username · Browse in Explorer -> My Games", kit.text_side_muted)
+                                            v.text("cc_acc_s", "Public username · Explorer", kit.text_side_muted)
                                         }
                                         v.button_styled("cc_chg", "Change", kit.tape_chip, Msg.PushSheet { kind: SheetKind.ChessComImport })
                                         v.button_styled("cc_fgt", "Forget", kit.btn_destructive, Msg.ChessComForgetUsername)
@@ -7610,21 +7611,69 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             Msg.BleRequestPermission,
                                         )
                                     } else {
-                                        v.text("nb_st", s.ble.status_label(), kit.text_side_muted)
-                                        draw_player_handle_input(mut v, kit, pal, s)
-                                        v.row("nb_acts", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
-                                            v.button_styled("nb_scan", "Join Nearby (Scan)", kit.btn_default, Msg.BleJoinScan)
+                                        let nb_card_st = v.style(ui.Style {
+                                            bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+                                            border_w: 1.0,
+                                            border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                                            radius: 14.0,
+                                            pad: ui.Insets.all(14.0),
+                                        })
+                                        if s.ble is BleSessionState.Error { msg } {
+                                            v.text("nb_st", msg, kit.text_side_active)
+                                        } else if s.ble is BleSessionState.Idle {
+                                            v.text("nb_st", "Play offline with a nearby device over Bluetooth.", kit.text_side_muted)
                                         }
-                                        if s.ble is BleSessionState.Scanning { peers } {
-                                            if peers.is_empty() {
-                                                v.text("nb_none", "Scanning for nearby hosts…", kit.text_muted)
+                                        draw_player_handle_input(mut v, kit, pal, s)
+                                        if s.ble_pending_challenge is .Some(ch_info) {
+                                            let cparts = ch_info.split("|")
+                                            let ch_host = if cparts.len() >= 1u64 { cparts[0u64].clone() } else { "Host" }
+                                            let ch_tc = if cparts.len() >= 2u64 { cparts[1u64].clone() } else { "5+0" }
+                                            let ch_var_raw = if cparts.len() >= 3u64 { cparts[2u64].clone() } else { "std" }
+                                            let ch_var_lbl = if ch_var_raw.starts_with("960:") {
+                                                "Chess960 #${ch_var_raw.replace("960:", "")}"
                                             } else {
-                                                v.col("nb_peers", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                                    let npi = 0u64
-                                                    while npi < peers.len() {
-                                                        if npi > 0u64 { draw_hairline(mut v, kit, "nb_h_${npi}") }
-                                                        draw_menu_row(mut v, kit, "nb_p_${npi}", peers[npi], "Join ›", false, Msg.BleConnectPeer { index: npi })
-                                                        npi = npi + 1u64
+                                                "Standard"
+                                            }
+                                            v.col("nb_ch_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: nb_card_st }) { mut v =>
+                                                v.text("nb_ch_t", "${s.safe_player_handle()} vs. ${ch_host}", kit.text_heading)
+                                                v.text("nb_ch_m", "Time: ${ch_tc} · Variant: ${ch_var_lbl}", kit.text_side_muted)
+                                                draw_action_pair(mut v, kit, "nb_ch_b", "nb_acc", "Accept", ui_kit.ButtonKind.Primary, Msg.BleAcceptChallenge, "nb_dec", "Decline", ui_kit.ButtonKind.Secondary, Msg.BleDeclineChallenge)
+                                            }
+                                        } else if s.ble is BleSessionState.Hosting { tc_label } {
+                                            v.col("nb_host_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: nb_card_st }) { mut v =>
+                                                v.text("nb_host_t", "Hosting (${tc_label})", kit.text_heading)
+                                                v.text("nb_host_m", "Waiting for a nearby opponent to join…", kit.text_side_muted)
+                                                v.row("nb_host_a", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center }) { mut v =>
+                                                    draw_fill_button(mut v, kit, "nb_host_stop", "Stop Hosting", ui_kit.ButtonKind.Secondary, Msg.BleDisconnect)
+                                                }
+                                            }
+                                        } else if s.ble is BleSessionState.Connecting {
+                                            v.col("nb_conn_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: nb_card_st }) { mut v =>
+                                                v.text("nb_conn_t", "Connecting to host…", kit.text_heading)
+                                                v.text("nb_conn_m", "Waiting for match challenge details.", kit.text_side_muted)
+                                                v.row("nb_conn_a", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center }) { mut v =>
+                                                    draw_fill_button(mut v, kit, "nb_conn_stop", "Cancel", ui_kit.ButtonKind.Secondary, Msg.BleDisconnect)
+                                                }
+                                            }
+                                        } else {
+                                            if s.ble is BleSessionState.Scanning { .. } {
+                                                draw_action_pair(mut v, kit, "nb_acts", "nb_scan", "Rescan", ui_kit.ButtonKind.Secondary, Msg.BleJoinScan, "nb_scan_stop", "Stop Scan", ui_kit.ButtonKind.Secondary, Msg.BleDisconnect)
+                                            } else {
+                                                v.row("nb_acts", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center }) { mut v =>
+                                                    draw_fill_button(mut v, kit, "nb_scan", "Join Nearby (Scan)", ui_kit.ButtonKind.Secondary, Msg.BleJoinScan)
+                                                }
+                                            }
+                                            if s.ble is BleSessionState.Scanning { peers } {
+                                                if peers.is_empty() {
+                                                    v.text("nb_none", "Scanning for nearby hosts…", kit.text_muted)
+                                                } else {
+                                                    v.col("nb_peers", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                                        let npi = 0u64
+                                                        while npi < peers.len() {
+                                                            if npi > 0u64 { draw_hairline(mut v, kit, "nb_h_${npi}") }
+                                                            draw_menu_row(mut v, kit, "nb_p_${npi}", peers[npi], "Join ›", false, Msg.BleConnectPeer { index: npi })
+                                                            npi = npi + 1u64
+                                                        }
                                                     }
                                                 }
                                             }
@@ -8054,14 +8103,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                     }
                     if kind == SheetKind.PlaySetup {
-                        v.row("ps_go_pin", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center }) { mut v =>
-                            if s.play_setup_step == 0u8 {
-                                let step_lbl = if s.play_hub_mode == 2u8 { "Host a Match ›" } else { "Next: Clock & Rules ›" }
-                                draw_fill_button(mut v, kit, "btn_next_play", step_lbl, ui_kit.ButtonKind.Primary, Msg.PlaySetStep { step: 1u8 })
-                            } else if s.play_hub_mode == 2u8 {
-                                draw_fill_button(mut v, kit, "btn_host_play", "Host Challenge", ui_kit.ButtonKind.Primary, Msg.BleHostGame)
-                            } else {
-                                draw_fill_button(mut v, kit, "btn_start_play", "Start Game", ui_kit.ButtonKind.Primary, Msg.PlayStartGame)
+                        let hide_nb_host_cta = s.play_setup_step == 0u8 && s.play_hub_mode == 2u8 && (s.ble_preflight != BlePreflightState.Ready || s.ble_pending_challenge is .Some(_) || s.ble is BleSessionState.Hosting { .. } || s.ble is BleSessionState.Connecting)
+                        if !hide_nb_host_cta {
+                            v.row("ps_go_pin", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center }) { mut v =>
+                                if s.play_setup_step == 0u8 {
+                                    let step_lbl = if s.play_hub_mode == 2u8 { "Host a Match ›" } else { "Next: Clock & Rules ›" }
+                                    draw_fill_button(mut v, kit, "btn_next_play", step_lbl, ui_kit.ButtonKind.Primary, Msg.PlaySetStep { step: 1u8 })
+                                } else if s.play_hub_mode == 2u8 {
+                                    draw_fill_button(mut v, kit, "btn_host_play", "Host Challenge", ui_kit.ButtonKind.Primary, Msg.BleHostGame)
+                                } else {
+                                    draw_fill_button(mut v, kit, "btn_start_play", "Start Game", ui_kit.ButtonKind.Primary, Msg.PlayStartGame)
+                                }
                             }
                         }
                     }
@@ -8235,7 +8287,7 @@ priv fn draw_player_handle_input(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, 
     let field_h: f32 = if is_touch { 44.0 } else { 36.0 }
     let field_rad: f32 = if is_touch { 12.0 } else { 8.0 }
     let is_err = s.player_handle_error.is_some()
-    v.col("nb_hdl_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+    v.col("nb_hdl_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         v.text("nb_hdl_lbl", "Display name", kit.text_side_muted)
         v.row("nb_hdl_row", ui.Box { w: .Fill, h: .Fixed(field_h), gap: 8.0, align: .Center }) { mut v =>
             let cur_v = s.player_handle.clone()

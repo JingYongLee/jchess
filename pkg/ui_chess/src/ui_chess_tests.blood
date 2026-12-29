@@ -1528,3 +1528,26 @@ test "phase_e_hover_pv_preview_splitter_presets_and_maia2_payload" {
     assert app.chesscom_pos_moves.len() == 2u64
     assert check_invariants(app).is_empty()
 }
+
+test "play setup nearby host and challenge flow" {
+    let app = BoardApp.new()
+    app.update(Msg.OpenSheet { kind: SheetKind.PlaySetup })
+    app.update(Msg.PlaySetHubMode { mode: 2u8 })
+    app.update(Msg.PlaySetStep { step: 1u8 })
+    assert app.play_setup_step == 1u8
+
+    // Hosting from Step 2 returns to Step 0 Nearby lobby in Hosting state
+    app.update(Msg.BleHostGame)
+    assert app.play_setup_step == 0u8
+    assert app.ble is BleSessionState.Hosting { .. }
+    app.update(Msg.BleDisconnect)
+    assert app.ble is BleSessionState.Idle
+
+    // Incoming challenge populates ble_pending_challenge and Decline/Accept clears it
+    app.apply_ble_payload("BLE_CHALLENGE|PixelHost|3+2|std|white")
+    assert app.ble_pending_challenge is .Some(_)
+    app.update(Msg.BleDeclineChallenge)
+    assert app.ble_pending_challenge is .None
+    assert app.ble is BleSessionState.Idle
+    assert check_invariants(app).is_empty()
+}
