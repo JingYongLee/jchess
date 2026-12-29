@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import zipfile
+from pathlib import Path
+
+from engine_build_lib import verify_elf_16k_alignment
 
 ROOT = Path(__file__).resolve().parents[1]
 ERRORS: list[str] = []
@@ -141,14 +143,11 @@ def check_apk_16k_alignment(require_apk: bool = False) -> None:
                     saw_libjchess = True
                 out = Path(td) / Path(name).name
                 out.write_bytes(zf.read(name))
-                rc = subprocess.run(
-                    [str(ROOT / "scripts/check_16k_alignment.sh"), str(out)],
-                    capture_output=True,
-                    text=True,
-                )
+                try:
+                    verify_elf_16k_alignment(out)
+                except RuntimeError as exc:
+                    fail(f"{apk.name} -> {name} failed 16 KiB ELF alignment: {exc}")
                 checked += 1
-                if rc.returncode != 0:
-                    fail(f"{apk.name} -> {name} failed 16 KiB ELF alignment: {rc.stdout.strip()} {rc.stderr.strip()}")
     if require_apk and not saw_libjchess:
         fail("--require-apk set but libjchess.so was not packaged in any built APK")
         return
@@ -205,7 +204,7 @@ def _read_ttf_codepoints(ttf_path: Path) -> set[int] | None:
             seg_cnt = struct.unpack(">H", data[st + 6 : st + 8])[0] // 2
             end_codes = struct.unpack(f">{seg_cnt}H", data[st + 14 : st + 14 + 2 * seg_cnt])
             start_codes = struct.unpack(f">{seg_cnt}H", data[st + 16 + 2 * seg_cnt : st + 16 + 4 * seg_cnt])
-            for s_cp, e_cp in zip(start_codes, end_codes):
+            for s_cp, e_cp in zip(start_codes, end_codes, strict=True):
                 if s_cp != 0xFFFF:
                     cps.update(range(s_cp, e_cp + 1))
     return cps

@@ -4,11 +4,11 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 import urllib.request
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,16 +66,16 @@ def main() -> None:
         if work.exists():
             shutil.rmtree(work)
         work.mkdir()
-        with tarfile.open(archive) as source:
-            source.extractall(work, filter="data")
+        with tarfile.open(archive) as tar_file:
+            tar_file.extractall(work, filter="data")
         checkout = work / f"Stockfish-{pins['commit']}"
-        source = checkout / "src"
-        shutil.copyfile(network, source / pins["network"])
+        src_dir = checkout / "src"
+        shutil.copyfile(network, src_dir / pins["network"])
         subprocess.run(
             [
                 "make",
                 "-C",
-                str(source),
+                str(src_dir),
                 f"-j{min(os.cpu_count() or 2, 4)}",
                 "build",
                 f"ARCH={arch}",
@@ -90,11 +90,11 @@ def main() -> None:
             check=True,
             env=env,
         )
-        subprocess.run([str(tools / "llvm-strip"), str(source / "libstockfish.so")], check=True)
+        subprocess.run([str(tools / "llvm-strip"), str(src_dir / "libstockfish.so")], check=True)
         out_dir = args.output / "jniLibs" / abi
         out_dir.mkdir(parents=True, exist_ok=True)
         built_so = out_dir / "libstockfish.so"
-        shutil.copyfile(source / "libstockfish.so", built_so)
+        shutil.copyfile(src_dir / "libstockfish.so", built_so)
 
         # Verify 16 KiB ELF alignment immediately
         subprocess.run([str(ROOT / "scripts/check_16k_alignment.sh"), str(built_so)], check=True)

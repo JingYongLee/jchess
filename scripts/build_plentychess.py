@@ -1,54 +1,55 @@
 #!/usr/bin/env python3
 """Build pinned PlentyChess b-v8.0.0 PIE executable (16 KiB aligned) using Android NDK."""
 
+from __future__ import annotations
+
 import argparse
-from pathlib import Path
 import shutil
 import subprocess
-import tarfile
-import urllib.request
+from pathlib import Path
+
+from engine_build_lib import (
+    extract_tar_safe,
+    fetch_verified,
+    llvm_strip,
+    ndk_llvm_bin,
+    resolve_ndk,
+    verify_elf_16k_alignment,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "b-v8.0.0"
-URL = f"https://github.com/Yoshie2000/PlentyChess/archive/refs/tags/{VERSION}.tar.gz"
-
-
-def download(url: str, target: Path) -> None:
-    if target.exists():
-        return
-    print(f"Downloading {url}", flush=True)
-    tmp = target.with_suffix(".download")
-    req = urllib.request.Request(url, headers={"User-Agent": "jchess-native-build/1.0"})
-    with urllib.request.urlopen(req, timeout=180) as r, tmp.open("wb") as o:
-        shutil.copyfileobj(r, o)
-    tmp.replace(target)
+SOURCE_URL = f"https://github.com/Yoshie2000/PlentyChess/archive/refs/tags/{VERSION}.tar.gz"
+SOURCE_SHA256 = "28ff0ba4dba89880cd61d7d6b5119e748a206ec09a8e85e194f18cfd2be5ab5a"
+NET_ID = "0178r"
+NET_URL = f"https://github.com/Yoshie2000/PlentyNetworks/releases/download/{NET_ID}/{NET_ID}.bin"
+NET_SHA256 = "663e0531ac71c6c7c6d3bc4f1fac923bf69136f9786fa1da5c4ac25382aee54b"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ndk", type=Path, required=True)
+    parser.add_argument("--ndk", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--abi", choices=["arm64-v8a", "x86_64"], action="append")
     args = parser.parse_args()
 
+    ndk = resolve_ndk(args.ndk)
     cache = ROOT / "build/plentychess"
     cache.mkdir(parents=True, exist_ok=True)
-    tarball = cache / f"plentychess-{VERSION}.tar.gz"
-    download(URL, tarball)
+    tarball = fetch_verified(SOURCE_URL, cache / f"plentychess-{VERSION}.tar.gz", SOURCE_SHA256)
 
     src_root = cache / f"PlentyChess-{VERSION}"
     if not src_root.exists():
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(cache)
+        extract_tar_safe(tarball, cache)
 
-    net_id = (src_root / "network.txt").read_text().strip()
-    net_file = src_root / f"{net_id}.bin"
-    net_url = f"https://github.com/Yoshie2000/PlentyNetworks/releases/download/{net_id}/{net_id}.bin"
-    download(net_url, net_file)
+    net_id = (src_root / "network.txt").read_text(encoding="utf-8").strip()
+    if net_id != NET_ID:
+        raise RuntimeError(f"Expected PlentyChess network {NET_ID}, got {net_id}")
+    net_file = fetch_verified(NET_URL, src_root / f"{NET_ID}.bin", NET_SHA256)
 
-    toolchain = args.ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+    toolchain = ndk_llvm_bin(ndk)
     host_cxx = shutil.which("clang++") or shutil.which("g++") or "c++"
-    for abi in (args.abi or ["arm64-v8a"]):
+    for abi in args.abi or ["arm64-v8a"]:
         triple = "aarch64-linux-android28" if abi == "arm64-v8a" else "x86_64-linux-android28"
         cxx = toolchain / f"{triple}-clang++"
         cc = toolchain / f"{triple}-clang"
@@ -61,7 +62,6 @@ def main() -> None:
         proc_bin = cache / f"process_net-{abi}"
         proc_net = src_root / f"processed-{abi}.bin"
 
-        # PlentyChess requires permuting/packing the NNUE weights for the target SIMD architecture
         print(f"Processing PlentyChess network {net_id} for {abi} ({arch_define})...", flush=True)
         subprocess.run(
             [host_cxx, "-O3", "-std=c++17", arch_define, "tools/process_net.cpp", "-o", str(proc_bin)],
@@ -79,16 +79,27 @@ def main() -> None:
         cpp_files = sorted(str(p) for p in (src_root / "src").glob("*.cpp"))
         subprocess.run(
             [
-                str(cxx), "-O3", "-std=c++17", "-DNDEBUG",
+                str(cxx),
+                "-O3",
+                "-std=c++17",
+                "-DNDEBUG",
                 f'-DEVALFILE="{proc_net.name}"',
-                *arch_flags, "-fPIE", "-pie", "-static-libstdc++",
+                *arch_flags,
+                "-fPIE",
+                "-pie",
+                "-static-libstdc++",
                 "-Wl,-z,max-page-size=16384",
-                *cpp_files, str(tb_obj), "-lm", "-o", str(out_bin),
+                *cpp_files,
+                str(tb_obj),
+                "-lm",
+                "-o",
+                str(out_bin),
             ],
             cwd=src_root,
             check=True,
         )
-        subprocess.run([str(ROOT / "scripts/check_16k_alignment.sh"), str(out_bin)], check=True)
+        llvm_strip(ndk, out_bin)
+        verify_elf_16k_alignment(out_bin)
         print(f"OK: {out_bin} ({out_bin.stat().st_size / (1024 * 1024):.1f} MiB)", flush=True)
 
 

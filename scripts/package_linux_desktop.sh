@@ -158,15 +158,22 @@ fi
 
 SMOKE_PNG="$VERIFY_DIR/smoke.png"
 SMOKE_LOG="$VERIFY_DIR/smoke.log"
+ISOLATED_HOME="$WORK_DIR/smoke-home"
+mkdir -p "$ISOLATED_HOME/.config" "$ISOLATED_HOME/.local/share" "$ISOLATED_HOME/.cache" "$WORK_DIR/other-cwd"
 set +e
 (
-  cd "$VERIFY_DIR"
+  cd "$WORK_DIR/other-cwd"
+  env -u LD_LIBRARY_PATH \
+  HOME="$ISOLATED_HOME" \
+  XDG_CONFIG_HOME="$ISOLATED_HOME/.config" \
+  XDG_DATA_HOME="$ISOLATED_HOME/.local/share" \
+  XDG_CACHE_HOME="$ISOLATED_HOME/.cache" \
   VK_ICD_FILENAMES="$LVP_ICD" \
   JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
   JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
   JCHESS_DB_PATH="$VERIFY_DIR/smoke.db" \
-  JCHESS_ENGINE_PATH="/bin/false" \
-  timeout 60s ./jchess-desktop --headless-render "$SMOKE_PNG" --frames 2
+  JCHESS_ENGINE_PATH="" \
+  timeout 60s "$BIN" --headless-render "$SMOKE_PNG" --frames 2
 ) >"$SMOKE_LOG" 2>&1
 SMOKE_RC=$?
 set -e
@@ -193,31 +200,46 @@ if [ ! -s "$SMOKE_PNG" ]; then
 fi
 
 python3 - "$SMOKE_PNG" <<'PY'
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 p = Path(sys.argv[1])
 data = p.read_bytes()
-if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
     raise SystemExit(f"FAIL: {p} is not a valid PNG")
-if len(data) < 10_000:
-    raise SystemExit(f"FAIL: rendered PNG too small ({len(data)} bytes) — likely blank/broken frame")
-print(f"OK: rendered real wgpu-native frame ({len(data)} bytes PNG)")
+ihdr_len, ihdr_tag = struct.unpack_from(">I4s", data, 8)
+if ihdr_tag != b"IHDR" or ihdr_len != 13:
+    raise SystemExit(f"FAIL: {p} missing valid IHDR chunk")
+w, h = struct.unpack_from(">II", data, 16)
+ihdr_crc_actual = zlib.crc32(data[12 : 16 + ihdr_len]) & 0xFFFFFFFF
+ihdr_crc_expect, = struct.unpack_from(">I", data, 16 + ihdr_len)
+if ihdr_crc_actual != ihdr_crc_expect:
+    raise SystemExit(f"FAIL: {p} IHDR CRC32 mismatch")
+if w < 640 or h < 480 or len(data) < 10_000:
+    raise SystemExit(f"FAIL: rendered PNG too small ({w}x{h}, {len(data)} bytes)")
+print(f"OK: rendered real wgpu-native frame ({w}x{h}, {len(data)} bytes PNG, valid IHDR CRC)")
 PY
 
-echo "=== 7. Interactive real-binary E2E smoke scenario (resize, 1. e4, modal, invariants) ==="
+echo "=== 7. Interactive real-binary E2E smoke scenario (different CWD, resize, 1. e4, modal, invariants) ==="
 E2E_LOG="$VERIFY_DIR/e2e_smoke.log"
 set +e
 (
-  cd "$VERIFY_DIR"
+  cd "$WORK_DIR/other-cwd"
+  env -u LD_LIBRARY_PATH \
+  HOME="$ISOLATED_HOME" \
+  XDG_CONFIG_HOME="$ISOLATED_HOME/.config" \
+  XDG_DATA_HOME="$ISOLATED_HOME/.local/share" \
+  XDG_CACHE_HOME="$ISOLATED_HOME/.cache" \
   VK_ICD_FILENAMES="$LVP_ICD" \
   JCHESS_E2E_SMOKE=1 \
   JCHESS_DEV_INVARIANTS=fail \
   JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
   JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
   JCHESS_DB_PATH="$VERIFY_DIR/e2e_smoke.db" \
-  JCHESS_ENGINE_PATH="/bin/false" \
-  timeout 60s ./jchess-desktop
+  JCHESS_ENGINE_PATH="" \
+  timeout 60s "$BIN"
 ) >"$E2E_LOG" 2>&1
 E2E_RC=$?
 set -e

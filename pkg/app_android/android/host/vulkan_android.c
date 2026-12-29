@@ -1188,9 +1188,12 @@ static bool vk_create_frames(BloodAndroidRenderer *r) {
 }
 
 // The stable partitions reuse this allocation one geometry type at a time.
-static_assert(sizeof(TriInst) <= sizeof(QuadInst) && _Alignof(TriInst) <= _Alignof(QuadInst));
-static_assert(sizeof(ImageInst) <= sizeof(QuadInst) && _Alignof(ImageInst) <= _Alignof(QuadInst));
-static_assert(sizeof(StrokeInst) <= sizeof(QuadInst) && _Alignof(StrokeInst) <= _Alignof(QuadInst));
+static_assert(sizeof(TriInst) <= sizeof(QuadInst));
+static_assert(_Alignof(TriInst) <= _Alignof(QuadInst));
+static_assert(sizeof(ImageInst) <= sizeof(QuadInst));
+static_assert(_Alignof(ImageInst) <= _Alignof(QuadInst));
+static_assert(sizeof(StrokeInst) <= sizeof(QuadInst));
+static_assert(_Alignof(StrokeInst) <= _Alignof(QuadInst));
 
 static bool vk_ensure_scratch(BloodAndroidRenderer *r, uint32_t needed) {
     if (needed == 0u || needed <= r->quad_scratch_cap) return true;
