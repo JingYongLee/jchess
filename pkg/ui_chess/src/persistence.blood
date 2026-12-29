@@ -141,15 +141,24 @@ pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Flushes pending state mutations (`MoveTree`, appearance, engine prefs) to SQLite.
-/// Safe to call every event turn: no-ops when `storage_dirty` is `false`.
+/// Flushes pending state mutations (`MoveTree`, appearance, engine prefs) or cursor-only
+/// navigation updates to SQLite. Safe to call on idle/quit: no-ops when clean.
 pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
-    if !s.storage_dirty {
+    if s.storage_dirty {
+        if s.save_to_db() {
+            s.storage_dirty = false
+            s.cursor_dirty = false
+            return true
+        }
         return false
     }
-    if s.save_to_db() {
-        s.storage_dirty = false
-        return true
+    if s.cursor_dirty {
+        if s.storage_db_path is .Some(path) {
+            if storage.try_update_session_cursor(path, s.tree.cursor) {
+                s.cursor_dirty = false
+                return true
+            }
+        }
     }
     false
 }

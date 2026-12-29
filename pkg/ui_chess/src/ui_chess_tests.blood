@@ -2560,3 +2560,53 @@ test "phase2_release_policy_coalesced_dev_alerts_and_sanitized_report" {
     assert vs.len() == 1u64
     assert vs[0u64].code == "tree_cursor_oob"
 }
+
+test "phase1_perf_100ply_cursor_nav_zero_doc_dirty_and_batched_pv_moves" {
+    let app = BoardApp.new()
+    // Build a 100-ply legal mainline game (repeating knight maneuvers)
+    let ucis: [str; 4] = ["g1f3", "g8f6", "f3g1", "f6g8"]
+    let p = 0u64
+    while p < 100u64 {
+        let pos = app.current_position()
+        let mv = chess.parse_uci_move(pos, ucis[p % 4u64])?
+        let _ = app.tree.play_move(mv)?
+        p = p + 1u64
+    }
+    assert app.tree.nodes.len() == 101u64
+    app.storage_dirty = false
+    app.cursor_dirty = false
+
+    // Pure cursor navigation across 100 plies MUST set cursor_dirty=true and NEVER storage_dirty=true
+    app.update(Msg.StepStart)
+    assert app.tree.cursor == 0u64
+    assert app.cursor_dirty
+    assert !app.storage_dirty
+    let i = 0u64
+    while i < 100u64 {
+        app.update(Msg.StepForward)
+        i = i + 1u64
+    }
+    assert app.tree.cursor == 100u64
+    assert !app.storage_dirty
+    while i > 0u64 {
+        app.update(Msg.StepBack)
+        i = i - 1u64
+    }
+    assert app.tree.cursor == 0u64
+    assert !app.storage_dirty
+
+    // Msg.PlayPvMoves batches 3 moves into ONE PlaySfx effect (never 3x SFX spawns)
+    let pv_app = BoardApp.new()
+    let _ = pv_app.drain_host_effects()
+    pv_app.update(Msg.PlayPvMoves { moves_uci: ["e2e4", "e7e5", "g1f3"] })
+    assert pv_app.tree.cursor == 3u64
+    let effs = pv_app.drain_host_effects()
+    let sfx_cnt = 0u64
+    for e in move effs {
+        if e is HostEffect.PlaySfx { .. } {
+            sfx_cnt = sfx_cnt + 1u64
+        }
+    }
+    assert sfx_cnt == 1u64
+    assert check_invariants(pv_app).is_empty()
+}

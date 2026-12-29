@@ -427,7 +427,11 @@ pub fn draw_desktop_compact_inspector(
                 } else if !s.live_analysis.pvs.is_empty() {
                     let top = s.live_analysis.pvs[0u64]
                     let ev_s = format_desktop_eval_2dp(top.score)
-                    let pv_s = format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
+                    let pv_s = if s.cached_pv_san_gen == s.live_analysis.gen && !s.cached_pv_san.is_empty() {
+                        s.cached_pv_san[0u64].clone()
+                    } else {
+                        format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
+                    }
                     v.row("dci_ev_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: kit.desk_tab_active }) { mut v =>
                         v.text("dci_ev_t", ev_s, kit.text_side_active)
                     }
@@ -721,14 +725,18 @@ pub fn draw_desktop_human_lens_card(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
                 while mi < lim {
                     let mm = mpred.top_moves[mi]
                     let pct: i64 = std.num.clamp((mm.prob * 100.0 + 0.5).to_i64(), 0i64, 100i64)
-                    let mv_opt: Option<chess.Move> = try {
-                        .Some(chess.parse_uci_move(pos, mm.uci_move)?)
-                    } catch {
-                        chess.NotationError { .. } => .None
-                    }
-                    let san = match mv_opt {
-                        .Some(mv) => chess.move_to_san(pos, mv),
-                        .None => mm.uci_move.clone(),
+                    let san = if s.cached_maia_san_gen == s.analysis_inbox.focus_gen && mi < s.cached_maia_san.len() {
+                        s.cached_maia_san[mi].clone()
+                    } else {
+                        let mv_opt: Option<chess.Move> = try {
+                            .Some(chess.parse_uci_move(pos, mm.uci_move)?)
+                        } catch {
+                            chess.NotationError { .. } => .None
+                        }
+                        match mv_opt {
+                            .Some(mv) => chess.move_to_san(pos, mv),
+                            .None => mm.uci_move.clone(),
+                        }
                     }
                     let bar_w: f32 = std.num.max(4.0f32, (pct.to_f32() / 100.0) * 100.0)
                     v.row_at("hl_m", mi, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
@@ -1018,6 +1026,7 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
         guard = guard + 1u64
     }
 
+    let active_branch = s.tree.branch_path()
     let idx = 0u64
     let row_i = 0u64
     while idx < main_ids.len() {
@@ -1075,7 +1084,6 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
         }
 
         // Render any side variations branching off White's or Black's parent (full recursive depth!)
-        let active_branch = s.tree.branch_path()
         let w_parent = s.tree.nodes[wid].parent ?? 0u64
         let wp_kids = s.tree.nodes[w_parent].children
         if wp_kids.len() > 1u64 {

@@ -71,6 +71,51 @@ priv fn desktop_data_dir() -> str needs { std.sys.Env } {
     "/tmp/jchess"
 }
 
+priv fn spawn_detached_cmd(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => match child.detach() {
+            .Ok(_) => true,
+            .Err(de) => {
+                let std.sys.IoDetachError { child: ch, .. } = move de
+                ch.abort()
+                false
+            },
+        },
+        .None => false,
+    }
+}
+
+/// Non-blocking desktop SFX playback: plays pre-cached WAV directly via `paplay`/`aplay`/`afplay`
+/// (detached, zero UI-thread stall), falling back to detached helper generation on cache miss.
+priv fn play_sfx_nonblocking(assets_dir: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let wav = "${desktop_data_dir()}/sfx/${name}.wav"
+    if path_exists(wav) {
+        if spawn_detached_cmd("paplay", [wav.clone()]) { return }
+        if spawn_detached_cmd("aplay", ["-q", wav.clone()]) { return }
+        if spawn_detached_cmd("afplay", [wav.clone()]) { return }
+    }
+    if resolve_helper_path(assets_dir) is .Some(helper) {
+        let _ = spawn_detached_cmd("python3", [helper, "sfx", name.clone()])
+    }
+}
+
 priv fn run_python_capture(args: [str]) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("python3")
     for a in args {
@@ -636,7 +681,7 @@ pub fn drain_desktop_host_effects(
             ui_chess.HostEffect.RetryEngine => {},
             ui_chess.HostEffect.PlaySfx { name } => {
                 if app.sound_enabled {
-                    let _ = run_helper_sync(assets_dir, ["sfx", name])
+                    play_sfx_nonblocking(assets_dir, name)
                 }
             },
             ui_chess.HostEffect.SaveGameRecord { row, clear_active } => {

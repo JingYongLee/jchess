@@ -568,6 +568,106 @@ pub fn draw_board_annotations(
     }
 }
 
+priv fn parse_hex_rgb(hex: str) -> u32 {
+    let s = if hex.starts_with("#") { hex[1u64..hex.len()] } else { hex }
+    if s.len() != 6u64 {
+        return 0x38BDF8u32
+    }
+    let val = 0u32
+    let i = 0u64
+    while i < 6u64 {
+        let b = s.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else {
+            0u32
+        }
+        val = (val << 4u32) | d
+        i = i + 1u64
+    }
+    val
+}
+
+/// Native GPU `ui.canvas` board arrow renderer (zero SVG rasterization, zero 4 MiB texture uploads).
+/// Renders filled polygon shafts & arrowheads via `Ctx.tri_solid` plus agreement split-heads and badges.
+pub fn draw_engine_arrows_canvas(
+    mut v: ui.View<Msg>,
+    s: BoardApp,
+    board_px: f32,
+    sq_px: f32,
+) {
+    let specs = build_board_arrow_specs(s)
+    if specs.is_empty() {
+        return
+    }
+    let flipped = s.flipped
+    v.canvas("engine_arrows", ui.Size { w: board_px, h: board_px }) { mut c, _sz =>
+        let bi = specs.len()
+        while bi > 0u64 {
+            bi = bi - 1u64
+            let sp = specs[bi]
+            let fc = if flipped { (7u8 - sp.from.file).to_f32() } else { sp.from.file.to_f32() }
+            let fr = if flipped { sp.from.rank.to_f32() } else { (7u8 - sp.from.rank).to_f32() }
+            let tc = if flipped { (7u8 - sp.to.file).to_f32() } else { sp.to.file.to_f32() }
+            let tr = if flipped { sp.to.rank.to_f32() } else { (7u8 - sp.to.rank).to_f32() }
+            let fx0 = (fc + 0.5) * sq_px
+            let fy0 = (fr + 0.5) * sq_px
+            let tx0 = (tc + 0.5) * sq_px
+            let ty0 = (tr + 0.5) * sq_px
+            let dx = tx0 - fx0
+            let dy = ty0 - fy0
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > 2.0 {
+                let ux = dx / d
+                let uy = dy / d
+                let px = -uy
+                let py = ux
+                let off = sp.perp_offset_sq.to_f32() * sq_px
+                let fx = fx0 + px * off
+                let fy = fy0 + py * off
+                let tx = tx0 + px * off
+                let ty = ty0 + py * off
+                let sx = fx + ux * (sq_px * 0.25)
+                let sy = fy + uy * (sq_px * 0.25)
+                let ex = tx - ux * (sq_px * 0.09)
+                let ey = ty - uy * (sq_px * 0.09)
+                let head_len = sq_px * 0.34
+                let bx = ex - ux * head_len
+                let by = ey - uy * head_len
+                let sw = sq_px * 0.085
+                let hw = sq_px * 0.22
+                let alpha = try { std.num.parse_f64(sp.opacity)?.to_f32() } catch { std.Malformed { .. } => 0.85 }
+                let ink = ui.Color.from_rgb(parse_hex_rgb(sp.color_hex), alpha)
+                let p1 = ui.canvas.Pt { x: sx + px * sw, y: sy + py * sw }
+                let p2 = ui.canvas.Pt { x: bx + px * sw, y: by + py * sw }
+                let p3 = ui.canvas.Pt { x: bx + px * hw, y: by + py * hw }
+                let p4 = ui.canvas.Pt { x: ex, y: ey }
+                let p5 = ui.canvas.Pt { x: bx - px * hw, y: by - py * hw }
+                let p6 = ui.canvas.Pt { x: bx - px * sw, y: by - py * sw }
+                let p7 = ui.canvas.Pt { x: sx - px * sw, y: sy - py * sw }
+                // Shaft quad (2 solid triangles) + triangular arrowhead
+                c.tri_solid(p1, p2, p6, ink, 0u32)
+                c.tri_solid(p1, p6, p7, ink, 0u32)
+                c.tri_solid(p3, p4, p5, ink, 0u32)
+                if !sp.secondary_hex.is_empty() {
+                    let ink2 = ui.Color.from_rgb(parse_hex_rgb(sp.secondary_hex), 0.92)
+                    let mid_b = ui.canvas.Pt { x: bx, y: by }
+                    c.tri_solid(mid_b, p4, p5, ink2, 0u32)
+                }
+                if !sp.badge.is_empty() {
+                    let b_cx = fx + ux * (sq_px * 0.19)
+                    let b_cy = fy + uy * (sq_px * 0.19)
+                    c.arc(ui.canvas.Pt { x: b_cx, y: b_cy }, sq_px * 0.12, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 2.0, ink })
+                }
+            }
+        }
+    }
+}
+
 /// DroidChess-grade resizable board handle (`28dp` Portrait / `24dp` Landscape grab zone):
 /// smooth drag (`0.55..=1.00`) + tap-to-snap (`100%` <-> `72%` <-> `55%`), accent-tinted while dragging.
 pub fn draw_board_resize_handle(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, is_landscape: bool) {

@@ -39,23 +39,28 @@ pub fn OpeningBook.load_file(path: str) -> OpeningBook needs { std.sys.Fs } fail
     OpeningBook.from_tsv(text)
 }
 
-/// Walks backward from the current position along the selected branch's EPDs
-/// to the nearest named opening (supports transpositions and retains the last
-/// named opening after leaving book; Chess960 positions return `.None`).
+/// Walks lazily backward from `tree.cursor` via parent links, computing EPD one node at a time
+/// and stopping immediately on the first opening-book hit (`O(k)` instead of `O(ply)`).
+/// Chess960 positions return `.None`.
 pub fn OpeningBook.find_for_tree(book: OpeningBook, tree: chess.MoveTree) -> Option<OpeningEntry> {
-    if tree.nodes[0u64].pos.chess960 {
+    if tree.nodes.is_empty() || tree.nodes[0u64].pos.chess960 {
         return .None
     }
-    let epds = tree.branch_epds()
-    let i = epds.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if book.by_epd.get_view(epds[i]) is .Some(entry) {
+    let cur = tree.cursor
+    let steps = 0u64
+    while cur < tree.nodes.len() && steps < 512u64 {
+        let epd = tree.nodes[cur].pos.to_epd()
+        if book.by_epd.get_view(epd) is .Some(entry) {
             return .Some(OpeningEntry {
                 eco: entry.eco.clone(),
                 name: entry.name.clone(),
             })
         }
+        match tree.nodes[cur].parent {
+            .Some(p) => { cur = p },
+            .None => break,
+        }
+        steps = steps + 1u64
     }
     .None
 }

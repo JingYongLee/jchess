@@ -509,6 +509,11 @@ pub struct BoardApp {
     pub cloud_eval_active: bool = false
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
+    pub cursor_dirty: bool = false
+    pub cached_pv_san_gen: u64 = 0u64
+    pub cached_pv_san: Vec<str> = Vec.new<str>()
+    pub cached_maia_san_gen: u64 = 0u64
+    pub cached_maia_san: Vec<str> = Vec.new<str>()
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
@@ -1447,6 +1452,23 @@ pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
         }
         ki = ki + 1u64
     }
+    let cur_pos = s.current_position()
+    let msan = Vec.with_capacity<str>(pred.top_moves.len())
+    let mi = 0u64
+    let mlim = std.num.min(pred.top_moves.len(), 6u64)
+    while mi < mlim {
+        let u = pred.top_moves[mi].uci_move
+        let san = try {
+            let mv = chess.parse_uci_move(cur_pos, u)?
+            chess.move_to_san(cur_pos, mv)
+        } catch {
+            chess.NotationError { .. } => u.clone()
+        }
+        msan.push(san)
+        mi = mi + 1u64
+    }
+    s.cached_maia_san = move msan
+    s.cached_maia_san_gen = s.analysis_inbox.focus_gen
     s.maia2 = Maia2State.Ready { pred: .Some(move pred) }
     s.arrow_overlay_key = ""
 }
@@ -1580,7 +1602,7 @@ pub fn BoardApp.can_auto_queen_trigger_now(s: BoardApp) -> bool {
     false
 }
 
-pub fn BoardApp.on_position_changed(mut s: BoardApp) {
+priv fn on_cursor_navigated(mut s: BoardApp) {
     if !s.can_auto_queen_trigger_now() {
         s.underpromote_once = false
     }
@@ -1588,6 +1610,10 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     s.cloud_eval_active = false
     let next_gen = s.analysis_inbox.advance_focus()
     s.live_analysis.clear_for_gen(next_gen)
+    s.cached_pv_san.clear()
+    s.cached_pv_san_gen = next_gen
+    s.cached_maia_san.clear()
+    s.cached_maia_san_gen = next_gen
     if s.maia2.is_ready() {
         s.maia2 = Maia2State.Ready { pred: .None }
     }
@@ -1595,9 +1621,14 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     s.human_trap_uci = .None
     s.static_eval_summary = ""
     s.tablebase = TablebaseState.Idle
-    s.storage_dirty = true
+    s.cursor_dirty = true
     s.refresh_opening()
     s.refresh_chesscom_pos_cache()
+}
+
+pub fn BoardApp.on_position_changed(mut s: BoardApp) {
+    on_cursor_navigated(mut s)
+    s.storage_dirty = true
 }
 
 priv fn static_material_cp(pos: chess.Position) -> i32 {
@@ -2399,6 +2430,14 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
     let pos = s.current_position()
     let updated = s.analysis_inbox.drain_frame(pos, mut s.live_analysis)
     if updated && !s.live_analysis.pvs.is_empty() {
+        let pv_sans = Vec.with_capacity<str>(s.live_analysis.pvs.len())
+        let psi = 0u64
+        while psi < s.live_analysis.pvs.len() {
+            pv_sans.push(format_numbered_pv(pos, s.live_analysis.pvs[psi].pv_uci.view_of(), 8u64))
+            psi = psi + 1u64
+        }
+        s.cached_pv_san = move pv_sans
+        s.cached_pv_san_gen = s.live_analysis.gen
         let top = s.live_analysis.pvs[0u64]
         for pv in s.live_analysis.pvs {
             if pv.rank == 1u32 {
@@ -4694,8 +4733,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             let played_any = false
             for u in moves_uci {
-                if parse_uci_squares(u) is .Some((from, to)) {
-                    if try_move_squares(mut s, from, to) {
+                let cur_p = s.current_position()
+                let mv_opt: Option<chess.Move> = try {
+                    .Some(chess.parse_uci_move(cur_p, u)?)
+                } catch {
+                    chess.NotationError { .. } => .None
+                }
+                if mv_opt is .Some(mv) {
+                    let ok = try { let _ = s.tree.play_move(mv)?; true } catch { chess.NotationError { .. } => false }
+                    if ok {
                         played_any = true
                     } else {
                         break
@@ -4705,7 +4751,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 }
             }
             if played_any {
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
+                s.push_effect(HostEffect.PlaySfx { name: "move" })
             }
         },
         Msg.CopyText { text } => {
@@ -6001,27 +6049,27 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             let _ = s.tree.go_to(0u64)
             s.interaction = BoardInteraction.Idle
-            s.on_position_changed()
+            on_cursor_navigated(mut s)
         },
         Msg.StepBack => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             if s.tree.step_back() {
                 s.interaction = BoardInteraction.Idle
-                s.on_position_changed()
+                on_cursor_navigated(mut s)
             }
         },
         Msg.StepForward => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             if s.tree.step_forward() {
                 s.interaction = BoardInteraction.Idle
-                s.on_position_changed()
+                on_cursor_navigated(mut s)
             }
         },
         Msg.StepEnd => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing { return }
             while s.tree.step_forward() {}
             s.interaction = BoardInteraction.Idle
-            s.on_position_changed()
+            on_cursor_navigated(mut s)
         },
         Msg.SelectNode { node_id } => {
             s.context_menu = .None
@@ -6030,7 +6078,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             if s.tree.go_to(node_id) {
                 s.interaction = BoardInteraction.Idle
-                s.on_position_changed()
+                on_cursor_navigated(mut s)
             }
         },
         Msg.PromoteVariation { node_id } => {
@@ -6712,7 +6760,11 @@ priv fn draw_desktop_split_workbench(
                                 while pi < pv_count {
                                     let pv = s.live_analysis.pvs[pi]
                                     let ev2 = format_desktop_eval_2dp(pv.score)
-                                    let line_san = format_numbered_pv(pos, pv.pv_uci.view_of(), 8u64)
+                                    let line_san = if s.cached_pv_san_gen == s.live_analysis.gen && pi < s.cached_pv_san.len() {
+                                        s.cached_pv_san[pi].clone()
+                                    } else {
+                                        format_numbered_pv(pos, pv.pv_uci.view_of(), 8u64)
+                                    }
                                     let row_st = if pi == 0u64 { kit.desk_pv_best } else { kit.desk_pv_alt }
                                     v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 10.0, align: .Center, style: row_st }) { mut v =>
                                         v.on_click(Msg.PlayPvLine { index: pi })
@@ -7853,6 +7905,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if !hide_eval_now && s.board_right_gesture.is_none() {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                            } else {
+                                draw_engine_arrows_canvas(mut v, s, board_px, sq_px)
                             }
                         }
                         draw_board_annotations(mut v, s.tree.nodes[s.tree.cursor], board_px, sq_px, s.flipped)
@@ -8210,6 +8264,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if !hide_eval_now && s.board_right_gesture.is_none() {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
+                            } else {
+                                draw_engine_arrows_canvas(mut v, s, board_px, sq_px)
                             }
                         }
                         draw_board_annotations(mut v, s.tree.nodes[s.tree.cursor], board_px, sq_px, s.flipped)

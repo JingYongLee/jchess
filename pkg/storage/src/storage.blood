@@ -148,6 +148,7 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_schema(mut db)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
     let params = Vec.with_capacity<bsqlite.OwnedVal>(8u64)
     params.push(text_param(snap.pgn))
     params.push(bsqlite.OwnedVal.Int(snap.cursor_node.to_i64()))
@@ -184,6 +185,25 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
         p_ex.push(text_param(ev))
         let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_ex.view_of())?
         ep = ep + 1u64
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+/// Fast cursor-only update for navigation turns (skips full PGN re-export and schema migrations).
+pub fn update_session_cursor(path: str, cursor_node: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    p.push(bsqlite.OwnedVal.Int(cursor_node.to_i64()))
+    let _ = db.exec_params("UPDATE session_state SET cursor_node = ?1 WHERE id = 1", p.view_of())?
+}
+
+pub fn try_update_session_cursor(path: str, cursor_node: u64) -> bool needs { std.sys.Fs } {
+    try {
+        update_session_cursor(path, cursor_node)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false
     }
 }
 
