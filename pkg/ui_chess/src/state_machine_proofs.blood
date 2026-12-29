@@ -1,6 +1,6 @@
 namespace ui_chess
 
-// --- SM-5 Formal State-Machine Proofs via pkg/verify ---
+// --- SM-5 Formal State-Machine Proofs & Refinement Tests via pkg/verify ---
 
 @derive(Copy, Eq, Hash, Show)
 struct PlaySmState {
@@ -20,6 +20,7 @@ enum PlaySmAction {
     ArmResign
     Tick3s
     ConfirmResign
+    FlagExpire
     AnalyzeAfter
 }
 
@@ -53,6 +54,7 @@ impl verify.Model<PlaySmState, PlaySmAction> for PlaySmModel {
                 out.push(PlaySmAction.Tick3s)
                 out.push(PlaySmAction.ConfirmResign)
             }
+            out.push(PlaySmAction.FlagExpire)
         } else {
             out.push(PlaySmAction.AnalyzeAfter)
         }
@@ -78,6 +80,8 @@ impl verify.Model<PlaySmState, PlaySmAction> for PlaySmModel {
             PlaySmAction.AiMove => {
                 if s.turn_white == s.human_white || s.result != 0u8 { return .None }
                 next.turn_white = !s.turn_white
+                next.resign_armed = false
+                next.resign_ms = 0u16
             },
             PlaySmAction.ArmResign => {
                 next.resign_armed = true
@@ -90,12 +94,19 @@ impl verify.Model<PlaySmState, PlaySmAction> for PlaySmModel {
             PlaySmAction.ConfirmResign => {
                 if !s.resign_armed { return .None }
                 next.resign_armed = false
+                next.resign_ms = 0u16
+                next.result = 1u8
+            },
+            PlaySmAction.FlagExpire => {
+                if s.result != 0u8 { return .None }
+                next.resign_armed = false
+                next.resign_ms = 0u16
                 next.result = 1u8
             },
             PlaySmAction.AnalyzeAfter => {
                 next.mode = 0u8
-                next.result = 0u8
                 next.resign_armed = false
+                next.resign_ms = 0u16
             },
         }
         .Some(next)
@@ -109,6 +120,17 @@ impl verify.Model<PlaySmState, PlaySmAction> for PlaySmModel {
     }
 }
 
+priv fn project_play(app: BoardApp) -> PlaySmState {
+    PlaySmState {
+        mode: if app.play.is_active() { 1u8 } else { 0u8 },
+        result: if app.play.result == GameResult.Ongoing { 0u8 } else { 1u8 },
+        turn_white: app.current_position().side == chess.Side.White,
+        human_white: app.play.human_side == chess.Side.White,
+        resign_armed: app.play.resign_armed,
+        resign_ms: 0u16,
+    }
+}
+
 @derive(Copy, Eq, Hash, Show)
 struct AuxSmState {
     // ReviewState: 0=Idle, 1=Running, 2=Complete
@@ -119,6 +141,8 @@ struct AuxSmState {
     maia_phase: u8
     // LichessAuthState: 0=SignedOut, 1=Authorizing, 2=Connected
     auth_phase: u8
+    // ExplorerSource: 0=Public (Masters/Lichess), 1=MyGames (auth-gated)
+    explorer_source: u8
     // MastersFetchState: 0=Idle, 1=Loading, 2=Loaded
     masters_phase: u8
     // BleSessionState: 0=Idle, 1=Hosting, 2=Scanning, 3=Playing
@@ -137,8 +161,9 @@ enum AuxSmAction {
     StartAuth
     CompleteAuth
     DisconnectAuth
-    FetchMasters
-    MastersLoaded
+    FetchPublicExplorer
+    FetchMyGamesExplorer
+    ExplorerLoaded
     BleHost
     BlePlay
     BleMove
@@ -156,6 +181,7 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
             review_len: 0u8,
             maia_phase: 0u8,
             auth_phase: 0u8,
+            explorer_source: 0u8,
             masters_phase: 0u8,
             ble_phase: 0u8,
             ble_seq: 0u8,
@@ -177,9 +203,10 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
         if s.auth_phase == 1u8 { out.push(AuxSmAction.CompleteAuth) }
         if s.auth_phase == 2u8 {
             out.push(AuxSmAction.DisconnectAuth)
-            if s.masters_phase == 0u8 { out.push(AuxSmAction.FetchMasters) }
-            if s.masters_phase == 1u8 { out.push(AuxSmAction.MastersLoaded) }
+            if s.masters_phase != 1u8 { out.push(AuxSmAction.FetchMyGamesExplorer) }
         }
+        if s.masters_phase != 1u8 { out.push(AuxSmAction.FetchPublicExplorer) }
+        if s.masters_phase == 1u8 { out.push(AuxSmAction.ExplorerLoaded) }
         if s.ble_phase == 0u8 { out.push(AuxSmAction.BleHost) }
         if s.ble_phase == 1u8 { out.push(AuxSmAction.BlePlay) }
         if s.ble_phase == 3u8 && s.ble_seq < 2u8 { out.push(AuxSmAction.BleMove) }
@@ -214,13 +241,20 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
             AuxSmAction.CompleteAuth => { next.auth_phase = 2u8 },
             AuxSmAction.DisconnectAuth => {
                 next.auth_phase = 0u8
-                next.masters_phase = 0u8
+                if next.explorer_source == 1u8 {
+                    next.masters_phase = 0u8
+                }
             },
-            AuxSmAction.FetchMasters => {
-                if s.auth_phase != 2u8 { return .None }
+            AuxSmAction.FetchPublicExplorer => {
+                next.explorer_source = 0u8
                 next.masters_phase = 1u8
             },
-            AuxSmAction.MastersLoaded => { next.masters_phase = 2u8 },
+            AuxSmAction.FetchMyGamesExplorer => {
+                if s.auth_phase != 2u8 { return .None }
+                next.explorer_source = 1u8
+                next.masters_phase = 1u8
+            },
+            AuxSmAction.ExplorerLoaded => { next.masters_phase = 2u8 },
             AuxSmAction.BleHost => { next.ble_phase = 1u8; next.ble_seq = 0u8 },
             AuxSmAction.BlePlay => { next.ble_phase = 3u8; next.ble_seq = 0u8 },
             AuxSmAction.BleMove => { next.ble_seq = s.ble_seq + 1u8 },
@@ -233,8 +267,8 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
         if s.review_idx > s.review_len {
             broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("review_idx_oob")))
         }
-        if s.auth_phase == 0u8 && s.masters_phase != 0u8 {
-            broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("masters_fetch_while_signed_out")))
+        if s.auth_phase == 0u8 && s.explorer_source == 1u8 && s.masters_phase != 0u8 {
+            broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("my_games_fetch_while_signed_out")))
         }
         if s.ble_phase == 0u8 && s.ble_seq != 0u8 {
             broken.push(verify.FailureId.invariant("aux_sm", verify.FailureKind.Custom("ble_seq_nonzero_when_idle")))
@@ -252,6 +286,65 @@ test "verify_play_and_aux_state_machine_models" {
     let aux_res = aux_sp.explore(verify.ExploreOptions {})
     assert aux_res.is_exhausted()
     assert aux_res.states_len() >= 50u64
+}
+
+test "play_sm_refinement_matches_real_board_app" {
+    let m = PlaySmModel {}
+    let app = BoardApp.new()
+    app.invariant_mode = InvariantMode.Fail
+
+    // Step 1: StartWhite
+    let s0 = project_play(app)
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+    app.update(Msg.PlaySelectSide { side: PlaySideChoice.White })
+    app.update(Msg.PlayStartGame)
+    let s1 = project_play(app)
+    assert m.step(s0, PlaySmAction.StartWhite) == .Some(s1)
+
+    // Step 2: HumanMove (1. e4)
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    let s2 = project_play(app)
+    assert m.step(s1, PlaySmAction.HumanMove) == .Some(s2)
+
+    // Step 3: ArmResign
+    app.update(Msg.PlayResignTap)
+    let s3 = project_play(app)
+    assert m.step(s2, PlaySmAction.ArmResign) == .Some(s3)
+
+    // Step 4: Tick3s disarms resign
+    let _ = app.play.tick_resign_timeout(3100i64)
+    let s4 = project_play(app)
+    assert m.step(s3, PlaySmAction.Tick3s) == .Some(s4)
+
+    // Step 5: ArmResign + ConfirmResign
+    app.update(Msg.PlayResignTap)
+    let s5 = project_play(app)
+    assert m.step(s4, PlaySmAction.ArmResign) == .Some(s5)
+    app.update(Msg.PlayResignTap)
+    let s6 = project_play(app)
+    assert m.step(s5, PlaySmAction.ConfirmResign) == .Some(s6)
+
+    // Step 6: AnalyzeAfter preserves result and disarms resign
+    app.update(Msg.PlayAnalyzeAfterGame)
+    let s7 = project_play(app)
+    assert m.step(s6, PlaySmAction.AnalyzeAfter) == .Some(s7)
+    assert check_invariants(app).is_empty()
+
+    // Step 7: FlagExpire while resign_armed matches model
+    let app2 = BoardApp.new()
+    app2.play_draft.opponent = PlayOpponent.Stockfish
+    app2.play_draft.side_choice = PlaySideChoice.White
+    app2.play_draft.tc = TimeControl { base_ms: 1_000i64 }
+    app2.update(Msg.PlayStartGame)
+    app2.play.clock.white_ms = 50i64
+    app2.play.clock.last_tick_ns = 1_000_000_000u64
+    app2.update(Msg.PlayResignTap)
+    let f0 = project_play(app2)
+    let _ = android_tick_state(mut app2, 1_500_000_000u64, 500i64)
+    let f1 = project_play(app2)
+    assert m.step(f0, PlaySmAction.FlagExpire) == .Some(f1)
+    assert check_invariants(app2).is_empty()
 }
 
 test "play_turn_gating_resign_timeout_and_fifo_effects" {
@@ -294,4 +387,48 @@ test "play_turn_gating_resign_timeout_and_fifo_effects" {
     assert effs[0u64] is HostEffect.ClipboardCopyFen { .. }
     assert effs[1u64] is HostEffect.LichessAuth
     assert app.drain_host_effects().is_empty()
+}
+
+test "clock_fischer_delay_and_premove_replacement_lifecycle" {
+    // 1. Fischer increment adds bonus on move completion
+    let tc_fisch = TimeControl { base_ms: 60_000i64, bonus_ms: 2_000i64, bonus_mode: BonusMode.Fischer }
+    let clk = ClockState.for_tc(tc_fisch)
+    clk.last_tick_ns = 1_000_000_000u64
+    assert clk.tick(tc_fisch, chess.Side.White, 2_000_000_000u64).is_none()
+    assert clk.white_ms == 59_000i64
+    clk.on_move_completed(tc_fisch, chess.Side.White)
+    assert clk.white_ms == 61_000i64
+
+    // 2. Simple Delay protects main clock during delay window
+    let tc_del = TimeControl { base_ms: 60_000i64, bonus_ms: 3_000i64, bonus_mode: BonusMode.SimpleDelay }
+    let clk_d = ClockState.for_tc(tc_del)
+    clk_d.last_tick_ns = 1_000_000_000u64
+    assert clk_d.tick(tc_del, chess.Side.White, 3_000_000_000u64).is_none()
+    assert clk_d.white_ms == 60_000i64
+    assert clk_d.delay_remaining_ms == 1_000i64
+
+    // 3. Premove queueing, replacement, and cancellation on opponent's turn
+    let app = BoardApp.new()
+    app.play_draft.opponent = PlayOpponent.Stockfish
+    app.play_draft.side_choice = PlaySideChoice.White
+    app.play_draft.premoves_enabled = true
+    app.update(Msg.PlayStartGame)
+    // Play 1. e4 so it is Black (AI)'s turn
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    // Queue premove d2->d4
+    let d2 = chess.Square { file: 3u8, rank: 1u8 }
+    let d4 = chess.Square { file: 3u8, rank: 3u8 }
+    let f1 = chess.Square { file: 5u8, rank: 0u8 }
+    let c4 = chess.Square { file: 2u8, rank: 3u8 }
+    app.update(Msg.TapSquare { sq: d2 })
+    app.update(Msg.TapSquare { sq: d4 })
+    assert app.play.premove == .Some(Premove { from: d2, to: d4 })
+    // Replace premove with Bf1->c4
+    app.update(Msg.TapSquare { sq: f1 })
+    app.update(Msg.TapSquare { sq: c4 })
+    assert app.play.premove == .Some(Premove { from: f1, to: c4 })
+    // Tapping an empty non-target cancels premove
+    app.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 4u8 } })
+    assert app.play.premove.is_none()
 }
