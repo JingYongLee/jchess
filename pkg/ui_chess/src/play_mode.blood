@@ -375,6 +375,19 @@ pub enum AppMode {
 }
 
 pub const RESIGN_ARM_TIMEOUT_MS: i64 = 3_000i64
+pub const BLE_RECONNECT_GRACE_NS: u64 = 60_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum BleRecoveryPhase {
+    Connected
+    Reconnecting { deadline_ns: u64, remaining_sec: i32 }
+    Synchronizing { deadline_ns: u64, remaining_sec: i32 }
+    Claimable
+}
+
+pub fn BleRecoveryPhase.is_clocks_frozen(r: BleRecoveryPhase) -> bool {
+    r != BleRecoveryPhase.Connected
+}
 
 /// Separate draft state for Play Setup & BLE Lobby so editing options never mutates an active game.
 @derive(Copy, Eq, Show)
@@ -435,8 +448,18 @@ pub struct PlaySession {
     pub custom_minutes: u32 = 5u32
     pub custom_bonus_sec: u32 = 0u32
     pub ble_match_id: u64 = 0u64
+    pub ble_epoch: u32 = 1u32
     pub ble_vs_splash_ms: i32 = 0i32
     pub ble_peer_name: str = ""
+    pub ble_recovery: BleRecoveryPhase = BleRecoveryPhase.Connected
+    pub draw_offer_id: u64 = 0u64
+    pub peer_draw_offer_id: u64 = 0u64
+    pub revoked_draw_offer_id: u64 = 0u64
+    pub rematch_offered_by_peer: bool = false
+    pub rematch_offer_sent: bool = false
+    pub rematch_pending_match_id: u64 = 0u64
+    pub last_completed_ble_match_id: u64 = 0u64
+    pub last_completed_ble_result: GameResult = GameResult.Ongoing
 }
 
 /// Computes a realistic human-like AI think delay (ms) scaled by legal-move complexity,

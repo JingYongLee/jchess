@@ -90,6 +90,7 @@ pub enum StatusBanner {
     MastersSignedOut
     MastersRateLimited
     ImportError
+    MatchDisputed
 }
 
 @derive(Copy, Eq, Show)
@@ -305,6 +306,7 @@ pub enum Msg {
     PlayStartGame
     PlayTakeback
     PlayOfferDraw
+    PlayCancelDraw
     PlayResignTap
     PlayRematch
     PlayAnalyzeAfterGame
@@ -317,6 +319,10 @@ pub enum Msg {
     BleDisconnect
     BleAcceptDraw
     BleDeclineDraw
+    BleAcceptRematch
+    BleDeclineRematch
+    BleClaimVictory
+    BleClaimDraw
     DismissVsSplash
     CancelWeightDownload { kind: u8 }
 }
@@ -1644,6 +1650,127 @@ pub fn BoardApp.apply_download_status(mut s: BoardApp, id: str, status_line: str
 
 /// Applies peer-to-peer BLE GATT events pushed from Android's `BleChessTransport`.
 pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
+    if payload.starts_with("J2|") {
+        if decode_j2(payload) is .Some(pkt) {
+            if pkt.kind == "DRAW" {
+                if pkt.payload == "OFFER" {
+                    if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                        s.play.draw_offered_by_peer = true
+                        s.play.peer_draw_offer_id = pkt.id
+                        if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+                            s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: true }
+                        }
+                    }
+                } else if pkt.payload == "REVOKE" {
+                    s.play.revoked_draw_offer_id = pkt.id
+                    if s.play.peer_draw_offer_id == pkt.id || pkt.id == 0u64 {
+                        s.play.draw_offered_by_peer = false
+                        if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+                            s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+                        }
+                    }
+                } else if pkt.payload == "ACCEPT" {
+                    if pkt.id != 0u64 && pkt.id == s.play.revoked_draw_offer_id {
+                        return
+                    }
+                    if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                        if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+                            s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+                        }
+                        s.finish_game(GameResult.Draw { reason: 5u8 })
+                    }
+                } else if pkt.payload == "DECLINE" {
+                    s.play.draw_offer_sent = false
+                    if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+                        s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+                    }
+                }
+            } else if pkt.kind == "REMATCH" {
+                if pkt.payload == "REQ" {
+                    s.play.rematch_offered_by_peer = true
+                    s.play.rematch_pending_match_id = pkt.id
+                } else if pkt.payload == "DEC" {
+                    s.play.rematch_offer_sent = false
+                    s.play.rematch_pending_match_id = 0u64
+                } else if pkt.payload == "ACC" {
+                    s.start_ble_rematch_session(pkt.id)
+                }
+            } else if pkt.kind == "END" {
+                let peer_res = if pkt.payload == "RESIGN" {
+                    match s.play.human_side {
+                        chess.Side.White => GameResult.WhiteWins { reason: 3u8 },
+                        chess.Side.Black => GameResult.BlackWins { reason: 3u8 },
+                    }
+                } else if pkt.payload == "CLAIM_WIN" {
+                    match s.play.human_side {
+                        chess.Side.White => GameResult.BlackWins { reason: 7u8 },
+                        chess.Side.Black => GameResult.WhiteWins { reason: 7u8 },
+                    }
+                } else if pkt.payload == "CLAIM_DRAW" {
+                    GameResult.Draw { reason: 8u8 }
+                } else {
+                    GameResult.Ongoing
+                }
+                if peer_res != GameResult.Ongoing {
+                    if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                        s.finish_game(peer_res)
+                    } else if s.play.last_completed_ble_match_id == pkt.match_id && s.play.last_completed_ble_result != peer_res {
+                        s.banner = StatusBanner.MatchDisputed
+                        let mid_key = "ble-${pkt.match_id}"
+                        let si = 0u64
+                        while si < s.saved_games.len() {
+                            if s.saved_games[si].match_id == mid_key {
+                                s.saved_games[si].reason = "Disputed"
+                                let disp_row = clone_saved_game_row(s.saved_games[si])
+                                s.push_effect(HostEffect.SaveGameRecord { row: disp_row, clear_active: false })
+                                break
+                            }
+                            si = si + 1u64
+                        }
+                    }
+                }
+            } else if pkt.kind == "RESUME" || pkt.kind == "SYNC" {
+                if s.play.is_active() && s.play.result == GameResult.Ongoing && pkt.match_id == s.play.ble_match_id {
+                    let sp = pkt.payload.split("|")
+                    if sp.len() >= 4u64 {
+                        let rw = try { std.text.parse_i64(sp[2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => s.play.clock.white_ms }
+                        let rb = try { std.text.parse_i64(sp[3u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => s.play.clock.black_ms }
+                        s.play.clock.white_ms = std.num.max(0i64, rw)
+                        s.play.clock.black_ms = std.num.max(0i64, rb)
+                    }
+                    s.play.clock.last_tick_ns = s.last_tick_ns
+                    s.play.ble_recovery = BleRecoveryPhase.Connected
+                    if s.ble is BleSessionState.Reconnecting { peer_name } {
+                        s.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: peer_name.clone(), seq: pkt.id.to_u32(), pending_offer: false }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if payload.starts_with("BLE_LINK_LOST|") {
+        if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer && s.play.result == GameResult.Ongoing {
+            // Resolve any already-due flag BEFORE freezing clocks for recovery
+            if s.play.ble_recovery == BleRecoveryPhase.Connected && s.play.tc.base_ms > 0i64 && s.last_tick_ns > 0u64 {
+                if s.play.clock.tick(s.play.tc, s.current_position().side, s.last_tick_ns) is .Some(flag_res) {
+                    s.finish_game(flag_res)
+                    return
+                }
+            }
+            // Duplicate link-down NEVER extends deadline
+            if s.play.ble_recovery == BleRecoveryPhase.Connected {
+                let dl = s.last_tick_ns + BLE_RECONNECT_GRACE_NS
+                s.play.ble_recovery = BleRecoveryPhase.Reconnecting { deadline_ns: dl, remaining_sec: 60i32 }
+                if s.ble is BleSessionState.Playing { peer_name, .. } {
+                    s.ble = BleSessionState.Reconnecting { peer_name: peer_name.clone() }
+                }
+                s.checkpoint_active_match()
+            }
+        } else if s.ble is BleSessionState.Hosting { .. } || s.ble is BleSessionState.Connecting {
+            s.ble = BleSessionState.Idle
+        }
+        return
+    }
     if payload.starts_with("BLE_STATUS|") {
         let msg = payload.replace("BLE_STATUS|", "")
         if msg == "Peer disconnected" || msg == "Disconnected" {
@@ -1853,6 +1980,11 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         }
     } else if payload == "BLE_DRAW_DECLINE" {
         s.play.draw_offer_sent = false
+        if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
+            s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
+        }
+    } else if payload == "BLE_DRAW_REVOKE" {
+        s.play.draw_offered_by_peer = false
         if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
             s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
         }
@@ -2223,6 +2355,7 @@ priv fn BoardApp.after_move_played(
         s.play.clock.on_move_completed(s.play.tc, mover)
         s.play.disarm_resign()
         s.play.draw_offer_sent = false
+        s.play.draw_offered_by_peer = false
         s.play.pass_play_draw_armed = false
         // Transmit the move BEFORE terminal lock so mating/drawing moves always reach the peer.
         if s.play.opponent == PlayOpponent.BluetoothPeer && mover == s.play.human_side {
@@ -2446,6 +2579,13 @@ pub fn BoardApp.finish_game(mut s: BoardApp, result: GameResult) {
         return
     }
     s.play.result = result
+    s.play.ble_recovery = BleRecoveryPhase.Connected
+    s.play.rematch_offered_by_peer = false
+    s.play.rematch_offer_sent = false
+    if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.ble_match_id != 0u64 {
+        s.play.last_completed_ble_match_id = s.play.ble_match_id
+        s.play.last_completed_ble_result = result
+    }
     s.clear_pending_play_actions()
     let code = result.reason_code()
     if code == 2u8 {
@@ -2515,9 +2655,38 @@ pub fn BoardApp.execute_queued_premove(mut s: BoardApp) -> bool {
     false
 }
 
+priv fn BoardApp.start_ble_rematch_session(mut s: BoardApp, new_match_id: u64) {
+    s.play.mode = AppMode.Playing
+    s.play.result = GameResult.Ongoing
+    s.play.ble_match_id = new_match_id
+    s.play.ble_epoch = 1u32
+    s.play.ble_recovery = BleRecoveryPhase.Connected
+    s.play.rematch_offered_by_peer = false
+    s.play.rematch_offer_sent = false
+    s.play.rematch_pending_match_id = 0u64
+    s.clear_pending_play_actions()
+    s.play.ble_vs_splash_ms = if s.reduced_motion { 0i32 } else { 2200i32 }
+    s.play.clock = ClockState.for_tc(s.play.tc)
+    s.play.clock_history.clear()
+    s.tree = if s.chess960 {
+        chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
+    } else {
+        chess.MoveTree.startpos()
+    }
+    s.node_eval_ids.clear()
+    s.node_eval_scores.clear()
+    s.node_eval_best.clear()
+    s.interaction = BoardInteraction.Idle
+    s.review_state = ReviewState.Idle
+    if s.ble is BleSessionState.Playing { role, peer_name, .. } {
+        s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq: 0u32, pending_offer: false }
+    }
+    s.on_position_changed()
+}
+
 /// Shared host-loop time advancement for Android, Desktop, and iOS.
 /// Enforces strict clock-before-AI ordering: elapsed time is charged and flags settle
-/// BEFORE any delayed AI move fires.
+/// BEFORE any delayed AI move fires. Freezes chess clocks during BLE disconnect recovery.
 pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
     let dirty = false
     s.last_tick_ns = now_ns
@@ -2529,13 +2698,48 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
         s.play.ble_vs_splash_ms = if rem > 0i32 { rem } else { 0i32 }
         dirty = true
     }
-    if s.play.is_active() && s.play.result == GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
-        if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
-            s.finish_game(flag_res)
-        } else if s.play.clock.just_crossed_low {
-            s.push_effect(HostEffect.PlaySfx { name: "low_time" })
+    if s.play.is_active() && s.play.result == GameResult.Ongoing {
+        match s.play.ble_recovery {
+            BleRecoveryPhase.Reconnecting { deadline_ns, remaining_sec } => {
+                s.play.clock.last_tick_ns = now_ns
+                if now_ns >= deadline_ns {
+                    s.play.ble_recovery = BleRecoveryPhase.Claimable
+                    dirty = true
+                } else {
+                    let rem_s = (((deadline_ns - now_ns) + 1_000_000_000u64 - 1u64) / 1_000_000_000u64).to_i32()
+                    if rem_s != remaining_sec {
+                        s.play.ble_recovery = BleRecoveryPhase.Reconnecting { deadline_ns, remaining_sec: rem_s }
+                        dirty = true
+                    }
+                }
+            },
+            BleRecoveryPhase.Synchronizing { deadline_ns, remaining_sec } => {
+                s.play.clock.last_tick_ns = now_ns
+                if now_ns >= deadline_ns {
+                    s.play.ble_recovery = BleRecoveryPhase.Claimable
+                    dirty = true
+                } else {
+                    let rem_s = (((deadline_ns - now_ns) + 1_000_000_000u64 - 1u64) / 1_000_000_000u64).to_i32()
+                    if rem_s != remaining_sec {
+                        s.play.ble_recovery = BleRecoveryPhase.Synchronizing { deadline_ns, remaining_sec: rem_s }
+                        dirty = true
+                    }
+                }
+            },
+            BleRecoveryPhase.Claimable => {
+                s.play.clock.last_tick_ns = now_ns
+            },
+            BleRecoveryPhase.Connected => {
+                if s.play.tc.base_ms > 0i64 {
+                    if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
+                        s.finish_game(flag_res)
+                    } else if s.play.clock.just_crossed_low {
+                        s.push_effect(HostEffect.PlaySfx { name: "low_time" })
+                    }
+                    dirty = true
+                }
+            },
         }
-        dirty = true
     }
     if s.tick_pending_ai_move(dt_ms) {
         dirty = true
@@ -4649,7 +4853,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if s.play.opponent == PlayOpponent.BluetoothPeer {
                     if !s.play.draw_offer_sent {
                         s.play.draw_offer_sent = true
-                        s.push_effect(HostEffect.BleCommand { cmd: "DRAW_OFFER" })
+                        s.play.draw_offer_id = s.play.draw_offer_id + 1u64
+                        let pkt = encode_j2(J2Packet {
+                            match_id: s.play.ble_match_id,
+                            epoch: s.play.ble_epoch,
+                            kind: "DRAW",
+                            id: s.play.draw_offer_id,
+                            payload: "OFFER",
+                        })
+                        s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
                     }
                 } else if s.play.opponent == PlayOpponent.PassAndPlay {
                     if !s.play.pass_play_draw_armed {
@@ -4664,6 +4876,24 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     if s.tree.repetition_level() != chess.RepetitionLevel.None || (plies >= 40u64 && near_equal) {
                         s.finish_game(GameResult.Draw { reason: 5u8 })
                     }
+                }
+            }
+        },
+        Msg.PlayCancelDraw => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                if s.play.opponent == PlayOpponent.PassAndPlay {
+                    s.play.pass_play_draw_armed = false
+                } else if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.draw_offer_sent {
+                    s.play.draw_offer_sent = false
+                    s.play.revoked_draw_offer_id = s.play.draw_offer_id
+                    let pkt = encode_j2(J2Packet {
+                        match_id: s.play.ble_match_id,
+                        epoch: s.play.ble_epoch,
+                        kind: "DRAW",
+                        id: s.play.draw_offer_id,
+                        payload: "REVOKE",
+                    })
+                    s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
                 }
             }
         },
@@ -4690,14 +4920,25 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.PlayRematch => {
+            if s.play.opponent == PlayOpponent.BluetoothPeer {
+                if !s.play.rematch_offer_sent {
+                    let next_mid = if s.play.ble_match_id != 0u64 { s.play.ble_match_id + 1u64 } else { (s.last_tick_ns % 999_999u64) + 1u64 }
+                    s.play.rematch_offer_sent = true
+                    s.play.rematch_pending_match_id = next_mid
+                    let pkt = encode_j2(J2Packet {
+                        match_id: s.play.ble_match_id,
+                        epoch: s.play.ble_epoch,
+                        kind: "REMATCH",
+                        id: next_mid,
+                        payload: "REQ",
+                    })
+                    s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+                }
+                return
+            }
             s.play.mode = AppMode.Playing
             s.play.result = GameResult.Ongoing
-            s.play.resign_armed = false
-            s.play.resign_arm_elapsed_ms = 0i64
-            s.play.draw_offered_by_peer = false
-            s.play.draw_offer_sent = false
-            s.play.pass_play_draw_armed = false
-            s.play.ai_requested_cursor = .None
+            s.clear_pending_play_actions()
             s.play.clock = ClockState.for_tc(s.play.tc)
             s.play.clock_history.clear()
             s.tree = if s.chess960 {
@@ -4710,13 +4951,6 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.node_eval_best.clear()
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
-            if s.play.opponent == PlayOpponent.BluetoothPeer {
-                s.play.ble_vs_splash_ms = if s.reduced_motion { 0i32 } else { 2200i32 }
-                if s.ble is BleSessionState.Playing { role, peer_name, .. } {
-                    s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq: 0u32, pending_offer: false }
-                }
-                s.push_effect(HostEffect.BleCommand { cmd: "REMATCH" })
-            }
             s.on_position_changed()
         },
         Msg.PlayAnalyzeAfterGame => {
@@ -4830,7 +5064,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
                 s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
             }
-            s.push_effect(HostEffect.BleCommand { cmd: "DRAW_ACCEPT" })
+            let pkt = encode_j2(J2Packet {
+                match_id: s.play.ble_match_id,
+                epoch: s.play.ble_epoch,
+                kind: "DRAW",
+                id: s.play.peer_draw_offer_id,
+                payload: "ACCEPT",
+            })
+            s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
             s.finish_game(GameResult.Draw { reason: 5u8 })
         },
         Msg.BleDeclineDraw => {
@@ -4838,7 +5079,73 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.ble is BleSessionState.Playing { role, peer_name, seq, .. } {
                 s.ble = BleSessionState.Playing { role, peer_name: peer_name.clone(), seq, pending_offer: false }
             }
-            s.push_effect(HostEffect.BleCommand { cmd: "DRAW_DECLINE" })
+            let pkt = encode_j2(J2Packet {
+                match_id: s.play.ble_match_id,
+                epoch: s.play.ble_epoch,
+                kind: "DRAW",
+                id: s.play.peer_draw_offer_id,
+                payload: "DECLINE",
+            })
+            s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+        },
+        Msg.BleAcceptRematch => {
+            let next_mid = if s.play.rematch_pending_match_id != 0u64 {
+                s.play.rematch_pending_match_id
+            } else {
+                s.play.ble_match_id + 1u64
+            }
+            let pkt = encode_j2(J2Packet {
+                match_id: s.play.ble_match_id,
+                epoch: s.play.ble_epoch,
+                kind: "REMATCH",
+                id: next_mid,
+                payload: "ACC",
+            })
+            s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+            s.start_ble_rematch_session(next_mid)
+        },
+        Msg.BleDeclineRematch => {
+            let next_mid = s.play.rematch_pending_match_id
+            s.play.rematch_offered_by_peer = false
+            s.play.rematch_pending_match_id = 0u64
+            let pkt = encode_j2(J2Packet {
+                match_id: s.play.ble_match_id,
+                epoch: s.play.ble_epoch,
+                kind: "REMATCH",
+                id: next_mid,
+                payload: "DEC",
+            })
+            s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+        },
+        Msg.BleClaimVictory => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing && s.play.ble_recovery == BleRecoveryPhase.Claimable {
+                let res = match s.play.human_side {
+                    chess.Side.White => GameResult.WhiteWins { reason: 7u8 },
+                    chess.Side.Black => GameResult.BlackWins { reason: 7u8 },
+                }
+                let pkt = encode_j2(J2Packet {
+                    match_id: s.play.ble_match_id,
+                    epoch: s.play.ble_epoch,
+                    kind: "END",
+                    id: 0u64,
+                    payload: "CLAIM_WIN",
+                })
+                s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+                s.finish_game(res)
+            }
+        },
+        Msg.BleClaimDraw => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing && s.play.ble_recovery == BleRecoveryPhase.Claimable {
+                let pkt = encode_j2(J2Packet {
+                    match_id: s.play.ble_match_id,
+                    epoch: s.play.ble_epoch,
+                    kind: "END",
+                    id: 0u64,
+                    payload: "CLAIM_DRAW",
+                })
+                s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+                s.finish_game(GameResult.Draw { reason: 8u8 })
+            }
         },
         Msg.DismissVsSplash => {
             s.play.ble_vs_splash_ms = 0i32
@@ -5586,6 +5893,7 @@ priv fn draw_desktop_split_workbench(
                         StatusBanner.MastersSignedOut => "Connect Lichess for Explorer",
                         StatusBanner.MastersRateLimited => "Explorer paused (60s)",
                         StatusBanner.ImportError => "Invalid FEN or PGN",
+                        StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
                         StatusBanner.None => "",
                     }
                     v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
@@ -5614,6 +5922,39 @@ priv fn draw_desktop_split_workbench(
                         }
                         v.button_styled("dr_ok", "Accept", kit.desk_icon_btn_active, Msg.BleAcceptDraw)
                         v.button_styled("dr_no", "Decline", kit.desk_tab_idle, Msg.BleDeclineDraw)
+                    }
+                }
+                if s.play.rematch_offered_by_peer {
+                    v.row("rmch_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
+                        v.row("rmch_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("rmch_t", "Opponent wants a rematch", kit.text_primary)
+                        }
+                        v.button_styled("rmch_ok", "Accept Rematch", kit.btn_active, Msg.BleAcceptRematch)
+                        v.button_styled("rmch_no", "Decline", kit.desk_tab_idle, Msg.BleDeclineRematch)
+                    }
+                }
+                if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                    match s.play.ble_recovery {
+                        BleRecoveryPhase.Reconnecting { remaining_sec, .. } => {
+                            v.row("ble_rec_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
+                                v.text("ble_rec_t", "Peer disconnected · Clocks paused · ${remaining_sec}s", kit.text_primary)
+                            }
+                        },
+                        BleRecoveryPhase.Synchronizing { remaining_sec, .. } => {
+                            v.row("ble_rec_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
+                                v.text("ble_rec_t", "Reconnecting & syncing board… ${remaining_sec}s", kit.text_primary)
+                            }
+                        },
+                        BleRecoveryPhase.Claimable => {
+                            v.row("ble_clm_b", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
+                                v.row("ble_clm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("ble_clm_t", "Opponent disconnected", kit.text_primary)
+                                }
+                                v.button_styled("ble_clm_w", "Claim Victory", kit.btn_active, Msg.BleClaimVictory)
+                                v.button_styled("ble_clm_d", "Claim Draw", kit.desk_tab_idle, Msg.BleClaimDraw)
+                            }
+                        },
+                        BleRecoveryPhase.Connected => {},
                     }
                 }
 
@@ -5693,9 +6034,14 @@ priv fn draw_desktop_split_workbench(
                     if can_undo {
                         v.button_styled("df_undo", "Undo", kit.desk_footer_btn, Msg.PlayTakeback)
                     }
-                    let draw_armed = s.play.pass_play_draw_armed || s.play.draw_offer_sent || s.play.draw_offered_by_peer
-                    let draw_lbl = if s.play.pass_play_draw_armed || s.play.draw_offered_by_peer { "Agree?" } else if s.play.draw_offer_sent { "Offered" } else { "Draw" }
-                    v.button_styled("df_draw", draw_lbl, if draw_armed { kit.desk_icon_btn_active } else { kit.desk_footer_btn }, Msg.PlayOfferDraw)
+                    if s.play.opponent == PlayOpponent.PassAndPlay && s.play.pass_play_draw_armed {
+                        v.button_styled("df_dr_ok", "Agree Draw", kit.desk_icon_btn_active, Msg.PlayOfferDraw)
+                        v.button_styled("df_dr_no", "Cancel", kit.desk_footer_btn, Msg.PlayCancelDraw)
+                    } else if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.draw_offer_sent {
+                        v.button_styled("df_draw", "Cancel Draw", kit.desk_icon_btn_active, Msg.PlayCancelDraw)
+                    } else {
+                        v.button_styled("df_draw", "Draw", kit.desk_footer_btn, Msg.PlayOfferDraw)
+                    }
                     v.button_styled("df_res", if s.play.resign_armed { "Resign?" } else { "Resign" }, if s.play.resign_armed { kit.btn_destructive } else { kit.desk_footer_btn }, Msg.PlayResignTap)
                 } else {
                     let st_back = if can_back { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
@@ -5753,6 +6099,7 @@ priv fn draw_two_tab_workspace(
                 StatusBanner.MastersSignedOut => "Connect Lichess for Masters",
                 StatusBanner.MastersRateLimited => "Masters paused (60s)",
                 StatusBanner.ImportError => "Invalid FEN or PGN",
+                StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
                 StatusBanner.None => "",
             }
             v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
@@ -5783,6 +6130,39 @@ priv fn draw_two_tab_workspace(
                 }
                 v.button_styled("dr_ok", "Accept", kit.tape_active, Msg.BleAcceptDraw)
                 v.button_styled("dr_no", "Decline", kit.tape_chip, Msg.BleDeclineDraw)
+            }
+        }
+        if s.play.rematch_offered_by_peer {
+            v.row("rmch_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                v.row("rmch_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("rmch_t", "Rematch requested", kit.text_primary)
+                }
+                v.button_styled("rmch_ok", "Accept", kit.btn_active, Msg.BleAcceptRematch)
+                v.button_styled("rmch_no", "Decline", kit.tape_chip, Msg.BleDeclineRematch)
+            }
+        }
+        if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            match s.play.ble_recovery {
+                BleRecoveryPhase.Reconnecting { remaining_sec, .. } => {
+                    v.row("ble_rec_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                        v.text("ble_rec_t", "Peer disconnected · Clocks paused · ${remaining_sec}s", kit.text_primary)
+                    }
+                },
+                BleRecoveryPhase.Synchronizing { remaining_sec, .. } => {
+                    v.row("ble_rec_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                        v.text("ble_rec_t", "Syncing board… ${remaining_sec}s", kit.text_primary)
+                    }
+                },
+                BleRecoveryPhase.Claimable => {
+                    v.row("ble_clm_b", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                        v.row("ble_clm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("ble_clm_t", "Opponent gone", kit.text_primary)
+                        }
+                        v.button_styled("ble_clm_w", "Claim Victory", kit.btn_active, Msg.BleClaimVictory)
+                        v.button_styled("ble_clm_d", "Claim Draw", kit.tape_chip, Msg.BleClaimDraw)
+                    }
+                },
+                BleRecoveryPhase.Connected => {},
             }
         }
 

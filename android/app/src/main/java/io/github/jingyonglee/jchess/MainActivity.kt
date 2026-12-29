@@ -45,6 +45,10 @@ class MainActivity : ComponentActivity() {
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                if (st == BluetoothAdapter.STATE_OFF || st == BluetoothAdapter.STATE_TURNING_OFF) {
+                    bleTransport?.onBluetoothStateOff()
+                }
                 reportBlePreflight()
             }
         }
@@ -471,6 +475,7 @@ class MainActivity : ComponentActivity() {
     private fun dispatchBleCmd(cmd: String) {
         val ble = bleTransport ?: return
         when {
+            cmd.startsWith("J2:") -> ble.sendPacket(cmd.removePrefix("J2:"))
             cmd.startsWith("HOST:") -> ble.startHost(cmd.removePrefix("HOST:"))
             cmd == "SCAN" -> ble.startScan()
             cmd.startsWith("CONNECT:") -> ble.connectPeer(cmd.removePrefix("CONNECT:").toIntOrNull() ?: 0)
@@ -483,6 +488,7 @@ class MainActivity : ComponentActivity() {
             cmd == "DRAW_OFFER" -> ble.sendPacket("BLE_DRAW_OFFER")
             cmd == "DRAW_ACCEPT" -> ble.sendPacket("BLE_DRAW_ACCEPT")
             cmd == "DRAW_DECLINE" -> ble.sendPacket("BLE_DRAW_DECLINE")
+            cmd == "DRAW_REVOKE" -> ble.sendPacket("BLE_DRAW_REVOKE")
             cmd == "TAKEBACK_REQ" -> ble.sendPacket("BLE_TAKEBACK_REQ")
             cmd == "TAKEBACK_ACCEPT" -> ble.sendPacket("BLE_TAKEBACK_ACCEPT")
             cmd == "RESIGN" -> ble.sendPacket("BLE_RESIGN")

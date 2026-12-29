@@ -1,0 +1,58 @@
+namespace ui_chess
+
+/// Compact BLE Protocol v2 envelope: `J2|<match_id>|<epoch>|<kind>|<id>|<payload>`.
+/// Fits comfortably inside a single negotiated BLE ATT MTU (247 bytes), and degrades
+/// cleanly to legacy `BLE_*` strings when communicating with older builds.
+pub struct J2Packet {
+    pub match_id: u64
+    pub epoch: u32
+    pub kind: str
+    pub id: u64
+    pub payload: str
+}
+
+pub fn encode_j2(pkt: J2Packet) -> str {
+    "J2|${pkt.match_id}|${pkt.epoch}|${pkt.kind}|${pkt.id}|${pkt.payload}"
+}
+
+pub fn decode_j2(raw: str) -> Option<J2Packet> {
+    if !raw.starts_with("J2|") {
+        return .None
+    }
+    let parts = raw.split("|")
+    if parts.len() < 6u64 {
+        return .None
+    }
+    let match_id = try { std.text.parse_u64(parts[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let epoch_u64 = try { std.text.parse_u64(parts[2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let kind = parts[3u64].clone()
+    let id = try { std.text.parse_u64(parts[4u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    // Rejoin remaining fields in case payload contains `|`
+    let payload = parts[5u64].clone()
+    let pi = 6u64
+    while pi < parts.len() {
+        payload = "${payload}|${parts[pi]}"
+        pi = pi + 1u64
+    }
+    .Some(J2Packet {
+        match_id,
+        epoch: epoch_u64.to_u32(),
+        kind,
+        id,
+        payload,
+    })
+}
+
+/// Deterministic 64-bit FNV-1a digest of committed UCI move history for BLE `RESUME`/`SYNC` reconciliation.
+@overflow(wrap)
+pub fn compute_moves_digest(moves_uci: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let bytes = std.bytes.of_str(moves_uci)
+    let i = 0u64
+    while i < bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h * 1099511628211u64
+        i = i + 1u64
+    }
+    h
+}

@@ -1748,3 +1748,74 @@ test "slice3 ble premove ordering, chess960 highlights & queue-time promo premov
     assert app_pr.current_position().piece_at(chess.Square { file: 0u8, rank: 7u8 }) == .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight })
     assert check_invariants(app_pr).is_empty()
 }
+
+test "slice5_6 ble j2 protocol, draw revoke, rematch handshake & 60s disconnect claims" {
+    // 1. J2 encode/decode round-trip + FNV-1a digest determinism
+    let pkt = J2Packet { match_id: 901u64, epoch: 2u32, kind: "SYNC", id: 4u64, payload: "4|e2e4 e7e5|290000|295000" }
+    let enc = encode_j2(pkt)
+    assert enc == "J2|901|2|SYNC|4|4|e2e4 e7e5|290000|295000"
+    let dec = decode_j2(enc)
+    assert dec is .Some(_)
+    if dec is .Some(d) {
+        assert d.match_id == 901u64 && d.epoch == 2u32 && d.kind == "SYNC" && d.id == 4u64
+        assert d.payload == "4|e2e4 e7e5|290000|295000"
+    }
+    assert compute_moves_digest("e2e4 e7e5") == compute_moves_digest("e2e4 e7e5")
+    assert compute_moves_digest("e2e4 e7e5") != compute_moves_digest("e2e4 c7c5")
+
+    // 2. Draw offer -> revoke -> stale accept ignored by host
+    let host = BoardApp.new()
+    host.play.mode = AppMode.Playing
+    host.play.opponent = PlayOpponent.BluetoothPeer
+    host.play.human_side = chess.Side.White
+    host.play.ble_match_id = 500u64
+    host.play.tc = TimeControl { base_ms: 300_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    host.play.clock = ClockState.for_tc(host.play.tc)
+    host.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 0u32, pending_offer: false }
+    host.update(Msg.PlayOfferDraw)
+    assert host.play.draw_offer_sent && host.play.draw_offer_id == 1u64
+    host.update(Msg.PlayCancelDraw)
+    assert !host.play.draw_offer_sent && host.play.revoked_draw_offer_id == 1u64
+    // Late accept for revoked offer_id=1 MUST be ignored
+    host.apply_ble_payload("J2|500|1|DRAW|1|ACCEPT")
+    assert host.play.result == GameResult.Ongoing
+
+    // 3. 60s disconnect countdown freezes clocks, duplicate link-down never extends deadline,
+    //    and expiry unlocks Claim Victory / Claim Draw!
+    host.last_tick_ns = 10_000_000_000u64
+    host.play.clock.last_tick_ns = 10_000_000_000u64
+    host.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
+    assert host.play.ble_recovery is BleRecoveryPhase.Reconnecting { .. }
+    let orig_w = host.play.clock.white_ms
+    // Advance 30s -> clocks stay frozen, duplicate link-down does NOT reset deadline
+    let _ = host.advance_play_time(40_000_000_000u64, 30_000i64)
+    assert host.play.clock.white_ms == orig_w
+    host.apply_ble_payload("BLE_LINK_LOST|bt_off")
+    if host.play.ble_recovery is BleRecoveryPhase.Reconnecting { deadline_ns, remaining_sec } {
+        assert deadline_ns == 70_000_000_000u64
+        assert remaining_sec == 30i32
+    } else {
+        assert false
+    }
+    // Advance to 70s -> Claimable!
+    let _ = host.advance_play_time(70_000_000_000u64, 30_000i64)
+    assert host.play.ble_recovery == BleRecoveryPhase.Claimable
+    assert host.play.clock.white_ms == orig_w
+    // Claim Victory -> finishes with reason 7, and conflicting offline claim marks Disputed
+    host.update(Msg.BleClaimVictory)
+    assert host.play.result == GameResult.WhiteWins { reason: 7u8 }
+    host.apply_ble_payload("J2|500|1|END|0|CLAIM_WIN")
+    assert host.banner == StatusBanner.MatchDisputed
+
+    // 4. Rematch handshake requires explicit accept and preserves Chess960 #
+    host.chess960 = true
+    host.new_game_960_num = 321u32
+    host.update(Msg.PlayRematch)
+    assert host.play.rematch_offer_sent
+    assert host.play.result != GameResult.Ongoing // waiting for peer ACC!
+    host.apply_ble_payload("J2|500|1|REMATCH|501|ACC")
+    assert host.play.result == GameResult.Ongoing
+    assert host.play.ble_match_id == 501u64
+    assert host.chess960 && host.new_game_960_num == 321u32
+    assert check_invariants(host).is_empty()
+}
