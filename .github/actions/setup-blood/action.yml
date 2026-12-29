@@ -1,5 +1,5 @@
 name: "Setup Blood Toolchain"
-description: "Download, SHA-256 verify, and install the pinned Blood toolchain matching workspace.blood"
+description: "Download, SHA-256 verify, cache, and install the pinned Blood toolchain matching workspace.blood"
 inputs:
   version:
     description: "Blood version (must match workspace.blood)"
@@ -14,6 +14,17 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Cache Blood toolchain & fetched packages
+      id: blood-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.blood
+          ~/.cache/blood/v1/pkgs
+        key: blood-${{ inputs.platform }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-${{ inputs.platform }}-${{ inputs.version }}-
+
     - name: Verify workspace.blood toolchain parity & install Blood
       shell: bash
       run: |
@@ -23,16 +34,19 @@ runs:
           echo "FAIL: workflow BLOOD_VERSION (${{ inputs.version }}) != workspace.blood (${WS_VER})" >&2
           exit 1
         fi
-        URL="https://github.com/anomalyco/blood/releases/download/v${{ inputs.version }}/blood-${{ inputs.version }}-${{ inputs.platform }}.tar.gz"
-        TMP_TGZ="$(mktemp "${TMPDIR:-/tmp}/blood.XXXXXX.tar.gz")"
-        trap 'rm -f "$TMP_TGZ"' EXIT
-        curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o "$TMP_TGZ"
-        if command -v sha256sum >/dev/null 2>&1; then
-          echo "${{ inputs.sha256 }}  ${TMP_TGZ}" | sha256sum -c -
-        else
-          echo "${{ inputs.sha256 }}  ${TMP_TGZ}" | shasum -a 256 -c -
+        BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood 2>/dev/null | head -n 1 || true)"
+        if [ -z "$BLOOD_BIN" ]; then
+          URL="https://github.com/anomalyco/blood/releases/download/v${{ inputs.version }}/blood-${{ inputs.version }}-${{ inputs.platform }}.tar.gz"
+          TMP_TGZ="$(mktemp "${TMPDIR:-/tmp}/blood.XXXXXX.tar.gz")"
+          trap 'rm -f "$TMP_TGZ"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o "$TMP_TGZ"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ inputs.sha256 }}  ${TMP_TGZ}" | sha256sum -c -
+          else
+            echo "${{ inputs.sha256 }}  ${TMP_TGZ}" | shasum -a 256 -c -
+          fi
+          mkdir -p "$HOME/.blood"
+          tar -xzf "$TMP_TGZ" -C "$HOME/.blood"
+          BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
         fi
-        mkdir -p "$HOME/.blood"
-        tar -xzf "$TMP_TGZ" -C "$HOME/.blood"
-        BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
         echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"

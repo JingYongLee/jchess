@@ -92,7 +92,7 @@ tasks.withType<JavaCompile>().configureEach {
     options.compilerArgs.addAll(listOf("-Xlint:all,-deprecation,-unchecked,-dangling-doc-comments", "-Werror"))
 }
 
-val verifyAppAssetsAndIcons by tasks.registering {
+val verifyAppAssetsAndIcons = tasks.register("verifyAppAssetsAndIcons") {
     description = "Verifies adaptive launcher/splash safe-zone scaleX & scaleY and bundled font assets"
     doLast {
         val drawableDir = file("src/main/res/drawable")
