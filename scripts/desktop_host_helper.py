@@ -729,27 +729,56 @@ def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
     return "\n".join(lines)
 
 
-def cmd_maia2_infer(fen: str, elo_self: str, elo_oppo: str) -> str:
-    """Runs Maia-2 ONNX human-move prediction on CPUExecutionProvider when available."""
+def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str) -> str:
+    """Runs Maia-2 ONNX human-move prediction on CPUExecutionProvider from a 1152-bit 18x8x8 tensor."""
     spec = WEIGHT_SPECS.get("maia2")
     if spec is None:
-        return "MAIA2_UNAVAILABLE"
+        return "MAIA2_ERROR|missing weight spec"
     target = _weights_dir() / spec[0]
     if not target.exists() or target.stat().st_size == 0:
         return "MAIA2_UNAVAILABLE"
+    if len(bits) != 1152:
+        return "MAIA2_ERROR|invalid board tensor length"
+    missing: list[str] = []
+    np_mod: Any = None
+    ort_mod: Any = None
+    import importlib
+
     try:
-        import importlib
-        ort = importlib.import_module("onnxruntime")
+        np_mod = importlib.import_module("numpy")
     except Exception:
-        return "MAIA2_UNAVAILABLE"
+        missing.append("numpy")
     try:
+        ort_mod = importlib.import_module("onnxruntime")
+    except Exception:
+        missing.append("onnxruntime")
+    if missing:
+        return "MAIA2_MISSING_DEPS|" + " & ".join(missing)
+    try:
+        es_bin = int(elo_self_bin)
+        eo_bin = int(elo_oppo_bin)
+        boards = np_mod.fromiter((1.0 if ch == "1" else 0.0 for ch in bits), dtype=np_mod.float32, count=1152).reshape(
+            1, 18, 8, 8
+        )
+        elo_self = np_mod.array([es_bin], dtype=np_mod.int64)
+        elo_oppo = np_mod.array([eo_bin], dtype=np_mod.int64)
         # Enforce CPU-only EP so Lc0 retains exclusive GPU VRAM headroom
-        _sess = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
-        _ = (_sess, fen, elo_self, elo_oppo)
-        # Full board-tensor encoding is optional when python-chess/numpy are absent
-        return "MAIA2_UNAVAILABLE"
-    except Exception:
-        return "MAIA2_UNAVAILABLE"
+        opts = ort_mod.SessionOptions()
+        opts.intra_op_num_threads = 2
+        sess = ort_mod.InferenceSession(str(target), sess_options=opts, providers=["CPUExecutionProvider"])
+        outputs = sess.run(None, {"boards": boards, "elo_self": elo_self, "elo_oppo": elo_oppo})
+        logits = outputs[0].reshape(-1)
+        has_val = "0"
+        val_str = "0.0"
+        if len(outputs) >= 2:
+            v_arr = outputs[1].reshape(-1)
+            if len(v_arr) > 0:
+                has_val = "1"
+                val_str = f"{float(v_arr[0]):.6f}"
+        logits_csv = ",".join(f"{float(x):.5f}" for x in logits)
+        return f"MAIA2_LOGITS|{has_val}|{val_str}|{logits_csv}"
+    except Exception as exc:
+        return f"MAIA2_ERROR|{str(exc).replace('|', ' ')[:120]}"
 
 
 def cmd_sys_caps() -> str:
@@ -847,8 +876,8 @@ def main(argv: list[str]) -> int:
         cmd_download_worker(argv[2])
     elif cmd == "sys_caps":
         sys.stdout.write(cmd_sys_caps())
-    elif cmd == "maia2_infer" and len(argv) >= 5:
-        sys.stdout.write(cmd_maia2_infer(argv[2], argv[3], argv[4]))
+    elif cmd == "maia2_infer_bits" and len(argv) >= 5:
+        sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4]))
     return 0
 
 

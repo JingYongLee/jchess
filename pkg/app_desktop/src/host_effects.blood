@@ -188,6 +188,9 @@ pub struct DesktopAsyncJobs {
     priv maia2_pending_gen: u64 = 0u64
     priv maia2_due_ns: u64 = 0u64
     priv maia2_inflight_key: str = ""
+    priv maia2_inflight_fen: str = ""
+    priv maia2_inflight_elo: u32 = 1500u32
+    priv maia2_inflight_legal: str = ""
     priv maia2_cache_keys: Vec<str> = Vec.new<str>()
     priv maia2_cache_vals: Vec<str> = Vec.new<str>()
 }
@@ -250,10 +253,69 @@ priv fn spawn_async_slot(
     }
 }
 
+priv fn encode_maia2_bits(fen: str) -> str {
+    let vals = analysis.encode_maia2_board_18x8x8(fen)
+    let bytes = Vec.with_capacity<u8>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        bytes.push(if vals[i] > 0.5f32 { 49u8 } else { 48u8 })
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn legal_moves_csv_for_fen(fen: str) -> str {
+    let pos_opt: Option<chess.Position> = try {
+        .Some(chess.Position.from_fen(fen)?)
+    } catch {
+        chess.FenError { .. } => .None
+    }
+    let .Some(pos) = pos_opt else { return "" }
+    let moves = chess.legal_moves(pos)
+    let out = ""
+    let i = 0u64
+    while i < moves.len() {
+        let uci = moves[i].to_uci(false)
+        out = if out.is_empty() { uci } else { "${out},${uci}" }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn decode_maia2_helper_output(fen: str, elo_self: u32, legal_csv: str, raw: str) -> str {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("MAIA2_LOGITS|") {
+        return trimmed
+    }
+    let parts = std.text.split(trimmed, "|")
+    if parts.len() < 4u64 {
+        return "MAIA2_ERROR|malformed logits response"
+    }
+    let has_val = parts[1u64] == "1"
+    let val_raw: f32 = (std.num.parse_f64(parts[2u64]) ?? 0.0).to_f32()
+    let logits = Vec.with_capacity<f32>(1880u64)
+    for tok in std.text.split(parts[3u64], ",") {
+        if !tok.is_empty() {
+            logits.push((std.num.parse_f64(tok) ?? -100.0).to_f32())
+        }
+    }
+    if logits.is_empty() {
+        return "MAIA2_ERROR|empty logits response"
+    }
+    let decoded = analysis.decode_maia2_logits_to_payload(fen, elo_self, legal_csv, logits, val_raw, has_val)
+    if decoded.is_empty() {
+        return "MAIA2_ERROR|no legal moves decoded"
+    }
+    decoded
+}
+
 priv fn poll_async_slot(
     mut slot: Option<AsyncHelperJob>,
     mut app: ui_chess.BoardApp,
     now_ns: u64,
+    maia2_fen: str,
+    maia2_elo: u32,
+    maia2_legal: str,
 ) -> bool needs { std.sys.Process } {
     let cur = std.mem.replace(mut slot, .None)
     let .Some(job) = move cur else { return false }
@@ -319,7 +381,8 @@ priv fn poll_async_slot(
             true
         },
         AsyncJobKind.Maia2 => {
-            app.apply_maia2_desktop_payload(payload)
+            let decoded = decode_maia2_helper_output(maia2_fen, maia2_elo, maia2_legal, payload)
+            app.apply_maia2_desktop_payload(decoded)
             true
         },
     }
@@ -371,13 +434,13 @@ pub fn DesktopAsyncJobs.poll(
     now_ns: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let changed = false
-    if poll_async_slot(mut jobs.explorer, mut app, now_ns) { changed = true }
-    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns) { changed = true }
-    if poll_async_slot(mut jobs.tablebase, mut app, now_ns) { changed = true }
-    if poll_async_slot(mut jobs.load_game, mut app, now_ns) { changed = true }
-    if poll_async_slot(mut jobs.oauth, mut app, now_ns) { changed = true }
-    if poll_async_slot(mut jobs.chesscom, mut app, now_ns) { changed = true }
-    if poll_async_slot(mut jobs.maia2, mut app, now_ns) {
+    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "") { changed = true }
+    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "") { changed = true }
+    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "") { changed = true }
+    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "") { changed = true }
+    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "") { changed = true }
+    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "") { changed = true }
+    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal) {
         if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
             maia2_cache_store(mut jobs, jobs.maia2_inflight_key.clone(), app.last_maia2_raw)
         }
@@ -396,15 +459,24 @@ pub fn DesktopAsyncJobs.poll(
                 app.apply_maia2_desktop_payload(cached)
                 changed = true
             } else {
-                jobs.maia2_inflight_key = key
-                spawn_async_slot(
-                    mut jobs.maia2,
-                    assets_dir,
-                    AsyncJobKind.Maia2,
-                    ["maia2_infer", fen, "${es}", "${eo}"],
-                    now_ns,
-                    8_000_000_000u64,
-                )
+                let bits = encode_maia2_bits(fen)
+                let es_bin = analysis.maia2_elo_category(es.to_u32())
+                let eo_bin = analysis.maia2_elo_category(eo.to_u32())
+                let legal_csv = legal_moves_csv_for_fen(fen)
+                if !legal_csv.is_empty() {
+                    jobs.maia2_inflight_key = key
+                    jobs.maia2_inflight_fen = fen
+                    jobs.maia2_inflight_elo = es.to_u32()
+                    jobs.maia2_inflight_legal = legal_csv
+                    spawn_async_slot(
+                        mut jobs.maia2,
+                        assets_dir,
+                        AsyncJobKind.Maia2,
+                        ["maia2_infer_bits", bits, "${es_bin}", "${eo_bin}"],
+                        now_ns,
+                        12_000_000_000u64,
+                    )
+                }
             }
         }
     }

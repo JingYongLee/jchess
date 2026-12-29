@@ -434,6 +434,8 @@ pub struct BoardApp {
     pub engine_paused: bool = false
     pub active_engine_id: str = "stockfish"
     pub running_engine_name: str = ""
+    pub engine_host_note: str = ""
+    pub maia2_runtime_note: str = ""
     pub maia2_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
     pub lc0_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
     pub engine_threads: u32 = 2u32
@@ -1316,14 +1318,65 @@ pub fn BoardApp.clear_hover_pv(mut s: BoardApp) {
     s.hover_pv_gen = s.hover_pv_gen + 1u64
 }
 
-/// Applies desktop Maia-2 helper output (`MAIA2_OK|<win_pct>|<uci1>:<pct1>,...`) into
-/// `BoardApp.maia2`, practicality badges, and any active Maia-2 kibitzer slot.
+/// Applies desktop Maia-2 helper output into `BoardApp.maia2`, practicality badges,
+/// truthful runtime diagnostics, and any active Maia-2 kibitzer slot.
+/// Supports both:
+/// - 4-field canonical payload: `MAIA2_OK|<elo>|<win_pct>|<uci1>:<pct_x10>,...`
+/// - 3-field compact payload:   `MAIA2_OK|<win_pct>|<uci1>:<pct>,...`
+/// - Diagnostics:               `MAIA2_MISSING_DEPS|<missing>` / `MAIA2_ERROR|<msg>`
 pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
-    if !payload.starts_with("MAIA2_OK|") {
+    let trimmed = payload.trim()
+    if trimmed.starts_with("MAIA2_MISSING_DEPS|") {
+        let missing = trimmed.replace("MAIA2_MISSING_DEPS|", "")
+        let note = "Weights installed · Python ${missing} required on this host"
+        s.maia2_runtime_note = note.clone()
+        let ki = 0u64
+        while ki < s.kibitzers.len() {
+            if s.kibitzers[ki].engine_id == "maia2" {
+                s.kibitzers[ki].status_note = note.clone()
+            }
+            ki = ki + 1u64
+        }
         return
     }
-    s.last_maia2_raw = payload.clone()
-    let parts = std.text.split(payload, "|")
+    if trimmed.starts_with("MAIA2_ERROR|") {
+        let err = trimmed.replace("MAIA2_ERROR|", "")
+        let note = if err.is_empty() { "Maia-2 inference error on this host" } else { "Maia-2: ${err}" }
+        s.maia2_runtime_note = note.clone()
+        let ki = 0u64
+        while ki < s.kibitzers.len() {
+            if s.kibitzers[ki].engine_id == "maia2" {
+                s.kibitzers[ki].status_note = note.clone()
+            }
+            ki = ki + 1u64
+        }
+        return
+    }
+    if !trimmed.starts_with("MAIA2_OK|") {
+        return
+    }
+    s.maia2_runtime_note = ""
+    s.last_maia2_raw = trimmed.clone()
+    let parts = std.text.split(trimmed, "|")
+    if parts.len() >= 4u64 {
+        s.apply_maia2_payload(trimmed)
+        let top_uci = if s.maia2 is Maia2State.Ready { pred: .Some(mp) } && !mp.top_moves.is_empty() {
+            mp.top_moves[0u64].uci_move.clone()
+        } else {
+            ""
+        }
+        let ki = 0u64
+        while ki < s.kibitzers.len() {
+            if s.kibitzers[ki].engine_id == "maia2" {
+                s.kibitzers[ki].best_uci = top_uci.clone()
+                s.kibitzers[ki].depth = 1u32
+                s.kibitzers[ki].status_note = ""
+            }
+            ki = ki + 1u64
+        }
+        s.arrow_overlay_key = ""
+        return
+    }
     if parts.len() < 3u64 {
         return
     }
@@ -1360,6 +1413,7 @@ pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
         if s.kibitzers[ki].engine_id == "maia2" {
             s.kibitzers[ki].best_uci = top_uci.clone()
             s.kibitzers[ki].depth = 1u32
+            s.kibitzers[ki].status_note = ""
         }
         ki = ki + 1u64
     }
@@ -8240,12 +8294,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             }
                                             v.text("ep_desc", all_descs[active_pos], kit.text_muted)
                                             v.text("ep_chips", all_chips[active_pos], kit.text_side_muted)
-                                            if !s.running_engine_name.is_empty() && s.running_engine_name != engine.short_name_for_id(all_ids[active_pos]) {
+                                            if all_ids[active_pos] == "maia2" {
+                                                if !s.maia2_runtime_note.is_empty() {
+                                                    v.text("ep_run", s.maia2_runtime_note, kit.text_side_muted)
+                                                } else if s.maia2.is_ready() {
+                                                    v.text("ep_run", "Human Lens active alongside ${s.running_engine_label()}", kit.text_side_active)
+                                                }
+                                            } else if !s.engine_host_note.is_empty() {
+                                                v.text("ep_run", s.engine_host_note, kit.text_side_muted)
+                                            } else if !s.running_engine_name.is_empty() && s.running_engine_name != engine.short_name_for_id(all_ids[active_pos]) {
                                                 v.text("ep_run", "Active binary on this host: ${s.running_engine_name}", kit.text_side_muted)
                                             }
                                         }
                                         if caps.rating_conditioned_wdl {
-                                            ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~42 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
+                                            ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~89 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
                                         }
                                         if caps.verbose_move_stats && caps.weights_file {
                                             ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
@@ -8336,7 +8398,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     pi = pi + 1u64
                                 }
                                 if caps.rating_conditioned_wdl {
-                                    ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~42 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
+                                    ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~89 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
                                 }
                                 if caps.verbose_move_stats && caps.weights_file {
                                     ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
