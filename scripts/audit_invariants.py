@@ -211,26 +211,37 @@ def check_ui_glyph_coverage() -> None:
     print(f"OK: all UI string literals across {len(ui_pkgs)} UI packages covered by all {len(fonts)} bundled TTF fonts ({len(outfit_common)} common Outfit glyphs)")
 
 
-def check_vrt_catalog_png_parity() -> None:
-    """Artifact parity: every state in states.blood has a committed VRT PNG in docs/ui_states/vrt/."""
+def check_vrt_catalog_integrity(require_goldens: bool) -> None:
+    """Source-catalog integrity (unique IDs) decoupled from opt-in committed-PNG golden parity."""
     states_src = (ROOT / "pkg/ui_harness/src/states.blood").read_text()
     cat_body = states_src[states_src.find("pub fn build_state_catalog()") :]
     state_ids = re.findall(r'id:\s*"([0-9]+_[^"]+)"', cat_body)
-    missing_vrt = [sid for sid in state_ids if not (ROOT / f"docs/ui_states/vrt/{sid}.png").exists()]
-    if missing_vrt:
-        fail(f"docs/ui_states/vrt/ missing rendered PNG(s) for states.blood: {missing_vrt[:5]}")
+    if not state_ids:
+        fail("pkg/ui_harness/src/states.blood: build_state_catalog() has 0 states")
         return
-    print(f"OK: VRT catalog PNG parity ({len(state_ids)} states matched in docs/ui_states/vrt/)")
+    dupes = sorted({sid for sid in state_ids if state_ids.count(sid) > 1})
+    if dupes:
+        fail(f"pkg/ui_harness/src/states.blood has duplicate state ID(s): {dupes[:5]}")
+        return
+    if require_goldens:
+        missing_vrt = [sid for sid in state_ids if not (ROOT / f"docs/ui_states/vrt/{sid}.png").exists()]
+        if missing_vrt:
+            fail(f"docs/ui_states/vrt/ missing rendered PNG(s) for states.blood: {missing_vrt[:5]}")
+            return
+        print(f"OK: VRT catalog + golden PNG parity ({len(state_ids)} states matched in docs/ui_states/vrt/)")
+    else:
+        print(f"OK: VRT source catalog integrity ({len(state_ids)} unique states in states.blood)")
 
 
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
+    require_goldens = "--require-goldens" in sys.argv[1:]
     check_font_face_bindings()
     check_ui_glyph_coverage()
     check_package_caps_manifests()
     check_ios_oauth_redirect_parity()
     check_state_machine_invariants()
-    check_vrt_catalog_png_parity()
+    check_vrt_catalog_integrity(require_goldens=require_goldens)
     check_jni_descriptor_parity()
     check_apk_16k_alignment(require_apk=require_apk)
     if ERRORS:

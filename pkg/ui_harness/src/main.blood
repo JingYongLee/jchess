@@ -30,7 +30,38 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     let scale = if scale_str == "2x" { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
 
     let specs = filter_specs(move build_state_catalog(), filter)
+    if specs.is_empty() {
+        std.sys.Stdio.eprintln("FAIL: JCHESS_HARNESS_FILTER='${filter}' matched 0 states")
+        return 1u8
+    }
     let t0 = std.sys.Clock.now()
+
+    if mode == "lint" {
+        let cfg = ui.LayoutLintConfig {
+            check_viewport_read: false,
+            check_text_below_6pt: false,
+        }
+        let total_findings = 0u64
+        let i = 0u64
+        while i < specs.len() {
+            let spec = specs[i]
+            let (vw, vh, _) = spec.viewport.dims()
+            let app = build_app(spec)
+            let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+            let findings = ui.lint_layout(scene, cfg)
+            total_findings = total_findings + findings.len()
+            if !findings.is_empty() {
+                std.sys.Stdio.write_out("[lint] ${spec.id}: ${findings.len()} finding(s)\n")?
+            }
+            i = i + 1u64
+        }
+        let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        std.sys.Stdio.write_out("ui_harness: linted ${specs.len()} states (${total_findings} total findings) in ${dt_ms} ms\n")?
+        return 0u8
+    }
 
     if mode == "fakeshell" {
         let i = 0u64

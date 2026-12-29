@@ -222,17 +222,26 @@ priv fn render_viewport_bucket(
     vertex_carrier.upload_piece_atlas_from_dir(mut win, "assets", 96u64)?
     let vertex_atlas = vertex_carrier.piece_atlas
 
+    let pebble_carrier = ui_chess.BoardApp.new()
+    pebble_carrier.piece_theme = assets_svg.PieceTheme.Pebble
+    pebble_carrier.upload_piece_atlas_from_dir(mut win, "assets", 96u64)?
+    let pebble_atlas = pebble_carrier.piece_atlas
+
     let px_size = win.pixel_size()
     let byte_len = px_size.byte_len()
     let px_buf = Vec.filled<u8>(byte_len, 0u8)
 
-    let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
-    scene.prefer(.Instant)
+    // Reuse a single GPU texture slot for arrow overlays across states in this viewport bucket
+    // so large catalogs never approach the 256-image WindowHost limit.
+    let shared_arrow_id: Option<ui.ImageId> = .None
 
     let i = 0u64
     while i < specs.len {
         let spec = specs[i]
         if spec.viewport == vp {
+            // Fresh isolated Scene per state prevents cross-state scroll/focus/motion leakage.
+            let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+            scene.prefer(.Instant)
             let _ = win.set_theme(spec.ui_theme)
             let app = build_app(spec)
             app.icon_atlas = match spec.ui_theme {
@@ -241,9 +250,13 @@ priv fn render_viewport_bucket(
             }
             app.piece_atlas = match spec.piece_theme {
                 assets_svg.PieceTheme.Vertex => vertex_atlas.clone(),
+                assets_svg.PieceTheme.Pebble => pebble_atlas.clone(),
                 _ => regent_atlas.clone(),
             }
+            app.arrow_overlay_id = shared_arrow_id
+            app.arrow_overlay_key = ""
             let _ = app.sync_arrow_overlay_to_host(win.host_handle(), 512u64)?
+            shared_arrow_id = app.arrow_overlay_id
 
             // Warm-up pass 1 + steady-state pass 2
             scene.invalidate()
@@ -314,10 +327,25 @@ priv fn write_tile_grid(
         let row = ti / cols
         let ox = pad + col * (cell_w + border * 2u64 + pad)
         let oy = pad + row * (cell_h + border * 2u64 + pad)
-        // Subtle 2px matte border around each tile
+        // Subtle 2px matte border + aspect-preserving letterbox so no viewport is ever squished
         canvas.fill_rect(ox, oy, cell_w + border * 2u64, cell_h + border * 2u64, 52u8, 48u8, 60u8)
+        canvas.fill_rect(ox + border, oy + border, cell_w, cell_h, 18u8, 17u8, 22u8)
         let t = tiles[ti]
-        canvas.blit_bgra_scaled(t.bgra.view_of(), t.w, t.h, ox + border, oy + border, cell_w, cell_h)
+        if t.w > 0u64 && t.h > 0u64 {
+            let fit_w = if t.w * cell_h >= cell_w * t.h {
+                cell_w
+            } else {
+                std.num.max(1u64, (t.w * cell_h) / t.h)
+            }
+            let fit_h = if t.w * cell_h >= cell_w * t.h {
+                std.num.max(1u64, (t.h * cell_w) / t.w)
+            } else {
+                cell_h
+            }
+            let dx = ox + border + (cell_w - fit_w) / 2u64
+            let dy = oy + border + (cell_h - fit_h) / 2u64
+            canvas.blit_bgra_scaled(t.bgra.view_of(), t.w, t.h, dx, dy, fit_w, fit_h)
+        }
         ti = ti + 1u64
     }
     canvas.write_png(out_path)?
