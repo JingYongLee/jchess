@@ -475,3 +475,54 @@ test "e2e_android_routing_interrupted_drag_and_resize" {
     assert ui_chess.android_handle_back(mut app)
     assert app.sheet == ui_chess.SheetState.Closed
 }
+
+@tag("native_ui")
+test "e2e_primary_cmd_modifier_shortcuts" {
+    let d = E2EDriver.open(1576.0, 950.0, ui_chess.LayoutMode.Desktop, true)
+    assert !d.app.desktop_sidebar_open
+    // Primary Cmd/Ctrl + B toggles Desktop sidebar
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Char('b'), mods: ui.Mods { cmd: true } }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert d.app.desktop_sidebar_open
+    // Primary Cmd/Ctrl + C queues ClipboardCopyFen
+    let _ = d.app.drain_host_effects()
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Char('c'), mods: ui.Mods { cmd: true } }, ui_chess.draw, e2e_on)
+    let effs = d.app.drain_host_effects()
+    assert effs.len() == 1u64
+    assert effs[0u64] is ui_chess.HostEffect.ClipboardCopyFen { .. }
+}
+
+@tag("native_ui")
+test "e2e_maia2_download_never_leaks_on_non_maia_engines" {
+    let d = E2EDriver.open(412.0, 915.0, ui_chess.LayoutMode.Portrait, true)
+    d.app.active_engine_id = "stockfish"
+    d.app.maia2 = ui_chess.Maia2State.NotInstalled
+    d.app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.Engines })
+    d.scene.invalidate()
+    let _ = d.step()
+
+    let vp = ui.Id.root().child("viewport")
+    let eng_scroll = vp.child("sheet_scrim").child("sheet_track").child("sheet_panel").child("sheet_scroll_engines")
+    assert d.is_mounted(eng_scroll)
+    assert !d.is_mounted(eng_scroll.child("eng_maia_dl"))
+    assert !d.is_mounted(eng_scroll.child("btn_dl_maia2"))
+}
+
+@tag("native_ui")
+test "e2e_compact_all_three_workspace_tabs_bounded_scroll" {
+    let d = E2EDriver.open(320.0, 568.0, ui_chess.LayoutMode.Portrait, true)
+    let vp = ui.Id.root().child("viewport")
+    let ws = vp.child("root").child("workspace")
+    let tabs = ws.child("ws_tabs").child("ws_seg")
+
+    // 1. Moves tab mounts bounded moves_scroll
+    assert d.is_mounted(ws.child("moves_scroll"))
+
+    // 2. Explorer (Masters) tab mounts bounded ms_scroll
+    assert d.click_id(tabs.child("tab_masters"))
+    assert d.is_mounted(ws.child("ms_scroll"))
+
+    // 3. Report tab mounts bounded rpt_scroll
+    assert d.click_id(tabs.child("tab_report"))
+    assert d.is_mounted(ws.child("rpt_scroll"))
+}

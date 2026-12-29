@@ -32,6 +32,10 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -85,5 +89,56 @@ kotlin {
 }
 
 tasks.withType<JavaCompile>().configureEach {
-    options.compilerArgs.addAll(listOf("-Xlint:all,-deprecation,-unchecked", "-Werror"))
+    options.compilerArgs.addAll(listOf("-Xlint:all,-deprecation,-unchecked,-dangling-doc-comments", "-Werror"))
+}
+
+val verifyAppAssetsAndIcons by tasks.registering {
+    description = "Verifies adaptive launcher/splash safe-zone scaleX & scaleY and bundled font assets"
+    doLast {
+        val drawableDir = file("src/main/res/drawable")
+        val launcherXmls = drawableDir.listFiles { f ->
+            f.name.startsWith("ic_launcher_fg_") ||
+                f.name == "ic_launcher_foreground.xml" ||
+                f.name == "ic_launcher_monochrome.xml"
+        }?.sortedBy { it.name } ?: emptyList()
+        require(launcherXmls.isNotEmpty()) { "No launcher foreground drawables found in $drawableDir" }
+        val scaleXRe = Regex("""android:scaleX="([0-9.]+)"""")
+        val scaleYRe = Regex("""android:scaleY="([0-9.]+)"""")
+        for (xml in launcherXmls) {
+            val txt = xml.readText()
+            val sx = scaleXRe.find(txt)?.groupValues?.get(1)?.toDouble()
+                ?: error("${xml.name} missing android:scaleX")
+            val sy = scaleYRe.find(txt)?.groupValues?.get(1)?.toDouble()
+                ?: error("${xml.name} missing android:scaleY")
+            require(sx <= 0.88 && sy <= 0.88) {
+                "${xml.name} exceeds circular safe-zone 0.88 (scaleX=$sx, scaleY=$sy)"
+            }
+        }
+        for (name in listOf("ic_splash_dark.xml", "ic_splash_light.xml")) {
+            val xml = File(drawableDir, name)
+            val txt = xml.readText()
+            val sx = scaleXRe.find(txt)?.groupValues?.get(1)?.toDouble()
+                ?: error("$name missing android:scaleX")
+            val sy = scaleYRe.find(txt)?.groupValues?.get(1)?.toDouble()
+                ?: error("$name missing android:scaleY")
+            require(sx <= 0.80 && sy <= 0.80) {
+                "$name exceeds Android 12+ splash safe-zone 0.80 (scaleX=$sx, scaleY=$sy)"
+            }
+        }
+        val fontsDir = file("../../assets/fonts")
+        for (font in listOf(
+            "outfit_regular.ttf",
+            "outfit_medium.ttf",
+            "outfit_semibold.ttf",
+            "outfit_bold.ttf",
+            "ibm_plex_mono_bold.ttf",
+        )) {
+            val f = File(fontsDir, font)
+            require(f.isFile && f.length() > 0L) { "Missing bundled font asset: ${f.absolutePath}" }
+        }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(verifyAppAssetsAndIcons)
 }

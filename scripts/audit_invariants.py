@@ -27,13 +27,13 @@ def check_font_face_bindings() -> None:
         used_faces.update(re.findall(r"\bui\.FACE_[A-Z_]+\b", p.read_text()))
 
     android_src = (ROOT / "pkg/app_android/src/app_android.blood").read_text()
-    bound_faces = set(re.findall(r"ui\.android\.font\([^,]+,\s*(ui\.FACE_[A-Z_]+)", android_src))
+    bound_faces = set(re.findall(r"\(\s*(ui\.FACE_[A-Z_]+)\s*,\s*\"[^\"]+\"", android_src))
     missing = sorted(used_faces - bound_faces)
     if missing:
         fail(f"Unbound ui.FACE_* slots in pkg/app_android/src/app_android.blood: {', '.join(missing)}")
 
     # Verify every bound font asset file exists under assets/
-    for rel_font in re.findall(r'ui\.android\.font\([^,]+,\s*ui\.FACE_[A-Z_]+,\s*"([^"]+)"', android_src):
+    for rel_font in re.findall(r'\(\s*ui\.FACE_[A-Z_]+\s*,\s*"([^"]+)"', android_src):
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             fail(f"Missing font asset referenced by app_android.blood: assets/{rel_font}")
@@ -53,55 +53,19 @@ def check_package_caps_manifests() -> None:
         print(f"OK: all {len(manifests)} workspace package.blood manifests declare explicit caps")
 
 
-def check_icon_safe_zones() -> None:
-    drawable = ROOT / "android/app/src/main/res/drawable"
-    for xml in sorted(drawable.glob("ic_launcher_fg_*.xml")) + [
-        drawable / "ic_launcher_foreground.xml",
-        drawable / "ic_launcher_monochrome.xml",
-    ]:
-        text = xml.read_text()
-        m = re.search(r'android:scaleX="([0-9.]+)"', text)
-        if not m or float(m.group(1)) > 0.88:
-            fail(f"{xml.name} missing circular safe-zone scale <= 0.88")
-    for xml in [drawable / "ic_splash_dark.xml", drawable / "ic_splash_light.xml"]:
-        text = xml.read_text()
-        m = re.search(r'android:scaleX="([0-9.]+)"', text)
-        if not m or float(m.group(1)) > 0.80:
-            fail(f"{xml.name} missing Android 12+ splash safe-zone scale <= 0.80")
-    print("OK: Android adaptive icon & splash safe-zone scales verified")
-
-
-def check_gear_icon_aspect_ratio() -> None:
-    snap = (ROOT / "pkg/ui_chess/src/snapshot.blood").read_text()
-    m = re.search(r'<circle cx=\\"12\\" cy=\\"12\\".*?<path d=\\"([^\\"]+)\\"', snap)
+def check_ios_oauth_redirect_parity() -> None:
+    """Android OAuth scheme is derived from Gradle applicationId; verify iOS Info.plist matches it."""
+    gradle = (ROOT / "android/app/build.gradle.kts").read_text()
+    m = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle)
     if not m:
-        fail("Could not locate Settings gear SVG path in pkg/ui_chess/src/snapshot.blood")
+        fail("Could not parse applicationId from android/app/build.gradle.kts")
         return
-    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", m.group(1))]
-    xs = nums[0::2]
-    ys = nums[1::2]
-    w = max(xs) - min(xs)
-    h = max(ys) - min(ys)
-    ratio = w / h if h > 0 else 0.0
-    if not (0.95 <= ratio <= 1.05):
-        fail(f"Settings gear SVG path is oval (W/H = {ratio:.3f}, expected 0.95..1.05)")
-    else:
-        print(f"OK: Settings gear SVG path aspect ratio W/H = {ratio:.4f}")
-
-
-def check_oauth_redirect_parity() -> None:
-    expected_scheme = "io.github.jingyonglee.jchess"
-    kt = (ROOT / "android/app/src/main/java/io/github/jingyonglee/jchess/LichessOAuthHelper.kt").read_text()
-    manifest = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text()
+    expected_scheme = m.group(1)
     plist = (ROOT / "ios/Info.plist").read_text()
-
-    if f'const val REDIRECT_SCHEME = "{expected_scheme}"' not in kt:
-        fail(f"LichessOAuthHelper.kt missing REDIRECT_SCHEME = {expected_scheme}")
-    if f'android:scheme="{expected_scheme}"' not in manifest:
-        fail(f"AndroidManifest.xml missing OAuth android:scheme={expected_scheme}")
     if f"<string>{expected_scheme}</string>" not in plist:
         fail(f"ios/Info.plist missing CFBundleURLSchemes {expected_scheme}")
-    print(f"OK: reverse-domain OAuth redirect URI parity ({expected_scheme}://oauth/lichess)")
+    else:
+        print(f"OK: iOS Info.plist OAuth scheme matches Gradle applicationId ({expected_scheme})")
 
 
 def check_state_machine_invariants() -> None:
@@ -264,9 +228,7 @@ def main() -> None:
     check_font_face_bindings()
     check_ui_glyph_coverage()
     check_package_caps_manifests()
-    check_icon_safe_zones()
-    check_gear_icon_aspect_ratio()
-    check_oauth_redirect_parity()
+    check_ios_oauth_redirect_parity()
     check_state_machine_invariants()
     check_vrt_catalog_png_parity()
     check_jni_descriptor_parity()

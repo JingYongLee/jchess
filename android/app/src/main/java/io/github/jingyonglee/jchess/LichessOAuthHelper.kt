@@ -18,8 +18,8 @@ import org.json.JSONObject
  * No developer token is ever bundled; users authorize their own Lichess account via browser.
  */
 object LichessOAuthHelper {
-    const val CLIENT_ID = "io.github.jingyonglee.jchess"
-    const val REDIRECT_SCHEME = "io.github.jingyonglee.jchess"
+    const val CLIENT_ID = BuildConfig.APPLICATION_ID
+    const val REDIRECT_SCHEME = BuildConfig.APPLICATION_ID
     const val REDIRECT_URI = "$REDIRECT_SCHEME://oauth/lichess"
     private const val AUTH_ENDPOINT = "https://lichess.org/oauth"
     private const val TOKEN_ENDPOINT = "https://lichess.org/api/token"

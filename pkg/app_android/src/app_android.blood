@@ -844,17 +844,28 @@ pub fn blood_android_event(
         s.app.system_reduced_motion = reduce_motion
         s.app.reduced_motion = s.app.system_reduced_motion || s.app.user_reduced_motion
 
-        // Bind all 6 Blood UI font face slots once per host (prevents unbound atlas textures on Pixel/Tensor GPUs)
+        // Bind all 6 Blood UI font face slots once per host via centralized table
         if !s.fonts_bound {
             provide { ui.WindowHost } {
-                let _ = ui.android.font(handle, ui.FACE_REGULAR, "fonts/outfit_regular.ttf", 400u16, false)
-                let _ = ui.android.font(handle, ui.FACE_MEDIUM, "fonts/outfit_medium.ttf", 500u16, false)
-                let _ = ui.android.font(handle, ui.FACE_SEMIBOLD, "fonts/outfit_semibold.ttf", 600u16, false)
-                let _ = ui.android.font(handle, ui.FACE_BOLD, "fonts/outfit_bold.ttf", 700u16, false)
-                let _ = ui.android.font(handle, ui.FACE_MONO, "fonts/ibm_plex_mono_bold.ttf", 700u16, false)
-                let _ = ui.android.font(handle, ui.FACE_TABULAR_MONO, "fonts/ibm_plex_mono_bold.ttf", 700u16, false)
+                let faces: [(u8, str, u16); 6] = [
+                    (ui.FACE_REGULAR, "fonts/outfit_regular.ttf", 400u16),
+                    (ui.FACE_MEDIUM, "fonts/outfit_medium.ttf", 500u16),
+                    (ui.FACE_SEMIBOLD, "fonts/outfit_semibold.ttf", 600u16),
+                    (ui.FACE_BOLD, "fonts/outfit_bold.ttf", 700u16),
+                    (ui.FACE_MONO, "fonts/ibm_plex_mono_bold.ttf", 700u16),
+                    (ui.FACE_TABULAR_MONO, "fonts/ibm_plex_mono_bold.ttf", 700u16),
+                ]
+                let all_ok = true
+                let fi = 0u64
+                while fi < 6u64 {
+                    let (slot, path, weight) = faces[fi]
+                    if !ui.android.font(handle, slot, path, weight, false) {
+                        all_ok = false
+                    }
+                    fi = fi + 1u64
+                }
+                s.fonts_bound = all_ok
             }
-            s.fonts_bound = true
         }
 
         // Edge-to-edge system bar insets (all 4 edges for both Portrait & Landscape!)
