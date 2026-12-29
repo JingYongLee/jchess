@@ -115,6 +115,76 @@ jobs:
             build/desktop/jchess-linux-x86_64.tar.gz.sha256
           retention-days: 14
 
+  ui-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (SHA-256 verified)
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+          sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+          platform: linux-x86_64
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install Mesa lavapipe & wgpu-native v29 headers
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libwayland-dev libxcb1-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers \
+            libfreetype-dev libfontconfig1-dev libharfbuzz-dev libgl-dev unzip
+
+      - name: Render 1:1 GPU component specimens & build 4-section review site
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          ./scripts/package_linux_desktop.sh build/desktop
+          LVP_ICD="$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)"
+          WGPU_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WGPU_TMP"' EXIT
+          tar -xzf build/desktop/jchess-linux-x86_64.tar.gz -C "$WGPU_TMP"
+          VRT_CC="$WGPU_TMP/vrt-cc"
+          cat > "$VRT_CC" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          is_compile=0
+          for arg in "\$@"; do
+            case "\$arg" in -c|-E|-S|-M|-MM) is_compile=1; break ;; esac
+          done
+          if [ "\$is_compile" -eq 1 ]; then
+            exec clang-19 -DUI_LINUX_HAS_WGPU=1 "\$@"
+          else
+            exec clang-19 -DUI_LINUX_HAS_WGPU=1 -L"${WGPU_TMP}/lib" -Wl,-rpath,"${WGPU_TMP}/lib" "\$@"
+          fi
+          EOF
+          chmod +x "$VRT_CC"
+          BLOOD_CC="$VRT_CC" \
+          VK_ICD_FILENAMES="$LVP_ICD" \
+          JCHESS_HARNESS_OUT=vrt-out/components \
+          JCHESS_HARNESS_MODE=components \
+          JCHESS_HARNESS_STRICT_GPU=1 \
+          blood run pkg/ui_harness
+          uv run python scripts/gen_design_site.py --components vrt-out/components --out vrt-out/review
+          echo "### JChess Design System Review Site" >> "$GITHUB_STEP_SUMMARY"
+          cat vrt-out/review/llms.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload 4-section Design System review site artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-review-site
+          path: vrt-out/review/
+          retention-days: 14
+          if-no-files-found: error
+
   android-cdylib:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

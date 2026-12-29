@@ -36,6 +36,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     let t0 = std.sys.Clock.now()
 
+    if mode == "components" {
+        let strict_gpu = env_or("JCHESS_HARNESS_STRICT_GPU", "") == "1"
+        let (total, gpu_ok) = provide { ui.WindowHost } {
+            render_components_gpu(out_dir, scale, strict_gpu)?
+        }
+        let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        std.sys.Stdio.write_out("ui_harness: exported ${total} component specimens (${gpu_ok} GPU PNGs) in ${dt_ms} ms -> ${out_dir}/manifest.jsonl\n")?
+        if strict_gpu && gpu_ok != total {
+            std.sys.Stdio.eprintln("FAIL: strict GPU components expected ${total} PNGs, got ${gpu_ok}")
+            return 1u8
+        }
+        return 0u8
+    }
+
     if mode == "lint" {
         let cfg = ui.LayoutLintConfig {
             check_viewport_read: false,

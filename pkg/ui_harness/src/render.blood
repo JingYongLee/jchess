@@ -381,3 +381,136 @@ pub fn render_all_gpu(
 
     reports
 }
+
+priv fn json_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+}
+
+/// Same-scene GPU component specimen exporter (`JCHESS_HARNESS_MODE=components`).
+/// Renders all curated component stories × Dark/Light × Touch/Pointer + 5-Theme strip
+/// via `SurfaceMode.Headless`, capturing 1:1 PNGs and emitting `manifest.jsonl` from the
+/// exact same `step_host_with` scene (`rect_of`, `lint_layout`, `quads`, `nodes`, `a11y`).
+pub fn render_components_gpu(
+    out_dir: str,
+    scale: ui.BackingScale,
+    strict_gpu: bool,
+) -> (u64, u64) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error } {
+    let _ = std.sys.Fs.make_dir_all(out_dir)?
+    let stories = component_story_catalog()
+    let lint_cfg = ui.LayoutLintConfig {
+        check_viewport_read: false,
+        check_text_below_6pt: false,
+    }
+    let manifest = ""
+    let total = 0u64
+    let gpu_ok = 0u64
+
+    let win = ui.Window.open(520.0, 520.0, "jchess-components", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
+    let has_gpu = win.is_open()
+    let dark_icons = ui_chess.IconAtlas {}
+    let light_icons = ui_chess.IconAtlas {}
+    if has_gpu {
+        let dc = ui_chess.BoardApp.new()
+        dc.surface_mode = ui_chess.SurfaceMode.Dark
+        dc.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
+        dark_icons = dc.icon_atlas
+
+        let lc = ui_chess.BoardApp.new()
+        lc.surface_mode = ui_chess.SurfaceMode.Light
+        lc.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
+        light_icons = lc.icon_atlas
+    }
+
+    let si = 0u64
+    while si < stories.len() {
+        let st = stories[si]
+        let themes = if st.kind == StoryKind.Buttons || st.kind == StoryKind.StatusPillsAndBadges {
+            let tv = Vec.new<ui_kit.ChromeTheme>()
+            let all_th = ui_kit.ChromeTheme.all()
+            let ti = 0u64
+            while ti < 5u64 {
+                tv.push(all_th[ti])
+                ti = ti + 1u64
+            }
+            tv
+        } else {
+            let tv = Vec.new<ui_kit.ChromeTheme>()
+            tv.push(ui_kit.ChromeTheme.Green)
+            tv
+        }
+
+        let ti = 0u64
+        while ti < themes.len() {
+            let th = themes[ti]
+            let mi = 0u64
+            while mi < 2u64 {
+                let is_light = mi == 1u64
+                let mode_s = if is_light { "light" } else { "dark" }
+                let di = 0u64
+                while di < 2u64 {
+                    // For non-Green 5-theme strip specimens, only emit Pointer density to keep catalog crisp
+                    if th != ui_kit.ChromeTheme.Green && di == 0u64 {
+                        di = di + 1u64
+                        continue
+                    }
+                    let density = if di == 0u64 { ui_kit.PointerDensity.Touch } else { ui_kit.PointerDensity.Pointer }
+                    let dens_s = if di == 0u64 { "touch" } else { "pointer" }
+                    let env = StoryEnv {
+                        chrome_theme: th,
+                        is_light,
+                        density,
+                        locale: ui_kit.Locale.EnUs,
+                        reduced_motion: false,
+                    }
+                    let spec_id = "${st.id}_${th.id()}_${mode_s}_${dens_s}"
+                    let png_rel = "${spec_id}.png"
+                    let png_path = "${out_dir}/${png_rel}"
+                    let vw = st.w_dp
+                    let vh = st.h_dp
+                    let scene = ui.Scene.open<StorybookMsg>(2048u64, vw, vh)
+                    scene.prefer(.Instant)
+                    let atlas = if is_light { light_icons.clone() } else { dark_icons.clone() }
+
+                    let shot_ok = false
+                    let quads = 0u64
+                    if has_gpu {
+                        let _ = win.set_theme(if is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+                        scene.invalidate()
+                        let k1 = scene.step_host_with(env, mut win, |s, mut v| draw_component_story(st, s, atlas, mut v))
+                        let _ = win.present_offscreen(mut scene, k1, false)
+                        scene.invalidate()
+                        let k2 = scene.step_host_with(env, mut win, |s, mut v| draw_component_story(st, s, atlas, mut v))
+                        let _ = win.present_offscreen(mut scene, k2, false)
+                        shot_ok = win.screenshot(png_path)
+                        quads = win.core.fb.quads.len()
+                    } else if !strict_gpu {
+                        let sh = ui.FakeShell {}
+                        let _ = scene.step_with(env, mut sh, ui.OutlineText {}, |s, mut v| draw_component_story(st, s, atlas, mut v))
+                        quads = sh.quads
+                    }
+
+                    let findings = ui.lint_layout(scene, lint_cfg)
+                    let root_rect = scene.rect_of(ui.Id.root().child("viewport").child("st_root"))
+                    let (rx, ry, rw, rh) = match root_rect {
+                        .Some(r) => (r.x.to_i64(), r.y.to_i64(), r.w.to_i64(), r.h.to_i64()),
+                        .None => (0i64, 0i64, vw.to_i64(), vh.to_i64()),
+                    }
+                    let line = "{\"id\":\"${json_escape(spec_id)}\",\"story_id\":\"${json_escape(st.id)}\",\"component\":\"${json_escape(st.component)}\",\"title\":\"${json_escape(st.title)}\",\"group\":\"${json_escape(st.group.label())}\",\"description\":\"${json_escape(st.description)}\",\"theme\":\"${th.id()}\",\"mode\":\"${mode_s}\",\"density\":\"${dens_s}\",\"w_dp\":${vw.to_i64()},\"h_dp\":${vh.to_i64()},\"rect\":[${rx},${ry},${rw},${rh}],\"png\":\"${png_rel}\",\"quads\":${quads},\"nodes\":${scene.node_count()},\"a11y\":${scene.a11y_count()},\"lint_findings\":${findings.len()},\"gpu_rendered\":${if shot_ok { "true" } else { "false" }}}\n"
+                    manifest = "${manifest}${line}"
+                    total = total + 1u64
+                    if shot_ok { gpu_ok = gpu_ok + 1u64 }
+                    di = di + 1u64
+                }
+                mi = mi + 1u64
+            }
+            ti = ti + 1u64
+        }
+        si = si + 1u64
+    }
+
+    if has_gpu {
+        win.close()
+    }
+    let _ = std.sys.Fs.write("${out_dir}/manifest.jsonl", std.bytes.of_str(manifest))?
+    (total, gpu_ok)
+}
