@@ -194,7 +194,25 @@ pub fn validate_standard_position(p: Position) -> Option<str> {
     if is_in_check(p, p.side.other()) {
         return .Some("Opponent king cannot already be in check")
     }
+    if p.halfmove > 32767u32 {
+        return .Some("Halfmove clock too large (max 32767)")
+    }
+    if p.fullmove == 0u32 || p.fullmove > 100000u32 {
+        return .Some("Fullmove number out of range (1..100000)")
+    }
     .None
+}
+
+/// Shared engine-admission guard for any FEN string before sending `position fen` to a UCI engine.
+/// Parses the FEN (including Shredder-FEN Chess960) and enforces all Stockfish `Position::set()`
+/// legality and counter invariants. Returns `.None` if admissible, or `.Some(reason)` if rejected.
+pub fn validate_engine_fen(fen: str) -> Option<str> {
+    let pos = try {
+        Position.from_fen(fen)?
+    } catch {
+        FenError { msg } => return .Some(msg)
+    }
+    validate_standard_position(pos)
 }
 
 /// Parses a standard FEN or Shredder-FEN (Chess960) string (4 or 6 fields).

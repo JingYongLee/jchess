@@ -1,7 +1,10 @@
 namespace engine
 
 pub struct TransportError {
+    pub class: FaultClass = FaultClass.ReadError
     pub msg: str
+    pub exit_code: Option<i32> = .None
+    pub stderr_tail: str = ""
 }
 
 pub struct SearchRequest {
@@ -64,6 +67,10 @@ pub struct Session {
     pub in_flight_go: u64 = 0u64
     pub synced_chess960: bool = false
     pub want_chess960: bool = false
+    pub last_fault: Option<FaultInfo> = .None
+    pub last_dispatched_fen: str = ""
+    pub last_dispatched_gen: Option<u64> = .None
+    pub critical_diagnostic: Option<str> = .None
 }
 
 pub fn Session.new(move config: Config) -> Session {
@@ -111,15 +118,66 @@ pub fn Session.start(mut s: Session) -> Vec<str> {
     s.in_flight_go = 0u64
     s.active_req = .None
     s.pending_req = .None
+    s.last_fault = .None
+    s.last_dispatched_fen = ""
+    s.last_dispatched_gen = .None
+    s.critical_diagnostic = .None
     let out = Vec.new<str>()
     out.push("uci")
     out
+}
+
+/// Pure transition invoked when the underlying engine transport faults (EOF, exit, broken pipe,
+/// read error, watchdog timeout, or stdout critical diagnostic).
+/// Captures the failed operation/generation, enters `State.Faulted`, clears active/pending work
+/// and stale snapshots, and guarantees `State.Stopping` never waits forever for a dead `bestmove`.
+pub fn Session.on_transport_fault(
+    mut s: Session,
+    class: FaultClass,
+    reason: str,
+    exit_code: Option<i32>,
+    stderr_tail: str,
+) -> FaultInfo {
+    let failed_gen: Option<u64> = match s.active_req {
+        .Some(r) => .Some(r.gen),
+        .None => match s.state {
+            State.Searching { gen } => .Some(gen),
+            State.Stopping { draining_gen, pending_next_gen: _ } => .Some(draining_gen),
+            _ => s.last_dispatched_gen,
+        },
+    }
+    let failed_fen = match s.active_req {
+        .Some(r) => r.root_fen.clone(),
+        .None => s.last_dispatched_fen.clone(),
+    }
+    let info = FaultInfo {
+        class,
+        reason: reason.clone(),
+        failed_gen,
+        failed_fen,
+        exit_code,
+        stderr_tail: stderr_tail.clone(),
+    }
+    s.state = State.Faulted
+    s.active_req = .None
+    s.pending_req = .None
+    s.in_flight_go = 0u64
+    s.snapshot = AnalysisSnapshot {
+        gen: s.focus_gen,
+        engine_name: s.engine_name.clone(),
+        engine_kind: s.engine_kind,
+        caps: s.caps,
+    }
+    s.last_fault = .Some(info.duplicate())
+    info
 }
 
 priv fn dispatch_search(mut s: Session, move req: SearchRequest) -> Vec<str> {
     let gen = req.gen
     let pos_cmd = format_position_cmd(req)
     let go_cmd = format_go_cmd(req)
+    s.last_dispatched_fen = req.root_fen.clone()
+    s.last_dispatched_gen = .Some(gen)
     s.active_req = .Some(req)
     s.pending_req = .None
     s.state = State.Searching { gen }
@@ -137,9 +195,21 @@ priv fn dispatch_search(mut s: Session, move req: SearchRequest) -> Vec<str> {
 }
 
 /// Requests analysis for a new focus generation `req.gen`.
-/// Enforces single in-flight `go`: if currently searching, emits `stop` and drains
-/// `bestmove` before starting `req`. Rapid focus changes coalesce in `pending_req`.
-pub fn Session.request_search(mut s: Session, move req: SearchRequest) -> Vec<str> {
+/// Enforces engine-admission FEN validation and single in-flight `go`: if currently searching,
+/// emits `stop` and drains `bestmove` before starting `req`. Rapid focus changes coalesce in
+/// `pending_req`. Returns explicit `RequestOutcome` so rejections in `Idle`/`Faulted`/invalid FEN
+/// are never confused with a queued request.
+pub fn Session.request_search(mut s: Session, move req: SearchRequest) -> RequestOutcome {
+    if chess.validate_engine_fen(req.root_fen) is .Some(reason) {
+        return RequestOutcome.Rejected { class: FaultClass.InvalidPosition, reason }
+    }
+    if s.state == State.Idle || s.state == State.Faulted {
+        return RequestOutcome.Rejected {
+            class: FaultClass.BrokenPipe,
+            reason: "Engine session is not active",
+        }
+    }
+
     let next_gen = req.gen
     s.focus_gen = next_gen
     // Immediately clear stale published PVs on focus change
@@ -154,28 +224,31 @@ pub fn Session.request_search(mut s: Session, move req: SearchRequest) -> Vec<st
         State.Ready => {
             if s.want_chess960 != s.synced_chess960 {
                 s.pending_req = .Some(req)
-                return emit_chess960_sync(mut s)
+                return RequestOutcome.Emit { cmds: emit_chess960_sync(mut s) }
             }
-            dispatch_search(mut s, move req)
+            RequestOutcome.Emit { cmds: dispatch_search(mut s, move req) }
         },
         State.Searching { gen } => {
             s.state = State.Stopping { draining_gen: gen, pending_next_gen: .Some(next_gen) }
             s.pending_req = .Some(req)
             let out = Vec.new<str>()
             out.push("stop")
-            out
+            RequestOutcome.Emit { cmds: out }
         },
         State.Stopping { draining_gen, pending_next_gen: _ } => {
             // Already draining an older search: overwrite pending request without duplicate `stop`
             s.state = State.Stopping { draining_gen, pending_next_gen: .Some(next_gen) }
             s.pending_req = .Some(req)
-            Vec.new<str>()
+            RequestOutcome.Queued
         },
         State.Starting | State.SyncingOptions => {
             s.pending_req = .Some(req)
-            Vec.new<str>()
+            RequestOutcome.Queued
         },
-        State.Idle | State.Faulted => Vec.new<str>(),
+        State.Idle | State.Faulted => RequestOutcome.Rejected {
+            class: FaultClass.BrokenPipe,
+            reason: "Engine session is not active",
+        },
     }
 }
 
@@ -224,6 +297,9 @@ priv fn upsert_lc0_stat(mut stats: Vec<Lc0MoveStat>, move st: Lc0MoveStat) {
 /// Returns any follow-up UCI commands to send (e.g. startup options after `uciok`,
 /// or queued `position`/`go` once `bestmove` drains a `Stopping` search).
 pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
+    if s.state == State.Faulted {
+        return Vec.new<str>()
+    }
     let side = match s.active_req {
         .Some(r) => r.side_to_move,
         .None => chess.Side.White,
@@ -310,6 +386,11 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
             }
             rep.raw_lines.push(eline)
             s.snapshot.static_eval = .Some(rep)
+            Vec.new<str>()
+        },
+        UciEvent.CriticalDiagnostic { msg } => {
+            s.critical_diagnostic = .Some(msg.clone())
+            let _ = s.on_transport_fault(FaultClass.CriticalDiagnostic, msg, .None, "")
             Vec.new<str>()
         },
         UciEvent.Ignored => Vec.new<str>(),

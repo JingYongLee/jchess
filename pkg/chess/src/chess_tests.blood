@@ -364,3 +364,32 @@ test "chess960_seven_special_castling_fixtures_and_halfmove" {
         assert !m.is_castle()
     }
 }
+
+test "engine_admission_counter_limits_and_pgn_fen_guard" {
+    // Stockfish counter limits: halfmove <= 32767, fullmove in 1..=100000
+    assert validate_engine_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 32767 100000").is_none()
+    assert validate_engine_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 32768 1").is_some()
+    assert validate_engine_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 100001").is_some()
+    // Valid Chess960 Shredder-FEN passes admission
+    assert validate_engine_fen("4k3/8/8/8/8/8/8/6KR w H - 5 1").is_none()
+
+    // PGN with 33-piece [FEN "..."] header is rejected by parse_pgn
+    let bad_pgn = "[Event \"Bad\"]\n[FEN \"rnbqkbnr/pppppppp/8/8/3Q4/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\"]\n\n*"
+    let rejected = try {
+        let _ = parse_pgn(bad_pgn)?
+        false
+    } catch {
+        FenError { .. } | NotationError { .. } => true
+    }
+    assert rejected
+
+    // PGN with counter-overflow [FEN "..."] header is rejected by parse_pgn
+    let bad_pgn2 = "[Event \"Bad2\"]\n[FEN \"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 99999 1\"]\n\n*"
+    let rejected2 = try {
+        let _ = parse_pgn(bad_pgn2)?
+        false
+    } catch {
+        FenError { .. } | NotationError { .. } => true
+    }
+    assert rejected2
+}

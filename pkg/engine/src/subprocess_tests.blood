@@ -85,8 +85,204 @@ test "subprocess_engine_uci_handshake_multipv_and_generation_drain" {
             eng.shutdown()
             run_ok
         } catch {
-            TransportError { msg: _ } => false
+            TransportError { .. } => false
         }
     }
     assert ok
+}
+
+test "subprocess_admission_guard_blocks_invalid_fen_from_child" {
+    let script = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; position*) echo 'SHOULD_NEVER_REACH_CHILD' >&2; exit 99 ;; quit) exit 0 ;; esac; done"
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(script)
+    let ok = provide { std.sys.SystemProcess } {
+        try {
+            let eng = SubprocessEngine.spawn("/bin/sh", args.view_of(), "", Config {})?
+            let run_ok = try {
+                eng.start()?
+                let spins = 0u64
+                while eng.session.state != State.Ready && spins < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 16u64)?
+                    spins = spins + 1u64
+                }
+                assert eng.session.state == State.Ready
+
+                // 33-piece FEN must be rejected at admission without writing to child
+                let rejected_33 = try {
+                    eng.request_search(SearchRequest {
+                        gen: 1u64,
+                        root_fen: "rnbqkbnr/pppppppp/8/8/3Q4/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                        moves_uci: Vec.new<str>(),
+                        side_to_move: chess.Side.White,
+                    })?
+                    false
+                } catch {
+                    TransportError { class, .. } => class == FaultClass.InvalidPosition
+                }
+                assert rejected_33
+                assert eng.session.state == State.Ready
+                assert eng.stderr_snapshot().is_empty()
+                true
+            } catch {
+                TransportError { .. } => false
+            }
+            eng.shutdown()
+            run_ok
+        } catch {
+            TransportError { .. } => false
+        }
+    }
+    assert ok
+}
+
+test "subprocess_critical_stdout_diagnostic_and_exit_classification" {
+    let script = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; go*) echo 'engine fatal stderr' >&2; echo 'info string CRITICAL ERROR: invalid position'; exit 1 ;; quit) exit 0 ;; esac; done"
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(script)
+    let ok = provide { std.sys.SystemProcess } {
+        try {
+            let eng = SubprocessEngine.spawn("/bin/sh", args.view_of(), "", Config {})?
+            let run_ok = try {
+                eng.start()?
+                let spins = 0u64
+                while eng.session.state != State.Ready && spins < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 16u64)?
+                    spins = spins + 1u64
+                }
+                eng.request_search(SearchRequest {
+                    gen: 42u64,
+                    root_fen: chess.Position.startpos().to_fen(),
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.White,
+                })?
+                let got_eof = false
+                let p = 0u64
+                while p < 50u64 && !got_eof {
+                    if eng.pump_checked(50_000_000u64, 16u64)? == PumpOutcome.Eof {
+                        got_eof = true
+                    }
+                    p = p + 1u64
+                }
+                assert got_eof
+                assert eng.session.state == State.Faulted
+                assert eng.session.last_fault is .Some(FaultInfo { class: FaultClass.CriticalDiagnostic, failed_gen: .Some(42u64), .. })
+                true
+            } catch {
+                TransportError { .. } => false
+            }
+            eng.shutdown()
+            run_ok
+        } catch {
+            TransportError { .. } => false
+        }
+    }
+    assert ok
+}
+
+test "subprocess_bestmove_before_eof_delivered_once_and_stopping_death_clears" {
+    // 1. bestmove immediately followed by EOF: bestmove must be delivered before Eof fault
+    let script1 = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; go*) echo 'bestmove e2e4'; exit 0 ;; esac; done"
+    let args1 = Vec.new<str>()
+    args1.push("-c")
+    args1.push(script1)
+    let ok1 = provide { std.sys.SystemProcess } {
+        try {
+            let eng = SubprocessEngine.spawn("/bin/sh", args1.view_of(), "", Config {})?
+            let run_ok = try {
+                eng.start()?
+                let spins = 0u64
+                while eng.session.state != State.Ready && spins < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 16u64)?
+                    spins = spins + 1u64
+                }
+                eng.request_search(SearchRequest {
+                    gen: 10u64,
+                    root_fen: chess.Position.startpos().to_fen(),
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.White,
+                })?
+                let saw_bestmove = false
+                let saw_eof = false
+                let p = 0u64
+                while p < 50u64 && !saw_eof {
+                    match eng.pump_checked(50_000_000u64, 16u64)? {
+                        PumpOutcome.Lines { count } => {
+                            if count > 0u64 && eng.session.snapshot.bestmove == .Some("e2e4") {
+                                saw_bestmove = true
+                            }
+                        },
+                        PumpOutcome.Eof => {
+                            saw_eof = true
+                        },
+                    }
+                    p = p + 1u64
+                }
+                assert saw_bestmove
+                assert saw_eof
+                assert eng.session.state == State.Faulted
+                true
+            } catch {
+                TransportError { .. } => false
+            }
+            eng.shutdown()
+            run_ok
+        } catch {
+            TransportError { .. } => false
+        }
+    }
+    assert ok1
+
+    // 2. Engine death during Stopping clears draining state without hanging
+    let script2 = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; stop) exit 2 ;; esac; done"
+    let args2 = Vec.new<str>()
+    args2.push("-c")
+    args2.push(script2)
+    let ok2 = provide { std.sys.SystemProcess } {
+        try {
+            let eng = SubprocessEngine.spawn("/bin/sh", args2.view_of(), "", Config {})?
+            let run_ok = try {
+                eng.start()?
+                let spins = 0u64
+                while eng.session.state != State.Ready && spins < 50u64 {
+                    let _ = eng.pump(50_000_000u64, 16u64)?
+                    spins = spins + 1u64
+                }
+                eng.request_search(SearchRequest {
+                    gen: 1u64,
+                    root_fen: chess.Position.startpos().to_fen(),
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.White,
+                })?
+                eng.request_search(SearchRequest {
+                    gen: 2u64,
+                    root_fen: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.Black,
+                })?
+                assert eng.session.state is State.Stopping { draining_gen: 1u64, .. }
+                let saw_eof = false
+                let p = 0u64
+                while p < 50u64 && !saw_eof {
+                    if eng.pump_checked(50_000_000u64, 16u64)? == PumpOutcome.Eof {
+                        saw_eof = true
+                    }
+                    p = p + 1u64
+                }
+                assert saw_eof
+                assert eng.session.state == State.Faulted
+                assert eng.session.in_flight_go == 0u64
+                assert eng.session.pending_req.is_none()
+                true
+            } catch {
+                TransportError { .. } => false
+            }
+            eng.shutdown()
+            run_ok
+        } catch {
+            TransportError { .. } => false
+        }
+    }
+    assert ok2
 }

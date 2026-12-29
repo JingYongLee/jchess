@@ -111,6 +111,48 @@ pub enum State {
     Faulted
 }
 
+/// Structured classification for engine transport & protocol faults.
+@derive(Copy, Eq, Hash, Show)
+pub enum FaultClass {
+    SpawnFailed
+    BrokenPipe
+    ReadError
+    UnexpectedEof
+    NonZeroExit
+    CriticalDiagnostic
+    WatchdogTimeout
+    InvalidPosition
+}
+
+/// Sanitized diagnostic metadata captured when an engine session faults.
+pub struct FaultInfo {
+    pub class: FaultClass
+    pub reason: str
+    pub failed_gen: Option<u64> = .None
+    pub failed_fen: str = ""
+    pub exit_code: Option<i32> = .None
+    pub stderr_tail: str = ""
+}
+
+pub fn FaultInfo.duplicate(f: FaultInfo) -> FaultInfo {
+    FaultInfo {
+        class: f.class,
+        reason: f.reason.clone(),
+        failed_gen: f.failed_gen,
+        failed_fen: f.failed_fen.clone(),
+        exit_code: f.exit_code,
+        stderr_tail: f.stderr_tail.clone(),
+    }
+}
+
+/// Explicit outcome of `Session.request_search` so callers never confuse a queued
+/// search (during `Starting`/`Stopping`/`SyncingOptions`) with a rejection (`Idle`/`Faulted`/invalid FEN).
+pub enum RequestOutcome {
+    Emit { cmds: Vec<str> }
+    Queued
+    Rejected { class: FaultClass, reason: str }
+}
+
 pub struct AnalysisSnapshot {
     pub gen: u64 = 0u64
     pub engine_name: str = ""

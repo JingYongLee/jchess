@@ -302,9 +302,18 @@ priv fn sync_android_engine_focus(mut s: Session) {
                             movetime_ms: if is_mcts { .Some(350u64) } else { .None },
                             nodes: if is_mcts { .None } else { .Some(15000u64) },
                         }
-                        let cmds = s.engine_session.request_search(move req)
-                        enqueue_uci_cmds(mut s, move cmds)
-                        s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
+                        match s.engine_session.request_search(move req) {
+                            engine.RequestOutcome.Emit { cmds } => {
+                                enqueue_uci_cmds(mut s, move cmds)
+                                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
+                            },
+                            engine.RequestOutcome.Queued => {
+                                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
+                            },
+                            engine.RequestOutcome.Rejected { .. } => {
+                                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx + 1u64, sent_idx: .None }
+                            },
+                        }
                         s.dirty = true
                     } else {
                         if s.review_multipv_overridden {
@@ -360,10 +369,18 @@ priv fn sync_android_engine_focus(mut s: Session) {
                 movetime_ms: .Some(350u64),
                 nodes: .None,
             }
-            let cmds = s.engine_session.request_search(move ai_req)
-            enqueue_uci_cmds(mut s, move cmds)
-            s.app.play.ai_requested_cursor = .Some(s.app.tree.cursor)
-            s.last_engine_gen = .Some(base_req.gen)
+            match s.engine_session.request_search(move ai_req) {
+                engine.RequestOutcome.Emit { cmds } => {
+                    enqueue_uci_cmds(mut s, move cmds)
+                    s.app.play.ai_requested_cursor = .Some(s.app.tree.cursor)
+                    s.last_engine_gen = .Some(base_req.gen)
+                },
+                engine.RequestOutcome.Queued => {
+                    s.app.play.ai_requested_cursor = .Some(s.app.tree.cursor)
+                    s.last_engine_gen = .Some(base_req.gen)
+                },
+                engine.RequestOutcome.Rejected { .. } => {},
+            }
         }
         return
     }
@@ -395,9 +412,16 @@ priv fn sync_android_engine_focus(mut s: Session) {
     }
     if s.last_engine_gen != .Some(want_gen) {
         let req = s.app.current_search_request()
-        let cmds = s.engine_session.request_search(move req)
-        enqueue_uci_cmds(mut s, move cmds)
-        s.last_engine_gen = .Some(want_gen)
+        match s.engine_session.request_search(move req) {
+            engine.RequestOutcome.Emit { cmds } => {
+                enqueue_uci_cmds(mut s, move cmds)
+                s.last_engine_gen = .Some(want_gen)
+            },
+            engine.RequestOutcome.Queued => {
+                s.last_engine_gen = .Some(want_gen)
+            },
+            engine.RequestOutcome.Rejected { .. } => {},
+        }
         return
     }
     // 2b. Real null-move threat worker: after main MultiPV reaches depth >= 12,
@@ -428,8 +452,14 @@ priv fn sync_android_engine_focus(mut s: Session) {
                 movetime_ms: .None,
                 nodes: .Some(25000u64),
             }
-            let tcmds = s.engine_session.request_search(move treq)
-            enqueue_uci_cmds(mut s, move tcmds)
+            match s.engine_session.request_search(move treq) {
+                engine.RequestOutcome.Emit { cmds } => enqueue_uci_cmds(mut s, move cmds),
+                engine.RequestOutcome.Queued => {},
+                engine.RequestOutcome.Rejected { .. } => {
+                    s.threat_active_gen = 0u64
+                    s.threat_main_score = .None
+                },
+            }
         }
     }
 }
@@ -658,11 +688,14 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.Maia2Infer { .. } => {},
             ui_chess.HostEffect.CancelDownload { id: _ } => {},
             ui_chess.HostEffect.RequestStaticEval => {
-                let fen = s.app.current_position().to_fen()
-                s.pending_uci_cmds.push("stop")
-                s.pending_uci_cmds.push("position fen ${fen}")
-                s.pending_uci_cmds.push("eval")
-                s.last_engine_gen = .None
+                let cur_pos = s.app.current_position()
+                if chess.validate_standard_position(cur_pos).is_none() {
+                    let fen = cur_pos.to_fen()
+                    s.pending_uci_cmds.push("stop")
+                    s.pending_uci_cmds.push("position fen ${fen}")
+                    s.pending_uci_cmds.push("eval")
+                    s.last_engine_gen = .None
+                }
             },
             ui_chess.HostEffect.PlaySfx { name } => {
                 let snd = if s.app.sound_enabled { "1" } else { "0" }

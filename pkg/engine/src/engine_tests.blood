@@ -89,12 +89,15 @@ test "adversarial_uci_stale_info_and_draining_protocol" {
     assert s.state == State.Ready
 
     // Start gen 1
-    let c1 = s.request_search(SearchRequest {
+    let c1 = match s.request_search(SearchRequest {
         gen: 1u64,
         root_fen: chess.Position.startpos().to_fen(),
         moves_uci: Vec.new<str>(),
         side_to_move: chess.Side.White,
-    })
+    }) {
+        RequestOutcome.Emit { cmds } => cmds,
+        _ => Vec.new<str>(),
+    }
     assert c1.len() == 2u64
     assert s.in_flight_go == 1u64
 
@@ -104,12 +107,15 @@ test "adversarial_uci_stale_info_and_draining_protocol" {
     assert s.snapshot.pvs.len() == 1u64
 
     // User immediately navigates to gen 2 BEFORE bestmove(gen 1) arrives
-    let c2 = s.request_search(SearchRequest {
+    let c2 = match s.request_search(SearchRequest {
         gen: 2u64,
         root_fen: chess.Position.startpos().to_fen(),
         moves_uci: ["e2e4"],
         side_to_move: chess.Side.Black,
-    })
+    }) {
+        RequestOutcome.Emit { cmds } => cmds,
+        _ => Vec.new<str>(),
+    }
     assert c2.len() == 1u64
     assert c2[0u64] == "stop"
     assert s.in_flight_go == 1u64
@@ -121,13 +127,13 @@ test "adversarial_uci_stale_info_and_draining_protocol" {
     assert s.snapshot.pvs.is_empty()
 
     // User jumps again to gen 3 while still draining gen 1 -> coalesces without duplicate stop
-    let c3 = s.request_search(SearchRequest {
+    let o3 = s.request_search(SearchRequest {
         gen: 3u64,
         root_fen: chess.Position.startpos().to_fen(),
         moves_uci: ["e2e4", "c5"],
         side_to_move: chess.Side.White,
     })
-    assert c3.is_empty()
+    assert o3 is RequestOutcome.Queued
     assert s.in_flight_go == 1u64
 
     // bestmove(gen 1) finally arrives -> drains gen 1 and immediately dispatches gen 3!
@@ -443,26 +449,29 @@ test "runtime_uci_chess960_option_sync_and_capabilities" {
     assert !sess.synced_chess960
 
     // Start standard search (gen=1)
-    let c1 = sess.request_search(SearchRequest {
+    let c1 = match sess.request_search(SearchRequest {
         gen: 1u64,
         root_fen: chess.Position.startpos().to_fen(),
         moves_uci: Vec.new<str>(),
         side_to_move: chess.Side.White,
-    })
+    }) {
+        RequestOutcome.Emit { cmds } => cmds,
+        _ => Vec.new<str>(),
+    }
     assert c1.len() == 2u64
     assert sess.state == State.Searching { gen: 1u64 }
 
     // Switch to Chess960 mid-search -> emits `stop`, queues new search (gen=2)
     let c_stop = sess.set_chess960(true)
     assert c_stop.len() == 1u64 && c_stop[0u64] == "stop"
-    let c_q = sess.request_search(SearchRequest {
+    let o_q = sess.request_search(SearchRequest {
         gen: 2u64,
         root_fen: chess.chess960_startpos(518u32).to_fen(),
         moves_uci: Vec.new<str>(),
         side_to_move: chess.Side.White,
         movetime_ms: .Some(350u64),
     })
-    assert c_q.is_empty()
+    assert o_q is RequestOutcome.Queued
 
     // Old bestmove drains -> emits `setoption name UCI_Chess960 value true` + `isready` -> SyncingOptions
     let c_opt = sess.on_line("bestmove e2e4")
@@ -477,4 +486,92 @@ test "runtime_uci_chess960_option_sync_and_capabilities" {
     assert sess.state == State.Searching { gen: 2u64 }
     assert c_go.len() == 2u64
     assert c_go[1u64] == "go movetime 350"
+}
+
+test "session_admission_guard_transport_fault_and_critical_diagnostic" {
+    let s = Session.new(Config {})
+    // Idle rejects explicitly instead of ambiguous empty vector
+    let o_idle = s.request_search(SearchRequest {
+        gen: 1u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert o_idle is RequestOutcome.Rejected { .. }
+
+    let _ = s.start()
+    let _ = s.on_line("id name Stockfish 19")
+    let _ = s.on_line("uciok")
+    let _ = s.on_line("readyok")
+    assert s.state == State.Ready
+
+    // 33-piece FEN and counter-overflow FEN are rejected before touching session state
+    let o_33 = s.request_search(SearchRequest {
+        gen: 2u64,
+        root_fen: "rnbqkbnr/pppppppp/8/8/3Q4/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert o_33 is RequestOutcome.Rejected { class: FaultClass.InvalidPosition, .. }
+    assert s.state == State.Ready
+
+    let o_ov = s.request_search(SearchRequest {
+        gen: 3u64,
+        root_fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 40000 1",
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert o_ov is RequestOutcome.Rejected { class: FaultClass.InvalidPosition, .. }
+    assert s.state == State.Ready
+
+    // Start valid search (gen 4), move to Stopping (gen 5 pending), then fault transport
+    let o_ok = s.request_search(SearchRequest {
+        gen: 4u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert o_ok is RequestOutcome.Emit { .. }
+    let _ = s.request_search(SearchRequest {
+        gen: 5u64,
+        root_fen: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.Black,
+    })
+    assert s.state is State.Stopping { draining_gen: 4u64, .. }
+
+    let fi = s.on_transport_fault(FaultClass.UnexpectedEof, "engine died", .Some(1i32), "stderr tail")
+    assert s.state == State.Faulted
+    assert s.in_flight_go == 0u64
+    assert s.active_req.is_none()
+    assert s.pending_req.is_none()
+    assert fi.failed_gen == .Some(4u64)
+    assert fi.failed_fen == chess.Position.startpos().to_fen()
+    assert fi.exit_code == .Some(1i32)
+
+    // Subsequent lines from dead incarnation are ignored; request_search rejects explicitly
+    let dead_cmds = s.on_line("bestmove e2e4")
+    assert dead_cmds.is_empty()
+    assert s.state == State.Faulted
+    let o_faulted = s.request_search(SearchRequest {
+        gen: 6u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert o_faulted is RequestOutcome.Rejected { .. }
+
+    // Stockfish stdout `info string CRITICAL ERROR:` transitions cleanly to Faulted
+    let _ = s.start()
+    let _ = s.on_line("uciok")
+    let _ = s.on_line("readyok")
+    let _ = s.request_search(SearchRequest {
+        gen: 7u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    let _ = s.on_line("info string CRITICAL ERROR: invalid position")
+    assert s.state == State.Faulted
+    assert s.last_fault is .Some(FaultInfo { class: FaultClass.CriticalDiagnostic, failed_gen: .Some(7u64), .. })
 }

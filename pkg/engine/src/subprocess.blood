@@ -1,11 +1,39 @@
 namespace engine
 
+const STDERR_RING_CAP: u64 = 16_384u64
+const OUTBOUND_QUEUE_CAP: u64 = 65_536u64
+
+priv fn exit_code_of(ex: Option<std.sys.Exit>) -> Option<i32> {
+    match ex {
+        .Some(std.sys.Exit.Code { code }) => .Some(code.to_i32()),
+        .Some(std.sys.Exit.Signal { number }) => .Some(-(number.to_i32())),
+        .Some(std.sys.Exit.Unknown) => .None,
+        .None => .None,
+    }
+}
+
+priv fn append_bounded_tail(existing: str, chunk: str, cap: u64) -> str {
+    if chunk.is_empty() {
+        return existing.clone()
+    }
+    let combined = "${existing}${chunk}"
+    if combined.len() <= cap {
+        return combined
+    }
+    let start = combined.len() - cap
+    combined[start..combined.len()].clone()
+}
+
 /// Full-duplex UCI subprocess transport backed by Blood's `std.sys.spawn_io` (`IoChild`).
 /// Structurally linear via `child`: callers must consume via `shutdown` (or `abort`),
 /// guaranteeing zero leaked file descriptors or zombie child processes.
 pub struct SubprocessTransport {
     priv child: std.sys.IoChild
     priv read_buf: std.bytes.Bytes
+    priv stderr_buf: std.bytes.Bytes
+    priv stderr_tail: str
+    priv out_buf: std.bytes.Bytes
+    priv out_offset: u64
     priv partial: str
     priv queue: Vec<str>
     priv queue_head: u64
@@ -25,33 +53,121 @@ pub fn SubprocessTransport.spawn(
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
         own_group: true,
         reset_sigpipe: true,
         detached: false,
     }
 
     let child = std.sys.spawn_io(cmd, opts) catch {
-        std.sys.IoError { .. } => fail TransportError { msg: "spawn_io failed for $program" }
+        std.sys.IoError { kind, .. } => fail TransportError {
+            class: FaultClass.SpawnFailed,
+            msg: "spawn_io failed for $program: ${kind.message()}",
+        }
     }
 
     SubprocessTransport {
         child: move child,
         read_buf: std.bytes.Bytes.new(),
+        stderr_buf: std.bytes.Bytes.new(),
+        stderr_tail: "",
+        out_buf: std.bytes.Bytes.new(),
+        out_offset: 0u64,
         partial: "",
         queue: Vec.new<str>(),
         queue_head: 0u64,
     }
 }
 
-/// Writes one UCI command line (appending `\n`) to the engine's stdin pipe.
-pub fn SubprocessTransport.send_line(mut t: SubprocessTransport, line: str) fails { TransportError } {
-    let payload = std.bytes.Bytes.new()
-    payload.push_str(line)
-    payload.push_str("\n")
-    t.child.write_all(payload.view_of()) catch {
-        std.sys.IoError { .. } => fail TransportError { msg: "write_all failed" }
+/// Non-blocking drain of up to 4 chunks of stderr into the bounded 16 KB ring buffer.
+pub fn SubprocessTransport.drain_stderr(mut t: SubprocessTransport) {
+    let rounds = 0u64
+    while rounds < 4u64 {
+        t.stderr_buf.clear()
+        let n = try {
+            t.child.read_stderr_within(mut t.stderr_buf, 0u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk = std.text.from_utf8_lossy(t.stderr_buf.view_of())
+        t.stderr_tail = append_bounded_tail(t.stderr_tail, chunk, STDERR_RING_CAP)
+        rounds = rounds + 1u64
     }
+}
+
+pub fn SubprocessTransport.stderr_snapshot(t: SubprocessTransport) -> str {
+    t.stderr_tail.clone()
+}
+
+pub fn SubprocessTransport.try_exit_status(mut t: SubprocessTransport) -> Option<std.sys.Exit> {
+    try {
+        t.child.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Non-blocking flush of queued stdin bytes via `IoChild.write_some()`, retaining partial
+/// write offsets so a full pipe never freezes the host frame loop.
+pub fn SubprocessTransport.flush_writes(mut t: SubprocessTransport) fails { TransportError } {
+    while t.out_offset < t.out_buf.len() {
+        let slice = t.out_buf.view_of()[t.out_offset..t.out_buf.len()]
+        let n = try {
+            t.child.write_some(slice)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock || kind == std.sys.IoKind.TimedOut {
+                    return
+                }
+                t.drain_stderr()
+                let ex = exit_code_of(t.try_exit_status())
+                let cls = if kind == std.sys.IoKind.BrokenPipe {
+                    FaultClass.BrokenPipe
+                } else {
+                    FaultClass.ReadError
+                }
+                fail TransportError {
+                    class: cls,
+                    msg: "stdin write failed: ${kind.message()}",
+                    exit_code: ex,
+                    stderr_tail: t.stderr_tail.clone(),
+                }
+            }
+        }
+        if n == 0u64 {
+            return
+        }
+        t.out_offset = t.out_offset + n
+    }
+    if t.out_offset >= t.out_buf.len() {
+        t.out_buf.clear()
+        t.out_offset = 0u64
+    }
+}
+
+/// Enqueues one UCI command line (appending `\n`) into the bounded outbound queue and attempts
+/// a non-blocking flush to the engine's stdin pipe.
+pub fn SubprocessTransport.send_line(mut t: SubprocessTransport, line: str) fails { TransportError } {
+    let pending = if t.out_buf.len() > t.out_offset { t.out_buf.len() - t.out_offset } else { 0u64 }
+    if pending + line.len() + 1u64 > OUTBOUND_QUEUE_CAP {
+        t.drain_stderr()
+        fail TransportError {
+            class: FaultClass.BrokenPipe,
+            msg: "outbound stdin queue overflow (engine not reading stdin)",
+            exit_code: exit_code_of(t.try_exit_status()),
+            stderr_tail: t.stderr_tail.clone(),
+        }
+    }
+    if t.out_offset > 0u64 && t.out_offset >= t.out_buf.len() {
+        t.out_buf.clear()
+        t.out_offset = 0u64
+    }
+    t.out_buf.push_str(line)
+    t.out_buf.push_str("\n")
+    t.flush_writes()?
 }
 
 priv fn push_chunk_lines(mut t: SubprocessTransport, chunk: str) {
@@ -116,10 +232,16 @@ pub fn SubprocessTransport.poll_line(
         t.child.read_stdout_within(mut t.read_buf, timeout_ns)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind == std.sys.IoKind.TimedOut {
+            if kind == std.sys.IoKind.TimedOut || kind == std.sys.IoKind.WouldBlock {
                 return LineOutcome.Timeout
             }
-            fail TransportError { msg: "read_stdout_within failed" }
+            t.drain_stderr()
+            fail TransportError {
+                class: FaultClass.ReadError,
+                msg: "read_stdout_within failed: ${kind.message()}",
+                exit_code: exit_code_of(t.try_exit_status()),
+                stderr_tail: t.stderr_tail.clone(),
+            }
         }
     }
     if n == 0u64 {
@@ -144,7 +266,7 @@ pub fn SubprocessTransport.shutdown(move t: SubprocessTransport) needs { std.sys
     let payload = std.bytes.Bytes.new()
     payload.push_str("quit\n")
     let _ = try {
-        t.child.write_all(payload.view_of())?
+        let _ = t.child.write_some(payload.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -154,10 +276,11 @@ pub fn SubprocessTransport.shutdown(move t: SubprocessTransport) needs { std.sys
 }
 
 /// Pairs a live `SubprocessTransport` with the pure `Session` state machine,
-/// executing every emitted UCI command and pumping stdout lines with generation safety.
+/// executing every emitted UCI command and pumping stdout/stderr with generation safety.
 pub struct SubprocessEngine {
     pub session: Session
     priv transport: SubprocessTransport
+    priv eof_pending: bool = false
 }
 
 pub fn SubprocessEngine.spawn(
@@ -171,25 +294,67 @@ pub fn SubprocessEngine.spawn(
     SubprocessEngine {
         session: move session,
         transport: move transport,
+        eof_pending: false,
     }
+}
+
+priv fn finalize_eof_fault(mut eng: SubprocessEngine) {
+    eng.transport.drain_stderr()
+    let tail = eng.transport.stderr_snapshot()
+    let ex = exit_code_of(eng.transport.try_exit_status())
+    if eng.session.state == State.Faulted {
+        if eng.session.last_fault is .Some(lf) {
+            let mut_lf = lf.duplicate()
+            if mut_lf.exit_code.is_none() {
+                mut_lf.exit_code = ex
+            }
+            if mut_lf.stderr_tail.is_empty() && !tail.is_empty() {
+                mut_lf.stderr_tail = tail
+            }
+            eng.session.last_fault = .Some(mut_lf)
+        }
+        return
+    }
+    if eng.session.critical_diagnostic is .Some(cd) {
+        let _ = eng.session.on_transport_fault(FaultClass.CriticalDiagnostic, cd, ex, tail)
+        return
+    }
+    let (cls, reason) = match ex {
+        .Some(code) => if code != 0i32 {
+            (FaultClass.NonZeroExit, "Engine exited with code $code")
+        } else {
+            (FaultClass.UnexpectedEof, "Engine exited unexpectedly")
+        },
+        .None => (FaultClass.UnexpectedEof, "Engine exited unexpectedly"),
+    }
+    let _ = eng.session.on_transport_fault(cls, reason, ex, tail)
 }
 
 priv fn flush_commands(mut eng: SubprocessEngine, cmds: [str]) fails { TransportError } {
     for c in cmds {
-        eng.transport.send_line(c)?
+        eng.transport.send_line(c) catch {
+            err => {
+                let _ = eng.session.on_transport_fault(err.class, err.msg.clone(), err.exit_code, err.stderr_tail.clone())
+                fail err
+            }
+        }
     }
 }
 
 /// Starts the UCI handshake (`uci`).
 pub fn SubprocessEngine.start(mut eng: SubprocessEngine) fails { TransportError } {
+    eng.eof_pending = false
     let cmds = eng.session.start()
     flush_commands(mut eng, cmds.view_of())?
 }
 
 /// Requests a new generational search (`stop` -> drain `bestmove` -> `position`/`go`).
 pub fn SubprocessEngine.request_search(mut eng: SubprocessEngine, move req: SearchRequest) fails { TransportError } {
-    let cmds = eng.session.request_search(move req)
-    flush_commands(mut eng, cmds.view_of())?
+    match eng.session.request_search(move req) {
+        RequestOutcome.Emit { cmds } => flush_commands(mut eng, cmds.view_of())?,
+        RequestOutcome.Queued => {},
+        RequestOutcome.Rejected { class, reason } => fail TransportError { class, msg: reason },
+    }
 }
 
 /// Stops any active search without tearing down the engine process.
@@ -200,28 +365,77 @@ pub fn SubprocessEngine.stop(mut eng: SubprocessEngine) fails { TransportError }
 
 /// Sends a raw UCI command line (e.g. live `setoption` updates).
 pub fn SubprocessEngine.send_raw(mut eng: SubprocessEngine, line: str) fails { TransportError } {
-    eng.transport.send_line(line)?
+    eng.transport.send_line(line) catch {
+        err => {
+            let _ = eng.session.on_transport_fault(err.class, err.msg.clone(), err.exit_code, err.stderr_tail.clone())
+            fail err
+        }
+    }
+}
+
+pub fn SubprocessEngine.stderr_snapshot(eng: SubprocessEngine) -> str {
+    eng.transport.stderr_snapshot()
 }
 
 /// Pumps up to `max_lines` available stdout lines within `timeout_ns`, distinguishing
 /// timeout (`PumpOutcome.Lines`) from subprocess exit (`PumpOutcome.Eof`).
+/// Delivers terminal output (e.g. `bestmove` immediately followed by `EOF`) BEFORE
+/// reporting `PumpOutcome.Eof` on the subsequent pump.
 pub fn SubprocessEngine.pump_checked(
     mut eng: SubprocessEngine,
     timeout_ns: u64,
     max_lines: u64,
 ) -> PumpOutcome fails { TransportError } {
+    if eng.eof_pending {
+        eng.eof_pending = false
+        finalize_eof_fault(mut eng)
+        return PumpOutcome.Eof
+    }
+    if eng.session.state == State.Faulted {
+        finalize_eof_fault(mut eng)
+        return PumpOutcome.Eof
+    }
+    eng.transport.flush_writes() catch {
+        err => {
+            let _ = eng.session.on_transport_fault(err.class, err.msg.clone(), err.exit_code, err.stderr_tail.clone())
+            fail err
+        }
+    }
+    eng.transport.drain_stderr()
+
     let count = 0u64
     let wait_ns = timeout_ns
     while count < max_lines {
-        match eng.transport.poll_line(wait_ns)? {
+        let out = eng.transport.poll_line(wait_ns) catch {
+            err => {
+                let _ = eng.session.on_transport_fault(err.class, err.msg.clone(), err.exit_code, err.stderr_tail.clone())
+                fail err
+            }
+        }
+        match out {
             LineOutcome.Line { text } => {
                 let cmds = eng.session.on_line(text)
+                if eng.session.state == State.Faulted {
+                    finalize_eof_fault(mut eng)
+                    if count > 0u64 {
+                        eng.eof_pending = true
+                        return PumpOutcome.Lines { count }
+                    }
+                    return PumpOutcome.Eof
+                }
                 flush_commands(mut eng, cmds.view_of())?
                 count = count + 1u64
                 wait_ns = 0u64
             },
             LineOutcome.Timeout => break,
-            LineOutcome.Eof => return PumpOutcome.Eof,
+            LineOutcome.Eof => {
+                if count > 0u64 {
+                    eng.eof_pending = true
+                    return PumpOutcome.Lines { count }
+                }
+                finalize_eof_fault(mut eng)
+                return PumpOutcome.Eof
+            },
         }
     }
     PumpOutcome.Lines { count }
