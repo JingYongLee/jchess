@@ -182,9 +182,25 @@ jobs:
           JCHESS_HARNESS_MODE=components \
           JCHESS_HARNESS_STRICT_GPU=1 \
           blood run pkg/ui_harness
-          uv run python scripts/gen_design_site.py --components vrt-out/components --out vrt-out/review
+          BASELINE_ARGS=()
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_DIR="$WGPU_TMP/baseline-review"
+            mkdir -p "$BASE_DIR"
+            MAIN_RUN_ID="$(gh run list --repo "${{ github.repository }}" --branch main --workflow CI --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+            if [ -n "$MAIN_RUN_ID" ]; then
+              if gh run download "$MAIN_RUN_ID" --repo "${{ github.repository }}" -n ui-review-site -D "$BASE_DIR" 2>/dev/null && [ -f "$BASE_DIR/components/manifest.jsonl" ]; then
+                BASELINE_ARGS+=(--baseline "$BASE_DIR/components" --fail-on-diff)
+                if [ "${{ contains(github.event.pull_request.labels.*.name, 'vrt-approved') }}" = "true" ]; then
+                  BASELINE_ARGS+=(--approved)
+                fi
+              fi
+            fi
+          fi
+          uv run python scripts/gen_design_site.py --components vrt-out/components --out vrt-out/review "${BASELINE_ARGS[@]}"
           echo "### JChess Design System Review Site" >> "$GITHUB_STEP_SUMMARY"
           cat vrt-out/review/llms.txt >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Upload 4-section Design System review site artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

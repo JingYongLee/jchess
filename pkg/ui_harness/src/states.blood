@@ -91,6 +91,13 @@ pub struct UiStateSpec {
     pub context_menu_move: bool = false
     pub hover_pv_preview: bool = false
     pub palette_query: str = ""
+    pub engine_fault_active: bool = false
+    pub dev_alerts_open: bool = false
+    pub resume_match_active: bool = false
+    pub ble_recovery_mode: u8 = 0u8
+    pub android_landscape_cutout: bool = false
+    pub populated_left_drawer: u8 = 0u8
+    pub settings_category: u8 = 0u8
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -499,6 +506,80 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
         app.hover_pv_target = .Some(0u64)
         app.hover_pv_preview_pos = next_opt
         app.hover_pv_preview_san = "4... Nf6"
+    }
+    if spec.engine_fault_active {
+        app.engine_host_note = "Stockfish 19 restarting (UnexpectedEof)"
+        app.engine_recovering = true
+    }
+    if spec.dev_alerts_open {
+        app.dev_alerts.mode = ui_chess.DevAlertMode.Banner
+        app.dev_alerts.drawer_open = true
+        app.dev_alerts.enqueue(ui_chess.DevAlertEntry {
+            fault_code: "engine_fault:stockfish",
+            summary: "Stockfish exited on invalid FEN (code 1)",
+            platform: "desktop",
+            engine_id: "stockfish",
+            lifecycle_phase: "slot_0",
+            fault_class: "UnexpectedEof",
+            restart_count: 1u32,
+            sanitized_tail: "info string CRITICAL ERROR",
+            is_engine_fault: true,
+        })
+        app.dev_alerts.enqueue(ui_chess.DevAlertEntry {
+            fault_code: "invariant:sample",
+            summary: "Diagnostic trace recorded cleanly",
+            platform: "desktop",
+            engine_id: "lc0",
+            lifecycle_phase: "mvu",
+            fault_class: "Diagnostic",
+            restart_count: 0u32,
+            sanitized_tail: "",
+            is_engine_fault: false,
+        })
+    }
+    if spec.resume_match_active {
+        app.resume_match_offer = .Some(storage.ActiveMatchRow {
+            mode: "computer",
+            peer_name: "Stockfish 19",
+            ply: 18u32,
+        })
+    }
+    if spec.ble_recovery_mode == 1u8 || spec.ble_recovery_mode == 2u8 {
+        app.play.mode = ui_chess.AppMode.Playing
+        app.play.opponent = ui_chess.PlayOpponent.BluetoothPeer
+        app.play.result = ui_chess.GameResult.Ongoing
+        app.play.ble_peer_name = "Nothing Phone (2a)"
+        app.play.ble_recovery = if spec.ble_recovery_mode == 1u8 {
+            ui_chess.BleRecoveryPhase.Reconnecting { deadline_ns: 60_000_000_000u64, remaining_sec: 42i32 }
+        } else {
+            ui_chess.BleRecoveryPhase.Claimable
+        }
+    }
+    if spec.android_landscape_cutout {
+        app.inset_left = 44.0
+        app.inset_right = 48.0
+        app.inset_top = 0.0
+        app.inset_bottom = 24.0
+    }
+    if spec.populated_left_drawer == 1u8 {
+        app.desktop_sidebar_open = true
+        app.desktop_sidebar_tab = 0u8
+        app.ref_db_games.push(ui_chess.RefDbGameRow { id: 1i64, white: "Carlsen, M", black: "Nakamura, H", white_elo: 2831u32, black_elo: 2802u32, eco: "B90", result: "1-0", pgn: "1. e4 c5 *" })
+        app.ref_db_games.push(ui_chess.RefDbGameRow { id: 2i64, white: "Kasparov, G", black: "Topalov, V", white_elo: 2812u32, black_elo: 2700u32, eco: "B07", result: "1-0", pgn: "1. e4 d6 *" })
+    } else if spec.populated_left_drawer == 2u8 {
+        app.desktop_sidebar_open = true
+        app.desktop_sidebar_tab = 1u8
+        app.repertoire_cards.push(ui_chess.RepertoireCard { id: 1i64, fen: chess.Position.startpos().to_fen(), expected_uci: "e2e4", expected_san: "e4", line_name: "Sicilian Najdorf", for_white: true, srs_level: 3u32 })
+        app.repertoire_cards.push(ui_chess.RepertoireCard { id: 2i64, fen: chess.Position.startpos().to_fen(), expected_uci: "d2d4", expected_san: "d4", line_name: "Queen's Gambit", for_white: true, srs_level: 1u32 })
+        app.active_srs_feedback = "Drill: find the move for Sicilian Najdorf"
+    } else if spec.populated_left_drawer == 3u8 {
+        app.desktop_sidebar_open = true
+        app.desktop_sidebar_tab = 2u8
+        app.broadcast_rounds.push(ui_chess.BroadcastRoundRow { id: "r1", title: "Tata Steel Masters · Round 9", status: "Live", round_name: "Round 9" })
+        app.broadcast_rounds.push(ui_chess.BroadcastRoundRow { id: "r2", title: "FIDE Candidates · Round 4", status: "Finished", round_name: "Round 4" })
+    }
+    if spec.settings_category > 0u8 {
+        app.settings_category = spec.settings_category
     }
     app
 }
@@ -1647,6 +1728,130 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         my_games_platform: 1u8,
         chesscom_loaded: true,
         chesscom_pos_filter: true,
+    })
+
+    // --- Group 14: Fault/Recovery, Android Cutouts, Porcelain Light & Populated Drawers (118-130) ---
+    out.push(UiStateSpec {
+        id: "118_desktop_engine_fault_retry",
+        label: "Desktop Engine Fault & Retry Banner",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        engine_fault_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "119_desktop_dev_alerts_drawer",
+        label: "Desktop Expanded Dev Alerts Diagnostics Drawer",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        dev_alerts_open: true,
+    })
+    out.push(UiStateSpec {
+        id: "120_portrait_resume_match_banner",
+        label: "Portrait Resume Saved Match Banner",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        resume_match_active: true,
+    })
+    out.push(UiStateSpec {
+        id: "121_portrait_ble_reconnecting",
+        label: "Portrait BLE Peer Disconnected (Clock Running 42s)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        ble_recovery_mode: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "122_portrait_ble_claimable",
+        label: "Portrait BLE Abandonment Claim Banner (Claim Victory / Draw)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        ble_recovery_mode: 2u8,
+    })
+    out.push(UiStateSpec {
+        id: "123_portrait_banner_weight_missing",
+        label: "Portrait StatusBanner WeightMissing",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        banner: ui_chess.StatusBanner.WeightMissing,
+    })
+    out.push(UiStateSpec {
+        id: "124_portrait_banner_rate_limited",
+        label: "Portrait StatusBanner MastersRateLimited",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        banner: ui_chess.StatusBanner.MastersRateLimited,
+    })
+    out.push(UiStateSpec {
+        id: "125_landscape_android_cutout_insets",
+        label: "Landscape Asymmetric Android Cutout & Nav-Bar Insets",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        android_landscape_cutout: true,
+    })
+    out.push(UiStateSpec {
+        id: "126_portrait_nearby_ime_error",
+        label: "Portrait Nearby Custom Handle Error + Android IME Open",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.PlaySetup },
+        play_hub_mode: 2u8,
+        nearby_handle_error: true,
+        ime_bottom_dp: 290.0,
+    })
+    out.push(UiStateSpec {
+        id: "127_portrait_porcelain_light_settings",
+        label: "Portrait Porcelain Light Settings Sheet",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
+    })
+    out.push(UiStateSpec {
+        id: "128_desktop_drawer_database_populated",
+        label: "Wide Desktop Populated Game Database Drawer",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "129_desktop_drawer_repertoire_srs",
+        label: "Wide Desktop Populated Repertoire SRS Drawer",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 2u8,
+    })
+    out.push(UiStateSpec {
+        id: "130_desktop_drawer_broadcasts_and_gameplay_settings",
+        label: "Wide Desktop Live Broadcasts Drawer & Gameplay Settings (cat 7)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 3u8,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
+        settings_category: 7u8,
     })
 
     out

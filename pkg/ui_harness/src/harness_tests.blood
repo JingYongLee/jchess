@@ -425,7 +425,7 @@ test "e2e_builtin_ui_lint_layout_zero_zero_size_interactive" {
         }
         si = si + 1u64
     }
-    assert specs.len() >= 117u64
+    assert specs.len() >= 130u64
     assert zero_size_hits == 0u64
     assert dup_key_hits == 0u64
 }
@@ -763,4 +763,24 @@ test "e2e_desktop_halfscreen_split_vertical_splitter_and_left_drawers" {
     assert d3.click_id(rail.child("rail_bc").child("rail_bc_hit"))
     assert d3.app.desktop_sidebar_tab == 2u8
     assert ui_chess.check_invariants(d3.app).is_empty()
+}
+
+@tag("native_ui")
+test "e2e_layout_invariance_on_hover_and_focus" {
+    let d = E2EDriver.open(1280.0, 800.0, ui_chess.LayoutMode.Desktop, true)
+    let vp = ui.Id.root().child("viewport")
+    let rail = vp.child("desk_shell").child("root_land").child("desk_rail_wrap").child("desk_rail")
+    let rail_board = rail.child("rail_board").child("rail_board_hit")
+    let rail_play = rail.child("rail_play").child("rail_play_hit")
+    let rail_set = rail.child("rail_set").child("rail_set_hit")
+    let tracked = [rail_board, rail_play, rail_set]
+    let before = ui.snapshot_rects(d.scene, tracked)
+    if d.rect_of(rail_set) is .Some(r) {
+        d.scene.input_with(mut d.app, ui.Input.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, ui_chess.draw, e2e_on)
+        let _ = d.step()
+    }
+    let after = ui.snapshot_rects(d.scene, tracked)
+    let inv_findings = Vec.new<ui.LayoutFinding>()
+    ui.lint_layout_invariance(before.view_of(), after.view_of(), 0.5, mut inv_findings)
+    assert inv_findings.is_empty()
 }
