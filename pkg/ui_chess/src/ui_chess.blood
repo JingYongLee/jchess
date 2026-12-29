@@ -107,7 +107,12 @@ pub enum Msg {
     StepEnd
     SelectNode { node_id: u64 }
     PromoteVariation { node_id: u64 }
+    PromoteToMainline { node_id: u64 }
     DeleteVariation { node_id: u64 }
+    DeleteRemainingMoves { node_id: u64 }
+    DeleteVariationLine { node_id: u64 }
+    ToggleCompactKibitzer { index: i32 }
+    ResetHalfscreenSplitter
     FlipBoard
     SetBoardTheme { theme: BoardTheme }
     CycleBoardTheme
@@ -311,11 +316,15 @@ pub struct BoardApp {
     pub broadcast_rounds: Vec<BroadcastRoundRow> = Vec.new<BroadcastRoundRow>()
     pub flipped: bool = false
     pub layout_mode: LayoutMode = LayoutMode.Portrait
+    pub input_modality: InputModality = InputModality.TouchMobile
     pub active_tab: PanelTab = PanelTab.Moves
     pub engine_strip_expanded: bool = false
     pub show_move_actions: bool = false
     pub portrait_board_scale: f32 = 1.0
     pub landscape_board_scale: f32 = 1.0
+    pub desk_inspector_h: f32 = 240.0
+    pub desk_inspector_drag_start_h: f32 = 240.0
+    pub desk_kibitzer_expanded: i32 = -1i32
     pub resizing_board: bool = false
     pub resize_start_scale: f32 = 1.0
     pub sheet_dragging: bool = false
@@ -2462,7 +2471,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     let _ = s.tree.go_to(node_id)
                     s.on_position_changed()
                 }
-                if s.layout_mode == LayoutMode.Desktop && s.viewport_w >= 1100.0 && s.viewport_h >= 620.0 {
+                let note_budget = compute_desktop_layout_budget(s.viewport_w, s.viewport_h, s.layout_mode, s.input_modality, s.desktop_sidebar_open)
+                if note_budget.use_split_workbench {
                     s.desktop_top_tab = 3u8
                     s.close_all_sheets()
                 } else if s.sheet is SheetState.Open { kind: SheetKind.MoveContext { .. } } {
@@ -2765,13 +2775,22 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.show_move_actions = !s.show_move_actions
         },
         Msg.ResizeBoardDrag { ev } => {
-            let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
+            let drag_budget = compute_desktop_layout_budget(s.viewport_w, s.viewport_h, s.layout_mode, s.input_modality, s.desktop_sidebar_open)
+            let is_land = !drag_budget.use_halfscreen_workbench && drag_budget.size_class != WindowSizeClass.StackedNarrow
             if ev.kind == ui.DragKind.Start {
                 s.resizing_board = true
-                s.resize_start_scale = if is_land { s.landscape_board_scale } else { s.portrait_board_scale }
+                if drag_budget.use_halfscreen_workbench {
+                    s.desk_inspector_drag_start_h = s.desk_inspector_h
+                } else {
+                    s.resize_start_scale = if is_land { s.landscape_board_scale } else { s.portrait_board_scale }
+                }
             } else if ev.kind == ui.DragKind.Move {
                 s.resizing_board = true
-                if is_land {
+                if drag_budget.use_halfscreen_workbench {
+                    let max_h = std.num.min(s.viewport_h * 0.44, 360.0f32)
+                    let next_h = s.desk_inspector_drag_start_h - (ev.y - ev.start_y)
+                    s.desk_inspector_h = std.num.clamp(next_h, 176.0f32, std.num.max(176.0f32, max_h))
+                } else if is_land {
                     let max_b = if s.viewport_h > 380.0 { s.viewport_h - 140.0 } else { 240.0 }
                     let delta = (ev.x - ev.start_x) / max_b
                     let next = s.resize_start_scale + delta
@@ -2786,6 +2805,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.resizing_board = false
                 s.storage_dirty = true
             }
+        },
+        Msg.ToggleCompactKibitzer { index } => {
+            s.desk_kibitzer_expanded = if s.desk_kibitzer_expanded == index { -1i32 } else { index }
+        },
+        Msg.ResetHalfscreenSplitter => {
+            s.desk_inspector_h = 240.0
+            s.storage_dirty = true
         },
         Msg.SnapBoardSize => {
             let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
@@ -3575,6 +3601,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             let _ = s.tree.promote_variation(node_id)
             s.close_all_sheets()
         },
+        Msg.PromoteToMainline { node_id } => {
+            let _ = s.tree.promote_to_mainline(node_id)
+            s.close_all_sheets()
+        },
         Msg.DeleteVariation { node_id } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
@@ -3582,6 +3612,26 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if node_id < s.tree.nodes.len() && !s.tree.nodes[node_id].children.is_empty() {
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DeleteVariation { node_id } }
             } else if s.tree.delete_variation(node_id) {
+                s.interaction = BoardInteraction.Idle
+                s.prune_invalid_sheets()
+                s.on_position_changed()
+            }
+        },
+        Msg.DeleteRemainingMoves { node_id } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if s.tree.delete_remaining_moves(node_id) {
+                s.interaction = BoardInteraction.Idle
+                s.prune_invalid_sheets()
+                s.on_position_changed()
+            }
+        },
+        Msg.DeleteVariationLine { node_id } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if s.tree.delete_variation_line(node_id) {
                 s.interaction = BoardInteraction.Idle
                 s.prune_invalid_sheets()
                 s.on_position_changed()
@@ -4649,22 +4699,35 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let threat_tint_style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0xE11D48u32, 0.28)),
     })
-    let budget = compute_desktop_layout_budget(vp_w, vp_h, s.layout_mode, s.desktop_sidebar_open)
-    let is_landscape = budget.size_class != WindowSizeClass.StackedNarrow
-    let is_compact = vp_w < 340.0 || (!is_landscape && vp_h < 640.0)
-    let pad_l: f32 = s.inset_left + if is_compact { 8.0 } else { 12.0 }
-    let pad_r: f32 = s.inset_right + if is_compact { 8.0 } else { 12.0 }
-    let pad_t: f32 = s.inset_top + 6.0
-    let pad_b: f32 = s.inset_bottom + 10.0
+    let budget = compute_desktop_layout_budget(vp_w, vp_h, s.layout_mode, s.input_modality, s.desktop_sidebar_open)
+    let is_landscape = !budget.use_halfscreen_workbench && budget.size_class != WindowSizeClass.StackedNarrow
+    let is_compact = !budget.desktop_chrome && (vp_w < 340.0 || (!is_landscape && vp_h < 640.0))
+    let pad_l: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_left + if is_compact { 8.0 } else { 12.0 } }
+    let pad_r: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_right + if is_compact { 8.0 } else { 12.0 } }
+    let pad_t: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_top + 6.0 }
+    let pad_b: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_bottom + 10.0 }
     let root_pad = ui.Insets { top: pad_t, right: pad_r, bottom: pad_b, left: pad_l }
 
-    // Dynamic resizable board sizing with 4-tier hard width budgets & guaranteed workspace floor
+    // Dynamic resizable board sizing with hard width/height budgets & guaranteed workspace floor
     let eval_w: f32 = 8.0
     let eval_gap: f32 = 6.0
     let side_row_h: f32 = 20.0
-    let show_desktop_chrome = budget.show_rail || s.layout_mode == LayoutMode.Desktop || vp_w >= 1100.0
-    let tab_bar_h: f32 = if is_landscape && show_desktop_chrome && !s.game_tabs.is_empty() { 38.0 } else { 0.0 }
-    let max_sq: f32 = if is_landscape {
+    let show_desktop_chrome = budget.desktop_chrome
+    let tab_bar_h: f32 = if show_desktop_chrome && !s.game_tabs.is_empty() { budget.topbar_h + 1.0 } else { 0.0 }
+    let half_insp_h: f32 = if budget.use_halfscreen_workbench {
+        let max_ih = std.num.min(vp_h * 0.44, 360.0f32)
+        std.num.clamp(s.desk_inspector_h, 176.0f32, std.num.max(176.0f32, max_ih))
+    } else {
+        0.0
+    }
+    let max_sq: f32 = if budget.use_halfscreen_workbench {
+        // Dedicated half-screen desktop formula: topbar(41) + 2*side(40) + splitter(8) + inspector + vertical pads/gaps
+        let avail_w = vp_w - 24.0 - eval_w - eval_gap
+        let vertical_fixed = tab_bar_h + (side_row_h * 2.0) + 8.0 + half_insp_h + 28.0
+        let avail_h = vp_h - vertical_fixed
+        let cap = if avail_h < avail_w { avail_h } else { avail_w }
+        cap / 8.0
+    } else if is_landscape {
         let avail_h = vp_h - pad_t - pad_b - tab_bar_h - (side_row_h * 2.0) - 8.0
         let resize_handle_w: f32 = 24.0
         let avail_w_cap = vp_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - budget.min_right_w
@@ -4678,7 +4741,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         let cap = if max_board_h < avail_w { max_board_h } else { avail_w }
         cap / 8.0
     }
-    let scale = if is_landscape { s.landscape_board_scale } else { s.portrait_board_scale }
+    let scale = if budget.use_halfscreen_workbench {
+        1.0
+    } else if is_landscape {
+        s.landscape_board_scale
+    } else {
+        s.portrait_board_scale
+    }
     let raw_sq: f32 = max_sq * scale
     let min_sq_i: i64 = if is_compact { 20i64 } else { 28i64 }
     let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), min_sq_i, budget.max_sq_clamp).to_f32()
@@ -4836,7 +4905,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     // Prepare up to 3 MultiPV lines for the eval card (hidden during Play mode if hide_eval_during_play)
     let pv_count = if hide_eval_now { 0u64 } else { std.num.min(s.live_analysis.pvs.len(), 3u64) }
 
-    v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: if budget.show_rail { kit.desk_canvas } else { bg_style } }) { mut v =>
+    v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: if budget.desktop_chrome { kit.desk_canvas } else { bg_style } }) { mut v =>
         if s.sheet == SheetState.Closed && s.confirm_dialog == ConfirmDialogState.None {
             v.key(.Left, ui.Mods {}, Msg.StepBack)
             v.key(.Right, ui.Mods {}, Msg.StepForward)
@@ -4855,11 +4924,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             v.key(.Char('z'), ui.Mods { cmd: true }, Msg.StepBack)
         }
         if is_landscape {
-            let shell_pad = if budget.show_rail { ui.Insets.all(0.0) } else { root_pad }
-            let shell_gap: f32 = if budget.show_rail { 0.0 } else { 6.0 }
+            let shell_pad = if budget.desktop_chrome { ui.Insets.all(0.0) } else { root_pad }
+            let shell_gap: f32 = if budget.desktop_chrome { 0.0 } else { 6.0 }
             v.col("desk_shell", ui.Box { w: .Fill, h: .Fill, gap: shell_gap, pad: shell_pad }) { mut v =>
             if show_desktop_chrome && !s.game_tabs.is_empty() {
-                draw_desktop_tab_bar(mut v, kit, s)
+                if budget.compact_topbar {
+                    draw_desktop_topbar_compact(mut v, kit, s)
+                } else {
+                    draw_desktop_tab_bar(mut v, kit, s)
+                }
             }
             // LANDSCAPE / DESKTOP: Flush 52dp Pure-SVG Rail + Optional Drawer + Board Column + Flat Integrated Inspector
             v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: if budget.show_rail { 0.0 } else { 10.0 } }) { mut v =>
@@ -5104,22 +5177,29 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
                 if budget.use_split_workbench {
                     draw_desktop_split_workbench(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                } else if budget.use_compact_inspector {
+                    draw_desktop_compact_inspector(mut v, kit, s, pos, .None)
                 } else {
                     v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                         draw_header_bar(mut v, kit, s, pos)
                         draw_floating_dock(mut v, kit, s)
                         draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
-                        if show_desktop_chrome {
-                            draw_desktop_kibitzer_dock(mut v, kit, s)
-                        }
                     }
                 }
             }
             }
         } else {
-            // PORTRAIT: Borderless Floating Header -> Side Row -> Rounded Board + Eval -> Side Row -> L1 Tabbed Workspace -> Sculpted Capsule Dock
-            v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: root_pad }) { mut v =>
-                draw_header_bar(mut v, kit, s, pos)
+            // PORTRAIT (TouchMobile) OR HALF-SCREEN STACKED WORKBENCH (PointerDesktop 640..1100 tall / <640)
+            let p_pad = if budget.use_halfscreen_workbench { ui.Insets.all(0.0) } else { root_pad }
+            let p_gap: f32 = if budget.use_halfscreen_workbench { 0.0 } else { 6.0 }
+            v.col("root", ui.Box { w: .Fill, h: .Fill, gap: p_gap, pad: p_pad }) { mut v =>
+                if budget.use_halfscreen_workbench {
+                    if !s.game_tabs.is_empty() {
+                        draw_desktop_topbar_compact(mut v, kit, s)
+                    }
+                } else {
+                    draw_header_bar(mut v, kit, s, pos)
+                }
 
                 // 2. Slim Top Side Row (turn dot + Side + net material + inline castling rights)
                 v.row("top_side", ui.Box { w: .Fill, h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
@@ -5331,16 +5411,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                // 5. Sleek Draggable Board Resize Pill (14dp) + Board-Adjacent Quick Action Bar
-                draw_board_resize_handle(mut v, kit, s, false)
-                draw_floating_dock(mut v, kit, s)
-
-                // 6. Unified 2-Tab Workspace (Moves | Masters) + Inline Collapsible Engine Strip
-                let maia_strip_p = match s.maia2 {
-                    Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
-                    _ => "",
+                if budget.use_halfscreen_workbench {
+                    // Half-Screen Pointer Desktop: 8dp hairline splitter + compact inspector (engine strip + move table + transport)
+                    draw_halfscreen_splitter(mut v, kit, s)
+                    draw_desktop_compact_inspector(mut v, kit, s, pos, .Some(half_insp_h))
+                } else {
+                    // TouchMobile Portrait: Draggable Board Resize Pill + Floating Capsule Dock + 2-Tab Workspace
+                    draw_board_resize_handle(mut v, kit, s, false)
+                    draw_floating_dock(mut v, kit, s)
+                    let maia_strip_p = match s.maia2 {
+                        Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
+                        _ => "",
+                    }
+                    draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip_p)
                 }
-                draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip_p)
             }
         }
 
@@ -6490,18 +6574,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             draw_action_pair(mut v, kit, "ng_go", "ng_cancel", "Cancel", ui_kit.ButtonKind.Secondary, Msg.SheetBack, "ng_start", if has_m { "Discard & Start" } else { "Start" }, if has_m { ui_kit.ButtonKind.Destructive } else { ui_kit.ButtonKind.Primary }, Msg.NewGameApply)
                         },
                         SheetKind.MoveContext { node_id } => {
-                            let is_sideline = if node_id < s.tree.nodes.len() {
-                                match s.tree.nodes[node_id].parent {
-                                    .Some(pid) => pid < s.tree.nodes.len() && !s.tree.nodes[pid].children.is_empty() && s.tree.nodes[pid].children[0u64] != node_id,
-                                    .None => false,
-                                }
-                            } else {
-                                false
+                            let is_sideline = s.tree.is_in_sideline(node_id)
+                            let sib_gt0 = match s.tree.sibling_index(node_id) {
+                                .Some(si) => si > 0u64,
+                                .None => false,
                             }
                             v.col("mc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                if is_sideline {
+                                if sib_gt0 {
                                     draw_menu_row(mut v, kit, "mc_prom", "Promote variation", "", false, Msg.PromoteVariation { node_id })
                                     draw_hairline(mut v, kit, "mc_h1")
+                                }
+                                if is_sideline {
+                                    draw_menu_row(mut v, kit, "mc_prom_m", "Promote to main line", "", false, Msg.PromoteToMainline { node_id })
+                                    draw_hairline(mut v, kit, "mc_h1m")
                                 }
                                 draw_menu_row(mut v, kit, "mc_note", "Edit note & NAG", "", false, Msg.OpenMoveNote { node_id })
                                 draw_hairline(mut v, kit, "mc_hn")

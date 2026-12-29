@@ -858,22 +858,41 @@ test "mobile_sheet_swipe_down_to_dismiss" {
 }
 
 test "desktop_responsive_workbench_tiers_and_toggles" {
-    // Tier 1: Tiled half-screen (780x950) maps to StackedNarrow -> Portrait, no rail/drawer
-    let b_tiled = compute_desktop_layout_budget(780.0, 950.0, LayoutMode.Desktop, true)
-    assert b_tiled.size_class == WindowSizeClass.StackedNarrow
-    assert !b_tiled.show_rail
-    assert !b_tiled.show_drawer
-    assert !b_tiled.use_split_workbench
+    // Paired 780x950 PointerDesktop vs TouchMobile: modality drives chrome independently of aspect ratio
+    let b_tiled_desk = compute_desktop_layout_budget(780.0, 950.0, LayoutMode.Desktop, InputModality.PointerDesktop, true)
+    assert b_tiled_desk.size_class == WindowSizeClass.HalfScreenStacked
+    assert b_tiled_desk.desktop_chrome
+    assert b_tiled_desk.use_halfscreen_workbench
+    assert b_tiled_desk.compact_topbar
+    assert !b_tiled_desk.show_rail
+    assert b_tiled_desk.max_sq_clamp == 96i64
 
-    // Tier 2: Compact Split (960x640) -> 2-col with hard 320dp right-pane floor
-    let b_compact = compute_desktop_layout_budget(960.0, 640.0, LayoutMode.Desktop, true)
+    let b_tiled_touch = compute_desktop_layout_budget(780.0, 950.0, LayoutMode.Portrait, InputModality.TouchMobile, true)
+    assert b_tiled_touch.size_class == WindowSizeClass.StackedNarrow
+    assert !b_tiled_touch.desktop_chrome
+    assert !b_tiled_touch.use_halfscreen_workbench
+
+    // Narrow desktop (< 640dp) stays PointerDesktop chrome
+    let b_narrow_desk = compute_desktop_layout_budget(560.0, 820.0, LayoutMode.Desktop, InputModality.PointerDesktop, false)
+    assert b_narrow_desk.size_class == WindowSizeClass.DesktopNarrow
+    assert b_narrow_desk.use_halfscreen_workbench
+    assert b_narrow_desk.max_sq_clamp == 88i64
+
+    // Compact Split (960x640) -> 2-col PointerDesktop with compact inspector & 340dp right floor
+    let b_compact = compute_desktop_layout_budget(960.0, 640.0, LayoutMode.Desktop, InputModality.PointerDesktop, true)
     assert b_compact.size_class == WindowSizeClass.CompactSplit
+    assert b_compact.use_compact_inspector
     assert !b_compact.show_rail
     assert !b_compact.show_drawer
-    assert b_compact.min_right_w >= 320.0
+    assert b_compact.min_right_w >= 340.0
 
-    // Tier 3: Standard Desktop (1280x800) -> 52dp flat rail + split workbench, 400dp right floor
-    let b_std = compute_desktop_layout_budget(1280.0, 800.0, LayoutMode.Desktop, false)
+    // Android Landscape (915x412) stays TouchMobile (not desktop chrome)
+    let b_android_land = compute_desktop_layout_budget(915.0, 412.0, LayoutMode.Landscape, InputModality.TouchMobile, false)
+    assert b_android_land.size_class == WindowSizeClass.CompactSplit
+    assert !b_android_land.desktop_chrome
+
+    // Standard Desktop (1280x800) -> 52dp flat rail + split workbench, 400dp right floor
+    let b_std = compute_desktop_layout_budget(1280.0, 800.0, LayoutMode.Desktop, InputModality.PointerDesktop, false)
     assert b_std.size_class == WindowSizeClass.StandardDesktop
     assert b_std.show_rail
     assert !b_std.show_drawer
@@ -881,19 +900,20 @@ test "desktop_responsive_workbench_tiers_and_toggles" {
     assert b_std.min_right_w >= 400.0
     assert b_std.left_chrome_w >= 53.0
 
-    // Short landscape (1120x580) collapses split workbench back to single tabbed pane
-    let b_short = compute_desktop_layout_budget(1120.0, 580.0, LayoutMode.Desktop, false)
+    // Short landscape (1120x580) collapses split workbench back to compact inspector
+    let b_short = compute_desktop_layout_budget(1120.0, 580.0, LayoutMode.Desktop, InputModality.PointerDesktop, false)
     assert !b_short.use_split_workbench
+    assert b_short.use_compact_inspector
 
-    // Tier 4: Wide Desktop (1576x950) -> 102dp square ceiling (816dp board), 460dp right floor, collapsible drawer
-    let b_wide_closed = compute_desktop_layout_budget(1576.0, 950.0, LayoutMode.Desktop, false)
+    // Wide Desktop (1576x950) -> 102dp square ceiling (816dp board), 460dp right floor, collapsible drawer
+    let b_wide_closed = compute_desktop_layout_budget(1576.0, 950.0, LayoutMode.Desktop, InputModality.PointerDesktop, false)
     assert b_wide_closed.size_class == WindowSizeClass.WideDesktop
     assert b_wide_closed.show_rail
     assert !b_wide_closed.show_drawer
     assert b_wide_closed.max_sq_clamp == 102i64
     assert b_wide_closed.min_right_w >= 460.0
 
-    let b_wide_open = compute_desktop_layout_budget(1576.0, 950.0, LayoutMode.Desktop, true)
+    let b_wide_open = compute_desktop_layout_budget(1576.0, 950.0, LayoutMode.Desktop, InputModality.PointerDesktop, true)
     assert b_wide_open.show_drawer
     assert b_wide_open.left_chrome_w > b_wide_closed.left_chrome_w
 
@@ -902,8 +922,29 @@ test "desktop_responsive_workbench_tiers_and_toggles" {
     assert format_desktop_eval_2dp(engine.Score.Cp { white_cp: -105i32 }) == "-1.05"
     assert format_desktop_eval_2dp(engine.Score.Mate { white_mate: 3i32 }) == "M3"
 
-    // Sidebar toggle & rail click-to-collapse (guarded for >= 1280dp) + Top workbench tab switching
+    // Sidebar toggle, half-screen inspector resize & nested variation message handlers
     let app = BoardApp.new()
+    app.layout_mode = LayoutMode.Desktop
+    app.input_modality = InputModality.PointerDesktop
+    app.viewport_w = 780.0
+    app.viewport_h = 950.0
+    app.update(Msg.ToggleCompactKibitzer { index: 0i32 })
+    assert app.desk_kibitzer_expanded == 0i32
+    app.update(Msg.ToggleCompactKibitzer { index: 0i32 })
+    assert app.desk_kibitzer_expanded == -1i32
+    app.update(Msg.ResetHalfscreenSplitter)
+    assert app.desk_inspector_h == 240.0
+
+    assert app.import_pgn("1. e4 e5 (1... c5 2. Nf3 (2. Bc4 Nf6) 2... d6) 2. Nf3 Nc6 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    let c5_id = app.tree.nodes[e4_id].children[1u64]
+    let bc4_id = app.tree.nodes[c5_id].children[1u64]
+    let nf6_id = app.tree.nodes[bc4_id].children[0u64]
+    app.update(Msg.PromoteToMainline { node_id: nf6_id })
+    assert !app.tree.is_in_sideline(nf6_id)
+    app.update(Msg.DeleteRemainingMoves { node_id: bc4_id })
+    assert !app.tree.is_attached(nf6_id)
+
     app.viewport_w = 1576.0
     app.viewport_h = 950.0
     assert !app.desktop_sidebar_open
@@ -911,7 +952,6 @@ test "desktop_responsive_workbench_tiers_and_toggles" {
     assert app.desktop_sidebar_open
     app.update(Msg.SelectDesktopSidebar { tab: 1u8 })
     assert app.desktop_sidebar_open && app.desktop_sidebar_tab == 1u8
-    // Clicking active rail tab again collapses drawer
     app.update(Msg.SelectDesktopSidebar { tab: 1u8 })
     assert !app.desktop_sidebar_open
 

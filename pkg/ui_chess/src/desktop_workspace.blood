@@ -1,32 +1,65 @@
 namespace ui_chess
 
-/// 4-tier container-driven responsive window size classes (macOS HIG / VS Code / En Croissant).
+/// Distinguishes pointer-first desktop shells from touch-first mobile shells.
+/// Modality drives chrome grammar independently of window width/aspect ratio.
+@derive(Copy, Eq, Show)
+pub enum InputModality {
+    PointerDesktop
+    TouchMobile
+}
+
+/// Container-driven responsive window size classes (macOS HIG / VS Code / En Croissant).
 @derive(Copy, Eq, Show)
 pub enum WindowSizeClass {
     StackedNarrow
+    DesktopNarrow
+    HalfScreenStacked
     CompactSplit
     StandardDesktop
     WideDesktop
 }
 
-/// Hard layout budget computed from live window dimensions so panes never crush or clip.
+/// Hard layout budget computed from live window dimensions + input modality so panes never crush or clip.
 @derive(Copy, Eq)
 pub struct DesktopLayoutBudget {
+    pub input: InputModality
     pub size_class: WindowSizeClass
+    pub desktop_chrome: bool
+    pub compact_topbar: bool
+    pub use_halfscreen_workbench: bool
+    pub use_compact_inspector: bool
     pub show_rail: bool
     pub show_drawer: bool
     pub use_split_workbench: bool
     pub left_chrome_w: f32
     pub min_right_w: f32
+    pub inspector_min_h: f32
+    pub topbar_h: f32
     pub max_sq_clamp: i64
 }
 
-/// Classifies a window `(w, h)` into one of 4 responsive size classes.
-pub fn classify_window_size(w: f32, h: f32) -> WindowSizeClass {
-    if w < 760.0 || w < h * 0.9 {
-        WindowSizeClass.StackedNarrow
+/// Classifies a window `(w, h, input)` into a responsive size class.
+/// TouchMobile preserves existing phone portrait/landscape behavior; PointerDesktop never falls into touch chrome.
+pub fn classify_window_size(w: f32, h: f32, input: InputModality) -> WindowSizeClass {
+    if input == InputModality.TouchMobile {
+        if w < 760.0 || w < h * 0.9 {
+            return WindowSizeClass.StackedNarrow
+        } else if w < 1100.0 {
+            return WindowSizeClass.CompactSplit
+        } else if w < 1440.0 {
+            return WindowSizeClass.StandardDesktop
+        } else {
+            return WindowSizeClass.WideDesktop
+        }
+    }
+    if w < 640.0 {
+        WindowSizeClass.DesktopNarrow
     } else if w < 1100.0 {
-        WindowSizeClass.CompactSplit
+        if h >= w * 0.92 {
+            WindowSizeClass.HalfScreenStacked
+        } else {
+            WindowSizeClass.CompactSplit
+        }
     } else if w < 1440.0 {
         WindowSizeClass.StandardDesktop
     } else {
@@ -35,18 +68,27 @@ pub fn classify_window_size(w: f32, h: f32) -> WindowSizeClass {
 }
 
 /// Computes pane visibility, left-chrome reservation, minimum right-panel width,
-/// and viewport-derived board square ceiling for the given viewport and sidebar state.
+/// and viewport-derived board square ceiling for the given viewport, modality, and sidebar state.
 pub fn compute_desktop_layout_budget(
     w: f32,
     h: f32,
     layout_mode: LayoutMode,
+    input: InputModality,
     sidebar_open: bool,
 ) -> DesktopLayoutBudget {
-    let sc = classify_window_size(w, h)
-    let is_desktop_ctx = layout_mode == LayoutMode.Desktop || w >= 1100.0
-    let show_rail = is_desktop_ctx && (sc == WindowSizeClass.StandardDesktop || sc == WindowSizeClass.WideDesktop)
+    let eff_input = if input == InputModality.PointerDesktop || layout_mode == LayoutMode.Desktop {
+        InputModality.PointerDesktop
+    } else {
+        InputModality.TouchMobile
+    }
+    let sc = classify_window_size(w, h, eff_input)
+    let desktop_chrome = eff_input == InputModality.PointerDesktop || w >= 1100.0
+    let show_rail = desktop_chrome && (sc == WindowSizeClass.StandardDesktop || sc == WindowSizeClass.WideDesktop)
     let show_drawer = show_rail && sidebar_open && w >= 1280.0
     let use_split_workbench = show_rail && h >= 620.0
+    let use_halfscreen_workbench = desktop_chrome && (sc == WindowSizeClass.HalfScreenStacked || sc == WindowSizeClass.DesktopNarrow)
+    let use_compact_inspector = desktop_chrome && (use_halfscreen_workbench || sc == WindowSizeClass.CompactSplit || !use_split_workbench)
+    let compact_topbar = desktop_chrome && !show_rail
     let left_chrome_w: f32 = if show_drawer {
         52.0 + 260.0 + 2.0
     } else if show_rail {
@@ -55,25 +97,31 @@ pub fn compute_desktop_layout_budget(
         0.0
     }
     let min_right_w: f32 = match sc {
-        WindowSizeClass.StackedNarrow => 0.0,
-        WindowSizeClass.CompactSplit => 360.0,
+        WindowSizeClass.StackedNarrow | WindowSizeClass.DesktopNarrow | WindowSizeClass.HalfScreenStacked => 0.0,
+        WindowSizeClass.CompactSplit => 340.0,
         WindowSizeClass.StandardDesktop => 400.0,
         WindowSizeClass.WideDesktop => 460.0,
     }
-    let max_sq_clamp: i64 = if is_desktop_ctx && w >= 1440.0 && h >= 880.0 {
-        102i64
-    } else if is_desktop_ctx && w >= 1200.0 && h >= 820.0 {
-        96i64
-    } else {
-        80i64
+    let max_sq_clamp: i64 = match sc {
+        WindowSizeClass.WideDesktop => if h >= 880.0 { 102i64 } else { 96i64 },
+        WindowSizeClass.StandardDesktop | WindowSizeClass.HalfScreenStacked => 96i64,
+        WindowSizeClass.CompactSplit | WindowSizeClass.DesktopNarrow => 88i64,
+        WindowSizeClass.StackedNarrow => 80i64,
     }
     DesktopLayoutBudget {
+        input: eff_input,
         size_class: sc,
+        desktop_chrome,
+        compact_topbar,
+        use_halfscreen_workbench,
+        use_compact_inspector,
         show_rail,
         show_drawer,
         use_split_workbench,
         left_chrome_w,
         min_right_w,
+        inspector_min_h: 204.0,
+        topbar_h: 40.0,
         max_sq_clamp,
     }
 }
@@ -215,6 +263,174 @@ pub fn draw_desktop_tab_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             }
         }
         v.rect("doc_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+    }
+}
+
+/// Compact 40dp Desktop topbar for Half-Screen Stacked (`780×950`) and CompactSplit (`< 1100dp`):
+/// truncated game tabs + `+`, primary + up to 2 engine pills, shortcuts `?`, and command menu `≡`.
+pub fn draw_desktop_topbar_compact(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.col("desk_ctop_wrap", ui.Box { w: .Fill, h: .Fixed(41.0), gap: 0.0 }) { mut v =>
+        v.row("desk_ctop", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 4.0, align: .Center, style: kit.desk_docbar }) { mut v =>
+            let ti = 0u64
+            let max_t = std.num.min(s.game_tabs.len(), 3u64)
+            while ti < max_t {
+                let tab = s.game_tabs[ti]
+                let is_act = ti == s.active_game_tab
+                let t_lbl = if tab.title.is_empty() { "Game ${ti + 1u64}" } else { tab.title }
+                v.row_at("cgtab", ti, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 4.0, align: .Center, style: if is_act { kit.desk_tab_active } else { kit.desk_tab_idle } }) { mut v =>
+                    v.on_click(Msg.SwitchGameTab { index: ti })
+                    v.text("cgt_l", t_lbl, if is_act { kit.text_primary } else { kit.text_side_muted })
+                    if s.game_tabs.len() > 1u64 {
+                        v.button_styled("cgt_x_${ti}", "×", kit.desk_tab_idle, Msg.CloseGameTab { index: ti })
+                    }
+                }
+                ti = ti + 1u64
+            }
+            v.button_box("cgt_add", "+", .Fixed(26.0), .Fixed(26.0), kit.desk_icon_btn, Msg.NewGameTab)
+            v.row("cdoc_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+            // Compact primary engine pill + up to 2 secondary pills
+            let eng_lbl = s.running_engine_label()
+            v.button_styled("ctop_eng", if s.engine_paused { "${eng_lbl} · Off" } else { eng_lbl }, if s.engine_paused { kit.desk_tab_idle } else { kit.desk_icon_btn_active }, Msg.OpenSheet { kind: SheetKind.Engines })
+            let shown_k = 0u64
+            let extra_k = 0u64
+            let ki = 0u64
+            while ki < s.kibitzers.len() {
+                if s.kibitzers[ki].enabled {
+                    if shown_k < 2u64 {
+                        let k = s.kibitzers[ki]
+                        let is_exp = s.desk_kibitzer_expanded == ki.to_i32()
+                        v.button_styled("ctop_k_${ki}", k.label, if is_exp { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleCompactKibitzer { index: ki.to_i32() })
+                        shown_k = shown_k + 1u64
+                    } else {
+                        extra_k = extra_k + 1u64
+                    }
+                }
+                ki = ki + 1u64
+            }
+            if extra_k > 0u64 {
+                v.button_styled("ctop_k_more", "+${extra_k}", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+            }
+            v.button_box("cdoc_help", "?", .Fixed(28.0), .Fixed(28.0), kit.desk_icon_btn, Msg.OpenSheet { kind: SheetKind.BoardActions })
+            if s.icon_atlas.get(5u64) is .Some(m_id) {
+                v.row("cdoc_menu", ui.Box { w: .Fixed(30.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: kit.desk_icon_btn }) { mut v =>
+                    v.on_click(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+                    v.describe_click_label("Command menu")
+                    v.image("cdoc_m_ic", ui.Size { w: 16.0, h: 16.0 }, m_id)
+                }
+            } else {
+                v.button_box("cdoc_menu", "Menu", .Fixed(46.0), .Fixed(28.0), kit.desk_icon_btn, Msg.OpenSheet { kind: SheetKind.CommandMenu })
+            }
+        }
+        v.rect("cdoc_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+    }
+}
+
+/// 8dp hairline horizontal splitter between board and bottom inspector in Half-Screen Stacked mode.
+/// Rests as a crisp 1dp divider; highlights with a centered 2dp×40dp accent bar while dragging.
+pub fn draw_halfscreen_splitter(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.row("half_splitter", ui.Box { w: .Fill, h: .Fixed(8.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_drag { ev => .Some(Msg.ResizeBoardDrag { ev }) }
+        if s.resizing_board {
+            v.rect("hs_bar_act", ui.Box { w: .Fixed(40.0), h: .Fixed(2.0), style: kit.desk_accent_bar })
+        } else {
+            v.rect("hs_bar", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+        }
+    }
+}
+
+/// Shared flat 40dp Desktop transport bar (Play controls during active game, or |< < > >| Flip).
+pub fn draw_desktop_transport(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    let can_back = s.tree.cursor != 0u64
+    let can_fwd = !s.tree.nodes[s.tree.cursor].children.is_empty()
+    v.rect("dtr_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+    v.row("desk_transport", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            let can_undo = s.play.opponent != PlayOpponent.BluetoothPeer && s.tree.cursor != 0u64
+            if can_undo {
+                v.button_styled("dtr_undo", "Undo", kit.desk_footer_btn, Msg.PlayTakeback)
+            }
+            let draw_armed = s.play.pass_play_draw_armed || s.play.draw_offer_sent || s.play.draw_offered_by_peer
+            let draw_lbl = if s.play.pass_play_draw_armed || s.play.draw_offered_by_peer { "Agree?" } else if s.play.draw_offer_sent { "Offered" } else { "Draw" }
+            v.button_styled("dtr_draw", draw_lbl, if draw_armed { kit.desk_icon_btn_active } else { kit.desk_footer_btn }, Msg.PlayOfferDraw)
+            v.button_styled("dtr_res", if s.play.resign_armed { "Resign?" } else { "Resign" }, if s.play.resign_armed { kit.btn_destructive } else { kit.desk_footer_btn }, Msg.PlayResignTap)
+        } else {
+            let st_back = if can_back { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
+            let st_fwd = if can_fwd { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
+            v.button_box("dtr_start", "|<", .Fixed(36.0), .Fixed(30.0), st_back, Msg.StepStart)
+            v.button_box("dtr_back", "<", .Fixed(36.0), .Fixed(30.0), st_back, Msg.StepBack)
+            v.button_box("dtr_fwd", ">", .Fixed(36.0), .Fixed(30.0), st_fwd, Msg.StepForward)
+            v.button_box("dtr_end", ">|", .Fixed(36.0), .Fixed(30.0), st_fwd, Msg.StepEnd)
+            v.button_box("dtr_flip", "Flip", .Fixed(46.0), .Fixed(30.0), kit.desk_footer_btn, Msg.FlipBoard)
+        }
+    }
+}
+
+/// Compact Pointer-Desktop inspector for Half-Screen Stacked (`780×950`) and CompactSplit (`< 1100dp`):
+/// 34dp engine strip (with 1-at-a-time expandable kibitzer row) + 2-column algebraic move table + 40dp transport bar.
+pub fn draw_desktop_compact_inspector(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    s: BoardApp,
+    pos: chess.Position,
+    fixed_h: Option<f32>,
+) {
+    let hide_eval_now = s.play.is_active() && s.play.hide_eval_during_play && s.play.result == GameResult.Ongoing
+    v.col("desk_compact_insp", ui.Box { w: .Fill, h: if fixed_h is .Some(fh) { .Fixed(fh) } else { .Fill }, gap: 0.0, style: kit.desk_inspector }) { mut v =>
+        // 1. 34dp Compact Engine Strip (Primary eval/name/depth + PV1 + Pause/Engines)
+        if !hide_eval_now {
+            v.row("dci_eng", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_docbar }) { mut v =>
+                if !s.live_analysis.pvs.is_empty() {
+                    let top = s.live_analysis.pvs[0u64]
+                    let ev_s = format_desktop_eval_2dp(top.score)
+                    let pv_s = format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
+                    v.row("dci_ev_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: kit.desk_tab_active }) { mut v =>
+                        v.text("dci_ev_t", ev_s, kit.text_side_active)
+                    }
+                    v.text("dci_d", "d${top.depth}", kit.desk_move_num)
+                    v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.on_click(Msg.PlayPvLine { index: 0u64 })
+                        v.text("dci_pv_t", pv_s, kit.text_primary)
+                    }
+                } else {
+                    v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        let st_txt = if s.engine_paused { "${s.running_engine_label()} · Paused" } else { "${s.running_engine_label()} · Analyzing…" }
+                        v.text("dci_pv_t", st_txt, kit.text_side_muted)
+                    }
+                }
+                v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
+                v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+            }
+            // Optional 1-at-a-time expanded secondary kibitzer PV row
+            if s.desk_kibitzer_expanded >= 0i32 {
+                let kidx = s.desk_kibitzer_expanded.to_u64()
+                if kidx < s.kibitzers.len() && s.kibitzers[kidx].enabled {
+                    let kb = s.kibitzers[kidx]
+                    v.row("dci_kib_row", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_pv_best }) { mut v =>
+                        v.text("dci_kl", kb.label, kit.text_side_active)
+                        v.text("dci_kd", "d${kb.depth}", kit.desk_move_num)
+                        v.text("dci_kp", if kb.pv_san.is_empty() { "Analyzing…" } else { kb.pv_san }, kit.text_primary)
+                    }
+                }
+            }
+            v.rect("dci_sep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+        }
+
+        // 2. Crisp 2-Column Algebraic Move Table (no chip tape, no literal `|`)
+        v.col("dci_moves_wrap", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+            if s.tree.nodes.len() <= 1u64 {
+                v.row("dci_empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                    v.text("dci_et", "Play a move or paste PGN / FEN", kit.text_muted)
+                    v.button_styled("dci_paste", "Paste", kit.desk_tab_idle, Msg.RequestClipboardImport)
+                }
+            } else {
+                v.scroll("moves_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                    draw_desktop_move_table(mut v, kit, s)
+                }
+            }
+        }
+
+        // 3. Shared 40dp Flat Desktop Transport Bar
+        draw_desktop_transport(mut v, kit, s)
     }
 }
 

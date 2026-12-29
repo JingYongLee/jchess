@@ -227,3 +227,54 @@ test "pgn_full_annotations_headers_nags_cal_csl_clk_roundtrip" {
     assert reparsed.tree.nodes[1u64].nags.is_empty()
     assert reparsed.tree.nodes[1u64].arrows.is_empty()
 }
+
+test "nested_variation_helpers_promote_and_delete_ops" {
+    let g = parse_pgn("1. e4 e5 (1... c5 2. Nf3 (2. Bc4 Nf6) 2... d6) 2. Nf3 Nc6 *")?
+    let t = g.tree
+    // Find nodes by SAN walk: root(0) -> e4(1) -> [e5(2), c5(3)]
+    let e4_id = t.nodes[0u64].children[0u64]
+    let e5_id = t.nodes[e4_id].children[0u64]
+    let c5_id = t.nodes[e4_id].children[1u64]
+    let nf3_var_id = t.nodes[c5_id].children[0u64]
+    let bc4_sub_id = t.nodes[c5_id].children[1u64]
+    let nf6_sub_id = t.nodes[bc4_sub_id].children[0u64]
+    let d6_var_id = t.nodes[nf3_var_id].children[0u64]
+
+    // Attachment & depth checks (moves 2..N inside variation & subvariation!)
+    assert t.is_attached(0u64) && t.is_attached(nf6_sub_id)
+    assert !t.is_attached(999u64)
+    assert !t.is_in_sideline(e5_id) && t.variation_depth(e5_id) == 0u64
+    assert t.is_in_sideline(c5_id) && t.variation_depth(c5_id) == 1u64
+    assert t.is_in_sideline(d6_var_id) && t.variation_depth(d6_var_id) == 1u64
+    assert t.variation_root(d6_var_id) == .Some(c5_id)
+    assert t.is_in_sideline(nf6_sub_id) && t.variation_depth(nf6_sub_id) == 2u64
+    assert t.variation_root(nf6_sub_id) == .Some(bc4_sub_id)
+    assert t.sibling_index(bc4_sub_id) == .Some(1u64)
+    assert t.sibling_index(nf6_sub_id) == .Some(0u64)
+
+    // Promote sub-variation 1 level: Bc4 becomes first child of c5, but c5 is still sideline
+    assert !t.promote_variation(nf6_sub_id) // already index 0 under Bc4
+    assert t.promote_variation(bc4_sub_id)
+    assert t.nodes[c5_id].children[0u64] == bc4_sub_id
+    assert t.variation_depth(nf6_sub_id) == 1u64
+
+    // Promote all the way to mainline preserving cursor
+    assert t.go_to(nf6_sub_id)
+    assert t.promote_to_mainline(nf6_sub_id)
+    assert t.cursor == nf6_sub_id
+    assert !t.is_in_sideline(nf6_sub_id)
+    assert t.nodes[e4_id].children[0u64] == c5_id
+    assert t.nodes[e4_id].children[1u64] == e5_id
+
+    // Delete remaining moves after Bc4 (removes Nf6, keeps Bc4, moves cursor to Bc4)
+    assert t.delete_remaining_moves(bc4_sub_id)
+    assert t.cursor == bc4_sub_id
+    assert !t.is_attached(nf6_sub_id)
+    assert t.is_attached(bc4_sub_id)
+
+    // Delete entire variation line containing e5's continuation
+    let nf3_main_old = t.nodes[e5_id].children[0u64]
+    assert t.delete_variation_line(nf3_main_old)
+    assert !t.is_attached(e5_id)
+    assert !t.is_attached(nf3_main_old)
+}

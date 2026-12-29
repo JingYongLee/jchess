@@ -251,28 +251,104 @@ pub fn MoveTree.clear_annotations(mut t: MoveTree, node_id: u64) {
     t.nodes[node_id].highlights.clear()
 }
 
-/// Promotes `node_id` to be the main line (index 0) among its parent's children.
-pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
-    if node_id == 0u64 || node_id >= t.nodes.len() {
+/// Returns `true` iff `node_id` is in-bounds and reachable from root `0`.
+pub fn MoveTree.is_attached(t: MoveTree, node_id: u64) -> bool {
+    let n = t.nodes.len()
+    if node_id >= n {
         return false
     }
-    let pid = match t.nodes[node_id].parent {
-        .Some(p) => p,
-        .None => return false,
+    if node_id == 0u64 {
+        return true
     }
-    let ch = t.nodes[pid].children
-    let idx = 0u64
-    let found = false
-    while idx < ch.len() {
-        if ch[idx] == node_id {
-            found = true
-            break
+    let cur = node_id
+    let steps = 0u64
+    while cur != 0u64 {
+        if steps >= n {
+            return false
         }
-        idx = idx + 1u64
+        match t.nodes[cur].parent {
+            .Some(p) => {
+                if p >= n {
+                    return false
+                }
+                cur = p
+            },
+            .None => return false,
+        }
+        steps = steps + 1u64
     }
-    if !found || idx == 0u64 {
-        return found
+    true
+}
+
+/// Returns the 0-based index of `node_id` in its parent's `children` list (`.None` for root or detached).
+pub fn MoveTree.sibling_index(t: MoveTree, node_id: u64) -> Option<u64> {
+    if node_id == 0u64 || !t.is_attached(node_id) {
+        return .None
     }
+    let .Some(pid) = t.nodes[node_id].parent else { return .None }
+    let ch = t.nodes[pid].children
+    let i = 0u64
+    while i < ch.len() {
+        if ch[i] == node_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Counts how many sideline branches occur along the path from root `0` to `node_id`
+/// (`0` = mainline, `1` = variation, `2+` = nested sub-variation).
+pub fn MoveTree.variation_depth(t: MoveTree, node_id: u64) -> u64 {
+    if node_id == 0u64 || !t.is_attached(node_id) {
+        return 0u64
+    }
+    let depth = 0u64
+    let cur = node_id
+    while cur != 0u64 {
+        if t.sibling_index(cur) is .Some(idx) && idx > 0u64 {
+            depth = depth + 1u64
+        }
+        match t.nodes[cur].parent {
+            .Some(p) => { cur = p },
+            .None => break,
+        }
+    }
+    depth
+}
+
+/// Returns `true` iff any ancestor-or-self along `root -> node_id` branches off as a non-first child.
+pub fn MoveTree.is_in_sideline(t: MoveTree, node_id: u64) -> bool {
+    t.variation_depth(node_id) > 0u64
+}
+
+/// Returns the nearest ancestor-or-self along `root -> node_id` that is a non-first child of its parent.
+pub fn MoveTree.variation_root(t: MoveTree, node_id: u64) -> Option<u64> {
+    if node_id == 0u64 || !t.is_attached(node_id) {
+        return .None
+    }
+    let cur = node_id
+    while cur != 0u64 {
+        if t.sibling_index(cur) is .Some(idx) && idx > 0u64 {
+            return .Some(cur)
+        }
+        match t.nodes[cur].parent {
+            .Some(p) => { cur = p },
+            .None => break,
+        }
+    }
+    .None
+}
+
+/// Promotes `node_id` by 1 level (moves it to index 0 of its parent's children).
+/// Returns `true` iff a swap actually occurred.
+pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
+    let .Some(idx) = t.sibling_index(node_id) else { return false }
+    if idx == 0u64 {
+        return false
+    }
+    let .Some(pid) = t.nodes[node_id].parent else { return false }
+    let ch = t.nodes[pid].children
     let new_ch = Vec.with_capacity<u64>(ch.len())
     new_ch.push(node_id)
     let i = 0u64
@@ -284,6 +360,32 @@ pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
     }
     t.nodes[pid].children = new_ch
     true
+}
+
+/// Promotes every sideline edge along `root -> node_id` to index 0 while preserving
+/// relative sibling order and `t.cursor`. Returns `true` iff at least one edge was promoted.
+pub fn MoveTree.promote_to_mainline(mut t: MoveTree, node_id: u64) -> bool {
+    if node_id == 0u64 || !t.is_attached(node_id) {
+        return false
+    }
+    let path = Vec.new<u64>()
+    let cur = node_id
+    while cur != 0u64 {
+        path.push(cur)
+        match t.nodes[cur].parent {
+            .Some(p) => { cur = p },
+            .None => break,
+        }
+    }
+    let promoted_any = false
+    let i = path.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if t.promote_variation(path[i]) {
+            promoted_any = true
+        }
+    }
+    promoted_any
 }
 
 priv fn detach_subtree(mut t: MoveTree, node_id: u64) {
@@ -299,14 +401,11 @@ priv fn detach_subtree(mut t: MoveTree, node_id: u64) {
 }
 
 /// Deletes `node_id` and its subtree (refuses to delete root 0). Moves cursor to parent if cursor was inside subtree.
-pub fn MoveTree.delete_variation(mut t: MoveTree, node_id: u64) -> bool {
-    if node_id == 0u64 || node_id >= t.nodes.len() {
+pub fn MoveTree.delete_subtree(mut t: MoveTree, node_id: u64) -> bool {
+    if node_id == 0u64 || !t.is_attached(node_id) {
         return false
     }
-    let pid = match t.nodes[node_id].parent {
-        .Some(p) => p,
-        .None => return false,
-    }
+    let .Some(pid) = t.nodes[node_id].parent else { return false }
     // Check if cursor is in deleted subtree
     let cur = t.cursor
     let cursor_affected = false
@@ -337,6 +436,57 @@ pub fn MoveTree.delete_variation(mut t: MoveTree, node_id: u64) -> bool {
         t.cursor = pid
     }
     true
+}
+
+/// Backwards-compatible alias for `delete_subtree`.
+pub fn MoveTree.delete_variation(mut t: MoveTree, node_id: u64) -> bool {
+    t.delete_subtree(node_id)
+}
+
+/// Deletes all children (continuations) after `node_id`, keeping `node_id` itself.
+pub fn MoveTree.delete_remaining_moves(mut t: MoveTree, node_id: u64) -> bool {
+    if !t.is_attached(node_id) {
+        return false
+    }
+    let ch_len = t.nodes[node_id].children.len()
+    if ch_len == 0u64 {
+        return false
+    }
+    // Check if cursor is strictly inside a descendant of node_id
+    let cur = t.cursor
+    let cursor_affected = false
+    while cur != 0u64 {
+        if cur == node_id {
+            break
+        }
+        match t.nodes[cur].parent {
+            .Some(p) => {
+                if p == node_id {
+                    cursor_affected = true
+                    break
+                }
+                cur = p
+            },
+            .None => break,
+        }
+    }
+    let i = 0u64
+    while i < ch_len {
+        let cid = t.nodes[node_id].children[i]
+        detach_subtree(mut t, cid)
+        i = i + 1u64
+    }
+    t.nodes[node_id].children.clear()
+    if cursor_affected {
+        t.cursor = node_id
+    }
+    true
+}
+
+/// Deletes the entire variation containing `node_id` starting from `variation_root(node_id)`.
+pub fn MoveTree.delete_variation_line(mut t: MoveTree, node_id: u64) -> bool {
+    let .Some(vroot) = t.variation_root(node_id) else { return false }
+    t.delete_subtree(vroot)
 }
 
 /// Returns node IDs along the active branch from root (0) to `cursor`.
