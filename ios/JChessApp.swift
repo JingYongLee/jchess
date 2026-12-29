@@ -29,6 +29,9 @@ struct JChessMetalView: UIViewRepresentable {
 
     final class Coordinator: NSObject, MTKViewDelegate {
         private var handle: UInt64 = 0
+        private var imeBottomPt: CGFloat = 0
+        private weak var mtkViewRef: MTKView?
+        private var kbObservers: [NSObjectProtocol] = []
 
         func openIfNeeded() {
             guard handle == 0 else { return }
@@ -47,10 +50,40 @@ struct JChessMetalView: UIViewRepresentable {
                     )
                 }
             }
+            let nc = NotificationCenter.default
+            kbObservers.append(
+                nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+                    guard let self, let rect = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
+                    let screenH = UIScreen.main.bounds.height
+                    self.imeBottomPt = max(0, screenH - rect.origin.y)
+                    self.pushInsets()
+                }
+            )
+            kbObservers.append(
+                nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+                    self?.imeBottomPt = 0
+                    self?.pushInsets()
+                }
+            )
+        }
+
+        private func pushInsets() {
+            guard handle != 0, let view = mtkViewRef else { return }
+            let ins = view.safeAreaInsets
+            _ = jchess_ios_set_insets(
+                handle,
+                Float(ins.top),
+                Float(ins.bottom),
+                Float(ins.left),
+                Float(ins.right),
+                Float(imeBottomPt)
+            )
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            mtkViewRef = view
             guard handle != 0 else { return }
+            pushInsets()
             let scale = max(view.contentScaleFactor, 1.0)
             let w16 = Int32((size.width / scale) * 16.0)
             let h16 = Int32((size.height / scale) * 16.0)
@@ -58,11 +91,15 @@ struct JChessMetalView: UIViewRepresentable {
         }
 
         func draw(in view: MTKView) {
+            mtkViewRef = view
             guard handle != 0 else { return }
             _ = jchess_ios_event(handle, 1, 0, 0, 0, DispatchTime.now().uptimeNanoseconds, UIAccessibility.isReduceMotionEnabled)
         }
 
         deinit {
+            for obs in kbObservers {
+                NotificationCenter.default.removeObserver(obs)
+            }
             if handle != 0 {
                 _ = jchess_ios_close(handle)
                 handle = 0
