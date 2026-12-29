@@ -185,6 +185,8 @@ pub enum Msg {
     BleAcceptChallenge
     BleDeclineChallenge
     CyclePlayerHandle
+    SetPlayerHandle { value: str, rev: u64, anchor: u64, caret: u64 }
+    ClearPlayerHandle
     OpenMoveContext { node_id: u64 }
     OpenMoveNote { node_id: u64 }
     ToggleMoveNag { node_id: u64, nag: u8 }
@@ -420,6 +422,10 @@ pub struct BoardApp {
     pub play_setup_960: bool = false
     pub new_game_960_num: u32 = 518u32
     pub player_handle: str = "Player"
+    pub player_handle_rev: u64 = 0u64
+    pub player_handle_anchor: u64 = 6u64
+    pub player_handle_caret: u64 = 6u64
+    pub player_handle_error: Option<str> = .None
     pub ble_lobby_tab: u8 = 0u8
     pub ble_pending_challenge: Option<str> = .None
     pub tablebase: TablebaseState = TablebaseState.Idle
@@ -500,6 +506,37 @@ pub struct BoardApp {
     pub board_right_gesture: Option<BoardRightGesture> = .None
     pub collapsed_variations: Vec<u64> = Vec.new<u64>()
     pub invariant_mode: InvariantMode = InvariantMode.Off
+}
+
+/// Validates a custom Nearby Match display name (2-18 chars, BLE-safe ASCII).
+/// Returns `.None` when valid, or an inline error message when invalid.
+pub fn validate_player_handle(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len < 2u64 || trimmed.len > 18u64 {
+        return .Some("Name must be 2-18 characters.")
+    }
+    for i in 0u64..trimmed.len {
+        let b = trimmed.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 32u8
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if !ok {
+            return .Some("Use letters, numbers, spaces, - or _ only.")
+        }
+    }
+    .None
+}
+
+pub fn BoardApp.safe_player_handle(s: BoardApp) -> str {
+    if validate_player_handle(s.player_handle).is_none() {
+        s.player_handle.trim()
+    } else {
+        "Player"
+    }
 }
 
 pub fn BoardApp.push_effect(mut s: BoardApp, move eff: HostEffect) {
@@ -1428,7 +1465,8 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         let match_id = (s.last_tick_ns % 999_999u64) + 1u64
         let tc = s.play_draft.tc
         let bm_code = tc.bonus_mode.code()
-        s.push_effect(HostEffect.BleCommand { cmd: "READY:${match_id}|${host_side_s}|${var_s}|${s.player_handle}|${tc.base_ms}|${tc.bonus_ms}|${bm_code}" })
+        let hdl = s.safe_player_handle()
+        s.push_effect(HostEffect.BleCommand { cmd: "READY:${match_id}|${host_side_s}|${var_s}|${hdl}|${tc.base_ms}|${tc.bonus_ms}|${bm_code}" })
         s.play.opponent = PlayOpponent.BluetoothPeer
         s.play.side_choice = s.play_draft.side_choice
         s.play.tc = tc
@@ -4016,21 +4054,47 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.ble_lobby_tab = tab
         },
         Msg.CyclePlayerHandle => {
-            s.player_handle = if s.player_handle == "Player" {
-                "Alex"
-            } else if s.player_handle == "Alex" {
-                "Maya"
-            } else if s.player_handle == "Maya" {
-                "Sam"
-            } else if s.player_handle == "Sam" {
-                "Kai"
-            } else {
-                "Player"
+            let names: [str; 10] = ["Player", "Knight", "Bishop", "Rook", "Gambit", "Alex", "Maya", "Sam", "Kai", "Queen"]
+            let next_name = names[0u64].clone()
+            let i = 0u64
+            while i < 10u64 {
+                if s.player_handle == names[i] {
+                    next_name = names[(i + 1u64) % 10u64].clone()
+                    break
+                }
+                i = i + 1u64
             }
+            if next_name == s.player_handle {
+                next_name = names[1u64].clone()
+            }
+            let nlen = next_name.len
+            s.player_handle = next_name
+            s.player_handle_rev = s.player_handle_rev + 1u64
+            s.player_handle_anchor = nlen
+            s.player_handle_caret = nlen
+            s.player_handle_error = .None
             s.storage_dirty = true
         },
+        Msg.SetPlayerHandle { value, rev, anchor, caret } => {
+            s.player_handle = value.clone()
+            s.player_handle_rev = rev
+            s.player_handle_anchor = anchor
+            s.player_handle_caret = caret
+            s.player_handle_error = validate_player_handle(s.player_handle)
+            if s.player_handle_error.is_none() {
+                s.storage_dirty = true
+            }
+        },
+        Msg.ClearPlayerHandle => {
+            s.player_handle = ""
+            s.player_handle_rev = s.player_handle_rev + 1u64
+            s.player_handle_anchor = 0u64
+            s.player_handle_caret = 0u64
+            s.player_handle_error = validate_player_handle("")
+        },
         Msg.BleAcceptChallenge => {
-            s.push_effect(HostEffect.BleCommand { cmd: "ACCEPT:${s.player_handle}" })
+            let hdl = s.safe_player_handle()
+            s.push_effect(HostEffect.BleCommand { cmd: "ACCEPT:${hdl}" })
         },
         Msg.BleDeclineChallenge => {
             s.ble_pending_challenge = .None
@@ -4046,7 +4110,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 PlaySideChoice.Random => "random",
             }
             s.ble = BleSessionState.Hosting { tc_label: tc_lbl.clone() }
-            s.push_effect(HostEffect.BleCommand { cmd: "HOST:${s.player_handle}|${tc_lbl}|${var_s}|${side_s}" })
+            let hdl = s.safe_player_handle()
+            s.push_effect(HostEffect.BleCommand { cmd: "HOST:${hdl}|${tc_lbl}|${var_s}|${side_s}" })
         },
         Msg.BleJoinScan => {
             s.ble = BleSessionState.Scanning { peers: Vec.new<str>() }
@@ -7270,9 +7335,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         )
                                     } else {
                                         v.text("nb_st", s.ble.status_label(), kit.text_side_muted)
+                                        draw_player_handle_input(mut v, kit, pal, s)
                                         v.row("nb_acts", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
                                             v.button_styled("nb_scan", "Join Nearby (Scan)", kit.btn_default, Msg.BleJoinScan)
-                                            v.button_styled("nb_hdl", "Name: ${s.player_handle}", kit.btn_default, Msg.CyclePlayerHandle)
                                         }
                                         if s.ble is BleSessionState.Scanning { peers } {
                                             if peers.is_empty() {
@@ -7671,9 +7736,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         SheetKind.BluetoothPlay => {
                             let bdr = s.play_draft
                             draw_action_pair(mut v, kit, "ble_tabs", "ble_tab_h", "Host", if s.ble_lobby_tab == 0u8 { ui_kit.ButtonKind.Primary } else { ui_kit.ButtonKind.Secondary }, Msg.BleSetLobbyTab { tab: 0u8 }, "ble_tab_j", "Join", if s.ble_lobby_tab == 1u8 { ui_kit.ButtonKind.Primary } else { ui_kit.ButtonKind.Secondary }, Msg.BleSetLobbyTab { tab: 1u8 })
-                            v.col("ble_me", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_menu_row(mut v, kit, "ble_hdl", "Display handle", s.player_handle, false, Msg.CyclePlayerHandle)
-                            }
+                            draw_player_handle_input(mut v, kit, pal, s)
                             v.row("ble_st_box", ui.Box { w: .Fill, h: .Fixed(36.0), style: kit.metric_tile, align: .Center }) { mut v =>
                                 v.text("ble_st_t", s.ble.status_label(), kit.text_primary)
                             }
@@ -7935,6 +7998,104 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+/// Reusable cross-platform Nearby Match display-name input with inline validation,
+/// clear (`×`) button, and standard 5-pip Dice SVG randomize button.
+priv fn draw_player_handle_input(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp) {
+    let is_touch = s.input_modality == InputModality.TouchMobile
+    let field_h: f32 = if is_touch { 44.0 } else { 36.0 }
+    let field_rad: f32 = if is_touch { 12.0 } else { 8.0 }
+    let is_err = s.player_handle_error.is_some()
+    v.col("nb_hdl_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("nb_hdl_lbl", "Display name", kit.text_side_muted)
+        v.row("nb_hdl_row", ui.Box { w: .Fill, h: .Fixed(field_h), gap: 8.0, align: .Center }) { mut v =>
+            let cur_v = s.player_handle.clone()
+            let cur_rev = s.player_handle_rev
+            let cur_anc = s.player_handle_anchor
+            let cur_car = s.player_handle_caret
+            v.col("nb_hdl_wrap", ui.Box { w: .Fill, h: .Fixed(field_h) }) { mut v =>
+                let fid = v.scope_id().child("nb_hdl_in")
+                let f_border_col = if is_err {
+                    ui.Color.from_rgb(if pal.is_light { 0xB3261Eu32 } else { 0xFF8A80u32 }, 0.95)
+                } else {
+                    ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)
+                }
+                let f_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(if pal.is_light { 0xFFFFFFu32 } else { pal.surface_l3 }, 1.0)),
+                    color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+                    border_w: if is_err { 1.5 } else { 1.0 },
+                    border: .Some(f_border_col),
+                    radius: field_rad,
+                    pad: ui.Insets.xy(if is_touch { 14.0 } else { 10.0 }, if is_touch { 10.0 } else { 7.0 }),
+                    focus_for: fid,
+                })
+                if is_touch {
+                    v.platform_field_with_hint(
+                        "nb_hdl_in",
+                        "Display name",
+                        "Your name (2-18 chars)",
+                        cur_v.clone(),
+                        ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                        cur_rev,
+                        false,
+                        ui.FieldSpec { h: .Fixed(field_h), style: f_st },
+                    )
+                } else {
+                    let fm = ui.TextField {
+                        value: cur_v.clone(),
+                        rev: cur_rev,
+                        selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                    }
+                    v.text_field("nb_hdl_in", "Your name (2-18 chars)", fm, ui.FieldSpec { h: .Fixed(field_h), style: f_st }, |move c| {
+                        let nf = ui.TextField {
+                            value: cur_v.clone(),
+                            rev: cur_rev,
+                            selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                        }
+                        let _ = nf.apply_change(c)
+                        Msg.SetPlayerHandle {
+                            value: nf.value,
+                            rev: nf.rev,
+                            anchor: nf.selection.anchor,
+                            caret: nf.selection.caret,
+                        }
+                    })
+                }
+            }
+            if !s.player_handle.is_empty() {
+                v.button_box("nb_hdl_clr", "×", .Fixed(if is_touch { 40.0 } else { 32.0 }), .Fixed(field_h), kit.tape_chip, Msg.ClearPlayerHandle)
+            }
+            if s.icon_atlas.get(7u64) is .Some(dice_id) {
+                v.row("nb_hdl_rand", ui.Box { w: .Fixed(field_h), h: .Fixed(field_h), align: .Center, justify: .Center, style: kit.tape_chip }) { mut v =>
+                    v.on_click(Msg.CyclePlayerHandle)
+                    v.describe_click_label("Randomize name")
+                    v.image("nb_dice_ic", ui.Size { w: 20.0, h: 20.0 }, dice_id)
+                }
+            } else {
+                v.button_box("nb_hdl_rand", "Dice", .Fixed(50.0), .Fixed(field_h), kit.tape_chip, Msg.CyclePlayerHandle)
+            }
+        }
+        if s.player_handle_error is .Some(err_msg) {
+            v.text("nb_hdl_err", err_msg, kit.text_destructive)
+        }
+    }
+}
+
+/// Stable `ui.Id` of the Nearby Match display-name field for Android `BloodEditor`.
+pub fn nearby_handle_field_id(sheet: SheetState, play_hub_mode: u8, play_setup_step: u8) -> Option<ui.Id> {
+    let base = ui.Id.root()
+        .child("viewport")
+        .child("sheet_scrim")
+        .child("sheet_track")
+        .child("sheet_panel")
+    if sheet == (SheetState.Open { kind: SheetKind.PlaySetup }) && play_hub_mode == 2u8 && play_setup_step == 0u8 {
+        return .Some(base.child("sheet_scroll_play_setup").child("nb_hdl_box").child("nb_hdl_row").child("nb_hdl_wrap").child("nb_hdl_in"))
+    }
+    if sheet == (SheetState.Open { kind: SheetKind.BluetoothPlay }) {
+        return .Some(base.child("sheet_scroll_bluetooth_play").child("nb_hdl_box").child("nb_hdl_row").child("nb_hdl_wrap").child("nb_hdl_in"))
+    }
+    .None
 }
 
 /// Stable `ui.Id` of the pinned Chess.com username field (shared by Android `BloodEditor` and Desktop focus).
