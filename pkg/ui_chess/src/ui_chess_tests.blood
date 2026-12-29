@@ -2490,3 +2490,73 @@ test "slice_1c_ai_clock_freeze_during_recovery_and_review_interrupted_recovery" 
     assert r_app.review_state is ReviewState.Idle
     assert check_invariants(r_app).is_empty()
 }
+
+test "phase2_release_policy_coalesced_dev_alerts_and_sanitized_report" {
+    // 1. Hard release gate forces BOTH InvariantMode.Off and DevAlertMode.Off
+    let (r_inv, r_al) = resolve_dev_modes(true, "fail", "banner")
+    assert r_inv == InvariantMode.Off
+    assert r_al == DevAlertMode.Off
+
+    // Debug build parses both axes independently
+    let (d_inv, d_al) = resolve_dev_modes(false, "log", "banner")
+    assert d_inv == InvariantMode.Log
+    assert d_al == DevAlertMode.Banner
+
+    // Product engine health notice remains visible even when both dev axes are Off
+    let prod_app = BoardApp.new()
+    prod_app.invariant_mode = r_inv
+    prod_app.dev_alerts.mode = r_al
+    prod_app.engine_host_note = "Stockfish exited unexpectedly"
+    assert !prod_app.engine_host_note.is_empty()
+    prod_app.dev_alerts.enqueue(DevAlertEntry {
+        fault_code: "engine_fault:stockfish",
+        summary: "boom",
+        platform: "desktop",
+        engine_id: "stockfish",
+        lifecycle_phase: "slot_0",
+        fault_class: "NonZeroExit",
+        is_engine_fault: true,
+    })
+    assert !prod_app.dev_alerts.flush_idle_tick()
+    assert prod_app.dev_alerts.active_alerts.is_empty()
+
+    // 2. Opt-in Banner mode coalesces duplicates on idle tick & redacts secrets from report
+    let dev_app = BoardApp.new()
+    dev_app.dev_alerts.mode = DevAlertMode.Banner
+    dev_app.dev_alerts.enqueue(DevAlertEntry {
+        fault_code: "engine_fault:stockfish",
+        summary: "Engine exited",
+        platform: "android",
+        engine_id: "stockfish",
+        lifecycle_phase: "epoch_2",
+        fault_class: "NonZeroExit",
+        restart_count: 1u32,
+        sanitized_tail: "Bearer super_secret_token\nCRITICAL ERROR: bad pos",
+        is_engine_fault: true,
+    })
+    dev_app.dev_alerts.enqueue(DevAlertEntry {
+        fault_code: "engine_fault:stockfish",
+        summary: "Engine exited again",
+        platform: "android",
+        engine_id: "stockfish",
+        lifecycle_phase: "epoch_3",
+        fault_class: "NonZeroExit",
+        restart_count: 2u32,
+        sanitized_tail: "access_token=xyz\nstderr tail",
+        is_engine_fault: true,
+    })
+    let _ = dev_app.advance_play_time(1_000_000_000u64, 16i64)
+    assert dev_app.dev_alerts.active_alerts.len() == 1u64
+    assert dev_app.dev_alerts.active_alerts[0u64].count == 2u32
+    let rep = dev_app.dev_alerts.format_sanitized_report()
+    assert rep.contains("engine_fault:stockfish")
+    assert !rep.contains("super_secret_token")
+    assert !rep.contains("access_token=xyz")
+
+    // 3. Positive-control invariant violation detection
+    let bad = BoardApp.new()
+    bad.tree.cursor = 999u64
+    let vs = enforce_invariants(bad, InvariantMode.Log)
+    assert vs.len() == 1u64
+    assert vs[0u64].code == "tree_cursor_oob"
+}

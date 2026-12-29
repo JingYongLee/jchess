@@ -232,6 +232,10 @@ pub enum Msg {
     CancelGameReview
     ResumeGameReview
     RetryEngine
+    DevAlertToggleDrawer
+    DevAlertDismiss
+    DevAlertMuteSession
+    DevAlertCopyReport
     ConfirmProceed
     ConfirmDismiss
     ToggleEngineStrip
@@ -563,6 +567,7 @@ pub struct BoardApp {
     pub board_right_gesture: Option<BoardRightGesture> = .None
     pub collapsed_variations: Vec<u64> = Vec.new<u64>()
     pub invariant_mode: InvariantMode = InvariantMode.Off
+    pub dev_alerts: DevAlertState = DevAlertState {}
 }
 
 /// Computes the configured Chess.com user's outcome for a game: 1=Win, 2=Loss, 3=Draw, 0=Unknown.
@@ -3216,6 +3221,9 @@ pub fn BoardApp.interrupt_game_review(mut s: BoardApp, reason: str) -> bool {
 pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
     let dirty = false
     s.last_tick_ns = now_ns
+    if s.dev_alerts.flush_idle_tick() {
+        dirty = true
+    }
     if s.play.tick_resign_at(now_ns, dt_ms) {
         dirty = true
     }
@@ -4406,6 +4414,19 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.retry_engine_requested = true
             s.push_effect(HostEffect.RetryEngine)
             s.on_position_changed()
+        },
+        Msg.DevAlertToggleDrawer => {
+            s.dev_alerts.drawer_open = !s.dev_alerts.drawer_open
+        },
+        Msg.DevAlertDismiss => {
+            s.dev_alerts.dismiss_all()
+        },
+        Msg.DevAlertMuteSession => {
+            s.dev_alerts.mute_session()
+        },
+        Msg.DevAlertCopyReport => {
+            let report = s.dev_alerts.format_sanitized_report()
+            s.push_effect(HostEffect.CopyPgn { pgn: report })
         },
         Msg.ConfirmDismiss => {
             s.confirm_dialog = ConfirmDialogState.None
@@ -10027,6 +10048,48 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         }
         // Root-level anchored right-click / Shift+F10 context menu overlay (above sheets, below ConfirmDialog)
         draw_context_menu_overlay(mut v, kit, pal, s, vp_w, vp_h)
+
+        // Opt-in non-blocking Developer Observability badge/banner & detail drawer (`JCHESS_DEV_ALERTS=banner`)
+        if s.dev_alerts.mode == DevAlertMode.Banner
+            && !s.dev_alerts.muted_for_session
+            && !s.dev_alerts.active_alerts.is_empty()
+        {
+            let top = s.dev_alerts.active_alerts[0u64]
+            let panel_w: f32 = std.num.min(360.0f32, std.num.max(240.0f32, vp_w - 24.0f32))
+            let top_pad: f32 = std.num.max(12.0f32, s.inset_top + 8.0f32)
+            v.col("dev_alert_wrap", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                align: .End,
+                pad: ui.Insets { top: top_pad, right: 12.0, bottom: 0.0, left: 12.0 },
+            }) { mut v =>
+                v.col("dev_alert_overlay", ui.Box { w: .Fixed(panel_w), h: .Hug, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0), style: kit.desk_overlay }) { mut v =>
+                    v.row("dev_al_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.row("dev_al_tg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("dev_al_t", "DEV · ${top.fault_code} (x${top.count})", kit.text_destructive)
+                        }
+                        v.button_styled("dev_al_det", if s.dev_alerts.drawer_open { "Hide" } else { "Details" }, kit.desk_tab_idle, Msg.DevAlertToggleDrawer)
+                        v.button_styled("dev_al_dis", "Dismiss", kit.desk_tab_idle, Msg.DevAlertDismiss)
+                    }
+                    if s.dev_alerts.drawer_open {
+                        v.text("dev_al_meta", "${top.platform} · ${top.engine_id} · ${top.lifecycle_phase} · ${top.fault_class} · restarts:${top.restart_count}", kit.text_side_muted)
+                        if !top.summary.is_empty() {
+                            v.text("dev_al_sum", top.summary, kit.text_primary)
+                        }
+                        if !top.sanitized_tail.is_empty() {
+                            v.text("dev_al_tail", top.sanitized_tail, kit.text_muted)
+                        }
+                        v.row("dev_al_act", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.button_styled("dev_al_cp", "Copy Report", kit.desk_tab_active, Msg.DevAlertCopyReport)
+                            if top.is_engine_fault {
+                                v.button_styled("dev_al_rst", "Restart Engine", kit.desk_tab_idle, Msg.RetryEngine)
+                            }
+                            v.button_styled("dev_al_mute", "Mute", kit.desk_tab_idle, Msg.DevAlertMuteSession)
+                        }
+                    }
+                }
+            }
+        }
 
         // Material 3 / Apple HIG Confirmation Dialog overlay for destructive actions
         if s.confirm_dialog is ConfirmDialogState.Pending { action } {

@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #define JCHESS_QUEUE_CAP 256
 #define JCHESS_LINE_MAX 2048
@@ -432,6 +435,20 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeMaia2DecodeLogits(
     if (!arr) return NULL;
     (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)out_buf);
     return arr;
+}
+
+// Bridges Blood dev diagnostics (e.g. INVARIANT_VIOLATION) directly into Android logcat.
+void jchess_android_log_warn(const uint8_t *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    char buf[512];
+    size_t n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+    memcpy(buf, ptr, n);
+    buf[n] = '\0';
+#ifdef __ANDROID__
+    __android_log_write(ANDROID_LOG_WARN, "jchess_inv", buf);
+#else
+    (void)buf;
+#endif
 }
 
 // Registers nativeFeedLine / nativePopCmd on io/github/jingyonglee/jchess/EngineProcessHost

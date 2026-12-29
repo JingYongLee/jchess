@@ -158,11 +158,21 @@ class MainActivity : ComponentActivity() {
         if (File(stockfishPath).exists()) {
             Os.setenv("JCHESS_ENGINE_PATH", stockfishPath, true)
         }
-        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val isDebuggable = BuildConfig.DEBUG &&
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (isDebuggable) {
+            Os.setenv("JCHESS_RELEASE_BUILD", "0", true)
             val invExtra = intent?.getStringExtra("dev_invariants")
             val invMode = invExtra?.takeIf { it.isNotBlank() } ?: "log"
             Os.setenv("JCHESS_DEV_INVARIANTS", invMode, true)
+            val alertExtra = intent?.getStringExtra("dev_alerts")
+            val alertMode = alertExtra?.takeIf { it.isNotBlank() } ?: "off"
+            Os.setenv("JCHESS_DEV_ALERTS", alertMode, true)
+        } else {
+            // Hard release gate: explicitly force both dev axes OFF in release builds.
+            Os.setenv("JCHESS_RELEASE_BUILD", "1", true)
+            Os.setenv("JCHESS_DEV_INVARIANTS", "off", true)
+            Os.setenv("JCHESS_DEV_ALERTS", "off", true)
         }
 
         System.loadLibrary("jchess")

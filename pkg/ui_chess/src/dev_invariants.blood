@@ -110,6 +110,158 @@ pub fn check_invariants(s: BoardApp) -> Vec<Violation> {
     out
 }
 
+/// Opt-in developer diagnostic presentation mode (`JCHESS_DEV_ALERTS=off|banner`).
+/// Strictly separate from `InvariantMode` enforcement and forced `Off` in Release & E2E/VRT builds.
+@derive(Copy, Eq, Show)
+pub enum DevAlertMode {
+    Off
+    Banner
+}
+
+pub fn parse_dev_alert_mode(raw: str) -> DevAlertMode {
+    if raw == "banner" || raw == "BANNER" || raw == "1" {
+        DevAlertMode.Banner
+    } else {
+        DevAlertMode.Off
+    }
+}
+
+/// Hard release gate: release builds ALWAYS force both enforcement and dev alerts `Off`.
+pub fn resolve_dev_modes(is_release_build: bool, raw_invariants: str, raw_alerts: str) -> (InvariantMode, DevAlertMode) {
+    if is_release_build {
+        return (InvariantMode.Off, DevAlertMode.Off)
+    }
+    (parse_invariant_mode(raw_invariants), parse_dev_alert_mode(raw_alerts))
+}
+
+/// Allowlisted, sanitized developer diagnostic entry (never holds OAuth tokens, clipboard text, or private game data).
+pub struct DevAlertEntry {
+    pub fault_code: str
+    pub count: u32 = 1u32
+    pub summary: str
+    pub platform: str
+    pub engine_id: str
+    pub lifecycle_phase: str
+    pub fault_class: str
+    pub restart_count: u32 = 0u32
+    pub sanitized_tail: str = ""
+    pub is_engine_fault: bool = false
+}
+
+pub struct DevAlertState {
+    pub mode: DevAlertMode = DevAlertMode.Off
+    pub muted_for_session: bool = false
+    pub drawer_open: bool = false
+    pub pending_queue: Vec<DevAlertEntry> = Vec.new<DevAlertEntry>()
+    pub active_alerts: Vec<DevAlertEntry> = Vec.new<DevAlertEntry>()
+}
+
+/// Strips potential secret/token lines and bounds diagnostic tails to 256 bytes.
+pub fn sanitize_diagnostic_tail(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = ""
+    for line in trimmed.split("\n") {
+        let l = line.trim()
+        if l.is_empty() {
+            continue
+        }
+        if l.contains("Bearer ") || l.contains("access_token") || l.contains("Authorization:") || l.contains("oauth_token") {
+            continue
+        }
+        out = if out.is_empty() { l.clone() } else { "${out} | ${l}" }
+    }
+    if out.len() > 256u64 {
+        return out[0u64..256u64].clone()
+    }
+    out
+}
+
+pub fn DevAlertState.enqueue(mut st: DevAlertState, move entry: DevAlertEntry) {
+    if st.mode != DevAlertMode.Banner || st.muted_for_session {
+        return
+    }
+    let sanitized = DevAlertEntry {
+        fault_code: entry.fault_code,
+        count: if entry.count == 0u32 { 1u32 } else { entry.count },
+        summary: sanitize_diagnostic_tail(entry.summary),
+        platform: entry.platform,
+        engine_id: entry.engine_id,
+        lifecycle_phase: entry.lifecycle_phase,
+        fault_class: entry.fault_class,
+        restart_count: entry.restart_count,
+        sanitized_tail: sanitize_diagnostic_tail(entry.sanitized_tail),
+        is_engine_fault: entry.is_engine_fault,
+    }
+    if st.pending_queue.len() < 32u64 {
+        st.pending_queue.push(move sanitized)
+    }
+}
+
+/// Drains queued faults on the next idle tick (never inside render/paint), coalescing duplicates by `fault_code`.
+pub fn DevAlertState.flush_idle_tick(mut st: DevAlertState) -> bool {
+    if st.pending_queue.is_empty() {
+        return false
+    }
+    if st.mode != DevAlertMode.Banner || st.muted_for_session {
+        st.pending_queue.clear()
+        return false
+    }
+    let drained = std.mem.replace(mut st.pending_queue, Vec.new<DevAlertEntry>())
+    for item in move drained {
+        let merged = false
+        let i = 0u64
+        while i < st.active_alerts.len() {
+            if st.active_alerts[i].fault_code == item.fault_code {
+                st.active_alerts[i].count = st.active_alerts[i].count + item.count
+                st.active_alerts[i].summary = item.summary.clone()
+                st.active_alerts[i].lifecycle_phase = item.lifecycle_phase.clone()
+                st.active_alerts[i].restart_count = item.restart_count
+                if !item.sanitized_tail.is_empty() {
+                    st.active_alerts[i].sanitized_tail = item.sanitized_tail.clone()
+                }
+                merged = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !merged && st.active_alerts.len() < 16u64 {
+            st.active_alerts.push(move item)
+        }
+    }
+    true
+}
+
+pub fn DevAlertState.dismiss_all(mut st: DevAlertState) {
+    st.active_alerts.clear()
+    st.pending_queue.clear()
+    st.drawer_open = false
+}
+
+pub fn DevAlertState.mute_session(mut st: DevAlertState) {
+    st.muted_for_session = true
+    st.dismiss_all()
+}
+
+pub fn DevAlertState.format_sanitized_report(st: DevAlertState) -> str {
+    if st.active_alerts.is_empty() {
+        return "jchess dev report: no active alerts"
+    }
+    let out = "jchess dev diagnostics (sanitized):"
+    for a in st.active_alerts {
+        out = "${out}\n[${a.fault_code}] x${a.count} platform=${a.platform} engine=${a.engine_id} phase=${a.lifecycle_phase} class=${a.fault_class} restarts=${a.restart_count}"
+        if !a.summary.is_empty() {
+            out = "${out} summary=${a.summary}"
+        }
+        if !a.sanitized_tail.is_empty() {
+            out = "${out} tail=${a.sanitized_tail}"
+        }
+    }
+    out
+}
+
 /// Evaluates invariants according to `mode`:
 /// - `Off`: returns immediately with zero checks.
 /// - `Log`: returns any violations for the host to emit (`INVARIANT_VIOLATION: ...`).

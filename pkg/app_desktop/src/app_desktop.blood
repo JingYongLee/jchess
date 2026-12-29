@@ -231,6 +231,17 @@ priv fn tick_desktop_frame(
         while vi < inv_violations.len() {
             let v = inv_violations[vi]
             std.sys.Stdio.eprintln("INVARIANT_VIOLATION: ${v.code} (${v.detail})")
+            s.dev_alerts.enqueue(ui_chess.DevAlertEntry {
+                fault_code: "invariant:${v.code}",
+                summary: v.detail.clone(),
+                platform: "desktop",
+                engine_id: s.active_engine_id.clone(),
+                lifecycle_phase: "mvu",
+                fault_class: "InvariantViolation",
+                restart_count: 0u32,
+                sanitized_tail: "",
+                is_engine_fault: false,
+            })
             vi = vi + 1u64
         }
     }
@@ -366,6 +377,7 @@ priv fn run_desktop_e2e_smoke(
 ) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
     let app = move state
     app.invariant_mode = ui_chess.InvariantMode.Fail
+    app.dev_alerts.mode = ui_chess.DevAlertMode.Off
     let win = ui.Window.open(
         1120.0,
         720.0,
@@ -515,10 +527,16 @@ pub fn main() -> u8 {
         }
     }
     app.syzygy_path = syzygy_path.clone()
-    let inv_raw = provide { std.sys.SystemEnv } {
-        env_or_default("JCHESS_DEV_INVARIANTS", "")
+    let (inv_raw, alerts_raw, rel_raw) = provide { std.sys.SystemEnv } {
+        (
+            env_or_default("JCHESS_DEV_INVARIANTS", ""),
+            env_or_default("JCHESS_DEV_ALERTS", ""),
+            env_or_default("JCHESS_RELEASE_BUILD", ""),
+        )
     }
-    app.invariant_mode = ui_chess.parse_invariant_mode(inv_raw)
+    let (inv_mode, alert_mode) = ui_chess.resolve_dev_modes(rel_raw == "1", inv_raw, alerts_raw)
+    app.invariant_mode = inv_mode
+    app.dev_alerts.mode = alert_mode
     let cfg = engine.Config {
         hash_mb: 256u32,
         threads: 4u32,

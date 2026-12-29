@@ -9,6 +9,7 @@ extern service Bridge {
     fn pop_lifecycle(mut out: [u8]) -> u64 = "jchess_engine_pop_lifecycle";
     fn clip_push_req(req: [u8]) -> bool = "jchess_clip_push_req";
     fn clip_pop_in(mut out: [u8]) -> u64 = "jchess_clip_pop_in";
+    fn log_warn(msg: [u8]) = "jchess_android_log_warn";
 }
 
 @export("JNI_OnLoad")
@@ -546,6 +547,17 @@ priv fn handle_android_lifecycle_event(mut s: Session, raw: str) {
             "Engine exited (code $code)"
         }
         let _ = s.engine_session.on_transport_fault(cls, reason.clone(), .Some(code.to_i32()), detail)
+        s.app.dev_alerts.enqueue(ui_chess.DevAlertEntry {
+            fault_code: "engine_fault:${s.synced_engine_id}",
+            summary: reason.clone(),
+            platform: "android",
+            engine_id: s.synced_engine_id.clone(),
+            lifecycle_phase: "epoch_${epoch}",
+            fault_class: "${cls}",
+            restart_count: 0u32,
+            sanitized_tail: detail.clone(),
+            is_engine_fault: true,
+        })
         let cur_pos = s.app.current_position()
         let disp_fen = if s.engine_session.last_dispatched_fen.is_empty() { cur_pos.to_fen() } else { s.engine_session.last_dispatched_fen.clone() }
         let pkey = engine.poison_pill_key(s.synced_engine_id, disp_fen, cur_pos.chess960, "t=${s.synced_threads},m=${s.synced_multipv}")
@@ -1061,7 +1073,7 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
 
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw, alerts_raw, rel_raw) = provide { std.sys.SystemEnv } {
         (
             std.sys.Env.var("JCHESS_DB_PATH") ?? "",
             std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
@@ -1069,6 +1081,8 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
             std.sys.Env.var("JCHESS_SYZYGY_PATH") ?? "",
             std.sys.Env.var("JCHESS_SYZYGY_COUNT") ?? "0",
             std.sys.Env.var("JCHESS_DEV_INVARIANTS") ?? "",
+            std.sys.Env.var("JCHESS_DEV_ALERTS") ?? "",
+            std.sys.Env.var("JCHESS_RELEASE_BUILD") ?? "",
         )
     }
     let app = if !snapshot.is_empty() {
@@ -1090,7 +1104,9 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
     app.syzygy_tables_count = std.num.parse_u32(syzygy_cnt_str) ?? 0u32
     app.can_import_pgn_file = true
     app.can_share_pgn = true
-    app.invariant_mode = ui_chess.parse_invariant_mode(inv_raw)
+    let (inv_mode, alert_mode) = ui_chess.resolve_dev_modes(rel_raw == "1", inv_raw, alerts_raw)
+    app.invariant_mode = inv_mode
+    app.dev_alerts.mode = alert_mode
     let cfg = engine.Config {
         hash_mb: 32u32,
         threads: 2u32,
@@ -1418,7 +1434,22 @@ pub fn blood_android_event(
                 let vi = 0u64
                 while vi < inv_violations.len() {
                     let v = inv_violations[vi]
-                    std.sys.Stdio.eprintln("INVARIANT_VIOLATION: ${v.code} (${v.detail})")
+                    let msg = "INVARIANT_VIOLATION: ${v.code} (${v.detail})"
+                    std.sys.Stdio.eprintln(msg)
+                    provide { Bridge } {
+                        Bridge.log_warn(std.bytes.of_str(msg).view_of())
+                    }
+                    s.app.dev_alerts.enqueue(ui_chess.DevAlertEntry {
+                        fault_code: "invariant:${v.code}",
+                        summary: v.detail.clone(),
+                        platform: "android",
+                        engine_id: s.synced_engine_id.clone(),
+                        lifecycle_phase: "mvu",
+                        fault_class: "InvariantViolation",
+                        restart_count: 0u32,
+                        sanitized_tail: "",
+                        is_engine_fault: false,
+                    })
                     vi = vi + 1u64
                 }
             }

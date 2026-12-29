@@ -272,6 +272,17 @@ priv fn handle_desktop_slot_fault(
     let pkey = engine.poison_pill_key(host.slots[idx].engine_id, eff_fen, cur_pos.chess960, slot_opts_sig(host.slots[idx]))
     let breaker_open = host.poison_breaker.record_crash(pkey, class)
     let retry_opt = host.slots[idx].budget.record_fault(now_ns)
+    app.dev_alerts.enqueue(ui_chess.DevAlertEntry {
+        fault_code: "engine_fault:${host.slots[idx].engine_id}",
+        summary: reason.clone(),
+        platform: "desktop",
+        engine_id: host.slots[idx].engine_id.clone(),
+        lifecycle_phase: "slot_${idx}",
+        fault_class: "${class}",
+        restart_count: host.slots[idx].budget.total_restarts,
+        sanitized_tail: eff_fen,
+        is_engine_fault: true,
+    })
     if idx == 0u64 {
         if app.interrupt_game_review(reason) {
             host.review_multipv_overridden = false
