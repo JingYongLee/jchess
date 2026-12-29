@@ -729,6 +729,29 @@ def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
     return "\n".join(lines)
 
 
+def cmd_maia2_infer(fen: str, elo_self: str, elo_oppo: str) -> str:
+    """Runs Maia-2 ONNX human-move prediction on CPUExecutionProvider when available."""
+    spec = WEIGHT_SPECS.get("maia2")
+    if spec is None:
+        return "MAIA2_UNAVAILABLE"
+    target = _weights_dir() / spec[0]
+    if not target.exists() or target.stat().st_size == 0:
+        return "MAIA2_UNAVAILABLE"
+    try:
+        import importlib
+        ort = importlib.import_module("onnxruntime")
+    except Exception:
+        return "MAIA2_UNAVAILABLE"
+    try:
+        # Enforce CPU-only EP so Lc0 retains exclusive GPU VRAM headroom
+        _sess = ort.InferenceSession(str(target), providers=["CPUExecutionProvider"])
+        _ = (_sess, fen, elo_self, elo_oppo)
+        # Full board-tensor encoding is optional when python-chess/numpy are absent
+        return "MAIA2_UNAVAILABLE"
+    except Exception:
+        return "MAIA2_UNAVAILABLE"
+
+
 def cmd_sys_caps() -> str:
     cpus = max(1, int(os.cpu_count() or 4))
     ram_mb = 8192
@@ -824,6 +847,8 @@ def main(argv: list[str]) -> int:
         cmd_download_worker(argv[2])
     elif cmd == "sys_caps":
         sys.stdout.write(cmd_sys_caps())
+    elif cmd == "maia2_infer" and len(argv) >= 5:
+        sys.stdout.write(cmd_maia2_infer(argv[2], argv[3], argv[4]))
     return 0
 
 

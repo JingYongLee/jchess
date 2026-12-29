@@ -10,6 +10,7 @@ priv fn env_or_default(name: str, fallback: str) -> str needs { std.sys.Env } {
 priv struct DesktopSyncState {
     pub last_explorer_key: str = ""
     pub last_cloud_fen: str = ""
+    pub last_maia2_key: str = ""
     pub last_dl_poll_ns: u64 = 0u64
 }
 
@@ -18,6 +19,26 @@ priv fn sync_desktop_auto_queries(mut app: ui_chess.BoardApp, mut st: DesktopSyn
     if app.cloud_eval_enabled && st.last_cloud_fen != fen {
         st.last_cloud_fen = fen.clone()
         app.push_effect(ui_chess.HostEffect.CloudEvalQuery { fen: fen.clone() })
+    }
+    let maia_kib_active = for k in app.kibitzers {
+        if k.engine_id == "maia2" && k.enabled && !k.paused_by_lease {
+            break true
+        }
+    } else {
+        false
+    }
+    if (maia_kib_active || app.maia2.is_ready()) && !app.play.is_active() {
+        let m_key = "${fen}|${app.maia_elo}|${app.analysis_inbox.focus_gen}"
+        if st.last_maia2_key != m_key {
+            st.last_maia2_key = m_key
+            let elo16 = std.num.clamp(app.maia_elo.to_i64(), 1100i64, 1900i64).to_u16()
+            app.push_effect(ui_chess.HostEffect.Maia2Infer {
+                fen: fen.clone(),
+                elo_self: elo16,
+                elo_oppo: elo16,
+                gen: app.analysis_inbox.focus_gen,
+            })
+        }
     }
     let exp_visible = app.active_tab == ui_chess.PanelTab.Masters || app.desktop_top_tab == 1u8
     if exp_visible {
@@ -186,7 +207,7 @@ priv fn tick_desktop_frame(
             }
         }
     }
-    if jobs.poll(mut s, now_ns) {
+    if jobs.poll(mut s, assets_dir, now_ns) {
         dirty = true
     }
     if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {

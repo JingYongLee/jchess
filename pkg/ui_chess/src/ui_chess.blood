@@ -200,6 +200,14 @@ pub enum Msg {
     RemoveKibitzer { index: u64 }
     ToggleAddEnginePopover
     ToggleArrowSolo { engine_id: str }
+    HoverPvEnter { index: u64 }
+    HoverPvLeave { index: u64 }
+    ActivateHoverPv { index: u64, gen: u64 }
+    StepInspectorWidth { delta: f32 }
+    ResetInspectorWidth
+    ToggleLc0CpuFallback
+    ToggleLc0StatsExpanded
+    ApplyEnginePreset { preset: u8 }
     ToggleDesktopSidebar
     CloseDesktopSidebar
     SelectDesktopSidebar { tab: u8 }
@@ -338,6 +346,15 @@ pub struct BoardApp {
     pub kibitzers: Vec<KibitzerSlot> = Vec.new<KibitzerSlot>()
     pub arrow_solo_engine: str = ""
     pub add_engine_popover_open: bool = false
+    pub hover_pv_target: Option<u64> = .None
+    pub hover_pv_gen: u64 = 0u64
+    pub hover_pv_preview_pos: Option<chess.Position> = .None
+    pub hover_pv_preview_san: str = ""
+    pub desk_inspector_w: f32 = 420.0
+    pub desk_inspector_drag_start_w: f32 = 420.0
+    pub allow_lc0_cpu_fallback: bool = false
+    pub lc0_stats_expanded: bool = false
+    pub last_maia2_raw: str = ""
     pub desktop_sidebar_open: bool = false
     pub desktop_sidebar_tab: u8 = 0u8
     pub desktop_top_tab: u8 = 0u8
@@ -709,6 +726,10 @@ pub fn BoardApp.pop_sheet_or_close(mut s: BoardApp) {
         s.context_menu = .None
         return
     }
+    if s.hover_pv_preview_pos.is_some() || s.hover_pv_target.is_some() {
+        s.clear_hover_pv()
+        return
+    }
     if s.interaction.pending_promotion().is_some() {
         s.interaction = BoardInteraction.Idle
         return
@@ -1035,7 +1056,66 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
     s.masters_fetch = MastersFetchState.Loaded { fen: s.current_position().to_fen() }
 }
 
+pub fn BoardApp.clear_hover_pv(mut s: BoardApp) {
+    s.hover_pv_target = .None
+    s.hover_pv_preview_pos = .None
+    s.hover_pv_preview_san = ""
+    s.hover_pv_gen = s.hover_pv_gen + 1u64
+}
+
+/// Applies desktop Maia-2 helper output (`MAIA2_OK|<win_pct>|<uci1>:<pct1>,...`) into
+/// `BoardApp.maia2`, practicality badges, and any active Maia-2 kibitzer slot.
+pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
+    if !payload.starts_with("MAIA2_OK|") {
+        return
+    }
+    s.last_maia2_raw = payload.clone()
+    let parts = std.text.split(payload, "|")
+    if parts.len() < 3u64 {
+        return
+    }
+    let win_pct: f64 = try {
+        std.text.parse_u64(parts[1u64])?.to_f64() / 100.0
+    } catch {
+        std.Overflow | std.Malformed => 0.5
+    }
+    let moves = Vec.new<analysis.HumanMoveProb>()
+    let items = std.text.split(parts[2u64], ",")
+    for it in items {
+        let kv = std.text.split(it, ":")
+        if kv.len() >= 2u64 && !kv[0u64].is_empty() {
+            let pct: f64 = try {
+                std.text.parse_u64(kv[1u64])?.to_f64() / 100.0
+            } catch {
+                std.Overflow | std.Malformed => 0.0
+            }
+            moves.push(analysis.HumanMoveProb { uci_move: kv[0u64].clone(), prob: pct })
+        }
+    }
+    if moves.is_empty() {
+        return
+    }
+    let top_uci = moves[0u64].uci_move.clone()
+    let pred = analysis.Maia2Prediction {
+        elo_self: s.maia_elo,
+        elo_oppo: s.maia_elo,
+        win_prob: win_pct,
+        top_moves: move moves,
+    }
+    let ki = 0u64
+    while ki < s.kibitzers.len() {
+        if s.kibitzers[ki].engine_id == "maia2" {
+            s.kibitzers[ki].best_uci = top_uci.clone()
+            s.kibitzers[ki].depth = 1u32
+        }
+        ki = ki + 1u64
+    }
+    s.maia2 = Maia2State.Ready { pred: .Some(move pred) }
+    s.arrow_overlay_key = ""
+}
+
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
+    s.clear_hover_pv()
     s.cloud_eval_active = false
     let next_gen = s.analysis_inbox.advance_focus()
     s.live_analysis.clear_for_gen(next_gen)
@@ -2750,6 +2830,71 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             s.arrow_overlay_key = ""
         },
+        Msg.HoverPvEnter { index } => {
+            s.hover_pv_target = .Some(index)
+            s.hover_pv_gen = s.hover_pv_gen + 1u64
+        },
+        Msg.HoverPvLeave { index } => {
+            if s.hover_pv_target == .Some(index) {
+                s.clear_hover_pv()
+            }
+        },
+        Msg.ActivateHoverPv { index, gen } => {
+            if gen == s.hover_pv_gen && s.hover_pv_target == .Some(index) && index < s.live_analysis.pvs.len() {
+                let pv = s.live_analysis.pvs[index]
+                let cur = s.current_position()
+                let lim = std.num.min(pv.pv_uci.len(), 3u64)
+                let san_acc = ""
+                let i = 0u64
+                while i < lim {
+                    let mv_opt: Option<chess.Move> = try {
+                        .Some(chess.parse_uci_move(cur, pv.pv_uci[i])?)
+                    } catch {
+                        chess.NotationError { .. } => .None
+                    }
+                    if mv_opt is .Some(mv) {
+                        let san = chess.move_to_san(cur, mv)
+                        san_acc = if san_acc.is_empty() { san } else { "${san_acc} ${san}" }
+                        cur = chess.apply_move_unchecked(cur, mv)
+                    } else {
+                        break
+                    }
+                    i = i + 1u64
+                }
+                if !san_acc.is_empty() {
+                    s.hover_pv_preview_pos = .Some(cur)
+                    s.hover_pv_preview_san = san_acc
+                }
+            }
+        },
+        Msg.StepInspectorWidth { delta } => {
+            let max_w = std.num.min(560.0f32, std.num.max(360.0f32, s.viewport_w - 460.0))
+            s.desk_inspector_w = std.num.clamp(s.desk_inspector_w + delta, 360.0f32, max_w)
+            s.storage_dirty = true
+        },
+        Msg.ResetInspectorWidth => {
+            s.desk_inspector_w = 420.0
+            s.storage_dirty = true
+        },
+        Msg.ToggleLc0CpuFallback => {
+            s.allow_lc0_cpu_fallback = !s.allow_lc0_cpu_fallback
+            s.storage_dirty = true
+        },
+        Msg.ToggleLc0StatsExpanded => {
+            s.lc0_stats_expanded = !s.lc0_stats_expanded
+        },
+        Msg.ApplyEnginePreset { preset } => {
+            s.add_engine_popover_open = false
+            s.kibitzers.clear()
+            if preset == 1u8 {
+                s.kibitzers.push(KibitzerSlot { engine_id: "maia2", label: "Maia-2", enabled: true })
+            } else if preset == 2u8 {
+                s.kibitzers.push(KibitzerSlot { engine_id: "lc0", label: "Leela", enabled: true })
+            } else if preset == 3u8 {
+                s.kibitzers.push(KibitzerSlot { engine_id: "patricia", label: "Patricia", enabled: true })
+            }
+            s.arrow_overlay_key = ""
+        },
         Msg.ToggleDesktopSidebar => {
             if s.viewport_w >= 1280.0 {
                 s.desktop_sidebar_open = !s.desktop_sidebar_open
@@ -2946,6 +3091,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.resizing_board = true
                 if drag_budget.use_halfscreen_workbench {
                     s.desk_inspector_drag_start_h = s.desk_inspector_h
+                } else if drag_budget.show_rail {
+                    s.desk_inspector_drag_start_w = s.desk_inspector_w
+                    s.resize_start_scale = s.landscape_board_scale
                 } else {
                     s.resize_start_scale = if is_land { s.landscape_board_scale } else { s.portrait_board_scale }
                 }
@@ -2960,6 +3108,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     let delta = (ev.x - ev.start_x) / max_b
                     let next = s.resize_start_scale + delta
                     s.landscape_board_scale = if next < 0.55 { 0.55 } else if next > 1.0 { 1.0 } else { next }
+                    if drag_budget.show_rail {
+                        let max_iw = std.num.min(560.0f32, std.num.max(360.0f32, s.viewport_w - 460.0))
+                        s.desk_inspector_w = std.num.clamp(s.desk_inspector_drag_start_w - (ev.x - ev.start_x), 360.0f32, max_iw)
+                    }
                 } else {
                     let max_b = if s.viewport_w > 276.0 { s.viewport_w - 36.0 } else { 240.0 }
                     let delta = (ev.y - ev.start_y) / max_b
@@ -4539,6 +4691,43 @@ priv fn draw_desktop_split_workbench(
                                             }
                                         }
                                     }
+                                    let pv_uci_copy = Vec.with_capacity<str>(pv.pv_uci.len())
+                                    for u in pv.pv_uci {
+                                        pv_uci_copy.push(u.clone())
+                                    }
+                                    let cur_hover = s.hover_pv_target
+                                    let pv_san_copy = line_san.clone()
+                                    v.on_input(|move ev| -> ui.Reply<Msg> {
+                                        match ev.kind {
+                                            ui.InputKind.Move => {
+                                                if cur_hover == .Some(pi) {
+                                                    ui.Reply.Pass
+                                                } else {
+                                                    ui.Reply.Send(Msg.HoverPvEnter { index: pi })
+                                                }
+                                            },
+                                            ui.InputKind.Leave => {
+                                                if cur_hover == .Some(pi) {
+                                                    ui.Reply.Send(Msg.HoverPvLeave { index: pi })
+                                                } else {
+                                                    ui.Reply.Pass
+                                                }
+                                            },
+                                            ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                                let mv_c = Vec.with_capacity<str>(pv_uci_copy.len())
+                                                for u in pv_uci_copy {
+                                                    mv_c.push(u.clone())
+                                                }
+                                                ui.Reply.Send(Msg.OpenContextMenu {
+                                                    target: ContextTarget.PvLine { rank: pi + 1u64, moves_uci: move mv_c, moves_san: pv_san_copy.clone() },
+                                                    x: ev.rect.x + ev.x,
+                                                    y: ev.rect.y + ev.y,
+                                                    by_keyboard: false,
+                                                })
+                                            },
+                                            _ => ui.Reply.Pass,
+                                        }
+                                    })
                                     pi = pi + 1u64
                                 }
                             }
@@ -4549,6 +4738,8 @@ priv fn draw_desktop_split_workbench(
                                 v.text("de_mt", maia_strip, kit.desk_move_num)
                             }
                         }
+                        draw_desktop_lc0_visit_bars(mut v, kit, s)
+                        draw_desktop_human_lens_card(mut v, kit, s, pos)
                         draw_desktop_add_engine_popover(mut v, kit, s)
                         draw_desktop_kibitzer_dock(mut v, kit, s)
                     }
@@ -4612,6 +4803,50 @@ priv fn draw_desktop_split_workbench(
                         }
                         v.button_styled("dr_ok", "Accept", kit.desk_icon_btn_active, Msg.BleAcceptDraw)
                         v.button_styled("dr_no", "Decline", kit.desk_tab_idle, Msg.BleDeclineDraw)
+                    }
+                }
+
+                // Pinned inline eval sparkline above moves_scroll (StandardDesktop/WideDesktop only)
+                if !hide_top_for_play {
+                    let has_spark = (s.review_state is ReviewState.Complete { .. }) || s.node_eval_ids.len() >= 2u64
+                    if has_spark {
+                        let sp_w = std.num.clamp(s.desk_inspector_w - 28.0, 300.0f32, 520.0f32)
+                        match s.review_state {
+                            ReviewState.Complete { summary, reviewed_path, .. } => {
+                                if summary.ply_white_cp.len() >= 2u64 {
+                                    let sp_cur = 0u64
+                                    let pi = 0u64
+                                    while pi < reviewed_path.len() {
+                                        if reviewed_path[pi] == s.tree.cursor {
+                                            sp_cur = pi
+                                            break
+                                        }
+                                        pi = pi + 1u64
+                                    }
+                                    draw_advantage_sparkline(mut v, pal, summary.ply_white_cp.view_of(), summary.key_moments.view_of(), sp_cur, sp_w)
+                                }
+                            },
+                            _ => {
+                                let sp_cps = Vec.new<i32>()
+                                let sp_kms = Vec.new<analysis.KeyMoment>()
+                                let sp_cur = 0u64
+                                let ei = 0u64
+                                while ei < s.node_eval_scores.len() {
+                                    let cp: i32 = match s.node_eval_scores[ei] {
+                                        engine.Score.Cp { white_cp } => std.num.clamp(white_cp, -800i32, 800i32),
+                                        engine.Score.Mate { white_mate } => if white_mate > 0i32 { 800i32 } else { -800i32 },
+                                    }
+                                    sp_cps.push(cp)
+                                    if s.node_eval_ids[ei] == s.tree.cursor {
+                                        sp_cur = ei + 1u64
+                                    }
+                                    ei = ei + 1u64
+                                }
+                                if sp_cps.len() >= 2u64 {
+                                    draw_advantage_sparkline(mut v, pal, sp_cps.view_of(), sp_kms.view_of(), sp_cur, sp_w)
+                                }
+                            },
+                        }
                     }
                 }
 
@@ -5403,7 +5638,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     BoardInteraction.Dragging { from: df, .. } => df == sq,
                                                     _ => false,
                                                 }
-                                                if !hidden_by_drag && pos.piece_at(sq) is .Some(p) {
+                                                let disp_pos = s.hover_pv_preview_pos ?? pos
+                                                if !hidden_by_drag && disp_pos.piece_at(sq) is .Some(p) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
@@ -5487,6 +5723,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                         draw_board_annotations(mut v, s.tree.nodes[s.tree.cursor], board_px, sq_px, s.flipped)
+                        if s.hover_pv_preview_pos.is_some() && !s.hover_pv_preview_san.is_empty() {
+                            let pv_badge_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(0x0F172Au32, 0.88)),
+                                border_w: 1.0,
+                                border: .Some(ui.Color.from_rgb(0x38BDF8u32, 0.80)),
+                                radius: 10.0,
+                                pad: ui.Insets.xy(8.0, 2.0),
+                            })
+                            v.col("pv_prev_wrap", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets.all(8.0) }) { mut v =>
+                                v.row("pv_prev_badge", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: pv_badge_st }) { mut v =>
+                                    v.text("pv_prev_t", "Preview · ${s.hover_pv_preview_san}", kit.text_side_active)
+                                }
+                            }
+                        }
                         if !fx_callout_txt.is_empty() {
                             if last_dest_sq is .Some(dsq) {
                                 let dcol = if s.flipped { (7u8 - dsq.file).to_f32() } else { dsq.file.to_f32() }
@@ -5585,12 +5835,23 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
 
                 if budget.show_rail {
-                    v.col("board_resize_handle", ui.Box { w: .Fixed(16.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.col("board_resize_handle", ui.Box { w: .Fixed(10.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         v.on_drag { ev => .Some(Msg.ResizeBoardDrag { ev }) }
                         if s.resizing_board {
-                            v.rect("br_pill", ui.Box { w: .Fixed(3.0), h: .Fixed(48.0), style: kit.desk_accent_bar })
+                            v.rect("br_pill", ui.Box { w: .Fixed(2.0), h: .Fill, style: kit.desk_accent_bar })
+                        } else {
+                            v.rect("br_line", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
                         }
                     }
+                    v.on_input(|move ev| -> ui.Reply<Msg> {
+                        match ev.kind {
+                            ui.InputKind.Key { key: ui.KeyIn.Left } => ui.Reply.Send(Msg.StepInspectorWidth { delta: if ev.mods.shift { 40.0 } else { 8.0 } }),
+                            ui.InputKind.Key { key: ui.KeyIn.Right } => ui.Reply.Send(Msg.StepInspectorWidth { delta: if ev.mods.shift { -40.0 } else { -8.0 } }),
+                            ui.InputKind.Key { key: ui.KeyIn.Home } => ui.Reply.Send(Msg.StepInspectorWidth { delta: 400.0 }),
+                            ui.InputKind.Key { key: ui.KeyIn.End } => ui.Reply.Send(Msg.StepInspectorWidth { delta: -400.0 }),
+                            _ => ui.Reply.Pass,
+                        }
+                    })
                 } else {
                     draw_board_resize_handle(mut v, kit, s, true)
                 }
@@ -5705,7 +5966,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     BoardInteraction.Dragging { from: df, .. } => df == sq,
                                                     _ => false,
                                                 }
-                                                if !hidden_by_drag && pos.piece_at(sq) is .Some(p) {
+                                                let disp_pos = s.hover_pv_preview_pos ?? pos
+                                                if !hidden_by_drag && disp_pos.piece_at(sq) is .Some(p) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
@@ -5789,6 +6051,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         }
                         draw_board_annotations(mut v, s.tree.nodes[s.tree.cursor], board_px, sq_px, s.flipped)
+                        if s.hover_pv_preview_pos.is_some() && !s.hover_pv_preview_san.is_empty() {
+                            let pv_badge_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.from_rgb(0x0F172Au32, 0.88)),
+                                border_w: 1.0,
+                                border: .Some(ui.Color.from_rgb(0x38BDF8u32, 0.80)),
+                                radius: 10.0,
+                                pad: ui.Insets.xy(8.0, 2.0),
+                            })
+                            v.col("pv_prev_wrap", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets.all(8.0) }) { mut v =>
+                                v.row("pv_prev_badge", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: pv_badge_st }) { mut v =>
+                                    v.text("pv_prev_t", "Preview · ${s.hover_pv_preview_san}", kit.text_side_active)
+                                }
+                            }
+                        }
                         if !fx_callout_txt.is_empty() {
                             if last_dest_sq is .Some(dsq) {
                                 let dcol = if s.flipped { (7u8 - dsq.file).to_f32() } else { dsq.file.to_f32() }
@@ -7608,7 +7884,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
 
 pub fn on(mut s: BoardApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let was_palette = s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette })
+    let hover_enter_idx: Option<u64> = match msg {
+        Msg.HoverPvEnter { index } => .Some(index),
+        _ => .None,
+    }
     s.update(msg)
+    if hover_enter_idx is .Some(hi) {
+        cmds.after(std.time.Duration { ns: 130_000_000i64 }, Msg.ActivateHoverPv { index: hi, gen: s.hover_pv_gen })
+    }
     let is_palette = s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette })
     if !was_palette && is_palette {
         let pal_in_id = ui.Id.root()

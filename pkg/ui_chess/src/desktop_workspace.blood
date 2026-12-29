@@ -603,6 +603,9 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
                 if badge is .Some(b_txt) {
                     v.text("k_dis", b_txt, kit.text_destructive)
                 }
+                if k.engine_id == "lc0" && k.status_note.contains("VRAM") {
+                    v.button_styled("k_lc0_cpu", "Run on CPU (slow)", kit.desk_tab_idle, Msg.ToggleLc0CpuFallback)
+                }
                 v.button_styled("k_tog_${ki}", if k.enabled { "On" } else { "Off" }, if k.enabled { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleKibitzer { index: ki })
                 v.button_box("k_rm_${ki}", "×", .Fixed(22.0), .Fixed(22.0), kit.desk_tab_idle, Msg.RemoveKibitzer { index: ki })
             }
@@ -611,22 +614,145 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
     }
 }
 
-/// Inline `+ Add engine` selector strip for adding secondary kibitzers to Desktop Analysis.
+/// Inline `+ Add engine` selector strip with 3 one-click multi-engine presets
+/// (`Objective + Human`, `Classical + Neural`, `Sharp & Practical`).
 pub fn draw_desktop_add_engine_popover(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     if !s.add_engine_popover_open {
         return
     }
     let ids: [str; 6] = ["stockfish", "lc0", "patricia", "berserk", "plentychess", "maia2"]
     let lbls: [str; 6] = ["Stockfish", "Lc0", "Patricia", "Berserk", "PlentyChess", "Maia-2"]
-    v.row("add_eng_pop", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_best }) { mut v =>
-        v.text("aep_h", "Add:", kit.desk_move_num)
-        let i = 0u64
-        while i < 6u64 {
-            let eid = ids[i].clone()
-            if eid != s.active_engine_id {
-                v.button_styled("aep_${eid}", "+ ${lbls[i]}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: eid.clone() })
+    v.col("add_eng_pop", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_best }) { mut v =>
+        v.row("aep_pre", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("aep_ph", "Presets:", kit.desk_move_num)
+            v.button_styled("aep_p1", "Objective + Human", kit.desk_tab_idle, Msg.ApplyEnginePreset { preset: 1u8 })
+            v.button_styled("aep_p2", "Classical + Neural", kit.desk_tab_idle, Msg.ApplyEnginePreset { preset: 2u8 })
+            v.button_styled("aep_p3", "Sharp & Practical", kit.desk_tab_idle, Msg.ApplyEnginePreset { preset: 3u8 })
+        }
+        v.row("aep_add", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("aep_h", "Add:", kit.desk_move_num)
+            let i = 0u64
+            while i < 6u64 {
+                let eid = ids[i].clone()
+                if eid != s.active_engine_id {
+                    v.button_styled("aep_${eid}", "+ ${lbls[i]}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: eid.clone() })
+                }
+                i = i + 1u64
             }
-            i = i + 1u64
+        }
+    }
+}
+
+/// Expandable Lc0 MCTS visit-share bars (`VerboseMoveStats`) inside the Desktop engine card.
+pub fn draw_desktop_lc0_visit_bars(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if s.live_analysis.lc0_stats.is_empty() {
+        return
+    }
+    v.col("lc0_vb_wrap", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("lc0_vb_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+            let lbl = if s.lc0_stats_expanded { "Lc0 visit share  v" } else { "Lc0 visit share  >" }
+            v.button_styled("lc0_vb_tog", lbl, kit.desk_tab_idle, Msg.ToggleLc0StatsExpanded)
+        }
+        if s.lc0_stats_expanded {
+            let total_n = 0u64
+            let si = 0u64
+            while si < s.live_analysis.lc0_stats.len() {
+                total_n = total_n + s.live_analysis.lc0_stats[si].visits
+                si = si + 1u64
+            }
+            let denom = if total_n == 0u64 { 1u64 } else { total_n }
+            let bar_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0xA78BFAu32, 0.85)),
+                radius: 3.0,
+            })
+            let lim = std.num.min(s.live_analysis.lc0_stats.len(), 4u64)
+            let bi = 0u64
+            while bi < lim {
+                let st = s.live_analysis.lc0_stats[bi]
+                let pct = (st.visits * 100u64) / denom
+                let bar_w: f32 = std.num.max(4.0f32, (pct.to_f32() / 100.0) * 110.0)
+                v.row_at("lc0_vb", bi, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.row("lvb_m", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
+                        v.text("lvb_mt", st.uci_move, kit.text_primary)
+                    }
+                    v.row("lvb_trk", ui.Box { w: .Fixed(110.0), h: .Fixed(6.0), style: kit.bar_track }) { mut v =>
+                        v.rect("lvb_fill", ui.Box { w: .Fixed(bar_w), h: .Fixed(6.0), style: bar_st })
+                    }
+                    v.text("lvb_meta", "${pct}% · N:${st.visits}", kit.desk_move_num)
+                }
+                bi = bi + 1u64
+            }
+        }
+    }
+}
+
+/// Dedicated Maia-2 Human Lens card for Desktop Analysis:
+/// Elo steppers, top 3 human move probability bars, and `Human trap` / `Only move` chips.
+pub fn draw_desktop_human_lens_card(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.Position) {
+    let show_lens = s.maia2.is_ready() || (for k in s.kibitzers {
+        if k.engine_id == "maia2" && k.enabled {
+            break true
+        }
+    } else {
+        false
+    })
+    if !show_lens {
+        return
+    }
+    let teal_bar = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x14B8A6u32, 0.90)),
+        radius: 2.0,
+    })
+    v.row("hl_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_alt }) { mut v =>
+        v.rect("hl_acc", ui.Box { w: .Fixed(3.0), h: .Fill, style: teal_bar })
+        v.col("hl_body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("hl_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                v.row("hl_tg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("hl_t", "Human Lens · Maia-2 (${s.maia_elo})", kit.text_side_active)
+                }
+                v.button_box("hl_em", "-", .Fixed(22.0), .Fixed(22.0), kit.desk_tab_idle, Msg.StepMaiaElo { delta: -100i32 })
+                v.button_box("hl_ep", "+", .Fixed(22.0), .Fixed(22.0), kit.desk_tab_idle, Msg.StepMaiaElo { delta: 100i32 })
+            }
+            if s.maia2 is Maia2State.Ready { pred: .Some(mpred) } {
+                let lim = std.num.min(mpred.top_moves.len(), 3u64)
+                let mi = 0u64
+                while mi < lim {
+                    let mm = mpred.top_moves[mi]
+                    let pct: i64 = std.num.clamp((mm.prob * 100.0 + 0.5).to_i64(), 0i64, 100i64)
+                    let mv_opt: Option<chess.Move> = try {
+                        .Some(chess.parse_uci_move(pos, mm.uci_move)?)
+                    } catch {
+                        chess.NotationError { .. } => .None
+                    }
+                    let san = match mv_opt {
+                        .Some(mv) => chess.move_to_san(pos, mv),
+                        .None => mm.uci_move.clone(),
+                    }
+                    let bar_w: f32 = std.num.max(4.0f32, (pct.to_f32() / 100.0) * 100.0)
+                    v.row_at("hl_m", mi, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                        v.row("hl_ms", ui.Box { w: .Fixed(48.0), h: .Hug, align: .Center }) { mut v =>
+                            v.text("hl_mst", san, kit.text_primary)
+                        }
+                        v.row("hl_trk", ui.Box { w: .Fixed(100.0), h: .Fixed(6.0), style: kit.bar_track }) { mut v =>
+                            v.rect("hl_fill", ui.Box { w: .Fixed(bar_w), h: .Fixed(6.0), style: teal_bar })
+                        }
+                        v.text("hl_mp", "${pct}%", kit.desk_move_num)
+                    }
+                    mi = mi + 1u64
+                }
+                if s.human_trap_uci.is_some() || !s.practicality_badges.is_empty() {
+                    v.row("hl_chips", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+                        if s.human_trap_uci.is_some() {
+                            v.text("hl_trap", "Human trap", kit.text_destructive)
+                        }
+                        if s.live_analysis.only_move_uci.is_some() {
+                            v.text("hl_only", "Only move", kit.text_side_active)
+                        }
+                    }
+                }
+            } else {
+                v.text("hl_wait", "Install Maia-2 weights in Engines to enable human probabilities.", kit.text_side_muted)
+            }
         }
     }
 }

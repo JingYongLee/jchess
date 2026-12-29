@@ -161,6 +161,7 @@ priv enum AsyncJobKind {
     LoadGame
     OAuth
     ChessCom
+    Maia2
 }
 
 priv struct AsyncHelperJob {
@@ -180,6 +181,15 @@ pub struct DesktopAsyncJobs {
     priv load_game: Option<AsyncHelperJob> = .None
     priv oauth: Option<AsyncHelperJob> = .None
     priv chesscom: Option<AsyncHelperJob> = .None
+    priv maia2: Option<AsyncHelperJob> = .None
+    priv maia2_pending_fen: str = ""
+    priv maia2_pending_elo_self: u16 = 1500u16
+    priv maia2_pending_elo_oppo: u16 = 1500u16
+    priv maia2_pending_gen: u64 = 0u64
+    priv maia2_due_ns: u64 = 0u64
+    priv maia2_inflight_key: str = ""
+    priv maia2_cache_keys: Vec<str> = Vec.new<str>()
+    priv maia2_cache_vals: Vec<str> = Vec.new<str>()
 }
 
 priv fn consume_job_opt(move opt: Option<AsyncHelperJob>) needs { std.sys.Process } {
@@ -308,14 +318,58 @@ priv fn poll_async_slot(
             app.apply_chesscom_payload(payload)
             true
         },
+        AsyncJobKind.Maia2 => {
+            app.apply_maia2_desktop_payload(payload)
+            true
+        },
     }
+}
+
+priv fn maia2_cache_lookup(jobs: DesktopAsyncJobs, key: str) -> Option<str> {
+    let i = 0u64
+    while i < jobs.maia2_cache_keys.len() {
+        if jobs.maia2_cache_keys[i] == key {
+            return .Some(jobs.maia2_cache_vals[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn maia2_cache_store(mut jobs: DesktopAsyncJobs, key: str, val: str) {
+    if key.is_empty() || val.is_empty() || val == "MAIA2_UNAVAILABLE" {
+        return
+    }
+    let i = 0u64
+    while i < jobs.maia2_cache_keys.len() {
+        if jobs.maia2_cache_keys[i] == key {
+            jobs.maia2_cache_vals[i] = val.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    if jobs.maia2_cache_keys.len() >= 64u64 {
+        let next_k = Vec.with_capacity<str>(64u64)
+        let next_v = Vec.with_capacity<str>(64u64)
+        let j = 1u64
+        while j < jobs.maia2_cache_keys.len() {
+            next_k.push(jobs.maia2_cache_keys[j].clone())
+            next_v.push(jobs.maia2_cache_vals[j].clone())
+            j = j + 1u64
+        }
+        jobs.maia2_cache_keys = next_k
+        jobs.maia2_cache_vals = next_v
+    }
+    jobs.maia2_cache_keys.push(key.clone())
+    jobs.maia2_cache_vals.push(val.clone())
 }
 
 pub fn DesktopAsyncJobs.poll(
     mut jobs: DesktopAsyncJobs,
     mut app: ui_chess.BoardApp,
+    assets_dir: str,
     now_ns: u64,
-) -> bool needs { std.sys.Process } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let changed = false
     if poll_async_slot(mut jobs.explorer, mut app, now_ns) { changed = true }
     if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns) { changed = true }
@@ -323,17 +377,49 @@ pub fn DesktopAsyncJobs.poll(
     if poll_async_slot(mut jobs.load_game, mut app, now_ns) { changed = true }
     if poll_async_slot(mut jobs.oauth, mut app, now_ns) { changed = true }
     if poll_async_slot(mut jobs.chesscom, mut app, now_ns) { changed = true }
+    if poll_async_slot(mut jobs.maia2, mut app, now_ns) {
+        if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
+            maia2_cache_store(mut jobs, jobs.maia2_inflight_key.clone(), app.last_maia2_raw)
+        }
+        changed = true
+    }
+    // 150ms debounced Maia-2 dispatch with latest-gen coalescing
+    if !jobs.maia2_pending_fen.is_empty() && now_ns >= jobs.maia2_due_ns {
+        let fen = jobs.maia2_pending_fen.clone()
+        let es = jobs.maia2_pending_elo_self
+        let eo = jobs.maia2_pending_elo_oppo
+        let gen = jobs.maia2_pending_gen
+        jobs.maia2_pending_fen = ""
+        if gen == app.analysis_inbox.focus_gen {
+            let key = "${fen}|${es}|${eo}"
+            if maia2_cache_lookup(jobs, key) is .Some(cached) {
+                app.apply_maia2_desktop_payload(cached)
+                changed = true
+            } else {
+                jobs.maia2_inflight_key = key
+                spawn_async_slot(
+                    mut jobs.maia2,
+                    assets_dir,
+                    AsyncJobKind.Maia2,
+                    ["maia2_infer", fen, "${es}", "${eo}"],
+                    now_ns,
+                    8_000_000_000u64,
+                )
+            }
+        }
+    }
     changed
 }
 
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom, maia2, .. } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
     consume_job_opt(move load_game)
     consume_job_opt(move oauth)
     consume_job_opt(move chesscom)
+    consume_job_opt(move maia2)
 }
 
 /// Drains all `ui_chess.HostEffect` variants on Desktop (Linux / macOS), dispatching
@@ -413,6 +499,19 @@ pub fn drain_desktop_host_effects(
                 let st = run_helper_sync(assets_dir, ["download_start", "maia2"])
                 if app.apply_download_status("maia2", st) {
                     changed = true
+                }
+            },
+            ui_chess.HostEffect.Maia2Infer { fen, elo_self, elo_oppo, gen } => {
+                let key = "${fen}|${elo_self}|${elo_oppo}"
+                if maia2_cache_lookup(jobs, key) is .Some(cached) {
+                    app.apply_maia2_desktop_payload(cached)
+                    changed = true
+                } else {
+                    jobs.maia2_pending_fen = fen
+                    jobs.maia2_pending_elo_self = elo_self
+                    jobs.maia2_pending_elo_oppo = elo_oppo
+                    jobs.maia2_pending_gen = gen
+                    jobs.maia2_due_ns = now_ns + 150_000_000u64
                 }
             },
             ui_chess.HostEffect.Lc0WeightDownload => {

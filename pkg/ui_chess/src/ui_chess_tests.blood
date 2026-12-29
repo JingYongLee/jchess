@@ -1376,3 +1376,62 @@ test "phase_d_multi_engine_arrows_agreement_solo_and_disagreement_badges" {
     assert app.kibitzers.is_empty()
     assert check_invariants(app).is_empty()
 }
+
+test "phase_e_hover_pv_preview_splitter_presets_and_maia2_payload" {
+    let app = BoardApp.new()
+    app.viewport_w = 1440.0
+    app.viewport_h = 900.0
+    app.layout_mode = LayoutMode.Desktop
+    app.input_modality = InputModality.PointerDesktop
+    let pv_moves = Vec.new<str>()
+    pv_moves.push("e2e4")
+    pv_moves.push("e7e5")
+    pv_moves.push("g1f3")
+    app.live_analysis.pvs.push(engine.PvLine {
+        rank: 1u32,
+        depth: 18u32,
+        score: engine.Score.Cp { white_cp: 32i32 },
+        pv_uci: move pv_moves,
+    })
+
+    // 1. Hover PV preview never mutates MoveTree or focus_gen; stale gen is ignored
+    let gen0 = app.analysis_inbox.focus_gen
+    let nodes0 = app.tree.nodes.len()
+    app.update(Msg.HoverPvEnter { index: 0u64 })
+    let cur_hgen = app.hover_pv_gen
+    app.update(Msg.ActivateHoverPv { index: 0u64, gen: cur_hgen - 1u64 })
+    assert app.hover_pv_preview_pos.is_none()
+    app.update(Msg.ActivateHoverPv { index: 0u64, gen: cur_hgen })
+    assert app.hover_pv_preview_pos.is_some()
+    assert app.hover_pv_preview_san == "e4 e5 Nf3"
+    assert app.tree.nodes.len() == nodes0
+    assert app.analysis_inbox.focus_gen == gen0
+
+    // Escape clears preview cleanly
+    app.update(Msg.SheetBack)
+    assert app.hover_pv_preview_pos.is_none()
+    assert app.hover_pv_target.is_none()
+
+    // 2. Inspector width keyboard stepper clamps to 360..=560dp & resets to 420dp
+    app.update(Msg.StepInspectorWidth { delta: 500.0 })
+    assert app.desk_inspector_w == 560.0
+    app.update(Msg.StepInspectorWidth { delta: -500.0 })
+    assert app.desk_inspector_w == 360.0
+    app.update(Msg.ResetInspectorWidth)
+    assert app.desk_inspector_w == 420.0
+
+    // 3. Presets + Lc0 toggles + Maia-2 desktop payload
+    app.update(Msg.ApplyEnginePreset { preset: 1u8 })
+    assert app.kibitzers.len() == 1u64 && app.kibitzers[0u64].engine_id == "maia2"
+    app.apply_maia2_desktop_payload("MAIA2_OK|54|e2e4:48,d2d4:32,g1f3:12")
+    assert app.maia2.is_ready()
+    assert app.kibitzers[0u64].best_uci == "e2e4"
+
+    app.update(Msg.ApplyEnginePreset { preset: 2u8 })
+    assert app.kibitzers.len() == 1u64 && app.kibitzers[0u64].engine_id == "lc0"
+    app.update(Msg.ToggleLc0CpuFallback)
+    assert app.allow_lc0_cpu_fallback
+    app.update(Msg.ToggleLc0StatsExpanded)
+    assert app.lc0_stats_expanded
+    assert check_invariants(app).is_empty()
+}
