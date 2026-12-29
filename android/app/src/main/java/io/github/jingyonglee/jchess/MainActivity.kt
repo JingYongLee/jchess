@@ -28,6 +28,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import org.bloodlang.ui.BloodView
 import org.json.JSONObject
 
@@ -37,6 +38,8 @@ class MainActivity : ComponentActivity() {
     private var maia2WeightManager: Maia2WeightManager? = null
     private var maia2Engine: Maia2InferenceEngine? = null
     private var bleTransport: BleChessTransport? = null
+    private var chessComClient: ChessComPubApiClient? = null
+    private val ipcPayloadSeq = AtomicLong(0L)
     private var pendingExportPgn: String = ""
     private var pendingBleAction: String? = null
     private val btStateReceiver = object : BroadcastReceiver() {
@@ -64,7 +67,7 @@ class MainActivity : ComponentActivity() {
         try {
             val text = contentResolver.openInputStream(uri)?.bufferedReader(StandardCharsets.UTF_8)?.readText()?.trim().orEmpty()
             if (text.isNotEmpty()) {
-                EngineProcessHost.nativeFeedClipText(text.toByteArray(StandardCharsets.UTF_8))
+                feedClipTextUnbounded(text)
                 Toast.makeText(this, "Imported PGN file", Toast.LENGTH_SHORT).show()
             }
         } catch (_: Exception) {
@@ -202,6 +205,23 @@ class MainActivity : ComponentActivity() {
         bleTransport = BleChessTransport(this) { ev ->
             EngineProcessHost.nativeFeedClipText(ev.toByteArray(StandardCharsets.UTF_8))
         }
+        chessComClient = ChessComPubApiClient(cacheDir)
+    }
+
+    private fun feedClipTextUnbounded(text: String) {
+        val bytes = text.toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size < 1800) {
+            EngineProcessHost.nativeFeedClipText(bytes)
+            return
+        }
+        try {
+            val ipcDir = File(cacheDir, "ipc").apply { mkdirs() }
+            val file = File(ipcDir, "p_${ipcPayloadSeq.incrementAndGet()}.txt")
+            file.writeBytes(bytes)
+            EngineProcessHost.nativeFeedClipText("FILE_PAYLOAD|${file.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            EngineProcessHost.nativeFeedClipText(bytes)
+        }
     }
 
     private fun handleClipboardRequest(req: String) {
@@ -224,7 +244,7 @@ class MainActivity : ComponentActivity() {
                     val gameId = lichessMatch.groupValues[1]
                     fetchPublicLichessGameAsync(gameId)
                 } else {
-                    EngineProcessHost.nativeFeedClipText(text.toByteArray(StandardCharsets.UTF_8))
+                    feedClipTextUnbounded(text)
                     Toast.makeText(this, "Imported from clipboard", Toast.LENGTH_SHORT).show()
                 }
             } else {
@@ -310,6 +330,18 @@ class MainActivity : ComponentActivity() {
             val gid = req.removePrefix("LOAD_MASTER_GAME:").trim()
             if (gid.isNotEmpty()) {
                 fetchPublicLichessGameAsync(gid)
+            }
+        } else if (req.startsWith("CHESSCOM_ARCHIVES:")) {
+            val user = req.removePrefix("CHESSCOM_ARCHIVES:").trim()
+            chessComClient?.fetchArchivesAsync(user) { payload ->
+                feedClipTextUnbounded(payload)
+            }
+        } else if (req.startsWith("CHESSCOM_GAMES|")) {
+            val parts = req.split("|", limit = 3)
+            if (parts.size >= 3) {
+                chessComClient?.fetchMonthGamesAsync(parts[1].trim(), parts[2].trim()) { payload ->
+                    feedClipTextUnbounded(payload)
+                }
             }
         } else if (req == "LICHESS_DISCONNECT") {
             lichessToken = null
@@ -491,7 +523,7 @@ class MainActivity : ComponentActivity() {
                 if (conn.responseCode == 200) {
                     val pgn = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
                     if (pgn.isNotEmpty()) {
-                        EngineProcessHost.nativeFeedClipText(pgn.toByteArray(StandardCharsets.UTF_8))
+                        feedClipTextUnbounded(pgn)
                         runOnUiThread { Toast.makeText(this, "Imported Lichess game $gameId", Toast.LENGTH_SHORT).show() }
                         return@execute
                     }
@@ -675,7 +707,7 @@ class MainActivity : ComponentActivity() {
                 if (conn.responseCode == 200) {
                     val pgn = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
                     if (pgn.isNotEmpty()) {
-                        EngineProcessHost.nativeFeedClipText(pgn.toByteArray(StandardCharsets.UTF_8))
+                        feedClipTextUnbounded(pgn)
                         runOnUiThread { Toast.makeText(this, "Imported Lichess study $studyId", Toast.LENGTH_SHORT).show() }
                         return@execute
                     }
@@ -924,6 +956,8 @@ class MainActivity : ComponentActivity() {
         try { unregisterReceiver(btStateReceiver) } catch (_: Exception) {}
         bleTransport?.stop()
         bleTransport = null
+        chessComClient?.shutdown()
+        chessComClient = null
         engineHost?.stop()
         engineHost = null
         maia2Engine?.close()

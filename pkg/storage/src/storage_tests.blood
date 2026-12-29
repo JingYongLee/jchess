@@ -90,3 +90,64 @@ test "sqlite_session_and_net_manifest_roundtrip" {
         assert cards[0u64].srs_level == 2u32
     }
 }
+
+test "sqlite_chesscom_migration_and_dedup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-cc-store-")?
+        defer {
+            let cleaned = try {
+                dir.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert cleaned
+        }
+        let db_path = dir.join("legacy.sqlite")?
+        // Simulate a legacy DB created before source/external_id columns existed
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE saved_games (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, pgn TEXT NOT NULL, ply_count INTEGER NOT NULL)")?
+            let _ = db.exec("INSERT INTO saved_games (title, pgn, ply_count) VALUES ('Old Local', '1. e4 e5 *', 2)")?
+        }
+
+        // Persist chesscom_username in session prefs
+        let snap = SessionSnapshot {
+            pgn: "1. d4 d5 *",
+            chesscom_username: "hikaru",
+        }
+        save_session(db_path, snap)?
+        let restored = load_session(db_path)?
+        assert restored is .Some(_)
+        if restored is .Some(r) {
+            assert r.chesscom_username == "hikaru"
+        }
+
+        // Save a Chess.com game twice with the same external_id -> idempotent dedup
+        save_game_with_source(
+            db_path,
+            "hikaru vs carlsen",
+            "1. e4 c5 *",
+            2u32,
+            "chesscom",
+            "https://www.chess.com/game/live/999001",
+        )?
+        save_game_with_source(
+            db_path,
+            "hikaru vs carlsen (updated)",
+            "1. e4 c5 2. Nf3 *",
+            3u32,
+            "chesscom",
+            "https://www.chess.com/game/live/999001",
+        )?
+
+        let games = list_saved_games(db_path)?
+        assert games.len() == 2u64
+        assert games[0u64].source == "chesscom"
+        assert games[0u64].external_id == "https://www.chess.com/game/live/999001"
+        assert games[0u64].ply_count == 3u32
+        assert games[1u64].source == "local"
+        assert games[1u64].title == "Old Local"
+    }
+}

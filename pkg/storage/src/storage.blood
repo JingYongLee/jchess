@@ -15,6 +15,7 @@ pub struct SessionSnapshot {
     pub show_threat: bool = false
     pub surface_mode: str = "dark"
     pub reduced_motion: bool = false
+    pub chesscom_username: str = ""
 }
 
 pub struct NetManifestRow {
@@ -30,6 +31,8 @@ pub struct SavedGameRow {
     pub title: str
     pub pgn: str
     pub ply_count: u32
+    pub source: str = "local"
+    pub external_id: str = ""
 }
 
 priv fn text_param(s: str) -> bsqlite.OwnedVal {
@@ -62,8 +65,28 @@ priv fn cell_i64(r: bsqlite.RowSet, row: u64, col: u64) -> i64 {
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS session_state (id INTEGER PRIMARY KEY CHECK (id = 1), pgn TEXT NOT NULL, cursor_node INTEGER NOT NULL, board_theme TEXT NOT NULL, piece_theme TEXT NOT NULL, flipped INTEGER NOT NULL, engine_id TEXT NOT NULL, multipv INTEGER NOT NULL, aids_enabled INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS net_manifest (id TEXT PRIMARY KEY, engine_id TEXT NOT NULL, sha256 TEXT NOT NULL, local_path TEXT NOT NULL, size_bytes INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS saved_games (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, pgn TEXT NOT NULL, ply_count INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS saved_games (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, pgn TEXT NOT NULL, ply_count INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'local', external_id TEXT NOT NULL DEFAULT '')")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS app_prefs (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
+    // Migration-safe column check for pre-existing saved_games tables
+    let cols = db.query("PRAGMA table_info(saved_games)")?
+    let has_source = false
+    let has_ext_id = false
+    let ci = 0u64
+    while ci < cols.len() {
+        let cname = cell_text(cols, ci, 1u64)
+        if cname == "source" {
+            has_source = true
+        } else if cname == "external_id" {
+            has_ext_id = true
+        }
+        ci = ci + 1u64
+    }
+    if !has_source {
+        let _ = db.exec("ALTER TABLE saved_games ADD COLUMN source TEXT NOT NULL DEFAULT 'local'")?
+    }
+    if !has_ext_id {
+        let _ = db.exec("ALTER TABLE saved_games ADD COLUMN external_id TEXT NOT NULL DEFAULT ''")?
+    }
 }
 
 pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -88,14 +111,15 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     p_hdl.push(text_param("player_handle"))
     p_hdl.push(text_param(snap.player_handle))
     let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_hdl.view_of())?
-    let extra_prefs: [(str, str); 4] = [
+    let extra_prefs: [(str, str); 5] = [
         ("cloud_eval_enabled", if snap.cloud_eval_enabled { "1" } else { "0" }),
         ("show_threat", if snap.show_threat { "1" } else { "0" }),
         ("surface_mode", snap.surface_mode.clone()),
         ("reduced_motion", if snap.reduced_motion { "1" } else { "0" }),
+        ("chesscom_username", snap.chesscom_username.clone()),
     ]
     let ep = 0u64
-    while ep < 4u64 {
+    while ep < 5u64 {
         let (ek, ev) = extra_prefs[ep]
         let p_ex = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
         p_ex.push(text_param(ek))
@@ -119,6 +143,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     let show_threat = false
     let surface_mode = "dark"
     let reduced_motion = false
+    let chesscom_username = ""
     let pref_rows = db.query("SELECT k, v FROM app_prefs")?
     let pr = 0u64
     while pr < pref_rows.len() {
@@ -136,6 +161,8 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             surface_mode = pv
         } else if pk == "reduced_motion" {
             reduced_motion = pv == "1"
+        } else if pk == "chesscom_username" {
+            chesscom_username = pv
         }
         pr = pr + 1u64
     }
@@ -154,6 +181,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         show_threat,
         surface_mode,
         reduced_motion,
+        chesscom_username,
     })
 }
 
@@ -209,22 +237,48 @@ pub fn try_load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs
     }
 }
 
-pub fn save_game(path: str, title: str, pgn: str, ply_count: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn save_game_with_source(
+    path: str,
+    title: str,
+    pgn: str,
+    ply_count: u32,
+    source: str,
+    external_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_schema(mut db)?
-    let params = Vec.with_capacity<bsqlite.OwnedVal>(3u64)
+    let norm_src = if source.is_empty() { "local" } else { source }
+    if !external_id.is_empty() {
+        let q_params = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+        q_params.push(text_param(norm_src))
+        q_params.push(text_param(external_id))
+        let existing = db.query_params("SELECT id FROM saved_games WHERE source = ?1 AND external_id = ?2 LIMIT 1", q_params.view_of())?
+        if !existing.is_empty() {
+            let existing_id = cell_i64(existing, 0u64, 0u64)
+            let u_params = Vec.with_capacity<bsqlite.OwnedVal>(4u64)
+            u_params.push(text_param(title))
+            u_params.push(text_param(pgn))
+            u_params.push(bsqlite.OwnedVal.Int(ply_count.to_i64()))
+            u_params.push(bsqlite.OwnedVal.Int(existing_id))
+            let _ = db.exec_params("UPDATE saved_games SET title = ?1, pgn = ?2, ply_count = ?3 WHERE id = ?4", u_params.view_of())?
+            return
+        }
+    }
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(5u64)
     params.push(text_param(title))
     params.push(text_param(pgn))
     params.push(bsqlite.OwnedVal.Int(ply_count.to_i64()))
-    let _ = db.exec_params("INSERT INTO saved_games (title, pgn, ply_count) VALUES (?1, ?2, ?3)", params.view_of())?
+    params.push(text_param(norm_src))
+    params.push(text_param(external_id))
+    let _ = db.exec_params("INSERT INTO saved_games (title, pgn, ply_count, source, external_id) VALUES (?1, ?2, ?3, ?4, ?5)", params.view_of())?
 }
 
 pub fn list_saved_games(path: str) -> Vec<SavedGameRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_schema(mut db)?
-    let rows = db.query("SELECT id, title, pgn, ply_count FROM saved_games ORDER BY id DESC LIMIT 20")?
+    let rows = db.query("SELECT id, title, pgn, ply_count, source, external_id FROM saved_games ORDER BY id DESC LIMIT 50")?
     let out = Vec.with_capacity<SavedGameRow>(rows.len())
     let i = 0u64
     while i < rows.len() {
@@ -233,6 +287,8 @@ pub fn list_saved_games(path: str) -> Vec<SavedGameRow> needs { std.sys.Fs } fai
             title: cell_text(rows, i, 1u64),
             pgn: cell_text(rows, i, 2u64),
             ply_count: std.num.max(cell_i64(rows, i, 3u64), 0i64).to_u32(),
+            source: cell_text(rows, i, 4u64),
+            external_id: cell_text(rows, i, 5u64),
         })
         i = i + 1u64
     }
@@ -248,9 +304,16 @@ pub fn delete_saved_game(path: str, id: i64) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec_params("DELETE FROM saved_games WHERE id = ?1", params.view_of())?
 }
 
-pub fn try_save_game(path: str, title: str, pgn: str, ply_count: u32) -> bool needs { std.sys.Fs } {
+pub fn try_save_game_with_source(
+    path: str,
+    title: str,
+    pgn: str,
+    ply_count: u32,
+    source: str,
+    external_id: str,
+) -> bool needs { std.sys.Fs } {
     try {
-        save_game(path, title, pgn, ply_count)?
+        save_game_with_source(path, title, pgn, ply_count, source, external_id)?
         true
     } catch {
         bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => false

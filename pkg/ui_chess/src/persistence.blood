@@ -17,6 +17,7 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
         show_threat: s.show_threat,
         surface_mode: if s.surface_mode == SurfaceMode.Light { "light" } else { "dark" },
         reduced_motion: s.user_reduced_motion,
+        chesscom_username: s.chesscom_username.clone(),
     }
 }
 
@@ -45,6 +46,10 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.surface_mode = if snap.surface_mode == "light" { SurfaceMode.Light } else { SurfaceMode.Dark }
     s.user_reduced_motion = snap.reduced_motion
     s.reduced_motion = s.user_reduced_motion || s.system_reduced_motion
+    s.chesscom_username = snap.chesscom_username.clone()
+    s.chesscom_input = snap.chesscom_username.clone()
+    s.chesscom_input_anchor = snap.chesscom_username.len
+    s.chesscom_input_caret = snap.chesscom_username.len
     if !snap.player_handle.is_empty() {
         s.player_handle = snap.player_handle.clone()
     }
@@ -117,7 +122,7 @@ pub fn BoardApp.persist_latest_saved_game(mut s: BoardApp) -> bool needs { std.s
     if s.storage_db_path is .Some(path) {
         if !s.saved_games.is_empty() {
             let g = s.saved_games[0u64]
-            if storage.try_save_game(path, g.title, g.pgn, g.ply_count) {
+            if storage.try_save_game_with_source(path, g.title, g.pgn, g.ply_count, g.source, g.external_id) {
                 s.saved_games = storage.try_list_saved_games(path)
                 return true
             }

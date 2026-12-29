@@ -160,6 +160,7 @@ priv enum AsyncJobKind {
     Tablebase
     LoadGame
     OAuth
+    ChessCom
 }
 
 priv struct AsyncHelperJob {
@@ -178,6 +179,7 @@ pub struct DesktopAsyncJobs {
     priv tablebase: Option<AsyncHelperJob> = .None
     priv load_game: Option<AsyncHelperJob> = .None
     priv oauth: Option<AsyncHelperJob> = .None
+    priv chesscom: Option<AsyncHelperJob> = .None
 }
 
 priv fn consume_job_opt(move opt: Option<AsyncHelperJob>) needs { std.sys.Process } {
@@ -302,6 +304,10 @@ priv fn poll_async_slot(
             let _ = app.import_pgn(payload)
             true
         },
+        AsyncJobKind.ChessCom => {
+            app.apply_chesscom_payload(payload)
+            true
+        },
     }
 }
 
@@ -316,16 +322,18 @@ pub fn DesktopAsyncJobs.poll(
     if poll_async_slot(mut jobs.tablebase, mut app, now_ns) { changed = true }
     if poll_async_slot(mut jobs.load_game, mut app, now_ns) { changed = true }
     if poll_async_slot(mut jobs.oauth, mut app, now_ns) { changed = true }
+    if poll_async_slot(mut jobs.chesscom, mut app, now_ns) { changed = true }
     changed
 }
 
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
     consume_job_opt(move load_game)
     consume_job_opt(move oauth)
+    consume_job_opt(move chesscom)
 }
 
 /// Drains all `ui_chess.HostEffect` variants on Desktop (Linux / macOS), dispatching
@@ -384,6 +392,12 @@ pub fn drain_desktop_host_effects(
             },
             ui_chess.HostEffect.LoadMasterGame { id } => {
                 spawn_async_slot(mut jobs.load_game, assets_dir, AsyncJobKind.LoadGame, ["load_game", id], now_ns, 15_000_000_000u64)
+            },
+            ui_chess.HostEffect.FetchChessComArchives { username } => {
+                spawn_async_slot(mut jobs.chesscom, assets_dir, AsyncJobKind.ChessCom, ["chesscom_archives", username], now_ns, 20_000_000_000u64)
+            },
+            ui_chess.HostEffect.FetchChessComMonthGames { username, year_month } => {
+                spawn_async_slot(mut jobs.chesscom, assets_dir, AsyncJobKind.ChessCom, ["chesscom_games", username, year_month], now_ns, 20_000_000_000u64)
             },
             ui_chess.HostEffect.LichessAuth => {
                 spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["oauth"], now_ns, 95_000_000_000u64)

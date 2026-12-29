@@ -27,6 +27,7 @@ pub enum SheetKind {
     BoardActions
     Tablebase
     SavedGames
+    ChessComImport
 }
 
 /// Stable semantic scroll-container key per `SheetKind` (never derived from dynamic titles),
@@ -52,6 +53,7 @@ pub fn SheetKind.scroll_key(kind: SheetKind) -> str {
         SheetKind.BoardActions => "sheet_scroll_board_actions",
         SheetKind.Tablebase => "sheet_scroll_tablebase",
         SheetKind.SavedGames => "sheet_scroll_saved_games",
+        SheetKind.ChessComImport => "sheet_scroll_chesscom_import",
     }
 }
 
@@ -94,7 +96,6 @@ pub enum SheetState {
     Open { kind: SheetKind }
 }
 
-@derive(Copy, Eq)
 pub enum Msg {
     TapSquare { sq: chess.Square }
     BoardDrag { ev: ui.DragEvent }
@@ -189,6 +190,12 @@ pub enum Msg {
     RequestMastersQuery
     RequestLichessAuth
     RequestLichessDisconnect
+    ChessComSetInput { value: str, rev: u64, anchor: u64, caret: u64 }
+    ChessComLoadArchives
+    ChessComForgetUsername
+    ChessComSelectMonth { year_month: str }
+    ChessComOpenGame { index: u64 }
+    ChessComSaveGame { index: u64 }
     PlayMastersMove { index: u64 }
     LoadMastersGame { index: u64 }
     LoadUserGame { index: u64 }
@@ -411,6 +418,15 @@ pub struct BoardApp {
     pub host_effects: Vec<HostEffect> = Vec.new<HostEffect>()
     pub can_import_pgn_file: bool = true
     pub can_share_pgn: bool = true
+    pub chesscom_username: str = ""
+    pub chesscom_input: str = ""
+    pub chesscom_input_rev: u64 = 0u64
+    pub chesscom_input_anchor: u64 = 0u64
+    pub chesscom_input_caret: u64 = 0u64
+    pub chesscom_archives: Vec<str> = Vec.new<str>()
+    pub chesscom_selected_month: str = ""
+    pub chesscom_games: Vec<ChessComGameItem> = Vec.new<ChessComGameItem>()
+    pub chesscom_status: ChessComLoadStatus = ChessComLoadStatus.Idle
     pub invariant_mode: InvariantMode = InvariantMode.Off
 }
 
@@ -474,6 +490,93 @@ pub fn BoardApp.refresh_opening(mut s: BoardApp) {
                 s.opening_name = ""
             },
         }
+    }
+}
+
+/// Applies a response payload from the Desktop or Android Chess.com PubAPI client.
+pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
+    if payload.starts_with("CHESSCOM_ERR|") {
+        let parts = std.text.split(payload, "|")
+        let code = if parts.len() > 1u64 { parts[1u64].clone() } else { "NET" }
+        let msg = if parts.len() > 2u64 { parts[2u64].clone() } else { "Could not reach Chess.com." }
+        s.chesscom_status = ChessComLoadStatus.Error { code, message: msg }
+        return
+    }
+    if payload.starts_with("CHESSCOM_ARCHIVES|") {
+        let parts = std.text.split(payload, "|")
+        let canonical = if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+        if !canonical.is_empty() {
+            s.chesscom_username = canonical.clone()
+            s.chesscom_input = canonical.clone()
+            s.chesscom_input_anchor = canonical.len
+            s.chesscom_input_caret = canonical.len
+            s.storage_dirty = true
+        }
+        s.chesscom_archives.clear()
+        s.chesscom_games.clear()
+        s.chesscom_selected_month = ""
+        if parts.len() > 2u64 && !parts[2u64].trim().is_empty() {
+            for m in std.text.split(parts[2u64], ",") {
+                let mt = m.trim()
+                if !mt.is_empty() {
+                    s.chesscom_archives.push(mt)
+                }
+            }
+        }
+        if !s.chesscom_archives.is_empty() {
+            let newest = s.chesscom_archives[0u64].clone()
+            s.chesscom_selected_month = newest.clone()
+            s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: newest.clone() }
+            s.push_effect(HostEffect.FetchChessComMonthGames {
+                username: s.chesscom_username.clone(),
+                year_month: newest,
+            })
+        } else {
+            s.chesscom_status = ChessComLoadStatus.Ready
+        }
+        return
+    }
+    if payload.starts_with("CHESSCOM_GAMES|") {
+        s.chesscom_games.clear()
+        let first = true
+        for line in payload.split("\n") {
+            if first {
+                first = false
+                let hdr = std.text.split(line, "|")
+                if hdr.len() > 1u64 {
+                    s.chesscom_selected_month = hdr[1u64].trim()
+                }
+                continue
+            }
+            if line.trim().is_empty() {
+                continue
+            }
+            let cols = std.text.split(line, "\t")
+            if cols.len() >= 10u64 {
+                let ext_id = cols[0u64].clone()
+                let already_saved = for sg in s.saved_games {
+                    if sg.source == "chesscom" && !ext_id.is_empty() && sg.external_id == ext_id {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                s.chesscom_games.push(ChessComGameItem {
+                    external_id: ext_id,
+                    white: cols[1u64].clone(),
+                    white_elo: cols[2u64].clone(),
+                    black: cols[3u64].clone(),
+                    black_elo: cols[4u64].clone(),
+                    result: cols[5u64].clone(),
+                    time_class: cols[6u64].clone(),
+                    rules: cols[7u64].clone(),
+                    end_date: cols[8u64].clone(),
+                    pgn: cols[9u64].replace("\\n", "\n"),
+                    saved_locally: already_saved,
+                })
+            }
+        }
+        s.chesscom_status = ChessComLoadStatus.Ready
     }
 }
 
@@ -1657,8 +1760,8 @@ pub fn BoardApp.apply_external_uci_move(mut s: BoardApp, uci: str) -> bool {
     false
 }
 
-pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
-    match move msg {
+pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
+    match msg {
         Msg.FlipBoard => {
             s.flipped = !s.flipped
             s.interaction = BoardInteraction.Idle
@@ -1704,6 +1807,16 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                 if kind == SheetKind.BluetoothPlay {
                     s.play_hub_mode = 2u8
                     s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
+                }
+            } else if kind == SheetKind.ChessComImport {
+                if s.chesscom_input.is_empty() && !s.chesscom_username.is_empty() {
+                    s.chesscom_input = s.chesscom_username.clone()
+                    s.chesscom_input_anchor = s.chesscom_username.len
+                    s.chesscom_input_caret = s.chesscom_username.len
+                }
+                if !s.chesscom_username.is_empty() && s.chesscom_archives.is_empty() {
+                    s.chesscom_status = ChessComLoadStatus.LoadingArchives
+                    s.push_effect(HostEffect.FetchChessComArchives { username: s.chesscom_username.clone() })
                 }
             }
             s.sheet = SheetState.Open { kind }
@@ -2399,6 +2512,8 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                                     title: g.title.clone(),
                                     pgn: g.pgn.clone(),
                                     ply_count: g.ply_count,
+                                    source: g.source.clone(),
+                                    external_id: g.external_id.clone(),
                                 })
                             }
                         }
@@ -2416,6 +2531,16 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
                         if s.tree.delete_variation(node_id) {
                             s.interaction = BoardInteraction.Idle
                             s.on_position_changed()
+                        }
+                    },
+                    ConfirmAction.OpenChessComGame { index } => {
+                        if index < s.chesscom_games.len() {
+                            let pgn = s.chesscom_games[index].pgn.clone()
+                            if !pgn.is_empty() {
+                                s.play = PlaySession.idle()
+                                let _ = s.import_pgn(pgn)
+                                s.sheet = SheetState.Closed
+                            }
                         }
                     },
                 }
@@ -2506,6 +2631,101 @@ pub fn BoardApp.update(mut s: BoardApp, move msg: Msg) {
         },
         Msg.RequestLichessDisconnect => {
             s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DisconnectLichess }
+        },
+        Msg.ChessComSetInput { value, rev, anchor, caret } => {
+            s.chesscom_input = value.clone()
+            s.chesscom_input_rev = rev
+            s.chesscom_input_anchor = anchor
+            s.chesscom_input_caret = caret
+        },
+        Msg.ChessComLoadArchives => {
+            let raw = s.chesscom_input.trim()
+            if raw.is_empty() {
+                s.chesscom_status = ChessComLoadStatus.Error {
+                    code: "404",
+                    message: "Enter a public Chess.com username.",
+                }
+            } else {
+                s.chesscom_status = ChessComLoadStatus.LoadingArchives
+                s.push_effect(HostEffect.FetchChessComArchives { username: raw })
+            }
+        },
+        Msg.ChessComForgetUsername => {
+            s.chesscom_username = ""
+            s.chesscom_input = ""
+            s.chesscom_input_rev = s.chesscom_input_rev + 1u64
+            s.chesscom_input_anchor = 0u64
+            s.chesscom_input_caret = 0u64
+            s.chesscom_archives.clear()
+            s.chesscom_selected_month = ""
+            s.chesscom_games.clear()
+            s.chesscom_status = ChessComLoadStatus.Idle
+            s.storage_dirty = true
+        },
+        Msg.ChessComSelectMonth { year_month } => {
+            if !s.chesscom_username.is_empty() && !year_month.is_empty() {
+                s.chesscom_selected_month = year_month.clone()
+                s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: year_month.clone() }
+                s.push_effect(HostEffect.FetchChessComMonthGames {
+                    username: s.chesscom_username.clone(),
+                    year_month: year_month.clone(),
+                })
+            }
+        },
+        Msg.ChessComOpenGame { index } => {
+            if index < s.chesscom_games.len() {
+                let g = s.chesscom_games[index]
+                if g.rules == "chess" && !g.pgn.is_empty() {
+                    if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                        s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.OpenChessComGame { index } }
+                    } else {
+                        let _ = s.import_pgn(g.pgn.clone())
+                        s.sheet = SheetState.Closed
+                    }
+                }
+            }
+        },
+        Msg.ChessComSaveGame { index } => {
+            if index < s.chesscom_games.len() {
+                let g = s.chesscom_games[index]
+                if g.rules == "chess" && !g.pgn.is_empty() {
+                    let ply_cnt = match try {
+                        let parsed = chess.parse_pgn(g.pgn.clone())?
+                        Option.Some<u64>(parsed.tree.branch_path().len())
+                    } catch {
+                        chess.FenError { .. } | chess.NotationError { .. } => Option.None<u64>
+                    } {
+                        .Some(n) => if n > 0u64 { (n - 1u64).to_u32() } else { 0u32 },
+                        .None => 0u32,
+                    }
+                    let title = "${g.white} vs ${g.black} (${g.result})"
+                    let next_games = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+                    next_games.push(storage.SavedGameRow {
+                        id: 0i64,
+                        title,
+                        pgn: g.pgn.clone(),
+                        ply_count: ply_cnt,
+                        source: "chesscom",
+                        external_id: g.external_id.clone(),
+                    })
+                    for prev in s.saved_games {
+                        let is_dup = prev.source == "chesscom" && !g.external_id.is_empty() && prev.external_id == g.external_id
+                        if !is_dup {
+                            next_games.push(storage.SavedGameRow {
+                                id: prev.id,
+                                title: prev.title.clone(),
+                                pgn: prev.pgn.clone(),
+                                ply_count: prev.ply_count,
+                                source: prev.source.clone(),
+                                external_id: prev.external_id.clone(),
+                            })
+                        }
+                    }
+                    s.saved_games = next_games
+                    s.chesscom_games[index].saved_locally = true
+                    s.push_effect(HostEffect.SaveCurrentGame)
+                }
+            }
         },
         Msg.LoadUserGame { index } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -5030,6 +5250,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.BoardActions => if is_desktop_modal { "Keyboard Shortcuts" } else { "Board Shortcuts" },
                     SheetKind.Tablebase => "Lichess 7-Piece Tablebase",
                     SheetKind.BluetoothPlay => "Bluetooth 2-Player",
+                    SheetKind.ChessComImport => "Chess.com Games",
                 }
                 v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, max_w: panel_max_w, max_h: max_sheet_h, gap: 10.0, style: sheet_style }) { mut v =>
                     let grab_st = if is_desktop_modal {
@@ -5331,6 +5552,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     draw_hairline(mut v, kit, "ie_h_imp1")
                                     draw_menu_row(mut v, kit, "ie_imp_f", "Import PGN file…", "›", false, Msg.RequestSafImportPgn)
                                 }
+                                draw_hairline(mut v, kit, "ie_h_imp_cc")
+                                let cc_ie_det = if s.chesscom_username.is_empty() { "Public username ›" } else { "@${s.chesscom_username} ›" }
+                                draw_menu_row(mut v, kit, "ie_imp_cc", "Chess.com games…", cc_ie_det, false, Msg.OpenSheet { kind: SheetKind.ChessComImport })
                             }
                             // Copy
                             v.text("ie_cpy_h", "Copy", kit.text_side_muted)
@@ -5373,7 +5597,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         v.row_at("sg_row", gi, ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
                                             v.row("sg_tap", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
                                                 v.on_click(Msg.LoadSavedGame { index: gi })
-                                                let sg_lbl = if row.title.contains(" ply)") { row.title.clone() } else { "${row.title} (${row.ply_count} ply)" }
+                                                let src_prefix = if row.source == "chesscom" { "Chess.com · " } else { "" }
+                                                let sg_lbl = if row.title.contains(" ply)") { "${src_prefix}${row.title}" } else { "${src_prefix}${row.title} (${row.ply_count} ply)" }
                                                 v.text("sg_t", sg_lbl, kit.text_primary)
                                             }
                                             v.button_styled("sg_del", "Delete", kit.tape_chip, Msg.DeleteSavedGame { id: row.id })
@@ -5411,6 +5636,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             v.button_styled("li_disc", "Disconnect", kit.btn_destructive, Msg.RequestLichessDisconnect)
                                         }
                                     },
+                                }
+                                draw_hairline(mut v, kit, "hl_acc_cc")
+                                if s.chesscom_username.is_empty() {
+                                    draw_menu_row(mut v, kit, "cc_acc_row", "Chess.com", "Public username · Read-only ›", false, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                } else {
+                                    v.row("cc_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                        v.col("cc_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                            v.on_click(Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                            v.text("cc_acc_l", "Chess.com · @${s.chesscom_username}", kit.text_primary)
+                                            v.text("cc_acc_s", "Public username · Read-only", kit.text_side_muted)
+                                        }
+                                        v.button_styled("cc_chg", "Browse", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                        v.button_styled("cc_fgt", "Forget", kit.btn_destructive, Msg.ChessComForgetUsername)
+                                    }
                                 }
                             }
                             // 2. Appearance
@@ -5902,6 +6141,120 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_hairline(mut v, kit, "ab_h5")
                                 v.row("ab_a2", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("aa2", "Lichess Chess Openings · CC0 1.0", kit.text_primary) }
                             }
+                            v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
+                        },
+                        SheetKind.ChessComImport => {
+                            v.text("cc_sub", "Public archive import · Read-only (no password required)", kit.text_side_muted)
+                            v.row("cc_input_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                let fid = v.scope_id().child("cc_user_in")
+                                let f_st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
+                                    color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+                                    border_w: 1.0,
+                                    border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                                    radius: 10.0,
+                                    pad: ui.Insets.xy(10.0, 8.0),
+                                    focus_for: fid,
+                                })
+                                let cur_in = s.chesscom_input.clone()
+                                let cur_rev = s.chesscom_input_rev
+                                let cur_anc = s.chesscom_input_anchor
+                                let cur_car = s.chesscom_input_caret
+                                let field_model = ui.TextField {
+                                    value: cur_in.clone(),
+                                    rev: cur_rev,
+                                    selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                                }
+                                v.col("cc_in_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    v.text_field("cc_user_in", "Chess.com username", field_model, ui.FieldSpec { style: f_st }, |move c| {
+                                        let next_f = ui.TextField {
+                                            value: cur_in.clone(),
+                                            rev: cur_rev,
+                                            selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                                        }
+                                        let _ = next_f.apply_change(c)
+                                        Msg.ChessComSetInput {
+                                            value: next_f.value,
+                                            rev: next_f.rev,
+                                            anchor: next_f.selection.anchor,
+                                            caret: next_f.selection.caret,
+                                        }
+                                    })
+                                }
+                                v.button_styled("cc_load_btn", "Load", kit.btn_active, Msg.ChessComLoadArchives)
+                                if !s.chesscom_username.is_empty() {
+                                    v.button_styled("cc_forget_btn", "Forget", kit.tape_chip, Msg.ChessComForgetUsername)
+                                }
+                            }
+                            match s.chesscom_status {
+                                ChessComLoadStatus.Idle => {
+                                    v.text("cc_hint", "Enter a public Chess.com username to browse monthly game archives.", kit.text_side_muted)
+                                },
+                                ChessComLoadStatus.LoadingArchives => {
+                                    v.text("cc_loading", "Loading public archives from Chess.com…", kit.text_side_active)
+                                },
+                                ChessComLoadStatus.LoadingMonth { year_month } => {
+                                    v.text("cc_loading_m", "Loading games for ${year_month}…", kit.text_side_active)
+                                },
+                                ChessComLoadStatus.Error { message, .. } => {
+                                    v.text("cc_err", message.clone(), kit.text_destructive)
+                                },
+                                ChessComLoadStatus.Ready => {},
+                            }
+                            if !s.chesscom_archives.is_empty() {
+                                v.text("cc_arch_h", "Archives (newest first)", kit.text_side_muted)
+                                v.col("cc_months", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                    let max_m = if s.chesscom_archives.len() < 12u64 { s.chesscom_archives.len() } else { 12u64 }
+                                    let row_start = 0u64
+                                    while row_start < max_m {
+                                        v.row_at("cc_m_row", row_start, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                            let c = 0u64
+                                            while c < 3u64 && row_start + c < max_m {
+                                                let mi = row_start + c
+                                                let ym = s.chesscom_archives[mi]
+                                                let is_sel = ym == s.chesscom_selected_month
+                                                v.button_box("cc_m_${mi}", ym.replace("/", "-"), .Fill, .Fixed(34.0), if is_sel { kit.tape_active } else { kit.tape_chip }, Msg.ChessComSelectMonth { year_month: ym.clone() })
+                                                c = c + 1u64
+                                            }
+                                        }
+                                        row_start = row_start + 3u64
+                                    }
+                                }
+                            }
+                            if s.chesscom_status is ChessComLoadStatus.Ready && !s.chesscom_selected_month.is_empty() {
+                                if s.chesscom_games.is_empty() {
+                                    v.text("cc_no_g", "No completed games in ${s.chesscom_selected_month}.", kit.text_side_muted)
+                                } else {
+                                    v.col("cc_games_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        let gi = 0u64
+                                        while gi < s.chesscom_games.len() {
+                                            let g = s.chesscom_games[gi]
+                                            if gi > 0u64 {
+                                                draw_hairline(mut v, kit, "cc_g_hl_${gi}")
+                                            }
+                                            v.row_at("cc_g_row", gi, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                                                v.col("cc_g_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                                    let w_tag = if g.white_elo.is_empty() { g.white.clone() } else { "${g.white} (${g.white_elo})" }
+                                                    let b_tag = if g.black_elo.is_empty() { g.black.clone() } else { "${g.black} (${g.black_elo})" }
+                                                    v.text("cc_g_p", "${w_tag} vs ${b_tag}", kit.text_primary)
+                                                    let sub = if g.rules == "chess" {
+                                                        "${g.result} · ${g.time_class} · ${g.end_date}"
+                                                    } else {
+                                                        "${g.rules} · Unsupported variant · ${g.end_date}"
+                                                    }
+                                                    v.text("cc_g_m", sub, kit.text_side_muted)
+                                                }
+                                                if g.rules == "chess" && !g.pgn.is_empty() {
+                                                    v.button_styled("cc_open_${gi}", "Open", kit.btn_active, Msg.ChessComOpenGame { index: gi })
+                                                    v.button_styled("cc_save_${gi}", if g.saved_locally { "Saved" } else { "Save" }, if g.saved_locally { kit.tape_active } else { kit.tape_chip }, Msg.ChessComSaveGame { index: gi })
+                                                }
+                                            }
+                                            gi = gi + 1u64
+                                        }
+                                    }
+                                }
+                            }
+                            v.text("cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
                         },
                         SheetKind.NewGame => {
                             if s.tree.nodes.len() > 1u64 {
@@ -6158,9 +6511,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 ConfirmAction.DeleteSavedGame { .. } => ("Delete saved game?", "This permanently removes the game from local storage.", "Delete"),
                 ConfirmAction.DisconnectLichess => ("Disconnect Lichess?", "You can reconnect anytime to browse Masters games.", "Disconnect"),
                 ConfirmAction.DeleteVariation { .. } => ("Delete variation?", "This removes this move and its continuation.", "Delete"),
+                ConfirmAction.OpenChessComGame { .. } => ("End ongoing game?", "Opening this Chess.com game will replace your active game.", "Open"),
             }
             let is_destr = match action {
-                ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } => true,
+                ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } | ConfirmAction.OpenChessComGame { .. } => true,
                 _ => false,
             }
             if action == ConfirmAction.NewLine {
@@ -6303,8 +6657,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn on(mut s: BoardApp, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    s.update(move msg)
+pub fn on(mut s: BoardApp, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    s.update(msg)
     let _ = enforce_invariants(s, s.invariant_mode)
 }
 
@@ -6314,6 +6668,6 @@ impl ui.App<Msg> for BoardApp {
     }
 
     fn on(mut s: BoardApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
-        ui_chess.on(mut s, move msg, mut cmds)
+        ui_chess.on(mut s, msg, mut cmds)
     }
 }

@@ -1019,3 +1019,58 @@ test "dev_invariants_detect_violations_and_flag_expiration_disarms_resign" {
     assert !flagged.play.resign_armed
     assert check_invariants(flagged).is_empty()
 }
+
+test "chesscom_pubapi_import_save_dedup_confirm_and_forget" {
+    let app = BoardApp.new()
+    app.update(Msg.OpenSheet { kind: SheetKind.ChessComImport })
+    assert app.sheet == SheetState.Open { kind: SheetKind.ChessComImport }
+
+    // 1. Error responses (404 / 410 / 429)
+    app.apply_chesscom_payload("CHESSCOM_ERR|404|Player not found on Chess.com.")
+    assert app.chesscom_status is ChessComLoadStatus.Error { code: "404", .. }
+    app.apply_chesscom_payload("CHESSCOM_ERR|429|Rate limited")
+    assert app.chesscom_status is ChessComLoadStatus.Error { code: "429", .. }
+
+    // 2. Archives payload sets canonical username, marks storage dirty, and fetches newest month
+    app.apply_chesscom_payload("CHESSCOM_ARCHIVES|Hikaru|2026/04,2026/03")
+    assert app.chesscom_username == "Hikaru"
+    assert app.storage_dirty
+    assert app.chesscom_archives.len() == 2u64
+    assert app.chesscom_selected_month == "2026/04"
+    let effs = app.drain_host_effects()
+    assert effs.len() == 1u64
+    assert effs[0u64] is HostEffect.FetchChessComMonthGames { username: "Hikaru", year_month: "2026/04" }
+
+    // 3. Month games payload parses standard & non-standard games
+    let payload = "CHESSCOM_GAMES|2026/04\nhttps://www.chess.com/game/live/101\tHikaru\t3200\tCarlsen\t3250\t1-0\tblitz\tchess\t2026-04-10\t1. e4 e5 2. Nf3 Nc6 1-0\nhttps://www.chess.com/game/live/102\tHikaru\t2900\tGuest\t2800\t0-1\tblitz\tbughouse\t2026-04-09\t"
+    app.apply_chesscom_payload(payload)
+    assert app.chesscom_games.len() == 2u64
+    assert app.chesscom_games[0u64].rules == "chess"
+    assert app.chesscom_games[1u64].rules == "bughouse"
+
+    // 4. Saving locally sets source=chesscom & dedups idempotently on external_id
+    app.update(Msg.ChessComSaveGame { index: 0u64 })
+    app.update(Msg.ChessComSaveGame { index: 0u64 })
+    assert app.saved_games.len() == 1u64
+    assert app.saved_games[0u64].source == "chesscom"
+    assert app.saved_games[0u64].external_id == "https://www.chess.com/game/live/101"
+    assert app.chesscom_games[0u64].saved_locally
+
+    // 5. Opening during an ongoing game asks confirmation instead of overwriting silently
+    app.play_draft.opponent = PlayOpponent.PassAndPlay
+    app.update(Msg.PlayStartGame)
+    app.update(Msg.OpenSheet { kind: SheetKind.ChessComImport })
+    app.update(Msg.ChessComOpenGame { index: 0u64 })
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.OpenChessComGame { index: 0u64 } }
+    app.update(Msg.ConfirmProceed)
+    assert !app.play.is_active()
+    assert app.sheet == SheetState.Closed
+    assert app.tree.nodes.len() > 1u64
+
+    // 6. Forget clears username & browse state while retaining saved local games
+    app.update(Msg.ChessComForgetUsername)
+    assert app.chesscom_username.is_empty()
+    assert app.chesscom_archives.is_empty()
+    assert app.saved_games.len() == 1u64
+    assert check_invariants(app).is_empty()
+}

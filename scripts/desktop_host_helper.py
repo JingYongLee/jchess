@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 USER_AGENT = "jchess-desktop/0.1.0"
+CHESSCOM_USER_AGENT = "JChess/0.1.0 (+https://github.com/JingYongLee/jchess)"
 CLIENT_ID = "io.github.jingyonglee.jchess"
 OAUTH_PORT = 41973
 REDIRECT_URI = f"http://127.0.0.1:{OAUTH_PORT}/oauth/lichess"
@@ -555,6 +556,179 @@ def cmd_sfx(name: str) -> None:
             return
 
 
+def _chesscom_cache_dir() -> Path:
+    d = cache_dir() / "chesscom"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _chesscom_get_json(url: str) -> tuple[int, dict[str, Any] | None]:
+    """GET Chess.com PubAPI JSON with ETag / Last-Modified conditional caching."""
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+    cdir = _chesscom_cache_dir()
+    meta_path = cdir / f"{key}.meta.json"
+    body_path = cdir / f"{key}.json"
+    headers: dict[str, str] = {
+        "User-Agent": CHESSCOM_USER_AGENT,
+        "Accept": "application/json",
+    }
+    meta: dict[str, str] = {}
+    if meta_path.exists() and body_path.exists():
+        try:
+            loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_meta, dict):
+                meta = {str(k): str(v) for k, v in loaded_meta.items()}
+                if meta.get("etag"):
+                    headers["If-None-Match"] = meta["etag"]
+                if meta.get("last_modified"):
+                    headers["If-Modified-Since"] = meta["last_modified"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return (502, None)
+            new_meta: dict[str, str] = {}
+            etag = resp.headers.get("ETag")
+            lm = resp.headers.get("Last-Modified")
+            if etag:
+                new_meta["etag"] = etag
+            if lm:
+                new_meta["last_modified"] = lm
+            try:
+                body_path.write_text(raw, encoding="utf-8")
+                meta_path.write_text(json.dumps(new_meta), encoding="utf-8")
+            except OSError:
+                pass
+            return (200, data)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and body_path.exists():
+            try:
+                cached = json.loads(body_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict):
+                    return (200, cached)
+            except (OSError, json.JSONDecodeError):
+                pass
+        return (int(exc.code), None)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return (0, None)
+
+
+def _chesscom_err(code: int) -> str:
+    if code == 404:
+        return "CHESSCOM_ERR|404|Player not found on Chess.com."
+    if code == 410:
+        return "CHESSCOM_ERR|410|This Chess.com account is unavailable."
+    if code == 429:
+        return "CHESSCOM_ERR|429|Chess.com rate limit reached. Please wait a moment."
+    return "CHESSCOM_ERR|NET|Could not reach Chess.com. Check your connection."
+
+
+def _normalize_chesscom_username(raw: str) -> str:
+    cleaned = raw.strip().lstrip("@").lower()
+    if not re.fullmatch(r"[a-z0-9_-]{3,32}", cleaned):
+        return ""
+    return cleaned
+
+
+def cmd_chesscom_archives(raw_username: str) -> str:
+    username = _normalize_chesscom_username(raw_username)
+    if not username:
+        return "CHESSCOM_ERR|404|Enter a valid public Chess.com username."
+    q_user = urllib.parse.quote(username, safe="")
+    p_code, p_data = _chesscom_get_json(f"https://api.chess.com/pub/player/{q_user}")
+    if p_code != 200 or p_data is None:
+        return _chesscom_err(p_code)
+    canonical = str(p_data.get("username") or username).strip() or username
+    a_code, a_data = _chesscom_get_json(f"https://api.chess.com/pub/player/{q_user}/games/archives")
+    if a_code != 200 or a_data is None:
+        return _chesscom_err(a_code)
+    raw_archives = a_data.get("archives")
+    months: list[str] = []
+    if isinstance(raw_archives, list):
+        for item in reversed(raw_archives):
+            s = str(item).rstrip("/")
+            parts = s.split("/")
+            if len(parts) >= 2 and parts[-2].isdigit() and parts[-1].isdigit():
+                months.append(f"{parts[-2]}/{parts[-1]}")
+                if len(months) >= 24:
+                    break
+    return f"CHESSCOM_ARCHIVES|{canonical}|{','.join(months)}"
+
+
+def _chesscom_result(game: dict[str, Any]) -> str:
+    white = game.get("white")
+    black = game.get("black")
+    w_res = str(white.get("result", "")) if isinstance(white, dict) else ""
+    b_res = str(black.get("result", "")) if isinstance(black, dict) else ""
+    if w_res == "win":
+        return "1-0"
+    if b_res == "win":
+        return "0-1"
+    draws = {"agreed", "repetition", "stalemate", "insufficient", "50move", "timevsinsufficient"}
+    if w_res in draws or b_res in draws:
+        return "1/2-1/2"
+    return "*"
+
+
+def _clean_field(s: str) -> str:
+    return s.replace("\t", " ").replace("\n", " ").replace("\r", "")
+
+
+def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
+    username = _normalize_chesscom_username(raw_username)
+    ym = year_month.strip()
+    if not username or not re.fullmatch(r"\d{4}/\d{2}", ym):
+        return "CHESSCOM_ERR|404|Invalid Chess.com archive month."
+    q_user = urllib.parse.quote(username, safe="")
+    code, data = _chesscom_get_json(f"https://api.chess.com/pub/player/{q_user}/games/{ym}")
+    if code != 200 or data is None:
+        return _chesscom_err(code)
+    raw_games = data.get("games")
+    lines: list[str] = [f"CHESSCOM_GAMES|{ym}"]
+    if isinstance(raw_games, list):
+        sorted_games = sorted(
+            (g for g in raw_games if isinstance(g, dict)),
+            key=lambda g: int(g.get("end_time", 0) or 0),
+            reverse=True,
+        )
+        for g in sorted_games[:40]:
+            pgn = str(g.get("pgn") or "").strip()
+            rules = str(g.get("rules") or "chess").strip()
+            if not pgn and rules == "chess":
+                continue
+            ext_id = str(g.get("url") or g.get("uuid") or "").strip()
+            white = g.get("white")
+            black = g.get("black")
+            w_name = str(white.get("username", "White")) if isinstance(white, dict) else "White"
+            b_name = str(black.get("username", "Black")) if isinstance(black, dict) else "Black"
+            w_elo = str(white.get("rating", "")) if isinstance(white, dict) else ""
+            b_elo = str(black.get("rating", "")) if isinstance(black, dict) else ""
+            res = _chesscom_result(g)
+            tc = str(g.get("time_class") or "").strip()
+            end_ts = int(g.get("end_time", 0) or 0)
+            end_date = time.strftime("%Y-%m-%d", time.gmtime(end_ts)) if end_ts > 0 else ym.replace("/", "-")
+            esc_pgn = pgn.replace("\r", "").replace("\t", " ").replace("\n", "\\n")
+            lines.append(
+                "\t".join([
+                    _clean_field(ext_id),
+                    _clean_field(w_name),
+                    _clean_field(w_elo),
+                    _clean_field(b_name),
+                    _clean_field(b_elo),
+                    _clean_field(res),
+                    _clean_field(tc),
+                    _clean_field(rules),
+                    _clean_field(end_date),
+                    esc_pgn,
+                ])
+            )
+    return "\n".join(lines)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         return 1
@@ -571,6 +745,10 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(cmd_tablebase(argv[2]))
     elif cmd == "load_game" and len(argv) >= 3:
         sys.stdout.write(cmd_load_game(argv[2]))
+    elif cmd == "chesscom_archives" and len(argv) >= 3:
+        sys.stdout.write(cmd_chesscom_archives(argv[2]))
+    elif cmd == "chesscom_games" and len(argv) >= 4:
+        sys.stdout.write(cmd_chesscom_games(argv[2], argv[3]))
     elif cmd == "oauth":
         sys.stdout.write(cmd_oauth())
     elif cmd == "auth_status":

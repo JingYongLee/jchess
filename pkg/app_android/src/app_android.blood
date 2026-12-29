@@ -539,6 +539,12 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.LoadMasterGame { id } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("LOAD_MASTER_GAME:${id}").view_of())
             },
+            ui_chess.HostEffect.FetchChessComArchives { username } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("CHESSCOM_ARCHIVES:${username}").view_of())
+            },
+            ui_chess.HostEffect.FetchChessComMonthGames { username, year_month } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("CHESSCOM_GAMES|${username}|${year_month}").view_of())
+            },
             ui_chess.HostEffect.LichessAuth => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("OAUTH").view_of())
             },
@@ -642,7 +648,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             break
         }
         clip_drained = clip_drained + 1u64
-        let clip_text = try {
+        let raw_clip_text = try {
             std.text.from_utf8_slice(scratch.slice(0u64, clip_n))?
         } catch {
             std.Malformed { .. } => {
@@ -651,8 +657,30 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 continue
             }
         }
+        let clip_text = if raw_clip_text.starts_with("FILE_PAYLOAD|") {
+            let p = raw_clip_text.replace("FILE_PAYLOAD|", "")
+            provide { std.sys.SystemFs } {
+                let loaded_opt: Option<str> = try {
+                    let bytes = std.sys.Fs.read(p)?
+                    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let _ = try {
+                    std.sys.Fs.remove(p)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                loaded_opt ?? ""
+            }
+        } else {
+            raw_clip_text
+        }
         if !clip_text.is_empty() {
-            if clip_text.starts_with("MASTERS_") || clip_text.starts_with("LICHESS_") || clip_text.starts_with("USER_GAMES_") || clip_text.starts_with("CLOUD_EVAL_") {
+            if clip_text.starts_with("CHESSCOM_") {
+                s.app.apply_chesscom_payload(clip_text)
+            } else if clip_text.starts_with("MASTERS_") || clip_text.starts_with("LICHESS_") || clip_text.starts_with("USER_GAMES_") || clip_text.starts_with("CLOUD_EVAL_") {
                 s.app.apply_masters_payload(clip_text)
                 if clip_text.starts_with("LICHESS_AUTH|") {
                     s.last_masters_fen = ""
