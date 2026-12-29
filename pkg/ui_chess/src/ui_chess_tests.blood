@@ -1463,5 +1463,33 @@ test "phase_e_hover_pv_preview_splitter_presets_and_maia2_payload" {
     app.update(Msg.CyclePlayerHandle)
     assert !app.player_handle.is_empty()
     assert app.player_handle_error.is_none()
+
+    // 6. Explorer -> My Games platform split (Lichess | Chess.com) decoupled from Lichess auth + filters
+    assert app.lichess_auth is LichessAuthState.SignedOut
+    app.update(Msg.OpenChessComExplorer)
+    assert app.active_tab == PanelTab.Masters
+    assert app.explorer_source == 2u8
+    assert app.my_games_platform == 1u8
+    assert app.sheet == SheetState.Closed
+
+    app.apply_chesscom_payload("CHESSCOM_ARCHIVES|Hikaru|2026/04,2026/03")
+    let _ = app.drain_host_effects()
+    let cc_p = "CHESSCOM_GAMES|2026/04\nhttps://chess.com/g/1\tHikaru\t3200\tCarlsen\t3250\t1-0\tblitz\tchess\t2026-04-10\t1. e4 e5 *\nhttps://chess.com/g/2\tFirouzja\t3100\tHikaru\t3200\t1-0\trapid\tchess\t2026-04-09\t1. d4 d5 *"
+    app.apply_chesscom_payload(cc_p)
+    assert app.chesscom_games.len() == 2u64
+    assert chesscom_user_outcome(app.chesscom_games[0u64], "Hikaru") == 1u8
+    assert chesscom_user_outcome(app.chesscom_games[1u64], "Hikaru") == 2u8
+    assert chesscom_game_matches(app.chesscom_games[0u64], "Hikaru", 1u8, 2u8, 1u8, "carl")
+    assert !chesscom_game_matches(app.chesscom_games[1u64], "Hikaru", 1u8, 2u8, 1u8, "carl")
+    assert chesscom_game_matches(app.chesscom_games[1u64], "Hikaru", 2u8, 3u8, 2u8, "fir")
+
+    app.update(Msg.ChessComStepMonth { delta: 1i32 })
+    assert app.chesscom_selected_month == "2026/03"
+    app.update(Msg.ChessComCycleFilterColor)
+    app.update(Msg.ChessComCycleFilterTc)
+    app.update(Msg.ChessComCycleFilterResult)
+    assert app.chesscom_filter_color == 1u8 && app.chesscom_filter_tc == 1u8 && app.chesscom_filter_result == 1u8
+    app.update(Msg.ChessComClearFilters)
+    assert app.chesscom_filter_color == 0u8 && app.chesscom_filter_tc == 0u8 && app.chesscom_filter_result == 0u8
     assert check_invariants(app).is_empty()
 }

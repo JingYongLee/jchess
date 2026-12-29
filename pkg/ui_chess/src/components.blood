@@ -1005,6 +1005,151 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
             v.button_styled("ex_l", "Lichess", if s.explorer_source == 1u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectExplorerSource { src: 1u8 })
             v.button_styled("ex_u", "My Games", if s.explorer_source == 2u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectExplorerSource { src: 2u8 })
         }
+
+        // My Games platform sub-switcher (Lichess | Chess.com), decoupled from LichessAuthState!
+        if s.explorer_source == 2u8 {
+            v.row("mg_plat", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("mg_li", "Lichess", if s.my_games_platform == 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.SetMyGamesPlatform { platform: 0u8 })
+                v.button_styled("mg_cc", "Chess.com", if s.my_games_platform == 1u8 { kit.tape_active } else { kit.tape_chip }, Msg.SetMyGamesPlatform { platform: 1u8 })
+            }
+        }
+
+        if s.explorer_source == 2u8 && s.my_games_platform == 1u8 {
+            // Inline Chess.com public archive browser + opponent/color/time-class/result filters
+            if s.chesscom_username.is_empty() {
+                v.col("ex_cc_setup", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.group_card }) { mut v =>
+                    v.text("ex_cc_h", "Connect your Chess.com games", kit.text_primary)
+                    v.text("ex_cc_s", "Enter your public username. Read-only, no password required.", kit.text_side_muted)
+                    v.row("ex_cc_a", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center }) { mut v =>
+                        v.button_styled("ex_cc_set", "Set Chess.com Username", kit.btn_active, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                    }
+                }
+            } else {
+                // Header: @username + Month stepper + Change username
+                v.row("ex_cc_hdr", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.row("ex_cc_ug", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("ex_cc_u", "@${s.chesscom_username}", kit.text_side_active)
+                    }
+                    if !s.chesscom_archives.is_empty() {
+                        v.button_styled("ex_cc_mp", "‹", kit.tape_chip, Msg.ChessComStepMonth { delta: 1i32 })
+                        let m_lbl = if s.chesscom_selected_month.is_empty() { "Month" } else { s.chesscom_selected_month.replace("/", "-") }
+                        v.text("ex_cc_ml", m_lbl, kit.text_primary)
+                        v.button_styled("ex_cc_mn", "›", kit.tape_chip, Msg.ChessComStepMonth { delta: -1i32 })
+                    }
+                    v.button_styled("ex_cc_chg", "Change", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                }
+
+                // Compact inline filter chips (Opponent trigger, Color, Time class, Result, Clear)
+                let col_lbl = if s.chesscom_filter_color == 1u8 { "Color: White" } else if s.chesscom_filter_color == 2u8 { "Color: Black" } else { "Color: All" }
+                let tc_lbl = if s.chesscom_filter_tc == 1u8 {
+                    "Bullet"
+                } else if s.chesscom_filter_tc == 2u8 {
+                    "Blitz"
+                } else if s.chesscom_filter_tc == 3u8 {
+                    "Rapid"
+                } else if s.chesscom_filter_tc == 4u8 {
+                    "Daily"
+                } else {
+                    "Speed: All"
+                }
+                let res_lbl = if s.chesscom_filter_result == 1u8 {
+                    "Wins"
+                } else if s.chesscom_filter_result == 2u8 {
+                    "Losses"
+                } else if s.chesscom_filter_result == 3u8 {
+                    "Draws"
+                } else {
+                    "Result: All"
+                }
+                let opp_lbl = if s.chesscom_filter_opponent.is_empty() { "Opponent…" } else { "Opp: ${s.chesscom_filter_opponent}" }
+                let any_flt = s.chesscom_filter_color != 0u8 || s.chesscom_filter_tc != 0u8 || s.chesscom_filter_result != 0u8 || !s.chesscom_filter_opponent.is_empty()
+                v.row("ex_cc_flt1", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("ex_cc_fo", opp_lbl, if !s.chesscom_filter_opponent.is_empty() { kit.tape_active } else { kit.tape_chip }, Msg.OpenChessComOpponentSearch)
+                    v.button_styled("ex_cc_fc", col_lbl, if s.chesscom_filter_color != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterColor)
+                    v.button_styled("ex_cc_ft", tc_lbl, if s.chesscom_filter_tc != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterTc)
+                }
+                v.row("ex_cc_flt2", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("ex_cc_fr", res_lbl, if s.chesscom_filter_result != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterResult)
+                    if any_flt {
+                        v.button_styled("ex_cc_fclr", "Clear filters", kit.tape_chip, Msg.ChessComClearFilters)
+                    }
+                }
+
+                // Status & Filtered Games List
+                match s.chesscom_status {
+                    ChessComLoadStatus.LoadingArchives => {
+                        v.text("ex_cc_la", "Loading Chess.com archives…", kit.text_side_active)
+                    },
+                    ChessComLoadStatus.LoadingMonth { year_month } => {
+                        v.text("ex_cc_lm", "Loading ${year_month.replace("/", "-")}…", kit.text_side_active)
+                    },
+                    ChessComLoadStatus.Error { message, .. } => {
+                        v.text("ex_cc_err", message.clone(), kit.text_destructive)
+                        v.row("ex_cc_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                            v.button_styled("ex_cc_retry", "Retry", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                        }
+                    },
+                    ChessComLoadStatus.Idle | ChessComLoadStatus.Ready => {
+                        let matched_idxs = Vec.new<u64>()
+                        let gi = 0u64
+                        while gi < s.chesscom_games.len() {
+                            if chesscom_game_matches(
+                                s.chesscom_games[gi],
+                                s.chesscom_username,
+                                s.chesscom_filter_color,
+                                s.chesscom_filter_tc,
+                                s.chesscom_filter_result,
+                                s.chesscom_filter_opponent,
+                            ) {
+                                matched_idxs.push(gi)
+                            }
+                            gi = gi + 1u64
+                        }
+                        if s.chesscom_games.is_empty() {
+                            v.text("ex_cc_emp", "No completed games in ${s.chesscom_selected_month.replace("/", "-")}.", kit.text_muted)
+                        } else if matched_idxs.is_empty() {
+                            v.text("ex_cc_nom", "No games match these filters.", kit.text_muted)
+                            v.row("ex_cc_c2", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                                v.button_styled("ex_cc_clr2", "Clear all filters", kit.tape_chip, Msg.ChessComClearFilters)
+                            }
+                        } else {
+                            v.text("ex_cc_cnt", "${matched_idxs.len()} of ${s.chesscom_games.len()} games", kit.text_side_muted)
+                            v.col("ex_cc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                let mi = 0u64
+                                let lim = std.num.min(matched_idxs.len(), 24u64)
+                                while mi < lim {
+                                    let idx = matched_idxs[mi]
+                                    let g = s.chesscom_games[idx]
+                                    if mi > 0u64 {
+                                        draw_hairline(mut v, kit, "ex_cc_hl_${mi}")
+                                    }
+                                    let outc = chesscom_user_outcome(g, s.chesscom_username)
+                                    let out_lbl = if outc == 1u8 { "Win" } else if outc == 2u8 { "Loss" } else if outc == 3u8 { "Draw" } else { g.result.clone() }
+                                    let w_tag = if g.white_elo.is_empty() { g.white.clone() } else { "${g.white} (${g.white_elo})" }
+                                    let b_tag = if g.black_elo.is_empty() { g.black.clone() } else { "${g.black} (${g.black_elo})" }
+                                    let meta = if g.rules == "chess" {
+                                        "${out_lbl} · ${g.time_class} · ${g.end_date}"
+                                    } else {
+                                        "${g.rules} (unsupported) · ${g.end_date}"
+                                    }
+                                    v.row_at("ex_cc_r", mi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+                                        v.col("ex_cc_i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                            v.text("ex_cc_p", "${w_tag} vs ${b_tag}", kit.text_primary)
+                                            v.text("ex_cc_m", meta, kit.text_side_muted)
+                                        }
+                                        if g.rules == "chess" && !g.pgn.is_empty() {
+                                            v.button_styled("ex_cc_op_${idx}", "Open", kit.btn_default, Msg.ChessComOpenGame { index: idx })
+                                            v.button_styled("ex_cc_sv_${idx}", if g.saved_locally { "Saved" } else { "Save" }, if g.saved_locally { kit.tape_active } else { kit.tape_chip }, Msg.ChessComSaveGame { index: idx })
+                                        }
+                                    }
+                                    mi = mi + 1u64
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        } else {
         v.text("ms_eco", eco_lbl, kit.text_primary)
         match s.lichess_auth {
             LichessAuthState.SignedOut => {
@@ -1179,6 +1324,7 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                     v.button_styled("ms_disc", "Disconnect", kit.tape_chip, Msg.RequestLichessDisconnect)
                 }
             },
+        }
         }
     }
 }
