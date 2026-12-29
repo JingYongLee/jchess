@@ -1,0 +1,191 @@
+namespace app_storybook
+
+@derive(Copy, Eq, Show)
+pub enum AppMsg {
+    SelectStory { idx: u64 }
+    CycleTheme
+    ToggleLight
+    ToggleDensity
+    ToggleLocale
+    ToggleMotion
+    Story { inner: ui_stories.StoryMsg }
+}
+
+pub struct StorybookState {
+    pub selected_idx: u64 = 0u64
+    pub theme_idx: u64 = 0u64
+    pub env: ui_stories.StoryEnv = ui_stories.StoryEnv {}
+    pub last_event: str = "Ready"
+}
+
+priv fn draw_storybook(s: StorybookState, mut v: ui.View<AppMsg>) {
+    let stories = ui_stories.component_story_catalog()
+    let cur = if s.selected_idx < stories.len() { stories[s.selected_idx] } else { stories[0u64] }
+    let tok = ui_kit.theme_tokens_for(s.env.chrome_theme, s.env.is_light)
+    let m = ui_kit.Metrics.for_density(s.env.density)
+    let kit = ui_kit.Kit.build_with_metrics(mut v, tok, m)
+
+    v.row("sb_win", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: kit.bg }) { mut v =>
+        // Left Story Sidebar
+        v.col("sb_nav", ui.Box { w: .Fixed(240.0), h: .Fill, gap: 4.0, pad: ui.Insets.all(10.0), style: kit.desk_rail }) { mut v =>
+            v.text("sb_brand", "JChess Storybook", kit.text_heading)
+            v.text("sb_sub", "${stories.len()} curated stories", kit.text_side_muted)
+            let i = 0u64
+            while i < stories.len() {
+                let st = stories[i]
+                let active = i == s.selected_idx
+                v.button_box(
+                    "nav_${i}",
+                    "${st.component} · ${st.group.label()}",
+                    .Fill,
+                    .Fixed(34.0),
+                    if active { kit.chip_active } else { kit.desk_tab_idle },
+                    AppMsg.SelectStory { idx: i },
+                )
+                i = i + 1u64
+            }
+        }
+        v.rect("sb_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
+        // Right Toolbar + Live Interactive Canvas
+        v.col("sb_main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.row("sb_bar", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: kit.desk_docbar }) { mut v =>
+                v.button_styled("tb_th", "Theme: ${s.env.chrome_theme.display_name()}", kit.chip_default, AppMsg.CycleTheme)
+                v.button_styled("tb_md", if s.env.is_light { "Mode: Light" } else { "Mode: Dark" }, kit.chip_default, AppMsg.ToggleLight)
+                v.button_styled("tb_dn", if s.env.density == ui_kit.PointerDensity.Touch { "Density: Touch (48dp)" } else { "Density: Pointer (36dp)" }, kit.chip_default, AppMsg.ToggleDensity)
+                v.button_styled("tb_lc", if s.env.locale == ui_kit.Locale.Pseudo { "Locale: Pseudo" } else { "Locale: EnUs" }, kit.chip_default, AppMsg.ToggleLocale)
+                v.button_styled("tb_rm", if s.env.reduced_motion { "Motion: Reduced" } else { "Motion: Full" }, kit.chip_default, AppMsg.ToggleMotion)
+                ui_kit.status_badge(mut v, tok, "tb_ev", s.last_event, ui_kit.BadgeTone.Info)
+            }
+            v.rect("sb_bsep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+            v.col("sb_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+                v.col("sb_frame", ui.Box { w: .Fixed(cur.w_dp), h: .Fixed(cur.h_dp), style: kit.card }) { mut v =>
+                    ui_stories.draw_component_story_mapped(cur, s.env, ui_stories.StoryIcons {}, |m| AppMsg.Story { inner: m }, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn on_storybook(mut s: StorybookState, msg: AppMsg) {
+    match msg {
+        AppMsg.SelectStory { idx } => {
+            s.selected_idx = idx
+            s.last_event = "Story #${idx}"
+        },
+        AppMsg.CycleTheme => {
+            let themes = ui_kit.ChromeTheme.all()
+            s.theme_idx = (s.theme_idx + 1u64) % 5u64
+            s.env.chrome_theme = themes[s.theme_idx]
+            s.last_event = "Theme: ${s.env.chrome_theme.id()}"
+        },
+        AppMsg.ToggleLight => {
+            s.env.is_light = !s.env.is_light
+            s.last_event = if s.env.is_light { "Light" } else { "Dark" }
+        },
+        AppMsg.ToggleDensity => {
+            s.env.density = match s.env.density {
+                ui_kit.PointerDensity.Touch => ui_kit.PointerDensity.Pointer,
+                ui_kit.PointerDensity.Pointer => ui_kit.PointerDensity.Touch,
+            }
+            s.last_event = "Density toggled"
+        },
+        AppMsg.ToggleLocale => {
+            s.env.locale = match s.env.locale {
+                ui_kit.Locale.EnUs => ui_kit.Locale.Pseudo,
+                ui_kit.Locale.Pseudo => ui_kit.Locale.EnUs,
+            }
+            s.last_event = "Locale toggled"
+        },
+        AppMsg.ToggleMotion => {
+            s.env.reduced_motion = !s.env.reduced_motion
+            s.last_event = "Motion toggled"
+        },
+        AppMsg.Story { inner } => {
+            match inner {
+                ui_stories.StoryMsg.Clicked { id } => { s.last_event = "Clicked #${id}" },
+                ui_stories.StoryMsg.Noop => { s.last_event = "Noop" },
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let stories = ui_stories.component_story_catalog()
+    let deep_url = std.sys.Env.var("JCHESS_STORYBOOK_URL") ?? ""
+    let initial_idx = ui_stories.resolve_story_deep_link(stories.view_of(), deep_url) ?? 0u64
+
+    let s = StorybookState { selected_idx: initial_idx }
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+        defer r.close()
+        r.set_idle_wait_ms(33u64)
+        let opened = false
+        let clean = true
+        defer { if !clean { r.abort_turn() } }
+
+        let exit_code = 0u8
+        while !r.should_exit() {
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "JChess Storybook", 1040.0, 680.0)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    clean = true
+                    exit_code = 2u8
+                    break
+                }
+                opened = true
+            }
+            let pump = r.begin_pre_shell()
+            let want_quit = false
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.take_shell_then_step() {
+                            let sp = r.begin_step()
+                            if !(sp is .Done) {
+                                pump = move sp
+                                continue
+                            }
+                        }
+                        if r.check_quit_after_step() {
+                            want_quit = true
+                            break
+                        }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw_storybook(s, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        on_storybook(mut s, msg)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { slot, info } => {
+                        r.sh.begin_change_probe(r.slot_id(slot), info)
+                        r.sh.window(ui.app.MAIN, "JChess Storybook", 1040.0, 680.0)
+                        pump = r.finish_shell_change(slot, info)
+                    }
+                }
+            }
+            clean = true
+            if want_quit { break }
+        }
+        exit_code
+    }
+}

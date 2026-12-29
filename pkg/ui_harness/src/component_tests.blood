@@ -1,11 +1,11 @@
 namespace ui_harness
 
-/// Structural, a11y, 5-point hit-ownership, and Pseudo-locale gate over the entire component registry.
+/// Structural, a11y, 5-point hit-ownership, and Pseudo-locale gate over the shared `ui_stories` registry.
 @tag("native_ui")
 test "component_registry_structural_a11y_and_hit_gate" {
-    let stories = component_story_catalog()
+    let stories = ui_stories.component_story_catalog()
     assert stories.len() == 9u64
-    let empty_atlas = ui_chess.IconAtlas {}
+    let empty_icons = ui_stories.StoryIcons {}
     let cases_checked = 0u32
 
     for st in stories {
@@ -16,7 +16,7 @@ test "component_registry_structural_a11y_and_hit_gate" {
             while di < 2u64 {
                 let density = if di == 0u64 { ui_kit.PointerDensity.Touch } else { ui_kit.PointerDensity.Pointer }
                 let locale = if is_light && di == 0u64 { ui_kit.Locale.Pseudo } else { ui_kit.Locale.EnUs }
-                let env = StoryEnv {
+                let env = ui_stories.StoryEnv {
                     chrome_theme: ui_kit.ChromeTheme.Green,
                     is_light,
                     density,
@@ -24,14 +24,14 @@ test "component_registry_structural_a11y_and_hit_gate" {
                     reduced_motion: false,
                 }
                 let vp_h = if st.h_dp < 520.0 { 520.0 } else { st.h_dp }
-                let sc = ui.Scene.open<StorybookMsg>(4096u64, st.w_dp, vp_h)
+                let sc = ui.Scene.open<ui_stories.StoryMsg>(4096u64, st.w_dp, vp_h)
                 sc.prefer(.Instant)
                 let sh = ui.FakeShell {}
                 let _ = sc.step_with(
                     env,
                     mut sh,
                     ui.OutlineText {},
-                    |s, mut v| draw_component_story(st, s, empty_atlas, mut v),
+                    |s, mut v| ui_stories.draw_component_story(st, s, empty_icons, mut v),
                 )
                 let findings = ui.lint_layout(sc, ui.LayoutLintConfig {
                     check_viewport_read: false,
@@ -42,21 +42,21 @@ test "component_registry_structural_a11y_and_hit_gate" {
                     assert f.rule != ui.LayoutRule.DuplicateSiblingKey
                 }
                 let root = ui.Id.root().child("viewport").child("st_root")
-                if st.kind == StoryKind.Buttons {
+                if st.kind == ui_stories.StoryKind.Buttons {
                     let r1 = root.child("st_btn_r1")
                     assert inspect_hit_owner_5pt(sc, r1.child("btn_pri"))
                     assert inspect_centered_child(sc, r1.child("btn_pri"), r1.child("btn_pri").child("btn_pri_t"), 1.5)
                     let r2 = root.child("st_btn_r2")
                     assert sc.control(r2.child("btn_dis_sec")).is_none()
-                } else if st.kind == StoryKind.ActionPairs {
+                } else if st.kind == ui_stories.StoryKind.ActionPairs {
                     let ap_dis = root.child("ap_dis")
                     assert inspect_hit_owner_5pt(sc, ap_dis.child("ap_l2"))
                     assert sc.control(ap_dis.child("ap_r2")).is_none()
-                } else if st.kind == StoryKind.StatusPillsAndBadges {
+                } else if st.kind == ui_stories.StoryKind.StatusPillsAndBadges {
                     let r1 = root.child("sp_r1")
                     assert inspect_hit_owner_5pt(sc, r1.child("pill_on"))
                     assert sc.control(r1.child("pill_off")).is_none()
-                } else if st.kind == StoryKind.IconButtonsAndAtlas {
+                } else if st.kind == ui_stories.StoryKind.IconButtonsAndAtlas {
                     let r1 = root.child("ib_r1")
                     assert inspect_hit_owner_5pt(sc, r1.child("ib_idle"))
                     assert inspect_hit_owner_5pt(sc, r1.child("ib_act"))
@@ -93,12 +93,12 @@ test "design_system_enum_coverage_exhaustive" {
     }
 
     let grp_cnt = 0u32
-    let grps: [ComponentGroup; 5] = [
-        ComponentGroup.Atoms,
-        ComponentGroup.Molecules,
-        ComponentGroup.Organisms,
-        ComponentGroup.Overlays,
-        ComponentGroup.Icons,
+    let grps: [ui_stories.ComponentGroup; 5] = [
+        ui_stories.ComponentGroup.Atoms,
+        ui_stories.ComponentGroup.Molecules,
+        ui_stories.ComponentGroup.Organisms,
+        ui_stories.ComponentGroup.Overlays,
+        ui_stories.ComponentGroup.Icons,
     ]
     let gi = 0u64
     while gi < 5u64 {

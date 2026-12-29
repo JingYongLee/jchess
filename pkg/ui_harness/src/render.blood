@@ -396,7 +396,7 @@ pub fn render_components_gpu(
     strict_gpu: bool,
 ) -> (u64, u64) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error } {
     let _ = std.sys.Fs.make_dir_all(out_dir)?
-    let stories = component_story_catalog()
+    let stories = ui_stories.component_story_catalog()
     let lint_cfg = ui.LayoutLintConfig {
         check_viewport_read: false,
         check_text_below_6pt: false,
@@ -424,7 +424,7 @@ pub fn render_components_gpu(
     let si = 0u64
     while si < stories.len() {
         let st = stories[si]
-        let themes = if st.kind == StoryKind.Buttons || st.kind == StoryKind.StatusPillsAndBadges {
+        let themes = if st.kind == ui_stories.StoryKind.Buttons || st.kind == ui_stories.StoryKind.StatusPillsAndBadges {
             let tv = Vec.new<ui_kit.ChromeTheme>()
             let all_th = ui_kit.ChromeTheme.all()
             let ti = 0u64
@@ -455,7 +455,7 @@ pub fn render_components_gpu(
                     }
                     let density = if di == 0u64 { ui_kit.PointerDensity.Touch } else { ui_kit.PointerDensity.Pointer }
                     let dens_s = if di == 0u64 { "touch" } else { "pointer" }
-                    let env = StoryEnv {
+                    let env = ui_stories.StoryEnv {
                         chrome_theme: th,
                         is_light,
                         density,
@@ -467,25 +467,25 @@ pub fn render_components_gpu(
                     let png_path = "${out_dir}/${png_rel}"
                     let vw = st.w_dp
                     let vh = st.h_dp
-                    let scene = ui.Scene.open<StorybookMsg>(2048u64, vw, vh)
+                    let scene = ui.Scene.open<ui_stories.StoryMsg>(2048u64, vw, vh)
                     scene.prefer(.Instant)
-                    let atlas = if is_light { light_icons.clone() } else { dark_icons.clone() }
+                    let atlas = story_icons_from_atlas(if is_light { light_icons.clone() } else { dark_icons.clone() })
 
                     let shot_ok = false
                     let quads = 0u64
                     if has_gpu {
                         let _ = win.set_theme(if is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
                         scene.invalidate()
-                        let k1 = scene.step_host_with(env, mut win, |s, mut v| draw_component_story(st, s, atlas, mut v))
+                        let k1 = scene.step_host_with(env, mut win, |s, mut v| ui_stories.draw_component_story(st, s, atlas, mut v))
                         let _ = win.present_offscreen(mut scene, k1, false)
                         scene.invalidate()
-                        let k2 = scene.step_host_with(env, mut win, |s, mut v| draw_component_story(st, s, atlas, mut v))
+                        let k2 = scene.step_host_with(env, mut win, |s, mut v| ui_stories.draw_component_story(st, s, atlas, mut v))
                         let _ = win.present_offscreen(mut scene, k2, false)
                         shot_ok = win.screenshot(png_path)
                         quads = win.core.fb.quads.len()
                     } else if !strict_gpu {
                         let sh = ui.FakeShell {}
-                        let _ = scene.step_with(env, mut sh, ui.OutlineText {}, |s, mut v| draw_component_story(st, s, atlas, mut v))
+                        let _ = scene.step_with(env, mut sh, ui.OutlineText {}, |s, mut v| ui_stories.draw_component_story(st, s, atlas, mut v))
                         quads = sh.quads
                     }
 

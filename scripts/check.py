@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_PKGS = {"ui_chess", "ui_kit", "ui_harness", "app_android", "app_desktop", "app_ios"}
+UI_PKGS = {"ui_chess", "ui_kit", "ui_stories", "ui_harness", "app_android", "app_desktop", "app_ios", "app_storybook"}
 
 
 def run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -53,7 +53,7 @@ def discover_packages() -> tuple[list[str], list[str]]:
         name = manifest.parent.name
         rel = f"pkg/{name}"
         if name in UI_PKGS:
-            if name in {"ui_kit", "ui_chess", "ui_harness", "app_ios"}:
+            if name in {"ui_kit", "ui_stories", "ui_chess", "ui_harness", "app_ios"}:
                 vm_ui.append(rel)
         else:
             pure.append(rel)
