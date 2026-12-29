@@ -120,6 +120,8 @@ pub enum Msg {
     ResetHalfscreenSplitter
     OpenContextMenu { target: ContextTarget, x: f32, y: f32, by_keyboard: bool }
     CloseContextMenu
+    ContextMenuStep { delta: i32 }
+    ContextMenuExecute
     BoardRightDown { sq: chess.Square, x: f32, y: f32, color: chess.AnnotColor }
     BoardRightMove { sq: chess.Square, x: f32, y: f32 }
     BoardRightUp { sq: chess.Square }
@@ -713,14 +715,20 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
 pub const DRAG_SLOP_PX: f32 = 5.0
 
 pub fn BoardApp.new() -> BoardApp {
+    let tabs = Vec.new<GameTab>()
+    tabs.push(GameTab { title: "Game 1", pgn: "*", cursor: 0u64 })
     BoardApp {
         tree: chess.MoveTree.startpos(),
+        game_tabs: move tabs,
     }
 }
 
 pub fn BoardApp.with_position(pos: chess.Position) -> BoardApp {
+    let tabs = Vec.new<GameTab>()
+    tabs.push(GameTab { title: "Game 1", pgn: "*", cursor: 0u64 })
     BoardApp {
         tree: chess.MoveTree.new(pos),
+        game_tabs: move tabs,
     }
 }
 
@@ -3510,7 +3518,73 @@ priv fn BoardApp.apply_external_uci_move_with_clocks(mut s: BoardApp, uci: str, 
     false
 }
 
+priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
+    s.play.opponent = s.play_draft.opponent
+    s.play.side_choice = s.play_draft.side_choice
+    s.play.tc = s.play_draft.tc
+    s.play.custom_minutes = s.play_draft.custom_minutes
+    s.play.custom_bonus_sec = s.play_draft.custom_bonus_sec
+    s.play.natural_ai_pacing = s.play_draft.natural_ai_pacing
+    s.play.pending_ai_move = .None
+    s.play.pending_ai_remaining_ms = 0i32
+    s.play.premove = .None
+    let human = match s.play.side_choice {
+        PlaySideChoice.White => chess.Side.White,
+        PlaySideChoice.Black => chess.Side.Black,
+        PlaySideChoice.Random => if ((s.last_tick_ns + s.tree.nodes.len()) % 2u64) == 0u64 { chess.Side.White } else { chess.Side.Black },
+    }
+    s.play.human_side = human
+    s.play.mode = AppMode.Playing
+    s.play.result = GameResult.Ongoing
+    s.play.ble_match_id = 0u64
+    s.play.ble_epoch = 1u32
+    s.play.ble_peer_name = ""
+    s.play.ble_recovery = BleRecoveryPhase.Connected
+    s.play.rematch_offered_by_peer = false
+    s.play.rematch_offer_sent = false
+    s.play.rematch_pending_match_id = 0u64
+    s.play.draw_offer_id = 0u64
+    s.play.peer_draw_offer_id = 0u64
+    s.play.revoked_draw_offer_id = 0u64
+    s.clear_pending_play_actions()
+    s.clear_analysis_for_play()
+    if s.banner == StatusBanner.MatchDisputed { s.banner = StatusBanner.None }
+    s.play.ble_vs_splash_ms = if s.reduced_motion { 0i32 } else { 1800i32 }
+    s.play.clock = ClockState.for_tc(s.play.tc)
+    s.play.clock_history.clear()
+    s.flipped = human == chess.Side.Black && s.play.opponent != PlayOpponent.PassAndPlay
+    match s.play.opponent {
+        PlayOpponent.Stockfish => { s.active_engine_id = "stockfish" },
+        PlayOpponent.Patricia => { s.active_engine_id = "patricia" },
+        PlayOpponent.Berserk => { s.active_engine_id = "berserk" },
+        _ => {},
+    }
+    s.chess960 = s.play_draft.chess960
+    s.new_game_960_num = s.play_draft.chess960_num
+    s.tree = if s.chess960 {
+        chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
+    } else {
+        chess.MoveTree.startpos()
+    }
+    s.node_eval_ids.clear()
+    s.node_eval_scores.clear()
+    s.node_eval_best.clear()
+    s.interaction = BoardInteraction.Idle
+    s.review_state = ReviewState.Idle
+    s.close_all_sheets()
+    s.on_position_changed()
+}
+
 pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
+    if s.context_menu.is_some() {
+        let keep_ctx = match msg {
+            Msg.OpenContextMenu { .. } | Msg.CloseContextMenu | Msg.ContextMenuStep { .. } | Msg.ContextMenuExecute | Msg.SheetBack | Msg.PollAnalysis | Msg.HoverPvEnter { .. } | Msg.HoverPvLeave { .. } | Msg.ActivateHoverPv { .. } => true,
+            _ => false,
+        }
+        if !keep_ctx {
+            s.context_menu = .None
+        }
+    }
     match msg {
         Msg.FlipBoard => {
             s.flipped = !s.flipped
@@ -3550,7 +3624,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.SelectSettingsCategory { cat } => {
-            s.settings_category = if cat <= 6u8 { cat } else { 0u8 }
+            s.settings_category = if cat <= 7u8 { cat } else { 0u8 }
             s.storage_dirty = true
         },
         Msg.PaletteSetQuery { value, rev, anchor, caret } => {
@@ -4145,26 +4219,33 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() {
                 return
             }
-            if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() {
+            if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() && !s.game_tabs[index].pinned {
+                let old_active = s.active_game_tab
+                let was_active = index == old_active
                 let kept = Vec.with_capacity<GameTab>(s.game_tabs.len() - 1u64)
                 let i = 0u64
                 while i < s.game_tabs.len() {
                     if i != index {
                         let gt = s.game_tabs[i]
-                        kept.push(GameTab { title: gt.title.clone(), pgn: gt.pgn.clone(), cursor: gt.cursor })
+                        kept.push(GameTab { title: gt.title.clone(), pgn: gt.pgn.clone(), cursor: gt.cursor, pinned: gt.pinned })
                     }
                     i = i + 1u64
                 }
                 s.game_tabs = kept
+                if index < old_active {
+                    s.active_game_tab = old_active - 1u64
+                }
                 if s.active_game_tab >= s.game_tabs.len() {
                     s.active_game_tab = s.game_tabs.len() - 1u64
                 }
-                let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
-                let cur = s.game_tabs[s.active_game_tab].cursor
-                if !pgn.is_empty() {
-                    let _ = s.import_pgn(pgn)
-                    let _ = s.tree.go_to(cur)
-                    s.on_position_changed()
+                if was_active {
+                    let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
+                    let cur = s.game_tabs[s.active_game_tab].cursor
+                    if !pgn.is_empty() {
+                        let _ = s.import_pgn(pgn)
+                        let _ = s.tree.go_to(cur)
+                        s.on_position_changed()
+                    }
                 }
             }
         },
@@ -4498,14 +4579,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         let kept = Vec.new<storage.SavedGameRow>()
                         for g in s.saved_games {
                             if g.id != id {
-                                kept.push(storage.SavedGameRow {
-                                    id: g.id,
-                                    title: g.title.clone(),
-                                    pgn: g.pgn.clone(),
-                                    ply_count: g.ply_count,
-                                    source: g.source.clone(),
-                                    external_id: g.external_id.clone(),
-                                })
+                                kept.push(clone_saved_game_row(g))
                             }
                         }
                         s.saved_games = kept
@@ -4548,6 +4622,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.close_all_sheets()
                         s.active_tab = PanelTab.Moves
                         s.on_position_changed()
+                    },
+                    ConfirmAction.StartNewPlayGame => {
+                        if s.play.opponent == PlayOpponent.BluetoothPeer {
+                            s.ble = BleSessionState.Idle
+                            s.push_effect(HostEffect.BleCommand { cmd: "DISCONNECT" })
+                        }
+                        s.push_effect(HostEffect.ClearActiveMatch)
+                        s.start_play_game_from_draft()
                     },
                 }
             }
@@ -4631,6 +4713,41 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.CloseContextMenu => {
             s.context_menu = .None
         },
+        Msg.ContextMenuStep { delta } => {
+            if s.context_menu is .Some(cm) {
+                let count = context_menu_item_count(s, cm.target)
+                if count > 0u64 {
+                    let n = count.to_i64()
+                    let next = ((cm.highlighted.to_i64() + delta.to_i64()) % n + n) % n
+                    let cloned_target = match cm.target {
+                        ContextTarget.MoveNode { node_id } => ContextTarget.MoveNode { node_id },
+                        ContextTarget.PvLine { rank, moves_uci, moves_san } => {
+                            let mv_copy = Vec.with_capacity<str>(moves_uci.len())
+                            for u in moves_uci { mv_copy.push(u.clone()) }
+                            ContextTarget.PvLine { rank, moves_uci: move mv_copy, moves_san: moves_san.clone() }
+                        },
+                        ContextTarget.GameTab { tab_id } => ContextTarget.GameTab { tab_id },
+                        ContextTarget.Square { sq } => ContextTarget.Square { sq },
+                    }
+                    s.context_menu = .Some(ContextMenuState {
+                        target: move cloned_target,
+                        anchor_x: cm.anchor_x,
+                        anchor_y: cm.anchor_y,
+                        highlighted: next.to_u64(),
+                        opened_by_keyboard: true,
+                    })
+                }
+            }
+        },
+        Msg.ContextMenuExecute => {
+            if s.context_menu is .Some(cm) {
+                let act = context_menu_action_at(s, cm.target, cm.highlighted)
+                s.context_menu = .None
+                if act is .Some(m) {
+                    s.update(m)
+                }
+            }
+        },
         Msg.BoardRightDown { sq, x, y, color } => {
             s.context_menu = .None
             s.board_right_gesture = .Some(BoardRightGesture {
@@ -4695,7 +4812,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.CopyPgnFromNode { node_id } => {
             s.context_menu = .None
             if node_id < s.tree.nodes.len() && s.tree.is_attached(node_id) {
-                let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                let pgn = chess.export_pgn_from_node(s.tree, node_id, s.pgn_headers, s.play.result.pgn_tag())
                 s.push_effect(HostEffect.CopyPgn { pgn })
             }
         },
@@ -4768,7 +4885,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.CloseOtherGameTabs { index } => {
             s.context_menu = .None
+            if s.play.is_active() {
+                return
+            }
             if index < s.game_tabs.len() {
+                if s.active_game_tab < s.game_tabs.len() {
+                    s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                    s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                }
+                let old_active = s.active_game_tab
                 let kept = Vec.new<GameTab>()
                 let new_active = 0u64
                 let i = 0u64
@@ -4785,16 +4910,39 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if !kept.is_empty() {
                     s.game_tabs = kept
                     s.active_game_tab = new_active
+                    if index != old_active {
+                        let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
+                        let cur = s.game_tabs[s.active_game_tab].cursor
+                        if !pgn.is_empty() {
+                            let _ = s.import_pgn(pgn)
+                            let _ = s.tree.go_to(cur)
+                            s.on_position_changed()
+                        }
+                    }
                 }
             }
         },
         Msg.CloseRightGameTabs { index } => {
             s.context_menu = .None
+            if s.play.is_active() {
+                return
+            }
             if index < s.game_tabs.len() {
+                if s.active_game_tab < s.game_tabs.len() {
+                    s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                    s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                }
+                let old_active = s.active_game_tab
+                let active_survived = false
+                let new_active = 0u64
                 let kept = Vec.new<GameTab>()
                 let i = 0u64
                 while i < s.game_tabs.len() {
                     if i <= index || s.game_tabs[i].pinned {
+                        if i == old_active {
+                            active_survived = true
+                            new_active = kept.len()
+                        }
                         let t = s.game_tabs[i]
                         kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, pinned: t.pinned })
                     }
@@ -4802,8 +4950,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 }
                 if !kept.is_empty() {
                     s.game_tabs = kept
-                    if s.active_game_tab >= s.game_tabs.len() {
+                    if active_survived {
+                        s.active_game_tab = new_active
+                    } else {
                         s.active_game_tab = s.game_tabs.len() - 1u64
+                        let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
+                        let cur = s.game_tabs[s.active_game_tab].cursor
+                        if !pgn.is_empty() {
+                            let _ = s.import_pgn(pgn)
+                            let _ = s.tree.go_to(cur)
+                            s.on_position_changed()
+                        }
                     }
                 }
             }
@@ -5236,7 +5393,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 "Saved Game"
             }
-            let next_id: i64 = (s.saved_games.len() + 1u64).to_i64()
+            let max_id: i64 = 0i64
+            for g in s.saved_games {
+                if g.id > max_id {
+                    max_id = g.id
+                }
+            }
+            let next_id: i64 = max_id + 1i64
             let save_row = storage.SavedGameRow {
                 id: next_id,
                 title,
@@ -5606,60 +5769,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.banner = StatusBanner.WeightMissing
                 return
             }
-            s.play.opponent = s.play_draft.opponent
-            s.play.side_choice = s.play_draft.side_choice
-            s.play.tc = s.play_draft.tc
-            s.play.custom_minutes = s.play_draft.custom_minutes
-            s.play.custom_bonus_sec = s.play_draft.custom_bonus_sec
-            s.play.natural_ai_pacing = s.play_draft.natural_ai_pacing
-            s.play.pending_ai_move = .None
-            s.play.pending_ai_remaining_ms = 0i32
-            s.play.premove = .None
-            let human = match s.play.side_choice {
-                PlaySideChoice.White => chess.Side.White,
-                PlaySideChoice.Black => chess.Side.Black,
-                PlaySideChoice.Random => if ((s.last_tick_ns + s.tree.nodes.len()) % 2u64) == 0u64 { chess.Side.White } else { chess.Side.Black },
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.StartNewPlayGame }
+                return
             }
-            s.play.human_side = human
-            s.play.mode = AppMode.Playing
-            s.play.result = GameResult.Ongoing
-            s.play.ble_match_id = 0u64
-            s.play.ble_epoch = 1u32
-            s.play.ble_peer_name = ""
-            s.play.ble_recovery = BleRecoveryPhase.Connected
-            s.play.rematch_offered_by_peer = false
-            s.play.rematch_offer_sent = false
-            s.play.rematch_pending_match_id = 0u64
-            s.play.draw_offer_id = 0u64
-            s.play.peer_draw_offer_id = 0u64
-            s.play.revoked_draw_offer_id = 0u64
-            s.clear_pending_play_actions()
-            s.clear_analysis_for_play()
-            if s.banner == StatusBanner.MatchDisputed { s.banner = StatusBanner.None }
-            s.play.ble_vs_splash_ms = if s.reduced_motion { 0i32 } else { 1800i32 }
-            s.play.clock = ClockState.for_tc(s.play.tc)
-            s.play.clock_history.clear()
-            s.flipped = human == chess.Side.Black && s.play.opponent != PlayOpponent.PassAndPlay
-            match s.play.opponent {
-                PlayOpponent.Stockfish => { s.active_engine_id = "stockfish" },
-                PlayOpponent.Patricia => { s.active_engine_id = "patricia" },
-                PlayOpponent.Berserk => { s.active_engine_id = "berserk" },
-                _ => {},
-            }
-            s.chess960 = s.play_draft.chess960
-            s.new_game_960_num = s.play_draft.chess960_num
-            s.tree = if s.chess960 {
-                chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
-            } else {
-                chess.MoveTree.startpos()
-            }
-            s.node_eval_ids.clear()
-            s.node_eval_scores.clear()
-            s.node_eval_best.clear()
-            s.interaction = BoardInteraction.Idle
-            s.review_state = ReviewState.Idle
-            s.close_all_sheets()
-            s.on_position_changed()
+            s.start_play_game_from_draft()
         },
         Msg.PlayTakeback => {
             if !play_capabilities(s).can_takeback {
@@ -7022,6 +7136,7 @@ priv fn draw_desktop_split_workbench(
                         v.button_styled("df_draw", "Draw", kit.desk_footer_btn, Msg.PlayOfferDraw)
                     }
                     v.button_styled("df_res", if s.play.resign_armed { "Resign?" } else { "Resign" }, if s.play.resign_armed { kit.btn_destructive } else { kit.desk_footer_btn }, Msg.PlayResignTap)
+                    v.button_styled("df_leave", "Leave", kit.desk_footer_btn, Msg.RequestLeavePlayMode)
                 } else {
                     let st_back = if can_back { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
                     let st_fwd = if can_fwd { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
@@ -7649,6 +7764,24 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let pv_count = if hide_eval_now { 0u64 } else { std.num.min(s.live_analysis.pvs.len(), 3u64) }
 
     v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: if budget.desktop_chrome { kit.desk_canvas } else { bg_style } }) { mut v =>
+        if s.confirm_dialog == ConfirmDialogState.None {
+            let pal_open = s.sheet == SheetState.Open { kind: SheetKind.CommandPalette }
+            let set_open = s.sheet == SheetState.Open { kind: SheetKind.Settings }
+            let keys_open = s.sheet == SheetState.Open { kind: SheetKind.BoardActions }
+            v.key(.Char('k'), ui.Mods { cmd: true }, if pal_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.CommandPalette } })
+            v.key(.Char(','), ui.Mods { cmd: true }, if set_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.Settings } })
+            let can_q_shortcut = match s.sheet {
+                SheetState.Closed => true,
+                SheetState.Open { kind } => match kind {
+                    SheetKind.BoardActions | SheetKind.CommandMenu | SheetKind.Settings | SheetKind.Engines | SheetKind.Appearance | SheetKind.SavedGames => true,
+                    _ => false,
+                },
+            }
+            if can_q_shortcut {
+                v.key(.Char('?'), ui.Mods { shift: true }, if keys_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.BoardActions } })
+                v.key(.Char('?'), ui.Mods {}, if keys_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.BoardActions } })
+            }
+        }
         if s.sheet == SheetState.Closed && s.confirm_dialog == ConfirmDialogState.None {
             v.key(.Left, ui.Mods {}, Msg.StepBack)
             v.key(.Right, ui.Mods {}, Msg.StepForward)
@@ -7657,13 +7790,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             v.key(.Home, ui.Mods {}, Msg.StepStart)
             v.key(.End, ui.Mods {}, Msg.StepEnd)
             v.key(.Char('f'), ui.Mods {}, Msg.FlipBoard)
-            v.key(.Char(' '), ui.Mods {}, Msg.ToggleEnginePause)
+            v.key(.Space, ui.Mods {}, Msg.ToggleEnginePause)
             v.key(.Char('a'), ui.Mods {}, Msg.ToggleAnnotDrawMode)
             v.key(.Char('n'), ui.Mods {}, Msg.OpenMoveNote { node_id: s.tree.cursor })
-            v.key(.Char('?'), ui.Mods {}, Msg.OpenSheet { kind: SheetKind.BoardActions })
             v.key(.Char('b'), ui.Mods { cmd: true }, Msg.ToggleDesktopSidebar)
-            v.key(.Char('k'), ui.Mods { cmd: true }, Msg.OpenSheet { kind: SheetKind.CommandPalette })
-            v.key(.Char(','), ui.Mods { cmd: true }, Msg.OpenSheet { kind: SheetKind.Settings })
             v.key(.Char('r'), ui.Mods { cmd: true }, Msg.RunGameReview)
             if s.tree.cursor != 0u64 {
                 v.key(.F { n: 10u8 }, ui.Mods { shift: true }, Msg.OpenContextMenu {
@@ -10175,9 +10305,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         ("Return to Analysis?", "Leave the finished game screen and open the Analysis board.", "Analysis")
                     }
                 },
+                ConfirmAction.StartNewPlayGame => ("Start a new game?", "Your current ongoing game will be ended and replaced.", "Start New"),
             }
             let is_destr = match action {
-                ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } | ConfirmAction.OpenChessComGame { .. } => true,
+                ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } | ConfirmAction.OpenChessComGame { .. } | ConfirmAction.StartNewPlayGame => true,
                 ConfirmAction.LeavePlayMode => s.play.result == GameResult.Ongoing,
                 _ => false,
             }

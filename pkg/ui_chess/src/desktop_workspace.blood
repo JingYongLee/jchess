@@ -316,17 +316,39 @@ pub fn draw_desktop_tab_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
 pub fn draw_desktop_topbar_compact(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     v.col("desk_ctop_wrap", ui.Box { w: .Fill, h: .Fixed(41.0), gap: 0.0 }) { mut v =>
         v.row("desk_ctop", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 4.0, align: .Center, style: kit.desk_docbar }) { mut v =>
-            let ti = 0u64
-            let max_t = std.num.min(s.game_tabs.len(), 3u64)
-            while ti < max_t {
+            let total_t = s.game_tabs.len()
+            let max_show = std.num.min(total_t, 3u64)
+            let start_t = if total_t <= 3u64 || s.active_game_tab < 2u64 {
+                0u64
+            } else if s.active_game_tab + 1u64 >= total_t {
+                total_t - 3u64
+            } else {
+                s.active_game_tab - 1u64
+            }
+            let end_t = start_t + max_show
+            let ti = start_t
+            while ti < end_t {
                 let tab = s.game_tabs[ti]
                 let is_act = ti == s.active_game_tab
                 let t_lbl = if tab.title.is_empty() { "Game ${ti + 1u64}" } else { tab.title }
+                let tab_idx = ti
                 v.row_at("cgtab", ti, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 4.0, align: .Center, style: if is_act { kit.desk_tab_active } else { kit.desk_tab_idle } }) { mut v =>
                     v.on_click(Msg.SwitchGameTab { index: ti })
                     v.text("cgt_l", t_lbl, if is_act { kit.text_primary } else { kit.text_side_muted })
-                    if s.game_tabs.len() > 1u64 {
+                    if s.game_tabs.len() > 1u64 && !tab.pinned {
                         draw_icon_btn(mut v, kit, s.icon_atlas, "cgt_x_${ti}", IconId.Close, 20.0, 20.0, 12.0, kit.desk_dense_btn, "Close tab", "x", true, Msg.CloseGameTab { index: ti })
+                    }
+                }
+                v.on_input { move ev =>
+                    if ev.kind is ui.InputKind.Down { button: .Right, .. } {
+                        ui.Reply.Send(Msg.OpenContextMenu {
+                            target: ContextTarget.GameTab { tab_id: tab_idx },
+                            x: ev.rect.x + ev.x,
+                            y: ev.rect.y + ev.y,
+                            by_keyboard: false,
+                        })
+                    } else {
+                        ui.Reply.Pass
                     }
                 }
                 ti = ti + 1u64
@@ -392,6 +414,7 @@ pub fn draw_desktop_transport(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             let draw_msg = if s.play.draw_offered_by_peer && s.play.opponent == PlayOpponent.BluetoothPeer { Msg.BleAcceptDraw } else { Msg.PlayOfferDraw }
             v.button_styled("dtr_draw", draw_lbl, if draw_armed { kit.desk_icon_btn_active } else { kit.desk_footer_btn }, draw_msg)
             v.button_styled("dtr_res", if s.play.resign_armed { "Resign?" } else { "Resign" }, if s.play.resign_armed { kit.btn_destructive } else { kit.desk_footer_btn }, Msg.PlayResignTap)
+            v.button_styled("dtr_leave", "Leave", kit.desk_footer_btn, Msg.RequestLeavePlayMode)
         } else {
             let st_back = if can_back { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
             let st_fwd = if can_fwd { kit.desk_footer_btn } else { kit.desk_footer_btn_dis }
@@ -974,10 +997,10 @@ pub fn draw_desktop_shortcuts_content(mut v: ui.View<Msg>, kit: UiKit) {
         draw_shortcut_row(mut v, kit, "ks_10c", "Red / Blue / Yellow", "Shift / Alt / Both")
         v.rect("ks_s2", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
         v.text("ks_g3", "Annotation & Workspace", kit.text_side_muted)
-        draw_shortcut_row(mut v, kit, "ks_8", "Open move notes", "N")
-        draw_shortcut_row(mut v, kit, "ks_9", "Toggle arrow drawing", "A")
-        draw_shortcut_row(mut v, kit, "ks_10", "Toggle left drawer", "Ctrl+B")
-        draw_shortcut_row(mut v, kit, "ks_11", "Close dialog", "Esc")
+        draw_shortcut_row(mut v, kit, "ks_12", "Open move notes", "N")
+        draw_shortcut_row(mut v, kit, "ks_13", "Toggle arrow drawing", "A")
+        draw_shortcut_row(mut v, kit, "ks_14", "Toggle left drawer", "Ctrl+B")
+        draw_shortcut_row(mut v, kit, "ks_15", "Close dialog", "Esc")
     }
 }
 

@@ -2610,3 +2610,127 @@ test "phase1_perf_100ply_cursor_nav_zero_doc_dirty_and_batched_pv_moves" {
     assert sfx_cnt == 1u64
     assert check_invariants(pv_app).is_empty()
 }
+
+test "phase2_desktop_correctness_settings_tabs_context_saved_and_play_guard" {
+    // 1. Gameplay settings category (7u8) is accepted without clamping to 0
+    let app = BoardApp.new()
+    assert app.game_tabs.len() == 1u64
+    app.update(Msg.SelectSettingsCategory { cat: 7u8 })
+    assert app.settings_category == 7u8
+    app.update(Msg.SelectSettingsCategory { cat: 8u8 })
+    assert app.settings_category == 0u8
+
+    // 2. Game tabs: pinned guard, preserve pinned, decrement active on left-close, reload on CloseOther/CloseRight
+    app.game_tabs.clear()
+    app.game_tabs.push(GameTab { title: "T0", pgn: "1. e4 *", cursor: 1u64, pinned: true })
+    app.game_tabs.push(GameTab { title: "T1", pgn: "1. d4 *", cursor: 1u64, pinned: false })
+    app.game_tabs.push(GameTab { title: "T2", pgn: "1. c4 *", cursor: 1u64, pinned: false })
+    app.active_game_tab = 2u64
+    let _ = app.import_pgn("1. c4 *")
+    let _ = app.tree.go_to(1u64)
+
+    // Closing pinned tab 0 must be a no-op
+    app.update(Msg.CloseGameTab { index: 0u64 })
+    assert app.game_tabs.len() == 3u64
+    assert app.active_game_tab == 2u64
+
+    // Closing unpinned tab 1 to the left of active tab 2 decrements active_game_tab to 1 and preserves pinned on tab 0
+    app.update(Msg.CloseGameTab { index: 1u64 })
+    assert app.game_tabs.len() == 2u64
+    assert app.game_tabs[0u64].pinned
+    assert app.active_game_tab == 1u64
+    assert app.tree.nodes[1u64].san == "c4"
+
+    // CloseOtherGameTabs on tab 0 reloads tab 0's tree (1. e4)
+    app.update(Msg.CloseOtherGameTabs { index: 0u64 })
+    assert app.game_tabs.len() == 1u64
+    assert app.active_game_tab == 0u64
+    assert app.tree.nodes[1u64].san == "e4"
+
+    // CloseRightGameTabs when active tab is to the right reloads surviving last tab
+    app.game_tabs.push(GameTab { title: "T_right", pgn: "1. Nf3 *", cursor: 1u64, pinned: false })
+    app.update(Msg.SwitchGameTab { index: 1u64 })
+    assert app.tree.nodes[1u64].san == "Nf3"
+    app.update(Msg.CloseRightGameTabs { index: 0u64 })
+    assert app.game_tabs.len() == 1u64
+    assert app.active_game_tab == 0u64
+    assert app.tree.nodes[1u64].san == "e4"
+
+    // 3. CopyPgnFromNode exports from node_id with [SetUp "1"] / [FEN ...]
+    let _ = app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    let _ = app.drain_host_effects()
+    app.update(Msg.CopyPgnFromNode { node_id: 2u64 })
+    let pgn_effs = app.drain_host_effects()
+    let got_setup = false
+    let got_nf3 = false
+    for e in move pgn_effs {
+        if e is HostEffect.CopyPgn { pgn } {
+            got_setup = pgn.contains("[SetUp \"1\"]") && pgn.contains("[FEN \"")
+            got_nf3 = pgn.contains("Nf3") && !pgn.contains("1. e4")
+        }
+    }
+    assert got_setup && got_nf3
+
+    // 4. ContextMenu keyboard navigation + uniform clearing on action dispatch
+    app.update(Msg.OpenContextMenu {
+        target: ContextTarget.Square { sq: chess.Square { file: 4u8, rank: 3u8 } },
+        x: 100.0,
+        y: 100.0,
+        by_keyboard: true,
+    })
+    assert app.context_menu.is_some()
+    app.update(Msg.ContextMenuStep { delta: -1i32 })
+    if app.context_menu is .Some(cm) {
+        assert cm.highlighted == 8u64 // FlipBoard is last item (index 8)
+    } else {
+        assert false
+    }
+    let was_flipped = app.flipped
+    app.update(Msg.ContextMenuExecute)
+    assert app.context_menu.is_none()
+    assert app.flipped != was_flipped
+
+    // 5. Saved games: DeleteSavedGame preserves metadata & SaveCurrentGame uses max_id + 1
+    app.saved_games.clear()
+    app.saved_games.push(storage.SavedGameRow {
+        id: 5i64,
+        title: "Keep Me",
+        pgn: "1. e4 *",
+        ply_count: 1u32,
+        mode: "computer",
+        result: "1-0",
+        variant: "chess960",
+        chess960_num: 123u32,
+        match_id: "m-5",
+    })
+    app.saved_games.push(storage.SavedGameRow {
+        id: 2i64,
+        title: "Delete Me",
+        pgn: "1. d4 *",
+        ply_count: 1u32,
+    })
+    app.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DeleteSavedGame { id: 2i64 } }
+    app.update(Msg.ConfirmProceed)
+    assert app.saved_games.len() == 1u64
+    assert app.saved_games[0u64].id == 5i64
+    assert app.saved_games[0u64].mode == "computer"
+    assert app.saved_games[0u64].variant == "chess960"
+    assert app.saved_games[0u64].chess960_num == 123u32
+    assert app.saved_games[0u64].match_id == "m-5"
+
+    app.update(Msg.SaveCurrentGame)
+    assert app.saved_games.len() == 2u64
+    assert app.saved_games[0u64].id == 6i64
+
+    // 6. PlayStartGame prompts confirmation when replacing an ongoing game
+    app.play_draft.opponent = PlayOpponent.PassAndPlay
+    app.update(Msg.PlayStartGame)
+    assert app.play.is_active() && app.play.result == GameResult.Ongoing
+    assert app.confirm_dialog == ConfirmDialogState.None
+    app.update(Msg.PlayStartGame)
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.StartNewPlayGame }
+    app.update(Msg.ConfirmProceed)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.play.is_active()
+    assert check_invariants(app).is_empty()
+}

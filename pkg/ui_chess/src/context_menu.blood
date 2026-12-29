@@ -55,8 +55,151 @@ pub fn annot_color_from_mods(mods: ui.Mods) -> chess.AnnotColor {
     }
 }
 
+/// Returns the number of actionable items in the currently open context menu.
+pub fn context_menu_item_count(s: BoardApp, target: ContextTarget) -> u64 {
+    match target {
+        ContextTarget.MoveNode { node_id } => {
+            if node_id >= s.tree.nodes.len() || !s.tree.is_attached(node_id) {
+                return 0u64
+            }
+            let nd = s.tree.nodes[node_id]
+            let is_side = s.tree.is_in_sideline(node_id)
+            let sib_gt0 = match s.tree.sibling_index(node_id) {
+                .Some(si) => si > 0u64,
+                .None => false,
+            }
+            let has_ann = !nd.comment.is_empty() || !nd.nags.is_empty() || !nd.arrows.is_empty() || !nd.highlights.is_empty()
+            let n = 5u64 // Go, Note, Report, Copy FEN, Copy PGN
+            if has_ann { n = n + 1u64 }
+            if sib_gt0 { n = n + 1u64 }
+            if is_side { n = n + 1u64 }
+            if !nd.children.is_empty() { n = n + 1u64 }
+            if is_side || node_id != 0u64 { n = n + 1u64 }
+            n
+        },
+        ContextTarget.PvLine { .. } => 3u64,
+        ContextTarget.GameTab { tab_id } => {
+            if tab_id >= s.game_tabs.len() {
+                return 0u64
+            }
+            let tab = s.game_tabs[tab_id]
+            let n = 3u64 // Pin, Save copy, Copy PGN
+            if s.game_tabs.len() > 1u64 {
+                if !tab.pinned { n = n + 1u64 }
+                n = n + 1u64 // Close other tabs
+                if tab_id + 1u64 < s.game_tabs.len() { n = n + 1u64 }
+            }
+            n
+        },
+        ContextTarget.Square { .. } => 9u64,
+    }
+}
+
+/// Resolves the `Msg` for item `idx` of a `ContextTarget` (used by keyboard `Enter` execution).
+pub fn context_menu_action_at(s: BoardApp, target: ContextTarget, idx: u64) -> Option<Msg> {
+    let cur = 0u64
+    match target {
+        ContextTarget.MoveNode { node_id } => {
+            if node_id >= s.tree.nodes.len() || !s.tree.is_attached(node_id) {
+                return .None
+            }
+            let nd = s.tree.nodes[node_id]
+            let is_side = s.tree.is_in_sideline(node_id)
+            let sib_gt0 = match s.tree.sibling_index(node_id) {
+                .Some(si) => si > 0u64,
+                .None => false,
+            }
+            let has_ann = !nd.comment.is_empty() || !nd.nags.is_empty() || !nd.arrows.is_empty() || !nd.highlights.is_empty()
+            if idx == cur { return .Some(Msg.SelectNode { node_id }) }
+            cur = cur + 1u64
+            if idx == cur { return .Some(Msg.OpenMoveNote { node_id }) }
+            cur = cur + 1u64
+            if has_ann {
+                if idx == cur { return .Some(Msg.ClearMoveAnnotations { node_id }) }
+                cur = cur + 1u64
+            }
+            if idx == cur { return .Some(Msg.RunGameReview) }
+            cur = cur + 1u64
+            if idx == cur { return .Some(Msg.CopyFenAtNode { node_id }) }
+            cur = cur + 1u64
+            if idx == cur { return .Some(Msg.CopyPgnFromNode { node_id }) }
+            cur = cur + 1u64
+            if sib_gt0 {
+                if idx == cur { return .Some(Msg.PromoteVariation { node_id }) }
+                cur = cur + 1u64
+            }
+            if is_side {
+                if idx == cur { return .Some(Msg.PromoteToMainline { node_id }) }
+                cur = cur + 1u64
+            }
+            if !nd.children.is_empty() {
+                if idx == cur { return .Some(Msg.DeleteRemainingMoves { node_id }) }
+                cur = cur + 1u64
+            }
+            if is_side {
+                if idx == cur { return .Some(Msg.DeleteVariationLine { node_id }) }
+            } else if node_id != 0u64 {
+                if idx == cur { return .Some(Msg.DeleteVariation { node_id }) }
+            }
+            .None
+        },
+        ContextTarget.PvLine { moves_uci, moves_san, .. } => {
+            if idx == 0u64 {
+                let first_mv = Vec.new<str>()
+                if !moves_uci.is_empty() { first_mv.push(moves_uci[0u64].clone()) }
+                return .Some(Msg.PlayPvMoves { moves_uci: move first_mv })
+            }
+            if idx == 1u64 {
+                let full_mvs = Vec.with_capacity<str>(moves_uci.len())
+                for u in moves_uci { full_mvs.push(u.clone()) }
+                return .Some(Msg.PlayPvMoves { moves_uci: move full_mvs })
+            }
+            if idx == 2u64 {
+                return .Some(Msg.CopyText { text: moves_san.clone() })
+            }
+            .None
+        },
+        ContextTarget.GameTab { tab_id } => {
+            if tab_id >= s.game_tabs.len() {
+                return .None
+            }
+            let tab = s.game_tabs[tab_id]
+            if idx == cur { return .Some(Msg.TogglePinGameTab { index: tab_id }) }
+            cur = cur + 1u64
+            if idx == cur { return .Some(Msg.SaveCurrentGame) }
+            cur = cur + 1u64
+            if idx == cur { return .Some(Msg.RequestCopyPgn) }
+            cur = cur + 1u64
+            if s.game_tabs.len() > 1u64 {
+                if !tab.pinned {
+                    if idx == cur { return .Some(Msg.CloseGameTab { index: tab_id }) }
+                    cur = cur + 1u64
+                }
+                if idx == cur { return .Some(Msg.CloseOtherGameTabs { index: tab_id }) }
+                cur = cur + 1u64
+                if tab_id + 1u64 < s.game_tabs.len() {
+                    if idx == cur { return .Some(Msg.CloseRightGameTabs { index: tab_id }) }
+                }
+            }
+            .None
+        },
+        ContextTarget.Square { sq } => {
+            if idx == 0u64 { return .Some(Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Green }) }
+            if idx == 1u64 { return .Some(Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Red }) }
+            if idx == 2u64 { return .Some(Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Blue }) }
+            if idx == 3u64 { return .Some(Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Yellow }) }
+            if idx == 4u64 { return .Some(Msg.ClearSquareAnnotations { sq }) }
+            if idx == 5u64 { return .Some(Msg.ClearMoveAnnotations { node_id: s.tree.cursor }) }
+            if idx == 6u64 { return .Some(Msg.RequestClipboardCopyFen) }
+            if idx == 7u64 { return .Some(Msg.OpenSheet { kind: SheetKind.BoardEditor }) }
+            if idx == 8u64 { return .Some(Msg.FlipBoard) }
+            .None
+        },
+    }
+}
+
 /// Renders the root-level anchored S0 `ContextMenuState` overlay with transparent click-catcher scrim,
-/// deterministic viewport flip/clamp via `ui_kit.place_popover`, and Escape dismissal.
+/// deterministic viewport flip/clamp via `ui_kit.place_popover`, keyboard navigation, and Escape dismissal.
 pub fn draw_context_menu_overlay(
     mut v: ui.View<Msg>,
     kit: UiKit,
@@ -67,12 +210,8 @@ pub fn draw_context_menu_overlay(
 ) {
     let .Some(cm) = s.context_menu else { return }
     let menu_w: f32 = 248.0
-    let est_h: f32 = match cm.target {
-        ContextTarget.MoveNode { .. } => 310.0,
-        ContextTarget.PvLine { .. } => 140.0,
-        ContextTarget.GameTab { .. } => 210.0,
-        ContextTarget.Square { .. } => 270.0,
-    }
+    let item_count = context_menu_item_count(s, cm.target)
+    let est_h: f32 = 34.0 + item_count.to_f32() * 34.0 + 18.0
     let (px, py) = ui_kit.place_popover(cm.anchor_x, cm.anchor_y, 0.0, 0.0, menu_w, est_h, vp_w, vp_h)
 
     let scrim_st = v.style(ui.Style {
@@ -101,6 +240,12 @@ pub fn draw_context_menu_overlay(
     }) { mut v =>
         v.on_click(Msg.CloseContextMenu)
         v.key(.Escape, ui.Mods {}, Msg.CloseContextMenu)
+        v.key(.Up, ui.Mods {}, Msg.ContextMenuStep { delta: -1i32 })
+        v.key(.Down, ui.Mods {}, Msg.ContextMenuStep { delta: 1i32 })
+        v.key(.Enter, ui.Mods {}, Msg.ContextMenuExecute)
+        let hi_idx = cm.highlighted
+        let show_hi = cm.opened_by_keyboard
+        let cur_i = 0u64
         v.col("ctx_card", ui.Box { w: .Fixed(menu_w), h: .Hug, gap: 2.0, style: card_st }) { mut v =>
             match cm.target {
                 ContextTarget.MoveNode { node_id } => {
@@ -115,39 +260,48 @@ pub fn draw_context_menu_overlay(
                         v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                             v.text("ctx_ht", "Move · ${nd.san}", kit.text_side_muted)
                         }
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_go", label: "Go to move" }, Msg.SelectNode { node_id })
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_note", label: "Edit note & NAG…", keycap: "N" }, Msg.OpenMoveNote { node_id })
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_go", label: "Go to move", highlighted: show_hi && cur_i == hi_idx }, Msg.SelectNode { node_id })
+                        cur_i = cur_i + 1u64
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_note", label: "Edit note & NAG…", keycap: "N", highlighted: show_hi && cur_i == hi_idx }, Msg.OpenMoveNote { node_id })
+                        cur_i = cur_i + 1u64
                         if has_ann {
-                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_clr", label: "Clear annotations" }, Msg.ClearMoveAnnotations { node_id })
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_clr", label: "Clear annotations", highlighted: show_hi && cur_i == hi_idx }, Msg.ClearMoveAnnotations { node_id })
+                            cur_i = cur_i + 1u64
                         }
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_rpt", label: "Run Game Report" }, Msg.RunGameReview)
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_rpt", label: "Run Game Report", highlighted: show_hi && cur_i == hi_idx }, Msg.RunGameReview)
+                        cur_i = cur_i + 1u64
                         draw_hairline(mut v, kit, "cx_h1")
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_fen", label: "Copy FEN at this move" }, Msg.CopyFenAtNode { node_id })
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pgn", label: "Copy PGN from here" }, Msg.CopyPgnFromNode { node_id })
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_fen", label: "Copy FEN at this move", highlighted: show_hi && cur_i == hi_idx }, Msg.CopyFenAtNode { node_id })
+                        cur_i = cur_i + 1u64
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pgn", label: "Copy PGN from here", highlighted: show_hi && cur_i == hi_idx }, Msg.CopyPgnFromNode { node_id })
+                        cur_i = cur_i + 1u64
                         if sib_gt0 || is_side {
                             draw_hairline(mut v, kit, "cx_h2")
                             if sib_gt0 {
-                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pr1", label: "Promote variation (1 level)" }, Msg.PromoteVariation { node_id })
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pr1", label: "Promote variation (1 level)", highlighted: show_hi && cur_i == hi_idx }, Msg.PromoteVariation { node_id })
+                                cur_i = cur_i + 1u64
                             }
                             if is_side {
-                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_prm", label: "Promote to main line" }, Msg.PromoteToMainline { node_id })
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_prm", label: "Promote to main line", highlighted: show_hi && cur_i == hi_idx }, Msg.PromoteToMainline { node_id })
+                                cur_i = cur_i + 1u64
                             }
                         }
                         draw_hairline(mut v, kit, "cx_h3")
                         if !nd.children.is_empty() {
-                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delr", label: "Delete remaining moves", destructive: true }, Msg.DeleteRemainingMoves { node_id })
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delr", label: "Delete remaining moves", destructive: true, highlighted: show_hi && cur_i == hi_idx }, Msg.DeleteRemainingMoves { node_id })
+                            cur_i = cur_i + 1u64
                         }
                         if is_side {
                             let del_lbl = if s.tree.variation_depth(node_id) > 1u64 { "Delete subvariation" } else { "Delete variation" }
-                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delv", label: del_lbl, destructive: true }, Msg.DeleteVariationLine { node_id })
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delv", label: del_lbl, destructive: true, highlighted: show_hi && cur_i == hi_idx }, Msg.DeleteVariationLine { node_id })
                         } else if node_id != 0u64 {
-                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delm", label: "Delete from here", destructive: true }, Msg.DeleteVariation { node_id })
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delm", label: "Delete from here", destructive: true, highlighted: show_hi && cur_i == hi_idx }, Msg.DeleteVariation { node_id })
                         }
                     }
                 },
                 ContextTarget.PvLine { rank, moves_uci, moves_san } => {
                     v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                        v.text("ctx_ht", "Engine Line #${rank + 1u64}", kit.text_side_muted)
+                        v.text("ctx_ht", "Engine Line #${rank}", kit.text_side_muted)
                     }
                     let first_mv = Vec.new<str>()
                     if !moves_uci.is_empty() {
@@ -157,10 +311,10 @@ pub fn draw_context_menu_overlay(
                     for u in moves_uci {
                         full_mvs.push(u.clone())
                     }
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pv1", label: "Play first move" }, Msg.PlayPvMoves { moves_uci: move first_mv })
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pva", label: "Play line to end" }, Msg.PlayPvMoves { moves_uci: move full_mvs })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pv1", label: "Play first move", highlighted: show_hi && 0u64 == hi_idx }, Msg.PlayPvMoves { moves_uci: move first_mv })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pva", label: "Play line to end", highlighted: show_hi && 1u64 == hi_idx }, Msg.PlayPvMoves { moves_uci: move full_mvs })
                     draw_hairline(mut v, kit, "cx_pvh")
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pvc", label: "Copy PV (SAN)" }, Msg.CopyText { text: moves_san.clone() })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pvc", label: "Copy PV (SAN)", highlighted: show_hi && 2u64 == hi_idx }, Msg.CopyText { text: moves_san.clone() })
                 },
                 ContextTarget.GameTab { tab_id } => {
                     if tab_id < s.game_tabs.len() {
@@ -169,17 +323,22 @@ pub fn draw_context_menu_overlay(
                         v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                             v.text("ctx_ht", t_lbl, kit.text_side_muted)
                         }
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pin", label: if tab.pinned { "Unpin tab" } else { "Pin tab" } }, Msg.TogglePinGameTab { index: tab_id })
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tsav", label: "Save a copy…" }, Msg.SaveCurrentGame)
-                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tpgn", label: "Copy PGN" }, Msg.RequestCopyPgn)
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pin", label: if tab.pinned { "Unpin tab" } else { "Pin tab" }, highlighted: show_hi && cur_i == hi_idx }, Msg.TogglePinGameTab { index: tab_id })
+                        cur_i = cur_i + 1u64
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tsav", label: "Save a copy…", highlighted: show_hi && cur_i == hi_idx }, Msg.SaveCurrentGame)
+                        cur_i = cur_i + 1u64
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tpgn", label: "Copy PGN", highlighted: show_hi && cur_i == hi_idx }, Msg.RequestCopyPgn)
+                        cur_i = cur_i + 1u64
                         if s.game_tabs.len() > 1u64 {
                             draw_hairline(mut v, kit, "cx_th")
                             if !tab.pinned {
-                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tcl", label: "Close tab", destructive: true }, Msg.CloseGameTab { index: tab_id })
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tcl", label: "Close tab", destructive: true, highlighted: show_hi && cur_i == hi_idx }, Msg.CloseGameTab { index: tab_id })
+                                cur_i = cur_i + 1u64
                             }
-                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tco", label: "Close other tabs" }, Msg.CloseOtherGameTabs { index: tab_id })
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tco", label: "Close other tabs", highlighted: show_hi && cur_i == hi_idx }, Msg.CloseOtherGameTabs { index: tab_id })
+                            cur_i = cur_i + 1u64
                             if tab_id + 1u64 < s.game_tabs.len() {
-                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tcr", label: "Close tabs to the right" }, Msg.CloseRightGameTabs { index: tab_id })
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tcr", label: "Close tabs to the right", highlighted: show_hi && cur_i == hi_idx }, Msg.CloseRightGameTabs { index: tab_id })
                             }
                         }
                     }
@@ -189,17 +348,17 @@ pub fn draw_context_menu_overlay(
                     v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                         v.text("ctx_ht", "Square · ${sq_name}", kit.text_side_muted)
                     }
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hg", label: "Highlight Green", detail: "Right-click" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Green })
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hr", label: "Highlight Red", detail: "Shift" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Red })
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hb", label: "Highlight Blue", detail: "Alt" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Blue })
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hy", label: "Highlight Yellow", detail: "Shift+Alt" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Yellow })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hg", label: "Highlight Green", detail: "Right-click", highlighted: show_hi && 0u64 == hi_idx }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Green })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hr", label: "Highlight Red", detail: "Shift", highlighted: show_hi && 1u64 == hi_idx }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Red })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hb", label: "Highlight Blue", detail: "Alt", highlighted: show_hi && 2u64 == hi_idx }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Blue })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hy", label: "Highlight Yellow", detail: "Shift+Alt", highlighted: show_hi && 3u64 == hi_idx }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Yellow })
                     draw_hairline(mut v, kit, "cx_sh1")
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_csq", label: "Clear annotations on ${sq_name}" }, Msg.ClearSquareAnnotations { sq })
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_cal", label: "Clear all on move" }, Msg.ClearMoveAnnotations { node_id: s.tree.cursor })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_csq", label: "Clear annotations on ${sq_name}", highlighted: show_hi && 4u64 == hi_idx }, Msg.ClearSquareAnnotations { sq })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_cal", label: "Clear all on move", highlighted: show_hi && 5u64 == hi_idx }, Msg.ClearMoveAnnotations { node_id: s.tree.cursor })
                     draw_hairline(mut v, kit, "cx_sh2")
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sfen", label: "Copy FEN" }, Msg.RequestClipboardCopyFen)
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sed", label: "Edit board…" }, Msg.OpenSheet { kind: SheetKind.BoardEditor })
-                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sflp", label: "Flip board", keycap: "F" }, Msg.FlipBoard)
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sfen", label: "Copy FEN", highlighted: show_hi && 6u64 == hi_idx }, Msg.RequestClipboardCopyFen)
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sed", label: "Edit board…", highlighted: show_hi && 7u64 == hi_idx }, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sflp", label: "Flip board", keycap: "F", highlighted: show_hi && 8u64 == hi_idx }, Msg.FlipBoard)
                 },
             }
         }
