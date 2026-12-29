@@ -1708,6 +1708,8 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
                     }
                 } else if pkt.payload == "CLAIM_DRAW" {
                     GameResult.Draw { reason: 8u8 }
+                } else if pkt.payload == "CLAIM_REP" {
+                    GameResult.Draw { reason: 9u8 }
                 } else {
                     GameResult.Ongoing
                 }
@@ -4850,6 +4852,21 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.PlayOfferDraw => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 s.play.disarm_resign()
+                // FIDE Article 9.2: Threefold repetition is an unconditional claim in ALL modes
+                if s.tree.repetition_level() == chess.RepetitionLevel.Threefold {
+                    if s.play.opponent == PlayOpponent.BluetoothPeer {
+                        let pkt = encode_j2(J2Packet {
+                            match_id: s.play.ble_match_id,
+                            epoch: s.play.ble_epoch,
+                            kind: "END",
+                            id: 0u64,
+                            payload: "CLAIM_REP",
+                        })
+                        s.push_effect(HostEffect.BleCommand { cmd: "J2:${pkt}" })
+                    }
+                    s.finish_game(GameResult.Draw { reason: 9u8 })
+                    return
+                }
                 if s.play.opponent == PlayOpponent.BluetoothPeer {
                     if !s.play.draw_offer_sent {
                         s.play.draw_offer_sent = true
@@ -6034,7 +6051,9 @@ priv fn draw_desktop_split_workbench(
                     if can_undo {
                         v.button_styled("df_undo", "Undo", kit.desk_footer_btn, Msg.PlayTakeback)
                     }
-                    if s.play.opponent == PlayOpponent.PassAndPlay && s.play.pass_play_draw_armed {
+                    if s.tree.repetition_level() == chess.RepetitionLevel.Threefold {
+                        v.button_styled("df_draw", "Claim Draw", kit.desk_icon_btn_active, Msg.PlayOfferDraw)
+                    } else if s.play.opponent == PlayOpponent.PassAndPlay && s.play.pass_play_draw_armed {
                         v.button_styled("df_dr_ok", "Agree Draw", kit.desk_icon_btn_active, Msg.PlayOfferDraw)
                         v.button_styled("df_dr_no", "Cancel", kit.desk_footer_btn, Msg.PlayCancelDraw)
                     } else if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.draw_offer_sent {

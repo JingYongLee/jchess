@@ -1819,3 +1819,84 @@ test "slice5_6 ble j2 protocol, draw revoke, rematch handshake & 60s disconnect 
     assert host.chess960 && host.new_game_960_num == 321u32
     assert check_invariants(host).is_empty()
 }
+
+test "famous_games_fools_mate_berlin_threefold_laskers_trap_and_clocks" {
+    // 1. Fool's Mate (1. f3 e5 2. g4 Qh4#) with Fischer 3+2 increment
+    let fm = BoardApp.new()
+    fm.play.mode = AppMode.Playing
+    fm.play.opponent = PlayOpponent.PassAndPlay
+    fm.play.tc = TimeControl { base_ms: 180_000i64, bonus_ms: 2_000i64, bonus_mode: BonusMode.Fischer }
+    fm.play.clock = ClockState.for_tc(fm.play.tc)
+    fm.play.clock.last_tick_ns = 1_000_000_000u64
+    let _ = fm.advance_play_time(2_000_000_000u64, 1000i64)
+    assert fm.apply_external_uci_move("f2f3")
+    assert fm.play.clock.white_ms == 181_000i64 // -1s + 2s Fischer increment
+    assert fm.apply_external_uci_move("e7e5")
+    assert fm.apply_external_uci_move("g2g4")
+    assert fm.apply_external_uci_move("d8h4")
+    assert fm.play.result == GameResult.BlackWins { reason: 1u8 }
+    assert fm.play.result.label() == "Black wins by checkmate"
+
+    // 2. Famous 14-move Berlin Quick Draw (threefold repetition claim in Pass & Play with Simple Delay)
+    let bd = BoardApp.new()
+    bd.play.mode = AppMode.Playing
+    bd.play.opponent = PlayOpponent.PassAndPlay
+    bd.play.tc = TimeControl { base_ms: 180_000i64, bonus_ms: 3_000i64, bonus_mode: BonusMode.SimpleDelay }
+    bd.play.clock = ClockState.for_tc(bd.play.tc)
+    bd.play.clock.last_tick_ns = 1_000_000_000u64
+    let _ = bd.advance_play_time(3_500_000_000u64, 2500i64)
+    assert bd.play.clock.white_ms == 180_000i64 // protected by 3s Simple Delay!
+    let berlin_moves: [str; 28] = [
+        "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "e1g1", "f6e4",
+        "d2d4", "e4d6", "d4e5", "d6b5", "a2a4", "b5d4", "f3d4", "c6d4",
+        "d1d4", "d7d5", "e5d6", "d8d6", "d4e4", "d6e6", "e4d4", "e6d6",
+        "d4e4", "d6e6", "e4d4", "e6d6",
+    ]
+    let bi = 0u64
+    while bi < 28u64 {
+        assert bd.apply_external_uci_move(berlin_moves[bi])
+        bi = bi + 1u64
+    }
+    assert bd.tree.repetition_level() == chess.RepetitionLevel.Threefold
+    bd.update(Msg.PlayOfferDraw)
+    assert bd.play.result == GameResult.Draw { reason: 9u8 }
+    assert bd.play.result.label() == "Draw by threefold repetition"
+
+    // 3. Lasker's Trap (Albin Countergambit: 1.d4 d5 2.c4 e5 3.dxe5 d4 4.e3 Bb4+ 5.Bd2 dxe3 6.Bxb4 exf2+ 7.Ke2 fxg1=N+!)
+    //    with Bronstein 5 b3 clock refund + Knight underpromotion + 2-tap Resign!
+    let lt = BoardApp.new()
+    lt.play.mode = AppMode.Playing
+    lt.play.opponent = PlayOpponent.PassAndPlay
+    lt.play.tc = TimeControl { base_ms: 300_000i64, bonus_ms: 3_000i64, bonus_mode: BonusMode.Bronstein }
+    lt.play.clock = ClockState.for_tc(lt.play.tc)
+    lt.play.clock.last_tick_ns = 1_000_000_000u64
+    let _ = lt.advance_play_time(3_000_000_000u64, 2000i64)
+    assert lt.apply_external_uci_move("d2d4")
+    assert lt.play.clock.white_ms == 300_000i64 // Bronstein refunded 2s spent (<= 3s cap)!
+    let lasker_moves: [str; 12] = [
+        "d7d5", "c2c4", "e7e5", "d4e5", "d5d4", "e2e3",
+        "f8b4", "c1d2", "d4e3", "d2b4", "e3f2", "e1e2",
+    ]
+    let li = 0u64
+    while li < 12u64 {
+        assert lt.apply_external_uci_move(lasker_moves[li])
+        li = li + 1u64
+    }
+    // Tap f2 -> g1 opens promotion picker -> choose Knight -> fxg1=N+ check!
+    lt.update(Msg.TapSquare { sq: chess.Square { file: 5u8, rank: 1u8 } })
+    lt.update(Msg.TapSquare { sq: chess.Square { file: 6u8, rank: 0u8 } })
+    assert lt.interaction is BoardInteraction.Promoting { .. }
+    lt.update(Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
+    assert lt.current_position().piece_at(chess.Square { file: 6u8, rank: 0u8 }) == .Some(chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.Knight })
+    assert chess.is_in_check(lt.current_position(), chess.Side.White)
+    // Pass & Play Draw -> Cancel -> Resign 2-tap
+    lt.update(Msg.PlayOfferDraw)
+    assert lt.play.pass_play_draw_armed
+    lt.update(Msg.PlayCancelDraw)
+    assert !lt.play.pass_play_draw_armed
+    lt.update(Msg.PlayResignTap)
+    assert lt.play.resign_armed
+    lt.update(Msg.PlayResignTap)
+    assert lt.play.result == GameResult.BlackWins { reason: 3u8 }
+    assert check_invariants(lt).is_empty()
+}
