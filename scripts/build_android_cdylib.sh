@@ -6,7 +6,7 @@ if [ -z "${ANDROID_NDK_HOME:-}" ]; then
     if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
         export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
     elif [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
-        ANDROID_NDK_HOME="$(ls -1d "$ANDROID_HOME/ndk"/* | sort -V | tail -n 1)"
+        ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
         export ANDROID_NDK_HOME
     elif [ -d "/nix/store/ip3lqwcm1jmpqslvncxd0jbj46aa7baw-androidsdk/libexec/android-sdk/ndk/28.2.13676358" ]; then
         export ANDROID_NDK_HOME="/nix/store/ip3lqwcm1jmpqslvncxd0jbj46aa7baw-androidsdk/libexec/android-sdk/ndk/28.2.13676358"

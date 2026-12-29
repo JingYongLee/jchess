@@ -129,6 +129,7 @@ if ! printf '%s\n' "$DYN_INFO" | grep -q 'libwgpu_native\.so'; then
   exit 1
 fi
 
+# shellcheck disable=SC2016
 if ! printf '%s\n' "$DYN_INFO" | grep -E 'RUNPATH|RPATH' | grep -q '\$ORIGIN/lib'; then
   echo "FAIL: jchess-desktop does not have relocatable \$ORIGIN/lib RUNPATH" >&2
   exit 1
