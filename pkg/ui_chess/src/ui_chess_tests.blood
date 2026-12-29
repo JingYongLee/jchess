@@ -1780,16 +1780,16 @@ test "slice5_6 ble j2 protocol, draw revoke, rematch handshake & 60s disconnect 
     host.apply_ble_payload("J2|500|1|DRAW|1|ACCEPT")
     assert host.play.result == GameResult.Ongoing
 
-    // 3. 60s disconnect countdown freezes clocks, duplicate link-down never extends deadline,
+    // 3. 60s disconnect countdown keeps clocks running, duplicate link-down never extends deadline,
     //    and expiry unlocks Claim Victory / Claim Draw!
     host.last_tick_ns = 10_000_000_000u64
     host.play.clock.last_tick_ns = 10_000_000_000u64
     host.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
     assert host.play.ble_recovery is BleRecoveryPhase.Reconnecting { .. }
     let orig_w = host.play.clock.white_ms
-    // Advance 30s -> clocks stay frozen, duplicate link-down does NOT reset deadline
+    // Advance 30s -> active clock keeps running, duplicate link-down does NOT reset deadline
     let _ = host.advance_play_time(40_000_000_000u64, 30_000i64)
-    assert host.play.clock.white_ms == orig_w
+    assert host.play.clock.white_ms == orig_w - 30_000i64
     host.apply_ble_payload("BLE_LINK_LOST|bt_off")
     if host.play.ble_recovery is BleRecoveryPhase.Reconnecting { deadline_ns, remaining_sec } {
         assert deadline_ns == 70_000_000_000u64
@@ -1797,10 +1797,10 @@ test "slice5_6 ble j2 protocol, draw revoke, rematch handshake & 60s disconnect 
     } else {
         assert false
     }
-    // Advance to 70s -> Claimable!
+    // Advance to 70s -> Claimable! Clock kept running (-60s total)
     let _ = host.advance_play_time(70_000_000_000u64, 30_000i64)
     assert host.play.ble_recovery == BleRecoveryPhase.Claimable
-    assert host.play.clock.white_ms == orig_w
+    assert host.play.clock.white_ms == orig_w - 60_000i64
     // Claim Victory -> finishes with reason 7, and conflicting offline claim marks Disputed
     host.update(Msg.BleClaimVictory)
     assert host.play.result == GameResult.WhiteWins { reason: 7u8 }
@@ -2118,4 +2118,78 @@ test "slice2_live_presence_heartbeat_and_rematch_ux" {
     assert !h.play.rematch_offer_sent
     assert !play_capabilities(h).can_request_rematch
     assert check_invariants(h).is_empty()
+}
+
+test "slice3_running_clocks_no_contest_and_resume_sync" {
+    // Case A: Peer absent on peer's turn -> peer's clock keeps running and flags -> present player wins on time!
+    let a = BoardApp.new()
+    a.play.mode = AppMode.Playing
+    a.play.opponent = PlayOpponent.BluetoothPeer
+    a.play.human_side = chess.Side.White
+    a.play.ble_match_id = 700u64
+    a.play.ble_epoch = 1u32
+    a.play.ble_role = BleRole.Host
+    a.play.tc = TimeControl { base_ms: 20_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    a.play.clock = ClockState.for_tc(a.play.tc)
+    a.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 0u32, pending_offer: false }
+    assert a.apply_external_uci_move("e2e4") // Now Black (absent peer)'s turn!
+    a.last_tick_ns = 10_000_000_000u64
+    a.play.clock.last_tick_ns = 10_000_000_000u64
+    a.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
+    let _ = a.advance_play_time(30_000_000_000u64, 20_000i64)
+    assert a.play.result == GameResult.WhiteWins { reason: 2u8 }
+
+    // Case B: Peer absent on local player's turn -> local clock hits 0 -> No contest (absent peer never wins by ghosting!)
+    let b = BoardApp.new()
+    b.play.mode = AppMode.Playing
+    b.play.opponent = PlayOpponent.BluetoothPeer
+    b.play.human_side = chess.Side.White
+    b.play.ble_match_id = 701u64
+    b.play.ble_epoch = 1u32
+    b.play.ble_role = BleRole.Host
+    b.play.tc = TimeControl { base_ms: 15_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    b.play.clock = ClockState.for_tc(b.play.tc)
+    b.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 0u32, pending_offer: false }
+    b.last_tick_ns = 10_000_000_000u64
+    b.play.clock.last_tick_ns = 10_000_000_000u64
+    b.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
+    let _ = b.advance_play_time(25_000_000_000u64, 15_000i64)
+    assert b.play.result == GameResult.Draw { reason: 10u8 }
+    assert b.play.result.label() == "No contest · Opponent disconnected"
+
+    // Case C: BLE_LINK_RECONNECTED -> Synchronizing + sends RESUME -> SYNC reconciles clocks & preserves Guest role!
+    let c = BoardApp.new()
+    c.play.mode = AppMode.Playing
+    c.play.opponent = PlayOpponent.BluetoothPeer
+    c.play.human_side = chess.Side.Black
+    c.play.ble_match_id = 702u64
+    c.play.ble_epoch = 1u32
+    c.play.ble_role = BleRole.Guest
+    c.play.tc = TimeControl { base_ms: 180_000i64, bonus_ms: 3_000i64, bonus_mode: BonusMode.Bronstein }
+    c.play.clock = ClockState.for_tc(c.play.tc)
+    c.ble = BleSessionState.Playing { role: BleRole.Guest, peer_name: "Host", seq: 0u32, pending_offer: false }
+    c.last_tick_ns = 10_000_000_000u64
+    c.play.clock.last_tick_ns = 10_000_000_000u64
+    c.apply_ble_payload("BLE_LINK_LOST|gatt_disc")
+    let _ = c.drain_host_effects()
+    c.apply_ble_payload("BLE_LINK_RECONNECTED")
+    assert c.play.ble_recovery is BleRecoveryPhase.Synchronizing { .. }
+    let r_fx = c.drain_host_effects()
+    let sent_resume = false
+    for e in r_fx {
+        if e is HostEffect.BleCommand { cmd } {
+            if cmd.contains("|RESUME|") { sent_resume = true }
+        }
+    }
+    assert sent_resume
+    c.apply_ble_payload("J2|702|1|SYNC|0|0|0|170000|180000|10000|0")
+    assert c.play.ble_recovery == BleRecoveryPhase.Connected
+    assert c.play.clock.white_ms == 170_000i64
+    assert c.play.clock.turn_spent_ms == 10_000i64
+    if c.ble is BleSessionState.Playing { role, .. } {
+        assert role == BleRole.Guest
+    } else {
+        assert false
+    }
+    assert check_invariants(c).is_empty()
 }

@@ -714,6 +714,18 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             let _ = Bridge.clip_push_req(std.bytes.of_str("CLOUD_EVAL:${cf}").view_of())
         }
     }
+    drain_host_ipc_events(mut s)
+}
+
+/// Drains queued Android host IPC events (BLE moves/packets, OAuth, Explorer, Maia-2, clipboard)
+/// so incoming BLE moves and RESUME/SYNC packets are ALWAYS applied BEFORE chess clocks tick!
+priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
+    let scratch = Vec.with_capacity<u8>(65536u64)
+    let k = 0u64
+    while k < 65536u64 {
+        scratch.push(0u8)
+        k = k + 1u64
+    }
     let clip_drained = 0u64
     while clip_drained < 8u64 {
         let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
@@ -732,21 +744,19 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         }
         let clip_text = if raw_clip_text.starts_with("FILE_PAYLOAD|") {
             let p = raw_clip_text.replace("FILE_PAYLOAD|", "")
-            provide { std.sys.SystemFs } {
-                let loaded_opt: Option<str> = try {
-                    let bytes = std.sys.Fs.read(p)?
-                    .Some(std.text.from_utf8_lossy(bytes.view_of()))
-                } catch {
-                    std.sys.IoError { .. } => .None
-                }
-                let _ = try {
-                    std.sys.Fs.remove(p)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                loaded_opt ?? ""
+            let loaded_opt: Option<str> = try {
+                let bytes = std.sys.Fs.read(p)?
+                .Some(std.text.from_utf8_lossy(bytes.view_of()))
+            } catch {
+                std.sys.IoError { .. } => .None
             }
+            let _ = try {
+                std.sys.Fs.remove(p)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            loaded_opt ?? ""
         } else {
             raw_clip_text
         }
@@ -1043,6 +1053,10 @@ pub fn blood_android_event(
             let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
             ui.android.route(mut s.surface.inner.window, mut s.app, ev)
         } else if kind == ui.engine.EV_TICK {
+            // Drain queued BLE/IPC packets BEFORE ticking chess clocks so incoming moves never false-flag!
+            provide { Bridge, std.sys.SystemFs } {
+                drain_host_ipc_events(mut s)
+            }
             // EV_TICK: tick chess clock + resign auto-disarm + animations, upload SVG atlases, pump engine, render frame
             let dt_ms: i64 = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
                 ((now_ns - s.last_tick_ns) / 1_000_000u64).to_i64()

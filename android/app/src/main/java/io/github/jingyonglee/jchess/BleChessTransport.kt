@@ -165,6 +165,7 @@ class BleChessTransport(
                             connectedGuest = device
                             txQueue.clear()
                             txInFlight = false
+                            onEvent("BLE_LINK_RECONNECTED")
                             onEvent("BLE_STATUS|Challenger connected · Waiting for accept")
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             connectedGuest = null

@@ -1799,19 +1799,75 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             } else if pkt.kind == "RESUME" || pkt.kind == "SYNC" {
                 if same_session && s.play.is_active() && s.play.result == GameResult.Ongoing {
                     let sp = pkt.payload.split("|")
+                    let peer_ply = if sp.len() >= 1u64 {
+                        try { std.text.parse_u64(sp[0u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                    } else {
+                        0u64
+                    }
+                    let local_ply = if s.tree.branch_path().len() > 0u64 { s.tree.branch_path().len() - 1u64 } else { 0u64 }
                     if sp.len() >= 4u64 {
                         let rw = try { std.text.parse_i64(sp[2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => s.play.clock.white_ms }
                         let rb = try { std.text.parse_i64(sp[3u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => s.play.clock.black_ms }
-                        s.play.clock.white_ms = std.num.max(0i64, rw)
-                        s.play.clock.black_ms = std.num.max(0i64, rb)
+                        let cw = std.num.max(0i64, rw)
+                        let cb = std.num.max(0i64, rb)
+                        if peer_ply > local_ply || pkt.kind == "SYNC" {
+                            s.play.clock.white_ms = cw
+                            s.play.clock.black_ms = cb
+                        } else {
+                            // Equal ply RESUME: conservative lower bound preserves elapsed running time
+                            s.play.clock.white_ms = std.num.min(s.play.clock.white_ms, cw)
+                            s.play.clock.black_ms = std.num.min(s.play.clock.black_ms, cb)
+                        }
                     }
+                    if sp.len() >= 6u64 {
+                        let r_spent = try { std.text.parse_i64(sp[4u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => s.play.clock.turn_spent_ms }
+                        let r_delay = try { std.text.parse_i64(sp[5u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => s.play.clock.delay_remaining_ms }
+                        s.play.clock.turn_spent_ms = std.num.max(0i64, r_spent)
+                        s.play.clock.delay_remaining_ms = std.num.max(0i64, r_delay)
+                    }
+                    let was_recovering = s.play.ble_recovery != BleRecoveryPhase.Connected
                     s.play.clock.last_tick_ns = s.last_tick_ns
                     s.play.ble_recovery = BleRecoveryPhase.Connected
+                    s.play.ble_last_rx_ns = s.last_tick_ns
+                    s.play.ble_missed_pongs = 0u8
                     if s.ble is BleSessionState.Reconnecting { peer_name } {
                         s.ble = BleSessionState.Playing { role: s.play.ble_role, peer_name: peer_name.clone(), seq: pkt.id.to_u32(), pending_offer: false }
                     }
+                    if pkt.kind == "RESUME" && (s.play.ble_role == BleRole.Host || was_recovering) {
+                        let sync_pl = s.build_ble_sync_payload()
+                        let sync_pkt = encode_j2(J2Packet {
+                            match_id: s.play.ble_match_id,
+                            epoch: s.play.ble_epoch,
+                            kind: "SYNC",
+                            id: local_ply,
+                            payload: sync_pl,
+                        })
+                        s.push_effect(HostEffect.BleCommand { cmd: "J2:${sync_pkt}" })
+                    }
+                    s.checkpoint_active_match()
                 }
             }
+        }
+        return
+    }
+    if payload == "BLE_LINK_RECONNECTED" {
+        if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer && s.play.result == GameResult.Ongoing && s.play.ble_recovery != BleRecoveryPhase.Connected {
+            let (dl, rem_s) = match s.play.ble_recovery {
+                BleRecoveryPhase.Reconnecting { deadline_ns, remaining_sec } => (deadline_ns, remaining_sec),
+                BleRecoveryPhase.Synchronizing { deadline_ns, remaining_sec } => (deadline_ns, remaining_sec),
+                _ => (s.last_tick_ns + BLE_RECONNECT_GRACE_NS, 60i32),
+            }
+            s.play.ble_recovery = BleRecoveryPhase.Synchronizing { deadline_ns: dl, remaining_sec: rem_s }
+            let local_ply = if s.tree.branch_path().len() > 0u64 { s.tree.branch_path().len() - 1u64 } else { 0u64 }
+            let res_pl = s.build_ble_sync_payload()
+            let res_pkt = encode_j2(J2Packet {
+                match_id: s.play.ble_match_id,
+                epoch: s.play.ble_epoch,
+                kind: "RESUME",
+                id: local_ply,
+                payload: res_pl,
+            })
+            s.push_effect(HostEffect.BleCommand { cmd: "J2:${res_pkt}" })
         }
         return
     }
@@ -2807,9 +2863,29 @@ priv fn BoardApp.start_ble_rematch_session(mut s: BoardApp, new_match_id: u64) {
     s.on_position_changed()
 }
 
+priv fn BoardApp.build_ble_sync_payload(s: BoardApp) -> str {
+    let path = s.tree.branch_path()
+    let moves_uci = ""
+    let pi = 1u64
+    while pi < path.len() {
+        let nid = path[pi]
+        let p_pos = s.tree.nodes[path[pi - 1u64]].pos
+        if s.tree.nodes[nid].mv is .Some(mv) {
+            let u = mv.to_uci(p_pos.chess960)
+            moves_uci = if moves_uci.is_empty() { u } else { "${moves_uci} ${u}" }
+        }
+        pi = pi + 1u64
+    }
+    let ply = if path.len() > 0u64 { path.len() - 1u64 } else { 0u64 }
+    let digest = compute_moves_digest(moves_uci)
+    "${ply}|${digest}|${s.play.clock.white_ms}|${s.play.clock.black_ms}|${s.play.clock.turn_spent_ms}|${s.play.clock.delay_remaining_ms}"
+}
+
 /// Shared host-loop time advancement for Android, Desktop, and iOS.
 /// Enforces strict clock-before-AI ordering: elapsed time is charged and flags settle
-/// BEFORE any delayed AI move fires. Freezes chess clocks during BLE disconnect recovery.
+/// BEFORE any delayed AI move fires. Keeps chess clocks running during BLE disconnect recovery:
+/// - Peer absent on peer's turn: peer flags -> provisional time win for present player.
+/// - Peer absent on local player's turn: local clock hitting 0 -> `No contest` (never a ghosting win!).
 pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
     let dirty = false
     s.last_tick_ns = now_ns
@@ -2822,9 +2898,10 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
         dirty = true
     }
     if s.play.is_active() && s.play.result == GameResult.Ongoing {
+        let is_ble_disconnected = s.play.opponent == PlayOpponent.BluetoothPeer && s.play.ble_recovery != BleRecoveryPhase.Connected
+        // 1. Advance 60s abandonment grace countdown independently of chess clocks
         match s.play.ble_recovery {
             BleRecoveryPhase.Reconnecting { deadline_ns, remaining_sec } => {
-                s.play.clock.last_tick_ns = now_ns
                 if now_ns >= deadline_ns {
                     s.play.ble_recovery = BleRecoveryPhase.Claimable
                     dirty = true
@@ -2837,7 +2914,6 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
                 }
             },
             BleRecoveryPhase.Synchronizing { deadline_ns, remaining_sec } => {
-                s.play.clock.last_tick_ns = now_ns
                 if now_ns >= deadline_ns {
                     s.play.ble_recovery = BleRecoveryPhase.Claimable
                     dirty = true
@@ -2849,19 +2925,23 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
                     }
                 }
             },
-            BleRecoveryPhase.Claimable => {
-                s.play.clock.last_tick_ns = now_ns
-            },
-            BleRecoveryPhase.Connected => {
-                if s.play.tc.base_ms > 0i64 {
-                    if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
-                        s.finish_game(flag_res)
-                    } else if s.play.clock.just_crossed_low {
-                        s.push_effect(HostEffect.PlaySfx { name: "low_time" })
-                    }
-                    dirty = true
+            _ => {},
+        }
+        // 2. Keep active player's chess clock running (even during BLE disconnect recovery!)
+        if s.play.tc.base_ms > 0i64 {
+            let active_side = s.current_position().side
+            if s.play.clock.tick(s.play.tc, active_side, now_ns) is .Some(flag_res) {
+                if is_ble_disconnected && active_side == s.play.human_side {
+                    // Case B: local player's clock hit 0 while opponent was absent & board locked -> No contest!
+                    s.finish_game(GameResult.Draw { reason: 10u8 })
+                } else {
+                    // Normal flag OR Case A (absent peer flagged on their own turn)
+                    s.finish_game(flag_res)
                 }
-            },
+            } else if s.play.clock.just_crossed_low {
+                s.push_effect(HostEffect.PlaySfx { name: "low_time" })
+            }
+            dirty = true
         }
     }
     if s.tick_pending_ai_move(dt_ms) {
@@ -6304,7 +6384,7 @@ priv fn draw_desktop_split_workbench(
                     match s.play.ble_recovery {
                         BleRecoveryPhase.Reconnecting { remaining_sec, .. } => {
                             v.row("ble_rec_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
-                                v.text("ble_rec_t", "Peer disconnected · Clocks paused · ${remaining_sec}s", kit.text_primary)
+                                v.text("ble_rec_t", "Peer disconnected · Clock running · ${remaining_sec}s", kit.text_primary)
                             }
                         },
                         BleRecoveryPhase.Synchronizing { remaining_sec, .. } => {
@@ -6505,7 +6585,7 @@ priv fn draw_two_tab_workspace(
             match s.play.ble_recovery {
                 BleRecoveryPhase.Reconnecting { remaining_sec, .. } => {
                     v.row("ble_rec_b", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
-                        v.text("ble_rec_t", "Peer disconnected · Clocks paused · ${remaining_sec}s", kit.text_primary)
+                        v.text("ble_rec_t", "Peer disconnected · Clock running · ${remaining_sec}s", kit.text_primary)
                     }
                 },
                 BleRecoveryPhase.Synchronizing { remaining_sec, .. } => {
