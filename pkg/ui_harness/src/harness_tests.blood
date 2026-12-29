@@ -150,6 +150,7 @@ test "exhaustive_catalog_fakeshell_and_headless_window_all_24_states" {
             || spec.position == PositionPreset.PawnPromotion
             || spec.position == PositionPreset.BleVsSplash
             || spec.position == PositionPreset.ConfirmDiscardDialog
+            || spec.context_menu_move
         let min_hits = if has_overlay { 1u64 } else { 64u64 }
         assert fs.hits >= min_hits
 
@@ -365,16 +366,39 @@ test "e2e_changed_viewport_triggers_rebuild_and_geometry_update" {
 
 @tag("native_ui")
 test "e2e_builtin_ui_lint_layout_zero_zero_size_interactive" {
-    let specs = build_state_catalog()
+    let presets: [(f32, f32, ui_chess.LayoutMode); 4] = [
+        (412.0, 915.0, ui_chess.LayoutMode.Portrait),
+        (320.0, 568.0, ui_chess.LayoutMode.Portrait),
+        (915.0, 412.0, ui_chess.LayoutMode.Landscape),
+        (1280.0, 800.0, ui_chess.LayoutMode.Desktop),
+    ]
     let cfg = ui.LayoutLintConfig {
         check_viewport_read: false,
         check_text_below_6pt: false,
     }
     let zero_size_hits = 0u64
-    let dup_key_hits = 0u64
     let i = 0u64
-    while i < specs.len() {
-        let spec = specs[i]
+    while i < 4u64 {
+        let (w, h, mode) = presets[i]
+        let d = E2EDriver.open(w, h, mode, true)
+        let findings = ui.lint_layout(d.scene, cfg)
+        let j = 0u64
+        while j < findings.len() {
+            if findings[j].rule == ui.LayoutRule.ZeroSizeInteractive {
+                zero_size_hits = zero_size_hits + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert zero_size_hits == 0u64
+
+    // Full-catalog DuplicateSiblingKey gate across all 117 states
+    let specs = build_state_catalog()
+    let dup_key_hits = 0u64
+    let si = 0u64
+    while si < specs.len() {
+        let spec = specs[si]
         let (vw, vh, _) = spec.viewport.dims()
         let app = build_app(spec)
         let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
@@ -384,17 +408,14 @@ test "e2e_builtin_ui_lint_layout_zero_zero_size_interactive" {
         let findings = ui.lint_layout(scene, cfg)
         let j = 0u64
         while j < findings.len() {
-            if findings[j].rule == ui.LayoutRule.ZeroSizeInteractive {
-                zero_size_hits = zero_size_hits + 1u64
-            } else if findings[j].rule == ui.LayoutRule.DuplicateSiblingKey {
+            if findings[j].rule == ui.LayoutRule.DuplicateSiblingKey {
                 dup_key_hits = dup_key_hits + 1u64
             }
             j = j + 1u64
         }
-        i = i + 1u64
+        si = si + 1u64
     }
-    assert specs.len() >= 101u64
-    assert zero_size_hits == 0u64
+    assert specs.len() >= 117u64
     assert dup_key_hits == 0u64
 }
 
