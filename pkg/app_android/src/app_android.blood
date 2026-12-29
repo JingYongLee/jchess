@@ -336,8 +336,10 @@ priv fn sync_android_engine_focus(mut s: Session) {
 
     // 1c. Play mode: AI move generation (Maia-2 or Stockfish/Patricia/Berserk)
     let pos_now = s.app.current_position()
+    let c960_cmds = s.engine_session.set_chess960(pos_now.chess960)
+    enqueue_uci_cmds(mut s, move c960_cmds)
     if s.app.play.is_ai_turn(pos_now.side) {
-        if s.app.play.opponent == ui_chess.PlayOpponent.Maia2 {
+        if s.app.play.opponent == ui_chess.PlayOpponent.Maia2 && !pos_now.chess960 {
             if s.app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(mp) } {
                 if !mp.top_moves.is_empty() && s.app.play.pending_ai_move.is_none() {
                     let mv_uci = mp.top_moves[0u64].uci_move.clone()
@@ -348,11 +350,19 @@ priv fn sync_android_engine_focus(mut s: Session) {
             return
         }
         if s.app.play.ai_requested_cursor != .Some(s.app.tree.cursor) {
-            let fen = pos_now.to_fen()
-            s.pending_uci_cmds.push("stop")
-            s.pending_uci_cmds.push("position fen ${fen}")
-            s.pending_uci_cmds.push("go movetime 350")
+            let base_req = s.app.current_search_request()
+            let ai_req = engine.SearchRequest {
+                gen: base_req.gen,
+                root_fen: base_req.root_fen,
+                moves_uci: base_req.moves_uci,
+                side_to_move: base_req.side_to_move,
+                movetime_ms: .Some(350u64),
+                nodes: .None,
+            }
+            let cmds = s.engine_session.request_search(move ai_req)
+            enqueue_uci_cmds(mut s, move cmds)
             s.app.play.ai_requested_cursor = .Some(s.app.tree.cursor)
+            s.last_engine_gen = .Some(base_req.gen)
         }
         return
     }
@@ -498,11 +508,12 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                     },
                 }
             } else if s.app.play.is_ai_turn(s.app.current_position().side) && line.starts_with("bestmove ") {
-                let parts = line.split(" ")
-                if parts.len() >= 2u64 {
-                    let bm = parts[1u64].clone()
-                    if s.app.enqueue_ai_move(bm) {
-                        s.dirty = true
+                // Generation-tagged bestmove gate: ignore stale bestmoves drained from prior searches
+                if s.engine_session.snapshot.gen == s.app.analysis_inbox.focus_gen {
+                    if s.engine_session.snapshot.bestmove is .Some(bm) {
+                        if s.app.play.pending_ai_move.is_none() && s.app.enqueue_ai_move(bm) {
+                            s.dirty = true
+                        }
                     }
                 }
             } else if !(s.app.review_state is ui_chess.ReviewState.Running { .. }) && !s.engine_session.snapshot.pvs.is_empty() {

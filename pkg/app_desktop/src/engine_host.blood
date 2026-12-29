@@ -564,14 +564,29 @@ pub fn DesktopEngineHost.step(
                 },
             }
 
+            // Sync runtime UCI_Chess960 option on primary engine before dispatching search
+            let c960_cmds = eng.session.set_chess960(app.current_position().chess960)
+            for cc in c960_cmds {
+                send_raw_safe(mut eng, cc)
+            }
+
             // Normal live / AI search when not in review and options are synced
+            let is_ai_turn_now = app.play.is_ai_turn(app.current_position().side)
             if !review_running
                 && !host.slots[0u64].pending_opts_sync
-                && (!app.engine_paused || app.play.is_ai_turn(app.current_position().side))
+                && (!app.engine_paused || is_ai_turn_now)
             {
                 let want_gen = app.analysis_inbox.focus_gen
                 if host.slots[0u64].last_gen != .Some(want_gen) {
-                    let req = app.current_search_request()
+                    let base_req = app.current_search_request()
+                    let req = engine.SearchRequest {
+                        gen: base_req.gen,
+                        root_fen: base_req.root_fen,
+                        moves_uci: base_req.moves_uci,
+                        side_to_move: base_req.side_to_move,
+                        movetime_ms: if is_ai_turn_now { .Some(350u64) } else { base_req.movetime_ms },
+                        nodes: base_req.nodes,
+                    }
                     let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
                     if ok {
                         host.slots[0u64].last_gen = .Some(want_gen)

@@ -427,3 +427,54 @@ test "desktop_budget_planner_cpu_split_leases_and_gpu_headroom" {
     assert LineOutcome.Timeout != LineOutcome.Eof
     assert PumpOutcome.Lines { count: 3u64 } != PumpOutcome.Eof
 }
+
+test "runtime_uci_chess960_option_sync_and_capabilities" {
+    assert !capabilities_for_id("maia2").chess960
+    assert !capabilities_for_id("unknown-engine").chess960
+    assert capabilities_for_id("stockfish").chess960
+
+    let sess = Session.new(Config {})
+    let _ = sess.start()
+    let _ = sess.on_line("id name Stockfish 19")
+    let _ = sess.on_line("option name UCI_Chess960 type check default false")
+    let _ = sess.on_line("uciok")
+    let _ = sess.on_line("readyok")
+    assert sess.state == State.Ready
+    assert !sess.synced_chess960
+
+    // Start standard search (gen=1)
+    let c1 = sess.request_search(SearchRequest {
+        gen: 1u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert c1.len() == 2u64
+    assert sess.state == State.Searching { gen: 1u64 }
+
+    // Switch to Chess960 mid-search -> emits `stop`, queues new search (gen=2)
+    let c_stop = sess.set_chess960(true)
+    assert c_stop.len() == 1u64 && c_stop[0u64] == "stop"
+    let c_q = sess.request_search(SearchRequest {
+        gen: 2u64,
+        root_fen: chess.chess960_startpos(518u32).to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+        movetime_ms: .Some(350u64),
+    })
+    assert c_q.is_empty()
+
+    // Old bestmove drains -> emits `setoption name UCI_Chess960 value true` + `isready` -> SyncingOptions
+    let c_opt = sess.on_line("bestmove e2e4")
+    assert sess.state == State.SyncingOptions
+    assert c_opt.len() == 2u64
+    assert c_opt[0u64] == "setoption name UCI_Chess960 value true"
+    assert c_opt[1u64] == "isready"
+
+    // readyok completes sync -> dispatches queued gen=2 bounded search
+    let c_go = sess.on_line("readyok")
+    assert sess.synced_chess960
+    assert sess.state == State.Searching { gen: 2u64 }
+    assert c_go.len() == 2u64
+    assert c_go[1u64] == "go movetime 350"
+}
