@@ -56,9 +56,11 @@ class JchessDeviceE2ETest {
         val lichessHeader = device.wait(Until.findObject(By.descContains("Lichess")), 5_000L)
         assertNotNull("Settings top Lichess section not visible after Menu -> Settings transition", lichessHeader)
 
-        // 5. Dismiss Settings via system Back
+        // 5. First Back pops Settings -> Menu (revealing Play Game); second Back closes Menu
         device.pressBack()
-        assertNotNull("Menu button not restored after Back", device.wait(Until.findObject(By.desc("Menu")), 5_000L))
+        assertNotNull("Play Game in Menu not restored after first Back from Settings", device.wait(Until.findObject(By.descContains("Play Game")), 5_000L))
+        device.pressBack()
+        assertNotNull("Menu button not restored after second Back", device.wait(Until.findObject(By.desc("Menu")), 5_000L))
 
         // 6. Assert zero INVARIANT_VIOLATION lines in logcat
         val logcat = device.executeShellCommand("logcat -d")

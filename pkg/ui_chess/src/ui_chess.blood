@@ -116,6 +116,8 @@ pub enum Msg {
     ToggleReducedMotion
     ToggleSurfaceMode
     OpenSheet { kind: SheetKind }
+    PushSheet { kind: SheetKind }
+    SheetBack
     CloseSheet
     ResetBoard
     PollAnalysis
@@ -333,6 +335,7 @@ pub struct BoardApp {
     pub system_reduced_motion: bool = false
     pub interaction: BoardInteraction = BoardInteraction.Idle
     pub sheet: SheetState = SheetState.Closed
+    pub sheet_back_stack: Vec<SheetKind> = Vec.new<SheetKind>()
     pub confirm_dialog: ConfirmDialogState = ConfirmDialogState.None
     pub banner: StatusBanner = StatusBanner.None
     pub opening_eco: str = ""
@@ -427,6 +430,8 @@ pub struct BoardApp {
     pub chesscom_selected_month: str = ""
     pub chesscom_games: Vec<ChessComGameItem> = Vec.new<ChessComGameItem>()
     pub chesscom_status: ChessComLoadStatus = ChessComLoadStatus.Idle
+    pub chesscom_req_gen: u64 = 0u64
+    pub chesscom_req_active: bool = false
     pub invariant_mode: InvariantMode = InvariantMode.Off
 }
 
@@ -493,9 +498,221 @@ pub fn BoardApp.refresh_opening(mut s: BoardApp) {
     }
 }
 
+/// Checks whether `node_id` is reachable from root `0` in `s.tree` (matching `MoveTree.go_to`
+/// plus full ancestor walk so detached subtrees after `delete_variation` are never valid).
+pub fn BoardApp.is_node_reachable(s: BoardApp, node_id: u64, allow_root: bool) -> bool {
+    let n = s.tree.nodes.len()
+    if node_id >= n {
+        return false
+    }
+    if node_id == 0u64 {
+        return allow_root
+    }
+    let cur = node_id
+    let steps = 0u64
+    while cur != 0u64 {
+        if steps >= n {
+            return false
+        }
+        match s.tree.nodes[cur].parent {
+            .Some(p) => {
+                if p >= n {
+                    return false
+                }
+                cur = p
+            },
+            .None => return false,
+        }
+        steps = steps + 1u64
+    }
+    true
+}
+
+pub fn BoardApp.is_sheet_kind_valid(s: BoardApp, kind: SheetKind) -> bool {
+    match kind {
+        SheetKind.MoveContext { node_id } => s.is_node_reachable(node_id, false),
+        SheetKind.MoveNote { node_id } => s.is_node_reachable(node_id, true),
+        _ => true,
+    }
+}
+
+priv fn BoardApp.init_sheet_on_enter(mut s: BoardApp, kind: SheetKind) {
+    if kind == SheetKind.BoardEditor {
+        s.editor_pos = s.current_position().duplicate()
+    } else if kind == SheetKind.PlaySetup || kind == SheetKind.BluetoothPlay {
+        s.play_draft = PlaySetupDraft.from_session(s.play, s.play_setup_960, s.new_game_960_num)
+        s.play_setup_step = 0u8
+        if kind == SheetKind.BluetoothPlay {
+            s.play_hub_mode = 2u8
+            s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
+        }
+    } else if kind == SheetKind.ChessComImport {
+        if s.chesscom_input.is_empty() && !s.chesscom_username.is_empty() {
+            s.chesscom_input = s.chesscom_username.clone()
+            s.chesscom_input_anchor = s.chesscom_username.len
+            s.chesscom_input_caret = s.chesscom_username.len
+        }
+        if !s.chesscom_username.is_empty() && s.chesscom_archives.is_empty() {
+            s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+            s.chesscom_req_active = true
+            s.chesscom_status = ChessComLoadStatus.LoadingArchives
+            s.push_effect(HostEffect.FetchChessComArchives { username: s.chesscom_username.clone() })
+        }
+    }
+}
+
+/// Closes all open sheets, clears the navigation back-stack, and resets drag/settle state.
+pub fn BoardApp.close_all_sheets(mut s: BoardApp) {
+    s.sheet = SheetState.Closed
+    s.sheet_back_stack.clear()
+    s.sheet_dragging = false
+    s.sheet_drag_dy = 0.0
+    s.sheet_settle = SheetSettleState.Idle
+    s.play_setup_step = 0u8
+}
+
+/// Opens a root-level sheet, clearing any previous back-stack.
+pub fn BoardApp.open_sheet_root(mut s: BoardApp, kind: SheetKind) {
+    if !s.is_sheet_kind_valid(kind) {
+        s.close_all_sheets()
+        return
+    }
+    s.sheet_back_stack.clear()
+    s.sheet_dragging = false
+    s.sheet_drag_dy = 0.0
+    s.sheet_settle = SheetSettleState.Idle
+    s.init_sheet_on_enter(kind)
+    s.sheet = SheetState.Open { kind }
+    s.interaction = BoardInteraction.Idle
+}
+
+/// Pushes a nested sheet onto the back-stack (max depth 6, duplicate-kind unwind, same-kind no-op).
+pub fn BoardApp.push_sheet(mut s: BoardApp, kind: SheetKind) {
+    if !s.is_sheet_kind_valid(kind) {
+        return
+    }
+    let cur_opt: Option<SheetKind> = match s.sheet {
+        SheetState.Open { kind: cur } => .Some(cur),
+        SheetState.Closed => .None,
+    }
+    let .Some(cur) = cur_opt else {
+        s.open_sheet_root(kind)
+        return
+    }
+    if cur == kind || cur.scroll_key() == kind.scroll_key() {
+        return
+    }
+    // If target kind already exists in the back-stack, unwind to it instead of creating a cycle.
+    let dup_idx: Option<u64> = .None
+    let i = 0u64
+    while i < s.sheet_back_stack.len() {
+        if s.sheet_back_stack[i].scroll_key() == kind.scroll_key() {
+            dup_idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    if dup_idx is .Some(idx) {
+        let kept = Vec.with_capacity<SheetKind>(idx)
+        let k = 0u64
+        while k < idx {
+            kept.push(s.sheet_back_stack[k])
+            k = k + 1u64
+        }
+        s.sheet_back_stack = kept
+        s.sheet_dragging = false
+        s.sheet_drag_dy = 0.0
+        s.sheet_settle = SheetSettleState.Idle
+        s.sheet = SheetState.Open { kind }
+        s.interaction = BoardInteraction.Idle
+        return
+    }
+    // Enforce max stack depth (6) cleanly without dropping the root.
+    if s.sheet_back_stack.len() >= 6u64 {
+        return
+    }
+    s.sheet_back_stack.push(cur)
+    s.sheet_dragging = false
+    s.sheet_drag_dy = 0.0
+    s.sheet_settle = SheetSettleState.Idle
+    s.init_sheet_on_enter(kind)
+    s.sheet = SheetState.Open { kind }
+    s.interaction = BoardInteraction.Idle
+}
+
+/// Unified Back / Escape precedence:
+/// 1. ConfirmDialog -> dismiss
+/// 2. Promotion picker -> cancel
+/// 3. PlaySetup Step 2 -> Step 1 (preserving draft)
+/// 4. Non-empty sheet_back_stack -> pop parent without re-running fresh-entry initializers
+/// 5. Otherwise -> close_all_sheets()
+pub fn BoardApp.pop_sheet_or_close(mut s: BoardApp) {
+    if s.confirm_dialog is ConfirmDialogState.Pending { .. } {
+        s.confirm_dialog = ConfirmDialogState.None
+        return
+    }
+    if s.interaction.pending_promotion().is_some() {
+        s.interaction = BoardInteraction.Idle
+        return
+    }
+    if s.sheet == (SheetState.Open { kind: SheetKind.PlaySetup }) && s.play_setup_step == 1u8 {
+        s.play_setup_step = 0u8
+        s.sheet_dragging = false
+        s.sheet_drag_dy = 0.0
+        s.sheet_settle = SheetSettleState.Idle
+        return
+    }
+    if !s.sheet_back_stack.is_empty() {
+        let last_idx = s.sheet_back_stack.len() - 1u64
+        let parent = s.sheet_back_stack[last_idx]
+        let next_stack = Vec.with_capacity<SheetKind>(last_idx)
+        let i = 0u64
+        while i < last_idx {
+            next_stack.push(s.sheet_back_stack[i])
+            i = i + 1u64
+        }
+        s.sheet_back_stack = next_stack
+        s.sheet_dragging = false
+        s.sheet_drag_dy = 0.0
+        s.sheet_settle = SheetSettleState.Idle
+        s.sheet = SheetState.Open { kind: parent }
+        s.interaction = BoardInteraction.Idle
+        s.prune_invalid_sheets()
+        return
+    }
+    s.close_all_sheets()
+}
+
+/// Removes any stacked or active `MoveContext` / `MoveNote` frames whose `node_id` became detached.
+pub fn BoardApp.prune_invalid_sheets(mut s: BoardApp) {
+    if !s.sheet_back_stack.is_empty() {
+        let valid = Vec.with_capacity<SheetKind>(s.sheet_back_stack.len())
+        for k in s.sheet_back_stack {
+            if s.is_sheet_kind_valid(k) {
+                valid.push(k)
+            }
+        }
+        s.sheet_back_stack = valid
+    }
+    if s.sheet is SheetState.Open { kind } {
+        if !s.is_sheet_kind_valid(kind) {
+            if !s.sheet_back_stack.is_empty() {
+                s.pop_sheet_or_close()
+            } else {
+                s.close_all_sheets()
+            }
+        }
+    }
+}
+
 /// Applies a response payload from the Desktop or Android Chess.com PubAPI client.
 pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
+    // Drop stale async responses if the user explicitly tapped Forget after issuing a request.
+    if s.chesscom_req_gen > 0u64 && !s.chesscom_req_active {
+        return
+    }
     if payload.starts_with("CHESSCOM_ERR|") {
+        s.chesscom_req_active = false
         let parts = std.text.split(payload, "|")
         let code = if parts.len() > 1u64 { parts[1u64].clone() } else { "NET" }
         let msg = if parts.len() > 2u64 { parts[2u64].clone() } else { "Could not reach Chess.com." }
@@ -526,17 +743,27 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
         if !s.chesscom_archives.is_empty() {
             let newest = s.chesscom_archives[0u64].clone()
             s.chesscom_selected_month = newest.clone()
+            s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+            s.chesscom_req_active = true
             s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: newest.clone() }
             s.push_effect(HostEffect.FetchChessComMonthGames {
                 username: s.chesscom_username.clone(),
                 year_month: newest,
             })
         } else {
+            s.chesscom_req_active = false
             s.chesscom_status = ChessComLoadStatus.Ready
         }
         return
     }
     if payload.starts_with("CHESSCOM_GAMES|") {
+        let hdr_line = std.text.split(payload, "\n")[0u64]
+        let hdr_parts = std.text.split(hdr_line, "|")
+        let resp_ym = if hdr_parts.len() > 1u64 { hdr_parts[1u64].trim() } else { "" }
+        if !s.chesscom_selected_month.is_empty() && !resp_ym.is_empty() && resp_ym != s.chesscom_selected_month {
+            return
+        }
+        s.chesscom_req_active = false
         s.chesscom_games.clear()
         let first = true
         for line in payload.split("\n") {
@@ -1085,7 +1312,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.review_state = ReviewState.Idle
         s.ble_pending_challenge = .None
         s.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: peer_lbl, seq: 0u32, pending_offer: false }
-        s.sheet = SheetState.Closed
+        s.close_all_sheets()
         s.on_position_changed()
     } else if payload.starts_with("BLE_READY|") {
         let raw = payload.replace("BLE_READY|", "")
@@ -1140,7 +1367,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.review_state = ReviewState.Idle
         s.ble_pending_challenge = .None
         s.ble = BleSessionState.Playing { role: BleRole.Guest, peer_name: host_name, seq: 0u32, pending_offer: false }
-        s.sheet = SheetState.Closed
+        s.close_all_sheets()
         s.on_position_changed()
     } else if payload == "BLE_PREFLIGHT|READY" {
         s.ble_preflight = BlePreflightState.Ready
@@ -1175,7 +1402,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.tree = chess.MoveTree.startpos()
         s.interaction = BoardInteraction.Idle
         s.ble = BleSessionState.Playing { role, peer_name: "Nearby Peer", seq: 0u32, pending_offer: false }
-        s.sheet = SheetState.Closed
+        s.close_all_sheets()
         s.on_position_changed()
     } else if payload.starts_with("BLE_MOVE|") {
         if !s.play.is_active() || s.play.opponent != PlayOpponent.BluetoothPeer || s.play.result != GameResult.Ongoing {
@@ -1399,6 +1626,7 @@ pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
         s.banner = StatusBanner.None
+        s.prune_invalid_sheets()
         s.on_position_changed()
         true
     } catch {
@@ -1423,6 +1651,7 @@ pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
         s.banner = StatusBanner.None
+        s.prune_invalid_sheets()
         s.on_position_changed()
         true
     } catch {
@@ -1672,7 +1901,7 @@ pub fn BoardApp.tick_sheet_settle(mut s: BoardApp, dt_ms: i64) -> bool {
         s.sheet_settle = SheetSettleState.Idle
         s.sheet_drag_dy = 0.0
         if was_dismiss {
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
         }
         return true
     }
@@ -1697,9 +1926,7 @@ pub fn BoardApp.tick_sheet_settle(mut s: BoardApp, dt_ms: i64) -> bool {
             let inc = std.num.max(rem * k, min_step * 1.4)
             let next = s.sheet_drag_dy + inc
             if next >= exit_y {
-                s.sheet_drag_dy = 0.0
-                s.sheet_settle = SheetSettleState.Idle
-                s.sheet = SheetState.Closed
+                s.close_all_sheets()
             } else {
                 s.sheet_drag_dy = next
             }
@@ -1796,37 +2023,16 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.OpenSheet { kind } => {
-            s.sheet_dragging = false
-            s.sheet_drag_dy = 0.0
-            s.sheet_settle = SheetSettleState.Idle
-            if kind == SheetKind.BoardEditor {
-                s.editor_pos = s.current_position().duplicate()
-            } else if kind == SheetKind.PlaySetup || kind == SheetKind.BluetoothPlay {
-                s.play_draft = PlaySetupDraft.from_session(s.play, s.play_setup_960, s.new_game_960_num)
-                s.play_setup_step = 0u8
-                if kind == SheetKind.BluetoothPlay {
-                    s.play_hub_mode = 2u8
-                    s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
-                }
-            } else if kind == SheetKind.ChessComImport {
-                if s.chesscom_input.is_empty() && !s.chesscom_username.is_empty() {
-                    s.chesscom_input = s.chesscom_username.clone()
-                    s.chesscom_input_anchor = s.chesscom_username.len
-                    s.chesscom_input_caret = s.chesscom_username.len
-                }
-                if !s.chesscom_username.is_empty() && s.chesscom_archives.is_empty() {
-                    s.chesscom_status = ChessComLoadStatus.LoadingArchives
-                    s.push_effect(HostEffect.FetchChessComArchives { username: s.chesscom_username.clone() })
-                }
-            }
-            s.sheet = SheetState.Open { kind }
-            s.interaction = BoardInteraction.Idle
+            s.open_sheet_root(kind)
+        },
+        Msg.PushSheet { kind } => {
+            s.push_sheet(kind)
+        },
+        Msg.SheetBack => {
+            s.pop_sheet_or_close()
         },
         Msg.CloseSheet => {
-            s.sheet = SheetState.Closed
-            s.sheet_dragging = false
-            s.sheet_drag_dy = 0.0
-            s.sheet_settle = SheetSettleState.Idle
+            s.close_all_sheets()
         },
         Msg.SheetHeaderDrag { ev } => {
             let dy = ev.y - ev.start_y
@@ -1851,7 +2057,6 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if s.tree.nodes.len() > 1u64 {
-                s.sheet = SheetState.Closed
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.NewLine }
             } else {
                 s.tree = chess.MoveTree.startpos()
@@ -1860,7 +2065,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.node_eval_best.clear()
                 s.interaction = BoardInteraction.Idle
                 s.review_state = ReviewState.Idle
-                s.sheet = SheetState.Closed
+                s.close_all_sheets()
                 s.on_position_changed()
             }
         },
@@ -1905,7 +2110,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if target_node is .Some(nid) {
                 let _ = s.tree.go_to(nid)
                 s.interaction = BoardInteraction.Idle
-                s.sheet = SheetState.Closed
+                s.close_all_sheets()
                 s.active_tab = PanelTab.Report
                 s.on_position_changed()
             }
@@ -1935,7 +2140,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if target_node is .Some(nid) {
                 let _ = s.tree.go_to(nid)
                 s.interaction = BoardInteraction.Idle
-                s.sheet = SheetState.Closed
+                s.close_all_sheets()
                 s.active_tab = PanelTab.Report
                 s.on_position_changed()
             }
@@ -1966,7 +2171,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.review_state = move other
                 },
             }
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
             s.active_tab = PanelTab.Report
             if target_node is .Some(nid) {
                 let _ = s.tree.go_to(nid)
@@ -2002,7 +2207,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     ki = ki + 1u64
                 }
             }
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
             s.active_tab = PanelTab.Report
             if !km_indices.is_empty() {
                 s.retry_drill = RetryDrillState.Active {
@@ -2169,7 +2374,6 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.RequestClipboardImport => {
             if s.tree.nodes.len() > 1u64 {
-                s.sheet = SheetState.Closed
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.ReplaceImportClipboard }
             } else {
                 s.push_effect(HostEffect.ClipboardPaste)
@@ -2180,7 +2384,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.RequestCopyPgn => {
             s.push_effect(HostEffect.CopyPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
         },
         Msg.RequestExportPng => {
             s.push_effect(HostEffect.ExportPng {
@@ -2189,7 +2393,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 piece_theme: s.piece_theme.id(),
                 flipped: s.flipped,
             })
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
         },
         Msg.RequestExportGif => {
             let path = s.tree.branch_path()
@@ -2203,7 +2407,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 piece_theme: s.piece_theme.id(),
                 flipped: s.flipped,
             })
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
         },
         Msg.NewGameSet960 { enabled } => {
             s.new_game_960 = enabled
@@ -2237,32 +2441,34 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.node_eval_best.clear()
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
             s.on_position_changed()
         },
         Msg.OpenMoveContext { node_id } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if node_id != 0u64 && node_id < s.tree.nodes.len() {
+            if s.is_node_reachable(node_id, false) {
                 let _ = s.tree.go_to(node_id)
-                s.sheet = SheetState.Open { kind: SheetKind.MoveContext { node_id } }
+                s.open_sheet_root(SheetKind.MoveContext { node_id })
             }
         },
         Msg.OpenMoveNote { node_id } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if node_id < s.tree.nodes.len() {
+            if s.is_node_reachable(node_id, true) {
                 if s.tree.cursor != node_id {
                     let _ = s.tree.go_to(node_id)
                     s.on_position_changed()
                 }
                 if s.layout_mode == LayoutMode.Desktop && s.viewport_w >= 1100.0 && s.viewport_h >= 620.0 {
                     s.desktop_top_tab = 3u8
-                    s.sheet = SheetState.Closed
+                    s.close_all_sheets()
+                } else if s.sheet is SheetState.Open { kind: SheetKind.MoveContext { .. } } {
+                    s.push_sheet(SheetKind.MoveNote { node_id })
                 } else {
-                    s.sheet = SheetState.Open { kind: SheetKind.MoveNote { node_id } }
+                    s.open_sheet_root(SheetKind.MoveNote { node_id })
                 }
             }
         },
@@ -2436,7 +2642,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.RequestTablebaseQuery => {
             let fen = s.current_position().to_fen()
             s.tablebase = TablebaseState.Loading { fen: fen.clone() }
-            s.sheet = SheetState.Open { kind: SheetKind.Tablebase }
+            s.open_sheet_root(SheetKind.Tablebase)
             s.push_effect(HostEffect.TablebaseQuery { fen })
         },
         Msg.PlayTablebaseMove { index } => {
@@ -2452,7 +2658,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if uci_opt is .Some(u) {
                 if parse_uci_squares(u) is .Some((from, to)) {
                     let _ = try_move_squares(mut s, from, to)
-                    s.sheet = SheetState.Closed
+                    s.close_all_sheets()
                 }
             }
         },
@@ -2471,7 +2677,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.run_game_review()
             }
             s.retry_drill = RetryDrillState.Idle
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
             s.active_tab = PanelTab.Report
         },
         Msg.CancelGameReview => {
@@ -2494,13 +2700,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.node_eval_best.clear()
                         s.interaction = BoardInteraction.Idle
                         s.review_state = ReviewState.Idle
-                        s.sheet = SheetState.Closed
+                        s.close_all_sheets()
                         s.on_position_changed()
                     },
                     ConfirmAction.ReplaceImportClipboard => {
+                        s.close_all_sheets()
                         s.push_effect(HostEffect.ClipboardPaste)
                     },
                     ConfirmAction.ReplaceImportSaf => {
+                        s.close_all_sheets()
                         s.push_effect(HostEffect.SafImportPgn)
                     },
                     ConfirmAction.DeleteSavedGame { id } => {
@@ -2530,6 +2738,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     ConfirmAction.DeleteVariation { node_id } => {
                         if s.tree.delete_variation(node_id) {
                             s.interaction = BoardInteraction.Idle
+                            s.prune_invalid_sheets()
                             s.on_position_changed()
                         }
                     },
@@ -2539,7 +2748,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             if !pgn.is_empty() {
                                 s.play = PlaySession.idle()
                                 let _ = s.import_pgn(pgn)
-                                s.sheet = SheetState.Closed
+                                s.close_all_sheets()
                             }
                         }
                     },
@@ -2646,11 +2855,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     message: "Enter a public Chess.com username.",
                 }
             } else {
+                s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+                s.chesscom_req_active = true
                 s.chesscom_status = ChessComLoadStatus.LoadingArchives
                 s.push_effect(HostEffect.FetchChessComArchives { username: raw })
             }
         },
         Msg.ChessComForgetUsername => {
+            s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+            s.chesscom_req_active = false
             s.chesscom_username = ""
             s.chesscom_input = ""
             s.chesscom_input_rev = s.chesscom_input_rev + 1u64
@@ -2665,6 +2878,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.ChessComSelectMonth { year_month } => {
             if !s.chesscom_username.is_empty() && !year_month.is_empty() {
                 s.chesscom_selected_month = year_month.clone()
+                s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+                s.chesscom_req_active = true
                 s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: year_month.clone() }
                 s.push_effect(HostEffect.FetchChessComMonthGames {
                     username: s.chesscom_username.clone(),
@@ -2680,7 +2895,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.OpenChessComGame { index } }
                     } else {
                         let _ = s.import_pgn(g.pgn.clone())
-                        s.sheet = SheetState.Closed
+                        s.close_all_sheets()
                     }
                 }
             }
@@ -2849,7 +3064,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if target_nid is .Some(nid) && nid != s.tree.cursor {
                     let _ = s.tree.go_to(nid)
                     s.interaction = BoardInteraction.Idle
-                    s.sheet = SheetState.Closed
+                    s.close_all_sheets()
                     s.active_tab = PanelTab.Report
                     s.on_position_changed()
                 }
@@ -2893,7 +3108,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if index < s.saved_games.len() {
                 let pgn = s.saved_games[index].pgn.clone()
                 if s.import_pgn(pgn) {
-                    s.sheet = SheetState.Closed
+                    s.close_all_sheets()
                 }
             }
         },
@@ -2998,7 +3213,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             let fen = s.editor_pos.to_fen()
             if s.import_fen(fen) {
-                s.sheet = SheetState.Closed
+                s.close_all_sheets()
             }
         },
         Msg.PlaySelectOpponent { opp } => {
@@ -3122,7 +3337,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.node_eval_best.clear()
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
             s.on_position_changed()
         },
         Msg.PlayTakeback => {
@@ -3235,12 +3450,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.run_game_review()
             }
             s.retry_drill = RetryDrillState.Idle
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
             s.active_tab = PanelTab.Report
         },
         Msg.RequestSafImportPgn => {
             if s.tree.nodes.len() > 1u64 {
-                s.sheet = SheetState.Closed
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.ReplaceImportSaf }
             } else {
                 s.push_effect(HostEffect.SafImportPgn)
@@ -3359,7 +3573,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.PromoteVariation { node_id } => {
             let _ = s.tree.promote_variation(node_id)
-            s.sheet = SheetState.Closed
+            s.close_all_sheets()
         },
         Msg.DeleteVariation { node_id } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -3369,7 +3583,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DeleteVariation { node_id } }
             } else if s.tree.delete_variation(node_id) {
                 s.interaction = BoardInteraction.Idle
-                s.sheet = SheetState.Closed
+                s.prune_invalid_sheets()
                 s.on_position_changed()
             }
         },
@@ -3555,7 +3769,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         let edy = ev.y - s.empty_hold_y
                         let held_long = s.last_tick_ns >= s.empty_hold_start_ns + 450_000_000u64
                         if held_long && edx * edx + edy * edy <= 36.0 && s.sheet == SheetState.Closed {
-                            s.sheet = SheetState.Open { kind: SheetKind.BoardActions }
+                            s.open_sheet_root(SheetKind.BoardActions)
                         }
                     }
                     match s.interaction {
@@ -5213,7 +5427,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             let scrim_just = if is_desktop_modal { ui.Justify.Center } else { ui.Justify.Start }
             let track_h: f32 = if is_desktop_modal { vp_h } else { vp_h + drag_dy }
             v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, align: scrim_align, justify: scrim_just, style: scrim_style }) { mut v =>
-                v.key(.Escape, ui.Mods {}, Msg.CloseSheet)
+                v.key(.Escape, ui.Mods {}, Msg.SheetBack)
+                v.key(.Left, ui.Mods { opt: true }, Msg.SheetBack)
+                v.key(.Char('['), ui.Mods { cmd: true }, Msg.SheetBack)
                 if is_desktop_modal {
                     v.on_click(Msg.CloseSheet)
                 }
@@ -5242,16 +5458,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.FullVariations => "${s.running_engine_label()} - Full Lines",
                     SheetKind.BoardEditor => "Board Editor",
                     SheetKind.PlaySetup => "Play Game",
-                    SheetKind.MaiaBreakdown => "Maia-2 Human Prior (${s.maia_elo} Elo)",
+                    SheetKind.MaiaBreakdown => "Maia-2 Prior (${s.maia_elo})",
                     SheetKind.About => "About & Credits",
                     SheetKind.NewGame => "New Game",
                     SheetKind.MoveContext { node_id } => if node_id < s.tree.nodes.len() { "Move: ${s.tree.nodes[node_id].san}" } else { "Move" },
-                    SheetKind.MoveNote { node_id } => if node_id == 0u64 { "Position Note & Annotations" } else if node_id < s.tree.nodes.len() { "Annotate: ${s.tree.nodes[node_id].san}" } else { "Annotate" },
+                    SheetKind.MoveNote { node_id } => if node_id == 0u64 { "Move Note" } else if node_id < s.tree.nodes.len() { "Note: ${s.tree.nodes[node_id].san}" } else { "Move Note" },
                     SheetKind.BoardActions => if is_desktop_modal { "Keyboard Shortcuts" } else { "Board Shortcuts" },
-                    SheetKind.Tablebase => "Lichess 7-Piece Tablebase",
-                    SheetKind.BluetoothPlay => "Bluetooth 2-Player",
+                    SheetKind.Tablebase => "7-Piece Tablebase",
+                    SheetKind.BluetoothPlay => "Nearby 2-Player",
                     SheetKind.ChessComImport => "Chess.com Games",
                 }
+                let show_hdr_back = !s.sheet_back_stack.is_empty() || (kind == SheetKind.PlaySetup && s.play_setup_step == 1u8)
                 v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, max_w: panel_max_w, max_h: max_sheet_h, gap: 10.0, style: sheet_style }) { mut v =>
                     let grab_st = if is_desktop_modal {
                         SheetGrabState.Hidden
@@ -5260,7 +5477,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     } else {
                         SheetGrabState.Idle
                     }
-                    draw_sheet_header(mut v, kit, sh_title, grab_st)
+                    draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0)
                     v.scroll(kind.scroll_key(), ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 10.0 }) { mut v =>
                     match kind {
                         SheetKind.Appearance => {
@@ -5554,7 +5771,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                                 draw_hairline(mut v, kit, "ie_h_imp_cc")
                                 let cc_ie_det = if s.chesscom_username.is_empty() { "Public username ›" } else { "@${s.chesscom_username} ›" }
-                                draw_menu_row(mut v, kit, "ie_imp_cc", "Chess.com games…", cc_ie_det, false, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                draw_menu_row(mut v, kit, "ie_imp_cc", "Chess.com games…", cc_ie_det, false, Msg.PushSheet { kind: SheetKind.ChessComImport })
                             }
                             // Copy
                             v.text("ie_cpy_h", "Copy", kit.text_side_muted)
@@ -5639,15 +5856,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                                 draw_hairline(mut v, kit, "hl_acc_cc")
                                 if s.chesscom_username.is_empty() {
-                                    draw_menu_row(mut v, kit, "cc_acc_row", "Chess.com", "Public username · Read-only ›", false, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                    draw_menu_row(mut v, kit, "cc_acc_row", "Chess.com", "Public username · Read-only ›", false, Msg.PushSheet { kind: SheetKind.ChessComImport })
                                 } else {
                                     v.row("cc_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                                         v.col("cc_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                                            v.on_click(Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                            v.on_click(Msg.PushSheet { kind: SheetKind.ChessComImport })
                                             v.text("cc_acc_l", "Chess.com · @${s.chesscom_username}", kit.text_primary)
                                             v.text("cc_acc_s", "Public username · Read-only", kit.text_side_muted)
                                         }
-                                        v.button_styled("cc_chg", "Browse", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                                        v.button_styled("cc_chg", "Browse", kit.tape_chip, Msg.PushSheet { kind: SheetKind.ChessComImport })
                                         v.button_styled("cc_fgt", "Forget", kit.btn_destructive, Msg.ChessComForgetUsername)
                                     }
                                 }
@@ -5655,7 +5872,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             // 2. Appearance
                             v.text("set_app_h", "Appearance", kit.text_side_muted)
                             v.col("set_app_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_menu_row(mut v, kit, "s_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.OpenSheet { kind: SheetKind.Appearance })
+                                draw_menu_row(mut v, kit, "s_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.PushSheet { kind: SheetKind.Appearance })
                             }
                             // 3. Analysis & Feedback
                             v.text("set_an_h", "Analysis & Feedback", kit.text_side_muted)
@@ -5687,30 +5904,30 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             // 5. About & Credits
                             v.text("set_abt_h", "About & Credits", kit.text_side_muted)
                             v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_menu_row(mut v, kit, "s_abt", "About & Credits", "v0.1.0 ›", false, Msg.OpenSheet { kind: SheetKind.About })
+                                draw_menu_row(mut v, kit, "s_abt", "About & Credits", "v0.1.0 ›", false, Msg.PushSheet { kind: SheetKind.About })
                             }
                         },
                         SheetKind.CommandMenu => {
                             let rail_visible = budget.show_rail
                             if !rail_visible {
                                 // Mobile / Compact / CompactSplit: top CTA pair Play Game | Analyze Game
-                                draw_action_pair(mut v, kit, "cmd_bento", "cm_play", "Play Game", ui_kit.ButtonKind.Primary, Msg.OpenSheet { kind: SheetKind.PlaySetup }, "cm_rpt", "Analyze Game", ui_kit.ButtonKind.Secondary, Msg.RunGameReview)
+                                draw_action_pair(mut v, kit, "cmd_bento", "cm_play", "Play Game", ui_kit.ButtonKind.Primary, Msg.PushSheet { kind: SheetKind.PlaySetup }, "cm_rpt", "Analyze Game", ui_kit.ButtonKind.Secondary, Msg.RunGameReview)
                             } else {
                                 // Desktop >= 1100dp: Play Game & Settings already live on the visible left rail
                                 draw_fill_button(mut v, kit, "cm_rpt", "Analyze Game", ui_kit.ButtonKind.Primary, Msg.RunGameReview)
                             }
                             v.col("cm_g1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 let has_moves = s.tree.nodes.len() > 1u64
-                                draw_menu_row(mut v, kit, "cm_new", "New Game / Chess960…", if s.chess960 { "Chess960 ›" } else { "Standard ›" }, has_moves, Msg.OpenSheet { kind: SheetKind.NewGame })
+                                draw_menu_row(mut v, kit, "cm_new", "New Game / Chess960…", if s.chess960 { "Chess960 ›" } else { "Standard ›" }, has_moves, Msg.PushSheet { kind: SheetKind.NewGame })
                                 draw_hairline(mut v, kit, "cm_h1")
-                                draw_menu_row(mut v, kit, "cm_ed", "Board Editor", "›", false, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                                draw_menu_row(mut v, kit, "cm_ed", "Board Editor", "›", false, Msg.PushSheet { kind: SheetKind.BoardEditor })
                                 draw_hairline(mut v, kit, "cm_h2")
-                                draw_menu_row(mut v, kit, "cm_sg", "Saved Games", "${s.saved_games.len()} ›", false, Msg.OpenSheet { kind: SheetKind.SavedGames })
+                                draw_menu_row(mut v, kit, "cm_sg", "Saved Games", "${s.saved_games.len()} ›", false, Msg.PushSheet { kind: SheetKind.SavedGames })
                                 draw_hairline(mut v, kit, "cm_h3")
-                                draw_menu_row(mut v, kit, "cm_ie", "Import & Export", "›", false, Msg.OpenSheet { kind: SheetKind.ImportExport })
+                                draw_menu_row(mut v, kit, "cm_ie", "Import & Export", "›", false, Msg.PushSheet { kind: SheetKind.ImportExport })
                                 if !rail_visible {
                                     draw_hairline(mut v, kit, "cm_h4")
-                                    draw_menu_row(mut v, kit, "cm_set", "Settings", "›", false, Msg.OpenSheet { kind: SheetKind.Settings })
+                                    draw_menu_row(mut v, kit, "cm_set", "Settings", "›", false, Msg.PushSheet { kind: SheetKind.Settings })
                                 }
                             }
                         },
@@ -5962,9 +6179,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                 }
                             } else {
-                                // Step 2: Shared Clock & Rules (with Back button + single pinned CTA)
-                                v.row("ps_s2_hdr", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
-                                    v.button_styled("ps_back", "‹ Back", kit.tape_chip, Msg.PlaySetStep { step: 0u8 })
+                                // Step 2: Shared Clock & Rules (header provides ‹ Back; single pinned CTA at bottom)
+                                v.row("ps_s2_hdr", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
                                     v.text("ps_s2_t", "Clock & Rules", kit.text_side_active)
                                 }
                                 if is_wide_ps {
@@ -6271,7 +6487,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                             let has_m = s.tree.nodes.len() > 1u64
-                            draw_action_pair(mut v, kit, "ng_go", "ng_cancel", "Cancel", ui_kit.ButtonKind.Secondary, Msg.CloseSheet, "ng_start", if has_m { "Discard & Start" } else { "Start" }, if has_m { ui_kit.ButtonKind.Destructive } else { ui_kit.ButtonKind.Primary }, Msg.NewGameApply)
+                            draw_action_pair(mut v, kit, "ng_go", "ng_cancel", "Cancel", ui_kit.ButtonKind.Secondary, Msg.SheetBack, "ng_start", if has_m { "Discard & Start" } else { "Start" }, if has_m { ui_kit.ButtonKind.Destructive } else { ui_kit.ButtonKind.Primary }, Msg.NewGameApply)
                         },
                         SheetKind.MoveContext { node_id } => {
                             let is_sideline = if node_id < s.tree.nodes.len() {
@@ -6346,7 +6562,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.col("ba_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 draw_menu_row(mut v, kit, "ba_ann", if s.annot_draw_mode { "Stop drawing arrows & squares" } else { "Draw arrows & squares" }, if s.annot_draw_mode { "On" } else { "Off" }, false, Msg.ToggleAnnotDrawMode)
                                 draw_hairline(mut v, kit, "ba_h0")
-                                draw_menu_row(mut v, kit, "ba_ed", "Board Editor", "", false, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                                draw_menu_row(mut v, kit, "ba_ed", "Board Editor", "", false, Msg.PushSheet { kind: SheetKind.BoardEditor })
                                 draw_hairline(mut v, kit, "ba_h1")
                                 draw_menu_row(mut v, kit, "ba_paste", "Paste PGN / FEN / Lichess URL", "", false, Msg.RequestClipboardImport)
                                 draw_hairline(mut v, kit, "ba_h2")

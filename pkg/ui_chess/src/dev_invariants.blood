@@ -55,6 +55,52 @@ pub fn check_invariants(s: BoardApp) -> Vec<Violation> {
             detail: "sheet_dragging=${s.sheet_dragging}",
         })
     }
+    if s.sheet == SheetState.Closed && !s.sheet_back_stack.is_empty() {
+        out.push(Violation {
+            code: "sheet_stack_while_closed",
+            detail: "depth=${s.sheet_back_stack.len()}",
+        })
+    }
+    if s.sheet_back_stack.len() > 6u64 {
+        out.push(Violation {
+            code: "sheet_stack_overflow",
+            detail: "depth=${s.sheet_back_stack.len()}",
+        })
+    }
+    // No duplicate SheetKind scroll keys across [...sheet_back_stack, current]
+    let seen = Vec.with_capacity<str>(s.sheet_back_stack.len() + 1u64)
+    for sk in s.sheet_back_stack {
+        let key = sk.scroll_key()
+        if seen.contains(key) {
+            out.push(Violation {
+                code: "sheet_stack_duplicate",
+                detail: "dup=${key}",
+            })
+        } else {
+            seen.push(key.clone())
+        }
+        if !s.is_sheet_kind_valid(sk) {
+            out.push(Violation {
+                code: "sheet_detached_node",
+                detail: "stacked=${key}",
+            })
+        }
+    }
+    if s.sheet is SheetState.Open { kind } {
+        let key = kind.scroll_key()
+        if seen.contains(key) {
+            out.push(Violation {
+                code: "sheet_stack_duplicate",
+                detail: "dup=${key}",
+            })
+        }
+        if !s.is_sheet_kind_valid(kind) {
+            out.push(Violation {
+                code: "sheet_detached_node",
+                detail: "active=${key}",
+            })
+        }
+    }
     if s.play.resign_armed && (!s.play.is_active() || s.play.result != GameResult.Ongoing) {
         out.push(Violation {
             code: "resign_armed_when_inactive",

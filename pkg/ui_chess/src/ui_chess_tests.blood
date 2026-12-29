@@ -501,7 +501,6 @@ test "chess960_new_game_move_context_tablebase_and_export_effects" {
     assert app.sheet == SheetState.Open { kind: SheetKind.MoveContext { node_id: 2u64 } }
     app.update(Msg.DeleteVariation { node_id: 2u64 })
     app.update(Msg.ConfirmProceed)
-    app.update(Msg.CloseSheet)
     assert app.sheet == SheetState.Closed
 
     // 3. Export & CopyPgn FIFO HostEffects
@@ -1073,4 +1072,122 @@ test "chesscom_pubapi_import_save_dedup_confirm_and_forget" {
     assert app.chesscom_archives.is_empty()
     assert app.saved_games.len() == 1u64
     assert check_invariants(app).is_empty()
+}
+
+test "nested_sheet_navigation_stack_back_precedence_and_guards" {
+    let app = BoardApp.new()
+
+    // 1. 3-level stack: Menu -> Settings -> Appearance -> Back -> Settings -> ChessComImport -> Back -> Settings -> Back -> Menu -> Back -> Closed
+    app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+    app.update(Msg.PushSheet { kind: SheetKind.Settings })
+    app.update(Msg.PushSheet { kind: SheetKind.Appearance })
+    assert app.sheet == SheetState.Open { kind: SheetKind.Appearance }
+    assert app.sheet_back_stack.len() == 2u64
+    assert check_invariants(app).is_empty()
+
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    assert app.sheet_back_stack.len() == 1u64
+
+    app.update(Msg.PushSheet { kind: SheetKind.ChessComImport })
+    assert app.sheet == SheetState.Open { kind: SheetKind.ChessComImport }
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
+    assert app.sheet_back_stack.is_empty()
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Closed
+    assert check_invariants(app).is_empty()
+
+    // 2. Alternate Chess.com entry path: Menu -> ImportExport -> ChessComImport -> Back -> ImportExport
+    app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+    app.update(Msg.PushSheet { kind: SheetKind.ImportExport })
+    app.update(Msg.PushSheet { kind: SheetKind.ChessComImport })
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.ImportExport }
+    assert check_invariants(app).is_empty()
+
+    // 3. PlaySetup Step 1 -> Step 2 -> Back preserves draft without re-initializing
+    app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+    app.update(Msg.PushSheet { kind: SheetKind.PlaySetup })
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Berserk })
+    app.update(Msg.PlaySetStep { step: 1u8 })
+    assert app.play_setup_step == 1u8
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.PlaySetup }
+    assert app.play_setup_step == 0u8
+    assert app.play_draft.opponent == PlayOpponent.Berserk
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
+
+    // 4. Duplicate-push unwind (no cycles) & max depth 6 overflow guard
+    app.update(Msg.PushSheet { kind: SheetKind.Settings })
+    app.update(Msg.PushSheet { kind: SheetKind.Appearance })
+    app.update(Msg.PushSheet { kind: SheetKind.CommandMenu })
+    assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
+    assert app.sheet_back_stack.is_empty()
+    assert check_invariants(app).is_empty()
+
+    app.update(Msg.PushSheet { kind: SheetKind.Settings })
+    app.update(Msg.PushSheet { kind: SheetKind.Appearance })
+    app.update(Msg.PushSheet { kind: SheetKind.About })
+    app.update(Msg.PushSheet { kind: SheetKind.ImportExport })
+    app.update(Msg.PushSheet { kind: SheetKind.SavedGames })
+    app.update(Msg.PushSheet { kind: SheetKind.ChessComImport })
+    assert app.sheet_back_stack.len() == 6u64
+    // 7th push rejected without dropping root
+    app.update(Msg.PushSheet { kind: SheetKind.NewGame })
+    assert app.sheet == SheetState.Open { kind: SheetKind.ChessComImport }
+    assert app.sheet_back_stack.len() == 6u64
+    assert app.sheet_back_stack[0u64] == SheetKind.CommandMenu
+    assert check_invariants(app).is_empty()
+
+    // 5. ConfirmDialog cancel preserves originating sheet (ImportExport -> RequestClipboardImport -> SheetBack)
+    assert app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+    app.update(Msg.PushSheet { kind: SheetKind.ImportExport })
+    app.update(Msg.RequestClipboardImport)
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.ReplaceImportClipboard }
+    assert app.sheet == SheetState.Open { kind: SheetKind.ImportExport }
+    app.update(Msg.SheetBack)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.sheet == SheetState.Open { kind: SheetKind.ImportExport }
+    assert app.sheet_back_stack.len() == 1u64
+
+    // 6. Back during swipe-settle cleanly resets settle & pops
+    app.sheet_settle = SheetSettleState.Dismissing
+    app.sheet_drag_dy = 120.0
+    app.update(Msg.SheetBack)
+    assert app.sheet == SheetState.Open { kind: SheetKind.CommandMenu }
+    assert app.sheet_settle == SheetSettleState.Idle
+    assert app.sheet_drag_dy == 0.0
+    assert check_invariants(app).is_empty()
+
+    // 7. Stacked MoveContext -> MoveNote auto-dismissed when variation is deleted
+    app.update(Msg.OpenMoveContext { node_id: 2u64 })
+    app.update(Msg.OpenMoveNote { node_id: 2u64 })
+    assert app.sheet == SheetState.Open { kind: SheetKind.MoveNote { node_id: 2u64 } }
+    assert app.sheet_back_stack.len() == 1u64
+    app.update(Msg.DeleteVariation { node_id: 2u64 })
+    app.update(Msg.ConfirmProceed)
+    assert app.sheet == SheetState.Closed
+    assert app.sheet_back_stack.is_empty()
+    assert check_invariants(app).is_empty()
+
+    // 8. Chess.com stale async response dropped after Forget
+    app.update(Msg.OpenSheet { kind: SheetKind.ChessComImport })
+    app.chesscom_input = "hikaru"
+    app.update(Msg.ChessComLoadArchives)
+    app.update(Msg.ChessComForgetUsername)
+    app.apply_chesscom_payload("CHESSCOM_ARCHIVES|Hikaru|2026/04")
+    assert app.chesscom_username.is_empty()
+    assert app.chesscom_archives.is_empty()
+
+    // 9. Runtime invariants catch stack-while-closed
+    let bad = BoardApp.new()
+    bad.sheet_back_stack.push(SheetKind.CommandMenu)
+    let vs = check_invariants(bad)
+    assert !vs.is_empty()
+    assert vs[0u64].code == "sheet_stack_while_closed"
 }
