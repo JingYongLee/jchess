@@ -3,13 +3,13 @@ package io.github.jingyonglee.jchess
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.util.Base64
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
 import org.json.JSONObject
 
 /**
@@ -122,5 +122,5 @@ object LichessOAuthHelper {
     }
 
     private fun base64Url(bytes: ByteArray): String =
-        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 }

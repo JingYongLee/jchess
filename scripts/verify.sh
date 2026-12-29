@@ -25,7 +25,7 @@ fi
 echo "=== 4. blood test ==="
 if [ -d "/nix/store" ] && [ -z "${CI:-}" ]; then
     echo "(NixOS host detected: running native pure-Blood suites + VM UI suite; full native_ui VRT runs in CI)"
-    blood test pkg/chess pkg/openings pkg/storage pkg/engine pkg/analysis pkg/masters pkg/assets_svg pkg/vrt_render --skip-tag slow
+    blood test pkg/chess pkg/openings pkg/storage pkg/engine pkg/analysis pkg/masters pkg/assets_svg pkg/vrt_render
     blood test --engine vm pkg/ui_chess pkg/app_ios --skip-tag native_ui
 else
     blood test

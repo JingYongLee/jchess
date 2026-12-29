@@ -155,14 +155,21 @@ priv struct CapturedTile {
     pub bgra: Vec<u8>
 }
 
+/// Options for `render_all_gpu`.
+@derive(Copy)
+pub struct RenderOptions {
+    pub save_individuals: bool = true
+    pub strict_gpu: bool = false
+    pub scale: ui.BackingScale = ui.BackingScale.Scale1x
+}
+
 /// Renders all specs matching a single `ViewportPreset` by reusing ONE offscreen
 /// `SurfaceMode.Headless` GPU window (zero OS windows, piece/icon atlases uploaded once).
 priv fn render_viewport_bucket(
     specs: [UiStateSpec],
     vp: ViewportPreset,
-    scale: ui.BackingScale,
     out_dir: str,
-    save_individuals: bool,
+    opts: RenderOptions,
     mut tiles: Vec<CapturedTile>,
     mut reports: Vec<StateReport>,
 ) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error } {
@@ -176,9 +183,12 @@ priv fn render_viewport_bucket(
     if count == 0u64 { return }
 
     let (vw, vh, _) = vp.dims()
-    let win = ui.Window.open(vw, vh, "jchess-headless", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
+    let win = ui.Window.open(vw, vh, "jchess-headless", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: opts.scale })
     if !win.is_open() {
-        // Fallback to pure FakeShell if no GPU adapter is available on this machine
+        if opts.strict_gpu {
+            return
+        }
+        // Fallback to pure FakeShell only when non-strict
         let fi = 0u64
         while fi < specs.len {
             if specs[fi].viewport == vp {
@@ -243,14 +253,18 @@ priv fn render_viewport_bucket(
             let k2 = scene.step_host_with(app, mut win, ui_chess.draw)
             let _ = win.present_offscreen(mut scene, k2, false)
 
-            if save_individuals {
+            let shot_ok = if opts.save_individuals {
                 let png_path = "${out_dir}/${spec.id}.png"
-                let _ = win.screenshot(png_path)
+                win.screenshot(png_path)
+            } else {
+                true
             }
 
+            let read_ok = false
             if byte_len > 0u64 {
                 let got = win.read_pixels(mut px_buf)
                 if got == byte_len {
+                    read_ok = true
                     let copy = Vec.filled<u8>(byte_len, 0u8)
                     let bi = 0u64
                     while bi < byte_len {
@@ -272,7 +286,7 @@ priv fn render_viewport_bucket(
                 quads: win.core.fb.quads.len(),
                 hits: scene.node_count(),
                 a11y: scene.a11y_count(),
-                gpu_rendered: true,
+                gpu_rendered: shot_ok && read_ok,
             })
         }
         i = i + 1u64
@@ -316,8 +330,7 @@ priv fn write_tile_grid(
 pub fn render_all_gpu(
     specs: [UiStateSpec],
     out_dir: str,
-    save_individuals: bool,
-    scale: ui.BackingScale,
+    options: RenderOptions,
 ) -> Vec<StateReport> needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
 
@@ -325,14 +338,14 @@ pub fn render_all_gpu(
     let wide_tiles = Vec.new<CapturedTile>()
     let reports = Vec.new<StateReport>()
 
-    render_viewport_bucket(specs, ViewportPreset.Portrait, scale, out_dir, save_individuals, mut portrait_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.Compact, scale, out_dir, save_individuals, mut portrait_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.DesktopTiled, scale, out_dir, save_individuals, mut portrait_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.Landscape, scale, out_dir, save_individuals, mut wide_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.Desktop, scale, out_dir, save_individuals, mut wide_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.DesktopCompact, scale, out_dir, save_individuals, mut wide_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.DesktopStandard, scale, out_dir, save_individuals, mut wide_tiles, mut reports)?
-    render_viewport_bucket(specs, ViewportPreset.DesktopWide, scale, out_dir, save_individuals, mut wide_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.Portrait, out_dir, options, mut portrait_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.Compact, out_dir, options, mut portrait_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.DesktopTiled, out_dir, options, mut portrait_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.Landscape, out_dir, options, mut wide_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.Desktop, out_dir, options, mut wide_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.DesktopCompact, out_dir, options, mut wide_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.DesktopStandard, out_dir, options, mut wide_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.DesktopWide, out_dir, options, mut wide_tiles, mut reports)?
 
     // Compose visual overview grids
     write_tile_grid(portrait_tiles.view_of(), 4u64, 300u64, 666u64, "${out_dir}/grid_portrait.png")?

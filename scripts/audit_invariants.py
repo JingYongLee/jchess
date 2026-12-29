@@ -122,17 +122,23 @@ def check_state_machine_invariants() -> None:
     print("OK: state-machine invariants (zero magic sentinels, FIFO HostEffect, capability-driven UI)")
 
 
-def check_apk_16k_alignment() -> None:
+def check_apk_16k_alignment(require_apk: bool = False) -> None:
     apks = sorted((ROOT / "android/app/build/outputs/apk").rglob("*.apk"))
     if not apks:
-        print("SKIP: no built APKs found for full-.so 16 KiB check")
+        if require_apk:
+            fail("--require-apk set but no built APKs found under android/app/build/outputs/apk/")
+        else:
+            print("SKIP: no built APKs found for full-.so 16 KiB check")
         return
     checked = 0
+    saw_libjchess = False
     for apk in apks:
         with zipfile.ZipFile(apk) as zf, tempfile.TemporaryDirectory() as td:
             for name in sorted(zf.namelist()):
                 if not name.endswith(".so"):
                     continue
+                if name.endswith("/libjchess.so"):
+                    saw_libjchess = True
                 out = Path(td) / Path(name).name
                 out.write_bytes(zf.read(name))
                 rc = subprocess.run(
@@ -143,7 +149,34 @@ def check_apk_16k_alignment() -> None:
                 checked += 1
                 if rc.returncode != 0:
                     fail(f"{apk.name} -> {name} failed 16 KiB ELF alignment: {rc.stdout.strip()} {rc.stderr.strip()}")
+    if require_apk and not saw_libjchess:
+        fail("--require-apk set but libjchess.so was not packaged in any built APK")
+        return
     print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment")
+
+
+def check_jni_descriptor_parity() -> None:
+    """Verify every JNINativeMethod descriptor in engine_jni.c matches compiled EngineProcessHost.class via javap -s."""
+    matches = sorted((ROOT / "android/app/build").rglob("EngineProcessHost.class")) if (ROOT / "android/app/build").is_dir() else []
+    if not matches:
+        print("SKIP: EngineProcessHost.class not built yet; skipping javap JNI parity check")
+        return
+    target = matches[0]
+    res = subprocess.run(["javap", "-s", "-p", str(target)], capture_output=True, text=True)
+    if res.returncode != 0:
+        fail(f"javap -s failed on {target}: {res.stderr.strip()}")
+        return
+    javap_out = res.stdout
+    jni_src = (ROOT / "pkg/app_android/android/host/engine_jni.c").read_text()
+    pairs = re.findall(r'\{\s*"(native[A-Za-z0-9_]+)"\s*,\s*"([^"]+)"\s*,', jni_src)
+    if not pairs:
+        fail("No JNINativeMethod entries parsed from engine_jni.c")
+        return
+    for name, sig in pairs:
+        if name not in javap_out or sig not in javap_out:
+            fail(f"JNI descriptor mismatch for {name} {sig} in {target.name}")
+            return
+    print(f"OK: all {len(pairs)} JNI descriptors in engine_jni.c match javap -s EngineProcessHost")
 
 
 def _read_ttf_codepoints(ttf_path: Path) -> set[int] | None:
@@ -228,6 +261,7 @@ def check_vrt_catalog_png_parity() -> None:
 
 
 def main() -> None:
+    require_apk = "--require-apk" in sys.argv[1:]
     check_font_face_bindings()
     check_ui_glyph_coverage()
     check_package_caps_manifests()
@@ -236,7 +270,8 @@ def main() -> None:
     check_oauth_redirect_parity()
     check_state_machine_invariants()
     check_vrt_catalog_png_parity()
-    check_apk_16k_alignment()
+    check_jni_descriptor_parity()
+    check_apk_16k_alignment(require_apk=require_apk)
     if ERRORS:
         sys.exit(1)
     print("=== audit_invariants OK ===")

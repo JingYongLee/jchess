@@ -46,8 +46,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
 
     let save_individuals = mode != "grid"
+    let strict_gpu = env_or("JCHESS_HARNESS_STRICT_GPU", "") == "1" || mode == "gpu"
     let reports = provide { ui.WindowHost } {
-        render_all_gpu(specs.view_of(), out_dir, save_individuals, scale)?
+        render_all_gpu(
+            specs.view_of(),
+            out_dir,
+            RenderOptions { save_individuals, strict_gpu, scale },
+        )?
     }
 
     let gpu_count = 0u64
@@ -61,5 +66,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
     std.sys.Stdio.write_out("ui_harness: rendered ${reports.len()} states (${gpu_count} GPU offscreen) in ${dt_ms} ms -> ${out_dir}/grid_portrait.png & ${out_dir}/grid_wide.png\n")?
+    if strict_gpu && (reports.len() != specs.len() || gpu_count != specs.len()) {
+        std.sys.Stdio.eprintln("FAIL: strict GPU VRT expected ${specs.len()} GPU states, got ${gpu_count}/${reports.len()}")
+        return 1u8
+    }
     0u8
 }
