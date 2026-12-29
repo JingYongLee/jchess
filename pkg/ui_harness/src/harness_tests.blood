@@ -305,35 +305,97 @@ test "e2e_changed_viewport_triggers_rebuild_and_geometry_update" {
 
 @tag("native_ui")
 test "e2e_builtin_ui_lint_layout_zero_zero_size_interactive" {
-    let presets: [(f32, f32, ui_chess.LayoutMode); 4] = [
-        (412.0, 915.0, ui_chess.LayoutMode.Portrait),
-        (320.0, 568.0, ui_chess.LayoutMode.Portrait),
-        (915.0, 412.0, ui_chess.LayoutMode.Landscape),
-        (1280.0, 800.0, ui_chess.LayoutMode.Desktop),
-    ]
+    let specs = build_state_catalog()
     let cfg = ui.LayoutLintConfig {
         check_viewport_read: false,
         check_text_below_6pt: false,
     }
     let zero_size_hits = 0u64
-    let checked_presets = 0u64
+    let dup_key_hits = 0u64
     let i = 0u64
-    while i < 4u64 {
-        let (w, h, mode) = presets[i]
-        let d = E2EDriver.open(w, h, mode, true)
-        let findings = ui.lint_layout(d.scene, cfg)
+    while i < specs.len() {
+        let spec = specs[i]
+        let (vw, vh, _) = spec.viewport.dims()
+        let app = build_app(spec)
+        let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+        let findings = ui.lint_layout(scene, cfg)
         let j = 0u64
         while j < findings.len() {
             if findings[j].rule == ui.LayoutRule.ZeroSizeInteractive {
                 zero_size_hits = zero_size_hits + 1u64
+            } else if findings[j].rule == ui.LayoutRule.DuplicateSiblingKey {
+                dup_key_hits = dup_key_hits + 1u64
             }
             j = j + 1u64
         }
-        checked_presets = checked_presets + 1u64
         i = i + 1u64
     }
-    assert checked_presets == 4u64
+    assert specs.len() >= 101u64
     assert zero_size_hits == 0u64
+    assert dup_key_hits == 0u64
+}
+
+@tag("native_ui")
+test "storybook_buttons_and_icons_geometry_centering_and_hit_ownership" {
+    let modes: [(ui_chess.SurfaceMode, ui_kit.PointerDensity); 4] = [
+        (ui_chess.SurfaceMode.Dark, ui_kit.PointerDensity.Pointer),
+        (ui_chess.SurfaceMode.Light, ui_kit.PointerDensity.Pointer),
+        (ui_chess.SurfaceMode.Dark, ui_kit.PointerDensity.Touch),
+        (ui_chess.SurfaceMode.Light, ui_kit.PointerDensity.Touch),
+    ]
+    let cfg = ui.LayoutLintConfig {
+        check_viewport_read: false,
+        check_text_below_6pt: false,
+    }
+    let i = 0u64
+    while i < 4u64 {
+        let (sm, dens) = modes[i]
+        let app = StorybookApp { surface_mode: sm, pointer_density: dens }
+        let scene = ui.Scene.open<StorybookMsg>(1024u64, 480.0, 400.0)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_button_icon_storybook)
+
+        let root = ui.Id.root().child("sb_root")
+        let fill_row = root.child("sb_fill_row")
+        let dense_row = root.child("sb_dense_row")
+        let pair_row = root.child("sb_action_pair")
+
+        // Fill buttons: mathematically centered labels, zero overflow, valid hit ownership
+        assert inspect_centered_child(scene, fill_row.child("btn_fill_ok"), fill_row.child("btn_fill_ok").child("btn_fill_ok_t"), 1.5)
+        assert inspect_centered_child(scene, fill_row.child("btn_fill_analyze"), fill_row.child("btn_fill_analyze").child("btn_fill_analyze_t"), 1.5)
+        assert inspect_centered_child(scene, fill_row.child("btn_fill_resign"), fill_row.child("btn_fill_resign").child("btn_fill_resign_t"), 1.5)
+        assert inspect_hit_owner(scene, fill_row.child("btn_fill_ok"))
+        assert inspect_hit_owner(scene, fill_row.child("btn_fill_analyze"))
+        assert inspect_hit_owner(scene, fill_row.child("btn_fill_resign"))
+
+        // Dense 22x22 and 28x28 icon buttons: centered icon + valid hit ownership
+        assert inspect_centered_child(scene, dense_row.child("btn_dense_22"), dense_row.child("btn_dense_22").child("btn_dense_22_dot"), 1.5)
+        assert inspect_centered_child(scene, dense_row.child("btn_icon_28"), dense_row.child("btn_icon_28").child("btn_icon_28_dot"), 1.5)
+        assert inspect_hit_owner(scene, dense_row.child("btn_dense_22"))
+        assert inspect_hit_owner(scene, dense_row.child("btn_icon_28"))
+        assert inspect_hit_owner(scene, dense_row.child("btn_icon_lbl"))
+
+        // Action pair buttons
+        assert inspect_centered_child(scene, pair_row.child("sb_cancel"), pair_row.child("sb_cancel").child("sb_cancel_t"), 1.5)
+        assert inspect_centered_child(scene, pair_row.child("sb_confirm"), pair_row.child("sb_confirm").child("sb_confirm_t"), 1.5)
+        assert inspect_hit_owner(scene, pair_row.child("sb_cancel"))
+        assert inspect_hit_owner(scene, pair_row.child("sb_confirm"))
+
+        // Built-in Blood layout lint: 0 ZeroSizeInteractive, 0 DuplicateSiblingKey
+        let findings = ui.lint_layout(scene, cfg)
+        let j = 0u64
+        while j < findings.len() {
+            assert findings[j].rule != ui.LayoutRule.ZeroSizeInteractive
+            assert findings[j].rule != ui.LayoutRule.DuplicateSiblingKey
+            j = j + 1u64
+        }
+        assert scene.a11y_count() > 0u64
+        i = i + 1u64
+    }
 }
 
 @tag("native_ui")

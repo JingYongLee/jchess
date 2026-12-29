@@ -1,0 +1,130 @@
+namespace ui_harness
+
+/// Minimal message type for the isolated Button & Icon Component Storybook.
+@derive(Copy)
+pub enum StorybookMsg {
+    Noop
+    Clicked { id: u64 }
+}
+
+/// Configuration for rendering a Storybook specimen (Dark/Light × Touch/Pointer).
+@derive(Copy)
+pub struct StorybookApp {
+    pub surface_mode: ui_chess.SurfaceMode = ui_chess.SurfaceMode.Dark
+    pub board_theme: ui_chess.BoardTheme = ui_chess.BoardTheme.Green
+    pub pointer_density: ui_kit.PointerDensity = ui_kit.PointerDensity.Pointer
+}
+
+/// Compact Button & Icon Storybook covering:
+/// - Fixed, Fill, and Hug buttons
+/// - Short, long, and descender labels ("OK", "Analyze Game", "Resign?", "Flip / Play", "gjpqy")
+/// - Dense desktop controls (22x22dp, 28x28dp)
+/// - Icon-only and icon+label clickable rows with semantic a11y labels
+/// - Idle, active, destructive, and disabled states
+/// - Dark & Porcelain Light themes across Touch & Pointer densities
+pub fn draw_button_icon_storybook(app: StorybookApp, mut v: ui.View<StorybookMsg>) {
+    let tok = ui_chess.palette_for(app.board_theme, app.surface_mode).to_ui_tokens()
+    let kit = ui_kit.Kit.build(mut v, tok)
+    let m = ui_kit.Metrics.for_density(app.pointer_density)
+
+    v.col("sb_root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: kit.bg }) { mut v =>
+        v.text("sb_title", "Button & Icon Storybook", kit.text_heading)
+
+        // 1. Fill buttons (Primary, Secondary, Destructive) — short, long, descender labels
+        v.row("sb_fill_row", ui.Box { w: .Fill, h: .Fixed(m.action_height_dp), gap: 8.0, align: .Center }) { mut v =>
+            ui_kit.fill_button(mut v, kit, "btn_fill_ok", "OK", ui_kit.ButtonKind.Primary, StorybookMsg.Clicked { id: 1u64 })
+            ui_kit.fill_button(mut v, kit, "btn_fill_analyze", "Analyze Game", ui_kit.ButtonKind.Secondary, StorybookMsg.Clicked { id: 2u64 })
+            ui_kit.fill_button(mut v, kit, "btn_fill_resign", "Resign?", ui_kit.ButtonKind.Destructive, StorybookMsg.Clicked { id: 3u64 })
+        }
+
+        // 2. Fixed & Hug buttons with descenders & slashes
+        v.row("sb_fixed_hug_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_box("btn_fixed_desc", "gjpqy", .Fixed(96.0), .Fixed(m.action_height_dp), kit.btn_default, StorybookMsg.Clicked { id: 4u64 })
+            v.button_box("btn_fixed_flip", "Flip / Play", .Fixed(120.0), .Fixed(m.action_height_dp), kit.btn_active, StorybookMsg.Clicked { id: 5u64 })
+            v.button_styled("btn_hug_chip", "Chip Active", kit.chip_active, StorybookMsg.Clicked { id: 6u64 })
+            v.row("btn_dis_chip", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, justify: .Center, style: kit.chip_disabled }) { mut v =>
+                v.text("btn_dis_chip_t", "Disabled", kit.text_muted)
+            }
+        }
+
+        // 3. Dense desktop controls & icon-only clickable rows with semantic a11y labels
+        v.row("sb_dense_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("btn_dense_22", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: kit.desk_icon_btn }) { mut v =>
+                v.on_click(StorybookMsg.Clicked { id: 7u64 })
+                v.describe_click_label("Close tab")
+                v.rect("btn_dense_22_dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: kit.dot_active })
+            }
+            v.row("btn_icon_28", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: kit.desk_icon_btn_active }) { mut v =>
+                v.on_click(StorybookMsg.Clicked { id: 8u64 })
+                v.describe_click_label("Active engine")
+                v.rect("btn_icon_28_dot", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: kit.dot_active })
+            }
+            v.row("btn_icon_lbl", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), align: .Center, justify: .Center, style: kit.chip_default }) { mut v =>
+                v.on_click(StorybookMsg.Clicked { id: 9u64 })
+                v.describe_click_label("New analysis")
+                v.rect("btn_icon_lbl_ic", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: kit.dot_active })
+                v.text("btn_icon_lbl_t", "New", kit.text_primary)
+            }
+        }
+
+        // 4. Segmented tabs & action pair
+        v.row("sb_tabs_row", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 4.0, align: .Center, style: kit.seg_track }) { mut v =>
+            v.button_box("sb_tab_1", "Moves", .Fill, .Fixed(30.0), kit.tab_active, StorybookMsg.Clicked { id: 10u64 })
+            v.button_box("sb_tab_2", "Explorer", .Fill, .Fixed(30.0), kit.tab_idle, StorybookMsg.Clicked { id: 11u64 })
+            v.button_box("sb_tab_3", "Report", .Fill, .Fixed(30.0), kit.tab_idle, StorybookMsg.Clicked { id: 12u64 })
+        }
+
+        ui_kit.action_pair(
+            mut v,
+            kit,
+            "sb_action_pair",
+            "sb_cancel",
+            "Cancel",
+            ui_kit.ButtonKind.Secondary,
+            StorybookMsg.Noop,
+            "sb_confirm",
+            "Confirm",
+            ui_kit.ButtonKind.Primary,
+            StorybookMsg.Clicked { id: 13u64 },
+        )
+    }
+}
+
+/// Narrow geometry & hit-ownership inspection adapter over Blood `Scene`.
+/// Covers the clickable-row & centered-button blind spots beyond `ui.lint_layout`.
+pub fn inspect_centered_child<M>(
+    scene: ui.Scene<M>,
+    parent_id: ui.Id,
+    child_id: ui.Id,
+    tol_dp: f32,
+) -> bool {
+    let .Some(pr) = scene.rect_of(parent_id) else { return false }
+    let .Some(cr) = scene.rect_of(child_id) else { return false }
+    if pr.w < 1.0 || pr.h < 1.0 || cr.w < 1.0 || cr.h < 1.0 {
+        return false
+    }
+    // Label / icon must fit inside parent without overflow
+    if cr.w > pr.w + 0.5 || cr.h > pr.h + 0.5 {
+        return false
+    }
+    let pcx = pr.x + pr.w * 0.5
+    let pcy = pr.y + pr.h * 0.5
+    let ccx = cr.x + cr.w * 0.5
+    let ccy = cr.y + cr.h * 0.5
+    let dx = if ccx >= pcx { ccx - pcx } else { pcx - ccx }
+    let dy = if ccy >= pcy { ccy - pcy } else { pcy - ccy }
+    dx <= tol_dp && dy <= tol_dp
+}
+
+/// Verifies that `control_id` has a positive rect and owns the topmost control hit at its center.
+pub fn inspect_hit_owner<M>(scene: ui.Scene<M>, control_id: ui.Id) -> bool {
+    let .Some(r) = scene.rect_of(control_id) else { return false }
+    if r.w < 1.0 || r.h < 1.0 {
+        return false
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let expected = scene.control(control_id)
+    let actual = scene.pick(.Control, cx, cy)
+    expected.is_some() && actual == expected
+}
