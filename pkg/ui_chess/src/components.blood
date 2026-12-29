@@ -55,6 +55,7 @@ pub struct UiKit {
     pub desk_sep: ui.StyleId
     pub desk_icon_btn: ui.StyleId
     pub desk_icon_btn_active: ui.StyleId
+    pub desk_dense_btn: ui.StyleId
     pub desk_tab_idle: ui.StyleId
     pub desk_tab_active: ui.StyleId
     pub desk_pv_best: ui.StyleId
@@ -143,6 +144,7 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
         desk_sep: base.desk_sep,
         desk_icon_btn: base.desk_icon_btn,
         desk_icon_btn_active: base.desk_icon_btn_active,
+        desk_dense_btn: base.desk_dense_btn,
         desk_tab_idle: base.desk_tab_idle,
         desk_tab_active: base.desk_tab_active,
         desk_pv_best: base.desk_pv_best,
@@ -327,7 +329,7 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 v.row("pb_fl", ui.Box { w: .Fixed(44.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.FlipBoard)
                     v.describe_click_label("Flip board")
-                    if s.icon_atlas.get(4u64) is .Some(fid) {
+                    if s.icon_atlas.get(IconId.Flip) is .Some(fid) {
                         v.image("ic_fl", ui.Size { w: 18.0, h: 18.0 }, fid)
                         v.describe_image("Flip board")
                     } else {
@@ -339,7 +341,7 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 v.row("dock_flip", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                     v.on_click(Msg.FlipBoard)
                     v.describe_click_label("Flip board")
-                    if s.icon_atlas.get(4u64) is .Some(fid) {
+                    if s.icon_atlas.get(IconId.Flip) is .Some(fid) {
                         v.image("ic_fl", ui.Size { w: 18.0, h: 18.0 }, fid)
                         v.describe_image("Flip board")
                     } else {
@@ -350,7 +352,7 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 v.row("dock_eng", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: if s.engine_paused { kit.dock_icon_hit } else { kit.tab_active } }) { mut v =>
                     v.on_click(Msg.ToggleEnginePause)
                     v.describe_click_label("Toggle engine")
-                    if s.icon_atlas.get(8u64) is .Some(bid) {
+                    if s.icon_atlas.get(IconId.Brain) is .Some(bid) {
                         v.image("ic_eng", ui.Size { w: 19.0, h: 19.0 }, bid)
                         v.describe_image("Toggle engine")
                     } else {
@@ -358,6 +360,7 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                     }
                 }
                 let lbls: [str; 4] = ["|<", "<", ">", ">|"]
+                let nav_icons: [IconId; 4] = [IconId.First, IconId.Prev, IconId.Next, IconId.Last]
                 let a11y_lbls: [str; 4] = ["First move", "Previous move", "Next move", "Last move"]
                 let bi = 0u64
                 while bi < 4u64 {
@@ -370,7 +373,7 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                     v.row_at("dock_btn", bi, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: kit.dock_icon_hit }) { mut v =>
                         v.on_click(move b_msg)
                         v.describe_click_label(a11y_lbls[bi])
-                        if s.icon_atlas.get(bi) is .Some(iid) {
+                        if s.icon_atlas.get(nav_icons[bi]) is .Some(iid) {
                             v.image("ic", ui.Size { w: 18.0, h: 18.0 }, iid)
                             v.describe_image(a11y_lbls[bi])
                         } else {
@@ -384,7 +387,7 @@ pub fn draw_floating_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
         v.row("dock_menu", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: kit.menu_circle }) { mut v =>
             v.on_click(Msg.OpenSheet { kind: SheetKind.CommandMenu })
             v.describe_click_label("Menu")
-            if s.icon_atlas.get(5u64) is .Some(mid) {
+            if s.icon_atlas.get(IconId.Menu) is .Some(mid) {
                 v.image("ic_m", ui.Size { w: 18.0, h: 18.0 }, mid)
                 v.describe_image("Menu")
             } else {
@@ -629,6 +632,38 @@ pub enum SheetGrabState {
     Dragging
 }
 
+/// Shared vector icon button helper using typed `IconId`, explicit a11y label,
+/// clean disabled handling (skips `on_click` when `!enabled`), and crisp fallback text
+/// when running headless without GPU atlas upload.
+pub fn draw_icon_btn(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    atlas: IconAtlas,
+    id: str,
+    icon: IconId,
+    w: f32,
+    h: f32,
+    icon_sz: f32,
+    style: ui.StyleId,
+    a11y_label: str,
+    fallback: str,
+    enabled: bool,
+    move msg: Msg,
+) {
+    v.row(id, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+        }
+        v.describe_click_label(a11y_label)
+        if atlas.get(icon) is .Some(img_id) {
+            v.image("${id}_ic", ui.Size { w: icon_sz, h: icon_sz }, img_id)
+            v.describe_image(a11y_label)
+        } else {
+            v.text("${id}_fb", fallback, if enabled { kit.text_primary } else { kit.text_muted })
+        }
+    }
+}
+
 /// Interactive mobile bottom-sheet grab handle (`22dp` touch target) + pinned Back/title/Done header.
 /// Hides the grab handle on centered Desktop modals (`SheetGrabState.Hidden`).
 priv fn draw_sheet_header(
@@ -641,7 +676,7 @@ priv fn draw_sheet_header(
 ) {
     let show_grab = grab != SheetGrabState.Hidden
     let pill_st = if grab == SheetGrabState.Dragging { kit.turn_dot_active } else { kit.grab_handle }
-    let back_lbl = if compact_back { "‹" } else { "‹ Back" }
+    let back_lbl = if compact_back { "Back" } else { "‹ Back" }
     let on_back: Option<Msg> = if show_back { .Some(Msg.SheetBack) } else { .None }
     ui_kit.sheet_header(
         mut v,
@@ -973,9 +1008,9 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                         }
                         if !rev.key_moments.is_empty() {
                             let cur_k = active_key_moment + 1u64
-                            v.button_styled("km_p", "‹", kit.tape_chip, Msg.PrevKeyMoment)
+                            draw_icon_btn(mut v, kit, s.icon_atlas, "km_p", IconId.ChevronLeft, 28.0, 26.0, 14.0, kit.tape_chip, "Previous key moment", "<", true, Msg.PrevKeyMoment)
                             v.text("km_cnt", "${cur_k}/${rev.key_moments.len()}", kit.text_side_muted)
-                            v.button_styled("km_n", "›", kit.tape_chip, Msg.NextKeyMoment)
+                            draw_icon_btn(mut v, kit, s.icon_atlas, "km_n", IconId.ChevronRight, 28.0, 26.0, 14.0, kit.tape_chip, "Next key moment", ">", true, Msg.NextKeyMoment)
                         }
                     }
                 },
@@ -1031,10 +1066,10 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                         v.text("ex_cc_u", "@${s.chesscom_username}", kit.text_side_active)
                     }
                     if !s.chesscom_archives.is_empty() {
-                        v.button_styled("ex_cc_mp", "‹", kit.tape_chip, Msg.ChessComStepMonth { delta: 1i32 })
+                        draw_icon_btn(mut v, kit, s.icon_atlas, "ex_cc_mp", IconId.ChevronLeft, 28.0, 28.0, 14.0, kit.tape_chip, "Previous month", "<", true, Msg.ChessComStepMonth { delta: 1i32 })
                         let m_lbl = if s.chesscom_selected_month.is_empty() { "Month" } else { s.chesscom_selected_month.replace("/", "-") }
                         v.text("ex_cc_ml", m_lbl, kit.text_primary)
-                        v.button_styled("ex_cc_mn", "›", kit.tape_chip, Msg.ChessComStepMonth { delta: -1i32 })
+                        draw_icon_btn(mut v, kit, s.icon_atlas, "ex_cc_mn", IconId.ChevronRight, 28.0, 28.0, 14.0, kit.tape_chip, "Next month", ">", true, Msg.ChessComStepMonth { delta: -1i32 })
                     }
                     v.button_styled("ex_cc_chg", "Change", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
                 }
@@ -1367,25 +1402,12 @@ pub fn draw_dice_stepper_row(
         v.row("${id}_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.text("${id}_t", label, kit.text_primary)
         }
-        v.row("${id}_dec", ui.Box { w: .Fixed(36.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: kit.tape_chip }) { mut v =>
-            v.on_click(move on_dec)
-            v.text("${id}_dm", "-", kit.text_primary)
-        }
+        draw_icon_btn(mut v, kit, icon_atlas, "${id}_dec", IconId.Minus, 36.0, 34.0, 15.0, kit.tape_chip, "Decrease ${label}", "-", true, move on_dec)
         v.row("${id}_vc", ui.Box { w: .Fixed(52.0), h: .Hug, justify: .Center, align: .Center }) { mut v =>
             v.text("${id}_v", value_text, kit.text_primary)
         }
-        v.row("${id}_inc", ui.Box { w: .Fixed(36.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: kit.tape_chip }) { mut v =>
-            v.on_click(move on_inc)
-            v.text("${id}_ip", "+", kit.text_primary)
-        }
-        v.row("${id}_rnd", ui.Box { w: .Fixed(36.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: kit.tape_chip }) { mut v =>
-            v.on_click(move on_random)
-            if icon_atlas.get(7u64) is .Some(did) {
-                v.image("${id}_dic", ui.Size { w: 18.0, h: 18.0 }, did)
-            } else {
-                v.text("${id}_dt", "Rnd", kit.text_primary)
-            }
-        }
+        draw_icon_btn(mut v, kit, icon_atlas, "${id}_inc", IconId.Plus, 36.0, 34.0, 15.0, kit.tape_chip, "Increase ${label}", "+", true, move on_inc)
+        draw_icon_btn(mut v, kit, icon_atlas, "${id}_rnd", IconId.Dice, 36.0, 34.0, 18.0, kit.tape_chip, "Randomize ${label}", "Rnd", true, move on_random)
     }
 }
 

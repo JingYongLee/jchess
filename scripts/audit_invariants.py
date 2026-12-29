@@ -233,11 +233,34 @@ def check_vrt_catalog_integrity(require_goldens: bool) -> None:
         print(f"OK: VRT source catalog integrity ({len(state_ids)} unique states in states.blood)")
 
 
+def check_no_glyph_only_buttons() -> None:
+    """Reject raw glyph-only interactive buttons (×, •••, ‹, ›, |<, >|, <, >, i, i v)
+    in ui_chess/ui_kit so all icon controls use typed IconId SVGs + a11y labels.
+    Real chess NAG notation (!, ?, !!, ??, !?, ?!, =, +=, =+, +-, -+) is exempt."""
+    banned = {"×", "•••", "‹", "›", "|<", ">|", "<", ">", "i", "i v"}
+    btn_re = re.compile(r'v\.button_(?:styled|box)\s*\(\s*"[^"]*"\s*,\s*"([^"]+)"')
+    hits: list[str] = []
+    for pkg in ("ui_chess", "ui_kit"):
+        for path in sorted((ROOT / "pkg" / pkg / "src").glob("*.blood")):
+            if path.name.endswith("_tests.blood"):
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                for m in btn_re.finditer(line):
+                    lbl = m.group(1)
+                    if lbl in banned:
+                        hits.append(f"{path.relative_to(ROOT)}:{lineno}: {lbl!r}")
+    if hits:
+        fail(f"glyph-only interactive button(s) found (use draw_icon_btn + IconId): {hits[:6]}")
+    else:
+        print("OK: zero glyph-only interactive buttons across ui_chess and ui_kit")
+
+
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
     require_goldens = "--require-goldens" in sys.argv[1:]
     check_font_face_bindings()
     check_ui_glyph_coverage()
+    check_no_glyph_only_buttons()
     check_package_caps_manifests()
     check_ios_oauth_redirect_parity()
     check_state_machine_invariants()
