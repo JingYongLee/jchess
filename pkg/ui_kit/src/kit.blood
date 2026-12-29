@@ -1,9 +1,44 @@
 namespace ui_kit
 
+/// Font face slot mapping: defaults to Blood's built-in `FACE_REGULAR..FACE_TABULAR_MONO`
+/// (Android/iOS/VM) and switches to `FACE_USER + 0..5` on Desktop once the 6 bundled TTFs are bound.
+@derive(Copy, Eq, Show)
+pub struct FontFaces {
+    pub regular: u8
+    pub medium: u8
+    pub semibold: u8
+    pub bold: u8
+    pub mono: u8
+    pub tabular_mono: u8
+}
+
+pub fn FontFaces.defaults() -> FontFaces {
+    FontFaces {
+        regular: ui.FACE_REGULAR,
+        medium: ui.FACE_MEDIUM,
+        semibold: ui.FACE_SEMIBOLD,
+        bold: ui.FACE_BOLD,
+        mono: ui.FACE_MONO,
+        tabular_mono: ui.FACE_TABULAR_MONO,
+    }
+}
+
+pub fn FontFaces.bundled_user() -> FontFaces {
+    FontFaces {
+        regular: ui.FACE_USER,
+        medium: ui.FACE_USER + 1u8,
+        semibold: ui.FACE_USER + 2u8,
+        bold: ui.FACE_USER + 3u8,
+        mono: ui.FACE_USER + 4u8,
+        tabular_mono: ui.FACE_USER + 5u8,
+    }
+}
+
 /// Frame-local `ui.StyleId` token bundle built once per frame from `ThemeTokens`.
 /// Generic over any application message type `M`.
 pub struct Kit {
     pub metrics: Metrics
+    pub faces: FontFaces
     pub bg: ui.StyleId
     pub card: ui.StyleId
     pub group_card: ui.StyleId
@@ -73,6 +108,8 @@ pub struct Kit {
     pub desk_footer_btn_dis: ui.StyleId
     pub desk_keycap: ui.StyleId
     pub desk_accent_bar: ui.StyleId
+    pub desk_card: ui.StyleId
+    pub desk_eval_pill: ui.StyleId
     // Desktop S0-S3 overlay surface tokens (Dark / Porcelain Light, WCAG AA)
     pub desk_overlay: ui.StyleId
     pub desk_overlay_nav: ui.StyleId
@@ -85,10 +122,10 @@ pub struct Kit {
 }
 
 pub fn Kit.build<M>(mut v: ui.View<M>, tok: ThemeTokens) -> Kit {
-    Kit.build_with_metrics(mut v, tok, Metrics.for_density(PointerDensity.Touch))
+    Kit.build_with_metrics_and_faces(mut v, tok, Metrics.for_density(PointerDensity.Touch), FontFaces.defaults())
 }
 
-pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: Metrics) -> Kit {
+pub fn Kit.build_with_metrics_and_faces<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: Metrics, faces: FontFaces) -> Kit {
     let tab_active_bg = if tok.is_light {
         ui.Color.from_rgb(tok.accent, 0.14)
     } else {
@@ -99,13 +136,14 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
     } else {
         ui.Color.from_rgb(tok.ink_primary, 1.0)
     }
-    let font_heading = ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.5, explicit_face: true }
-    let font_body = ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.5, explicit_face: true }
-    let font_san = ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true }
+    let font_heading = ui.Font { face: faces.semibold, size_pt: 15.5, explicit_face: true }
+    let font_body = ui.Font { face: faces.medium, size_pt: 13.5, explicit_face: true }
+    let font_san = ui.Font { face: faces.medium, size_pt: 13.0, explicit_face: true }
     let focus_border = ui.Color.from_rgb(tok.focus_ring, 0.90)
 
     Kit {
         metrics,
+        faces,
         bg: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(tok.bg, 1.0)),
         }),
@@ -200,7 +238,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         tab_active: v.style(ui.Style {
             bg: .Some(tab_active_bg),
             color: .Some(tab_active_ink),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Capsule,
@@ -223,7 +261,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.selected_border, 0.85)),
             color: .Some(ui.Color.from_rgb(tok.selected_ink, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -275,7 +313,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.border_rgb, tok.border_alpha)),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 12.5, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 12.5, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Capsule,
@@ -324,7 +362,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         }),
         text_on_accent: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.5, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 13.5, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
         text_muted: v.style(ui.Style {
@@ -339,17 +377,17 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         }),
         text_side_active: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 12.0, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
         text_side_muted: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_secondary, 1.0)),
-            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
+            font: ui.Font { face: faces.regular, size_pt: 11.5, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
         text_kpi_big: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 18.0, explicit_face: true, tabular_digits: true },
+            font: ui.Font { face: faces.tabular_mono, size_pt: 18.0, explicit_face: true, tabular_digits: true },
             text_trim: ui.TextTrim.Cap,
         }),
         dot_active: v.style(ui.Style {
@@ -429,7 +467,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.border_rgb, if tok.is_light { 0.10 } else { 0.08 })),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 11.5, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 11.5, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -441,7 +479,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.selected_border, 0.88)),
             color: .Some(ui.Color.from_rgb(tok.selected_ink, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 11.5, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -487,7 +525,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             hover_bg: .Some(ui.Color.from_rgb(tok.desk_hover_rgb, 1.0)),
             pressed_bg: .Some(ui.Color.from_rgb(tok.desk_pressed_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_muted, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -496,8 +534,10 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         desk_icon_btn_active: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(tok.desk_active_surface_rgb, 1.0)),
             hover_bg: .Some(ui.Color.from_rgb(tok.desk_active_surface_hover_rgb, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(tok.desk_accent_bar_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.desk_active_ink_rgb, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -507,7 +547,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             hover_bg: .Some(ui.Color.from_rgb(tok.desk_hover_rgb, 1.0)),
             pressed_bg: .Some(ui.Color.from_rgb(tok.desk_pressed_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_muted, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 12.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 12.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -517,7 +557,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         desk_tab_idle: v.style(ui.Style {
             hover_bg: .Some(ui.Color.from_rgb(tok.desk_hover_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_muted, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -525,9 +565,12 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             pad: ui.Insets.xy(10.0, 6.0),
         }),
         desk_tab_active: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(tok.desk_tab_active_rgb, 1.0)),
+            bg: .Some(ui.Color.from_rgb(tok.desk_active_surface_rgb, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(tok.desk_active_surface_hover_rgb, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(tok.desk_accent_bar_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.desk_active_ink_rgb, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -549,23 +592,23 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         }),
         desk_eval_hero: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 22.0, explicit_face: true, tabular_digits: true },
+            font: ui.Font { face: faces.tabular_mono, size_pt: 22.0, explicit_face: true, tabular_digits: true },
             text_trim: ui.TextTrim.Cap,
         }),
         desk_eval_col: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.desk_active_ink_rgb, 1.0)),
-            font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 13.0, explicit_face: true, tabular_digits: true },
+            font: ui.Font { face: faces.tabular_mono, size_pt: 13.0, explicit_face: true, tabular_digits: true },
             text_trim: ui.TextTrim.Cap,
         }),
         desk_move_num: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_muted, 1.0)),
-            font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 12.0, explicit_face: true, tabular_digits: true },
+            font: ui.Font { face: faces.tabular_mono, size_pt: 12.0, explicit_face: true, tabular_digits: true },
             text_trim: ui.TextTrim.Cap,
         }),
         desk_move_san: v.style(ui.Style {
             hover_bg: .Some(ui.Color.from_rgb(tok.desk_hover_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 14.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 14.0, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
             radius: 4.0,
@@ -574,7 +617,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         desk_move_cur: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(tok.desk_active_surface_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.desk_active_ink_rgb, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 14.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 14.0, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
             radius: 4.0,
@@ -584,7 +627,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             hover_bg: .Some(ui.Color.from_rgb(tok.desk_hover_rgb, 1.0)),
             pressed_bg: .Some(ui.Color.from_rgb(tok.desk_pressed_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -592,7 +635,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
         }),
         desk_footer_btn_dis: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(tok.ink_muted, 0.55)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 13.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -603,7 +646,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             border_w: 1.0,
             border: .Some(ui.Color.from_rgb(tok.desk_keycap_border_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_secondary, 1.0)),
-            font: ui.Font { face: ui.FACE_TABULAR_MONO, size_pt: 11.5, explicit_face: true },
+            font: ui.Font { face: faces.tabular_mono, size_pt: 11.5, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
             radius: 5.0,
@@ -613,14 +656,32 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             bg: .Some(ui.Color.from_rgb(tok.desk_accent_bar_rgb, 1.0)),
             corners: ui.CornerShape.Capsule,
         }),
+        desk_card: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(tok.desk_overlay_rgb, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(tok.desk_sep_rgb, 1.0)),
+            corners: ui.CornerShape.Squircle,
+            radius: 12.0,
+            shadow_blur: 14.0,
+            shadow_dy: 4.0,
+            shadow_alpha: if tok.is_light { 0.06 } else { 0.24 },
+            pad: ui.Insets.xy(12.0, 10.0),
+        }),
+        desk_eval_pill: v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(tok.desk_active_surface_rgb, 1.0)),
+            border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(tok.desk_accent_bar_rgb, 1.0)),
+            corners: ui.CornerShape.Capsule,
+            pad: ui.Insets.xy(10.0, 4.0),
+        }),
         desk_overlay: v.style(ui.Style {
             bg: .Some(ui.Color.from_rgb(tok.desk_overlay_rgb, 1.0)),
             border_w: 1.0,
-            border: .Some(ui.Color.from_rgb(tok.border_rgb, if tok.is_light { 0.08 } else { 0.07 })),
+            border: .Some(ui.Color.from_rgb(tok.desk_sep_rgb, 1.0)),
             corners: ui.CornerShape.Squircle,
             radius: 16.0,
-            shadow_blur: 48.0,
-            shadow_dy: 16.0,
+            shadow_blur: 40.0,
+            shadow_dy: 14.0,
             shadow_alpha: if tok.is_light { 0.14 } else { 0.56 },
         }),
         desk_overlay_nav: v.style(ui.Style {
@@ -631,7 +692,7 @@ pub fn Kit.build_with_metrics<M>(mut v: ui.View<M>, tok: ThemeTokens, metrics: M
             bg: .Some(ui.Color.from_rgb(tok.desk_input_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(tok.ink_primary, 1.0)),
             border_w: 1.0,
-            border: .Some(ui.Color.from_rgb(tok.desk_border_strong_rgb, 1.0)),
+            border: .Some(ui.Color.from_rgb(tok.border_control, 1.0)),
             corners: ui.CornerShape.Squircle,
             radius: 10.0,
             pad: ui.Insets.xy(12.0, 8.0),

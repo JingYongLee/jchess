@@ -438,6 +438,7 @@ pub struct BoardApp {
     pub opening_book: Option<openings.OpeningBook> = .None
     pub piece_atlas: PieceAtlas = PieceAtlas.empty()
     pub icon_atlas: IconAtlas = IconAtlas.empty()
+    pub desktop_fonts_bound: bool = false
     pub arrow_overlay_id: Option<ui.ImageId> = .None
     pub arrow_overlay_key: str = ""
     pub analysis_inbox: AnalysisInbox = AnalysisInbox.new()
@@ -6659,15 +6660,16 @@ priv fn draw_desktop_split_workbench(
                 if top_tab == 0u8 {
                     let cfg_pvs: u64 = std.num.clamp(s.multipv.to_i64(), 1i64, 5i64).to_u64()
                     let pv_count = std.num.min(s.live_analysis.pvs.len(), cfg_pvs)
-                    v.col("desk_eng_pane", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
-                        // 52dp Engine Summary: prominent 22pt tabular eval + engine title/telemetry + inline Pause & Settings
+                    v.col("desk_eng_pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    v.col("desk_eng_pane", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.desk_card }) { mut v =>
+                        // 52dp Engine Summary: theme-radiant eval pill + engine title/telemetry + inline Pause & Settings
                         v.row("de_sum", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 12.0, align: .Center }) { mut v =>
                             let hero_ev = if pv_count > 0u64 {
                                 format_desktop_eval_2dp(s.live_analysis.pvs[0u64].score)
                             } else {
                                 "0.00"
                             }
-                            v.row("de_ev_w", ui.Box { w: .Fixed(78.0), h: .Hug, align: .Center }) { mut v =>
+                            v.row("de_ev_w", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, justify: .Center, style: kit.desk_eval_pill }) { mut v =>
                                 v.text("eval_badge", hero_ev, kit.desk_eval_hero)
                             }
                             v.col("de_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -6777,6 +6779,7 @@ priv fn draw_desktop_split_workbench(
                         draw_desktop_add_engine_popover(mut v, kit, s)
                         draw_desktop_kibitzer_dock(mut v, kit, s)
                     }
+                    }
                 } else if top_tab == 1u8 {
                     v.col("desk_exp_wrap", ui.Box { w: .Fill, h: .Fixed(260.0), pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                         draw_masters_content(mut v, kit, pal, s)
@@ -6794,8 +6797,9 @@ priv fn draw_desktop_split_workbench(
                 v.rect("dwt_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
             }
 
-            // 3. Persistent Moves Section (`h: .Fill` — owns ALL remaining vertical space!)
-            v.col("desk_moves_pane", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            // 3. Persistent Moves Section (`h: .Fill` — L2 obsidian card owning ALL remaining vertical space!)
+            v.col("desk_moves_pad", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            v.col("desk_moves_pane", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: kit.desk_card }) { mut v =>
                 v.row("ws_tabs", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
                     let mv_title = if s.play.is_active() {
                         if s.play.result != GameResult.Ongoing { s.play.result.label() } else { "Moves" }
@@ -6943,6 +6947,7 @@ priv fn draw_desktop_split_workbench(
                         draw_advantage_sparkline(mut v, pal, summary.ply_white_cp.view_of(), summary.key_moments.view_of(), cur_ply, sp_w)
                     }
                 }
+            }
             }
 
             // 4. Contextual "Choose piece" escape hatch (above footer so Resign never shifts) + 44dp Transport Footer
@@ -7355,7 +7360,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let vp_h: f32 = if live_vh > 0.0 { live_vh } else { s.viewport_h }
 
     let pal = palette_for(s.board_theme, s.surface_mode)
-    let kit = UiKit.build(mut v, pal)
+    let faces = if s.desktop_fonts_bound { ui_kit.FontFaces.bundled_user() } else { ui_kit.FontFaces.defaults() }
+    let kit = UiKit.build_with_faces(mut v, pal, faces)
     let pos = s.current_position()
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
         pos.king_square(pos.side)
@@ -7442,12 +7448,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let coord_pt: f32 = std.num.clamp((sq_px * 0.21).to_i64(), 9i64, 13i64).to_f32()
     let coord_on_light = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0x1E293Bu32, 0.92)),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: coord_pt, explicit_face: true },
+        font: ui.Font { face: kit.faces.bold, size_pt: coord_pt, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     let coord_on_dark = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 0.95)),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: coord_pt, explicit_face: true },
+        font: ui.Font { face: kit.faces.bold, size_pt: coord_pt, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     let file_chars: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
@@ -7540,7 +7546,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     })
     let fx_badge_tx = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: 9.0, explicit_face: true },
+        font: ui.Font { face: kit.faces.bold, size_pt: 9.0, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     let fx_pill_style = v.style(ui.Style {
@@ -7555,7 +7561,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     })
     let fx_pill_tx = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: 10.5, explicit_face: true },
+        font: ui.Font { face: kit.faces.bold, size_pt: 10.5, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     let seam_h: f32 = if s.board_theme.is_radiant_variant() { 2.0 } else { 1.0 }
@@ -7665,7 +7671,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 chess.Side.White => s.play.clock.white_replenish_ms,
                                 chess.Side.Black => s.play.clock.black_replenish_ms,
                             }
-                            draw_clock_pill(mut v, pal, "top_clk", top_ms, top_turn && s.play.result == GameResult.Ongoing, top_d, top_rep)
+                            draw_clock_pill(mut v, kit, pal, "top_clk", top_ms, top_turn && s.play.result == GameResult.Ongoing, top_d, top_rep)
                         } else if !budget.show_rail && !top_cast_lbl.is_empty() {
                             v.text("top_cast", top_cast_lbl, text_side_muted)
                         }
@@ -7935,7 +7941,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 chess.Side.White => s.play.clock.white_replenish_ms,
                                 chess.Side.Black => s.play.clock.black_replenish_ms,
                             }
-                            draw_clock_pill(mut v, pal, "bot_clk_l", bot_ms, bot_turn && s.play.result == GameResult.Ongoing, bot_d, bot_rep)
+                            draw_clock_pill(mut v, kit, pal, "bot_clk_l", bot_ms, bot_turn && s.play.result == GameResult.Ongoing, bot_d, bot_rep)
                         } else if !budget.show_rail && !bot_cast_lbl.is_empty() {
                             v.text("bot_cast", bot_cast_lbl, text_side_muted)
                         }
@@ -8023,7 +8029,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             chess.Side.White => s.play.clock.white_replenish_ms,
                             chess.Side.Black => s.play.clock.black_replenish_ms,
                         }
-                        draw_clock_pill(mut v, pal, "top_clk", top_ms, top_turn && s.play.result == GameResult.Ongoing, top_d, top_rep)
+                        draw_clock_pill(mut v, kit, pal, "top_clk", top_ms, top_turn && s.play.result == GameResult.Ongoing, top_d, top_rep)
                     } else if !top_cast_lbl.is_empty() && !is_compact {
                         v.text("top_cast", top_cast_lbl, text_side_muted)
                     }
@@ -8295,7 +8301,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             chess.Side.White => s.play.clock.white_replenish_ms,
                             chess.Side.Black => s.play.clock.black_replenish_ms,
                         }
-                        draw_clock_pill(mut v, pal, "bot_clk", bot_ms, bot_turn && s.play.result == GameResult.Ongoing, bot_d, bot_rep)
+                        draw_clock_pill(mut v, kit, pal, "bot_clk", bot_ms, bot_turn && s.play.result == GameResult.Ongoing, bot_d, bot_rep)
                     } else if !bot_cast_lbl.is_empty() && !is_compact {
                         v.text("bot_cast", bot_cast_lbl, text_side_muted)
                     }
@@ -10212,12 +10218,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             })
             let vs_badge_tx = v.style(ui.Style {
                 color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
-                font: ui.Font { face: ui.FACE_BOLD, size_pt: 15.0, explicit_face: true },
+                font: ui.Font { face: kit.faces.bold, size_pt: 15.0, explicit_face: true },
                 text_trim: ui.TextTrim.Cap,
             })
             let vs_tag_tx = v.style(ui.Style {
                 color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
-                font: ui.Font { face: ui.FACE_BOLD, size_pt: 11.5, explicit_face: true },
+                font: ui.Font { face: kit.faces.bold, size_pt: 11.5, explicit_face: true },
                 text_trim: ui.TextTrim.Cap,
             })
             let vs_bk_badge = v.style(ui.Style {

@@ -9,7 +9,7 @@
 | **ChessBase / HIARCS Pro** | Concurrent multi-engine kibitzers (2–3 engines side-by-side with disagreement highlights), 2-column algebraic move table, full PGN round-trip (`{comments}`, NAGs, `[%cal]`, `[%csl]`, `[%clk]`), local 5–6-piece Syzygy | Dated Windows 95 chrome; low-contrast dense toolbars |
 | **Chessable MoveTrainer** | Level-based Spaced-Repetition System (SRS) extending `Retry Mistakes` for White/Black opening repertoires | Paywalled / cloud-only training lock-in |
 | **Lichess Study & Analysis** | Instant `Masters \| Lichess \| My Games` explorer, Cloud Eval fallback, Study/Broadcast URL import, single premove, right-click colored arrows/squares | Browser-only local engine limits (WASM threads/hash) |
-| **Linear / VS Code** | Flat graphite tonal layering (`#14171B` → `#16191D` → `#191D22`), 1dp opaque hairlines, zero box-on-box outlines, right-aligned shortcut keycaps | Boxed wireframe card stacks |
+| **Obsidian Depth & Radiance** | Per-`ChromeTheme` opaque L0→L1→L2→L3 tonal elevation (zero linear-RGB translucent white borders), docked L1 rail/workbench shell + L2 elevated squircle Engine/Moves cards, theme-accented eval hero & active controls, self-contained app-bundled `ui.FACE_USER` Outfit/IBM Plex Mono fonts, `256px` HiDPI piece atlas & `96px` vector icons | Flat washed-out graphite slabs, boxed wireframe card stacks, or host Fontconfig wrapper dependencies |
 
 ---
 

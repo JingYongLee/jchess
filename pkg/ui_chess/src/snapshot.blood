@@ -36,6 +36,21 @@ pub fn PieceAtlas.get(atlas: PieceAtlas, p: chess.Piece) -> Option<ui.ImageId> {
     atlas.ids[idx]
 }
 
+/// True only when all 12 piece slots are uploaded and match `(theme, size_px)`.
+pub fn PieceAtlas.is_complete(atlas: PieceAtlas, theme: assets_svg.PieceTheme, size_px: u64) -> bool {
+    if atlas.ids.len() < 12u64 || atlas.theme != theme || atlas.size_px != size_px {
+        return false
+    }
+    let i = 0u64
+    while i < 12u64 {
+        if atlas.ids[i].is_none() {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 /// Rasterizes all 12 SVGs for `s.piece_theme` via `assets_svg` and uploads them into `win`,
 /// reading piece SVGs relative to `assets_dir`
 /// (e.g. Android `filesDir` where `MainActivity` extracts `pieces/<theme>/<piece>.svg`).
@@ -280,10 +295,8 @@ pub fn BoardApp.upload_piece_atlas_to_host(
     if host_handle == 0u64 {
         return
     }
-    if s.piece_atlas.size_px == size_px && s.piece_atlas.theme == s.piece_theme {
-        if s.piece_atlas.ids[0u64].is_some() {
-            return
-        }
+    if s.piece_atlas.is_complete(s.piece_theme, size_px) {
+        return
     }
     let sides: [chess.Side; 2] = [chess.Side.White, chess.Side.Black]
     let kinds: [chess.PieceKind; 6] = [
@@ -294,11 +307,13 @@ pub fn BoardApp.upload_piece_atlas_to_host(
         chess.PieceKind.Knight,
         chess.PieceKind.Pawn,
     ]
+    let uploaded = 0u64
     let si = 0u64
     while si < 2u64 {
         let ki = 0u64
         while ki < 6u64 {
             let pc = chess.Piece { side: sides[si], kind: kinds[ki] }
+            let slot = piece_atlas_slot(pc)
             let rel_path = assets_svg.piece_svg_path(s.piece_theme, pc)
             let path = if assets_dir.is_empty() || assets_dir == "assets" {
                 rel_path
@@ -308,16 +323,28 @@ pub fn BoardApp.upload_piece_atlas_to_host(
             }
             let bytes = std.sys.Fs.read(path)?
             let surf = assets_svg.rasterize_svg_piece(bytes.view_of(), size_px)?
-            let raw_id = ui.WindowHost.image(host_handle, 0u64, surf.pixels.view_of(), surf.width, surf.height).to_u32()
+            let prev_raw: u64 = match s.piece_atlas.ids[slot] {
+                .Some(id) => id.raw.to_u64(),
+                .None => 0u64,
+            }
+            let raw_id = ui.WindowHost.image(host_handle, prev_raw, surf.pixels.view_of(), surf.width, surf.height).to_u32()
             if raw_id != 0u32 {
-                s.piece_atlas.ids[piece_atlas_slot(pc)] = .Some(ui.ImageId { raw: raw_id })
+                s.piece_atlas.ids[slot] = .Some(ui.ImageId { raw: raw_id })
+                uploaded = uploaded + 1u64
+            } else {
+                s.piece_atlas.ids[slot] = .None
             }
             ki = ki + 1u64
         }
         si = si + 1u64
     }
-    s.piece_atlas.theme = s.piece_theme
-    s.piece_atlas.size_px = size_px
+    if uploaded == 12u64 {
+        s.piece_atlas.theme = s.piece_theme
+        s.piece_atlas.size_px = size_px
+    } else {
+        // Partial upload failure: keep size_px = 0 so next frame retries cleanly
+        s.piece_atlas.size_px = 0u64
+    }
 }
 
 priv fn arrow_sq_center(sq: chess.Square, flipped: bool) -> (f64, f64) {

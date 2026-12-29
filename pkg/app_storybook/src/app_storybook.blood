@@ -23,7 +23,8 @@ priv fn draw_storybook(s: StorybookState, mut v: ui.View<AppMsg>) {
     let cur = if s.selected_idx < stories.len() { stories[s.selected_idx] } else { stories[0u64] }
     let tok = ui_kit.theme_tokens_for(s.env.chrome_theme, s.env.is_light)
     let m = ui_kit.Metrics.for_density(s.env.density)
-    let kit = ui_kit.Kit.build_with_metrics(mut v, tok, m)
+    let faces = if s.env.desktop_fonts_bound { ui_kit.FontFaces.bundled_user() } else { ui_kit.FontFaces.defaults() }
+    let kit = ui_kit.Kit.build_with_metrics_and_faces(mut v, tok, m, faces)
 
     v.row("sb_win", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: kit.bg }) { mut v =>
         // Left Story Sidebar
@@ -167,6 +168,18 @@ pub fn main() -> u8 needs { std.sys.Env } {
                         let leased = r.take_slot(slot)
                         if move leased is .Some(lw) {
                             defer r.restore_slot(slot, move lw)
+                            if !s.env.desktop_fonts_bound {
+                                let ok = lw.sh.font(ui.FACE_USER, "assets/fonts/outfit_regular.ttf", 0u8)
+                                    && lw.sh.font(ui.FACE_USER + 1u8, "assets/fonts/outfit_medium.ttf", 1u8)
+                                    && lw.sh.font(ui.FACE_USER + 2u8, "assets/fonts/outfit_semibold.ttf", 2u8)
+                                    && lw.sh.font(ui.FACE_USER + 3u8, "assets/fonts/outfit_bold.ttf", 3u8)
+                                    && lw.sh.font(ui.FACE_USER + 4u8, "assets/fonts/ibm_plex_mono_regular.ttf", 0u8)
+                                    && lw.sh.font(ui.FACE_USER + 5u8, "assets/fonts/ibm_plex_mono_bold.ttf", 3u8)
+                                if ok {
+                                    s.env.desktop_fonts_bound = true
+                                    lw.session.scene.invalidate()
+                                }
+                            }
                             draw_storybook(s, mut lw.session.scene.draft)
                         }
                         pump = r.after_draw()

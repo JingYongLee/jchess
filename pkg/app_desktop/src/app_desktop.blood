@@ -129,23 +129,51 @@ priv fn sync_desktop_window_metrics(
     false
 }
 
+priv fn bind_desktop_fonts(mut win: ui.Window, assets_dir: str) -> bool needs { ui.WindowHost } {
+    let prefix = if assets_dir.is_empty() { "assets" } else { assets_dir }
+    let specs: [(u8, str, u8); 6] = [
+        (ui.FACE_USER, "fonts/outfit_regular.ttf", 0u8),
+        (ui.FACE_USER + 1u8, "fonts/outfit_medium.ttf", 1u8),
+        (ui.FACE_USER + 2u8, "fonts/outfit_semibold.ttf", 2u8),
+        (ui.FACE_USER + 3u8, "fonts/outfit_bold.ttf", 3u8),
+        (ui.FACE_USER + 4u8, "fonts/ibm_plex_mono_regular.ttf", 0u8),
+        (ui.FACE_USER + 5u8, "fonts/ibm_plex_mono_bold.ttf", 3u8),
+    ]
+    let all_ok = true
+    let i = 0u64
+    while i < 6u64 {
+        let (slot, rel, weight) = specs[i]
+        let path = "${prefix}/${rel}"
+        if !win.font(slot, path, weight) {
+            all_ok = false
+        }
+        i = i + 1u64
+    }
+    all_ok
+}
+
 priv fn sync_desktop_assets(
     mut s: ui_chess.BoardApp,
     mut win: ui.Window,
     assets_dir: str,
-) needs { ui.WindowHost, std.sys.Fs } {
+) -> bool needs { ui.WindowHost, std.sys.Fs } {
     let handle = win.host_handle()
     if handle == 0u64 {
-        return
+        return false
+    }
+    let fonts_just_bound = false
+    if !s.desktop_fonts_bound {
+        if bind_desktop_fonts(mut win, assets_dir) {
+            s.desktop_fonts_bound = true
+            fonts_just_bound = true
+        }
     }
     let want_light = s.surface_mode == ui_chess.SurfaceMode.Light
         || s.board_theme == ui_chess.BoardTheme.BloodLight
     let _ = win.set_theme(if want_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
-    let had_atlas = s.piece_atlas.ids[0u64].is_some()
-        && s.piece_atlas.theme == s.piece_theme
-    if !had_atlas {
+    if !s.piece_atlas.is_complete(s.piece_theme, 256u64) {
         let _ = try {
-            s.upload_piece_atlas_to_host(handle, assets_dir, 128u64)?
+            s.upload_piece_atlas_to_host(handle, assets_dir, 256u64)?
             true
         } catch {
             std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
@@ -153,7 +181,7 @@ priv fn sync_desktop_assets(
     }
     if !s.icon_atlas.is_complete(want_light) {
         let _ = try {
-            s.upload_icon_atlas_to_host(handle, 48u64)?
+            s.upload_icon_atlas_to_host(handle, 96u64)?
             true
         } catch {
             svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
@@ -164,6 +192,7 @@ priv fn sync_desktop_assets(
     } catch {
         svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
     }
+    fonts_just_bound
 }
 
 priv fn sync_main_slot_metrics(
@@ -332,7 +361,9 @@ priv fn run_desktop(
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
                         let _ = sync_desktop_window_metrics(mut s, lw.sh, info_opt)
-                        sync_desktop_assets(mut s, mut lw.sh, assets_dir)
+                        if sync_desktop_assets(mut s, mut lw.sh, assets_dir) {
+                            lw.session.scene.invalidate()
+                        }
                         ui_chess.draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
@@ -391,7 +422,7 @@ priv fn run_desktop_e2e_smoke(
     }
     defer win.close()
 
-    sync_desktop_assets(mut app, mut win, assets_dir)
+    let _ = sync_desktop_assets(mut app, mut win, assets_dir)
     let scene = ui.Scene.open<ui_chess.Msg>(4096u64, 1120.0, 720.0)
     scene.prefer(.Instant)
 

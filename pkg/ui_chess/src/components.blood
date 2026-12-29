@@ -3,6 +3,7 @@ namespace ui_chess
 /// Chess UI token bundle composing the chess-agnostic `ui_kit.Kit` plus chess-specific eval pill tokens.
 pub struct UiKit {
     pub base: ui_kit.Kit
+    pub faces: ui_kit.FontFaces
     pub bg: ui.StyleId
     pub card: ui.StyleId
     pub group_card: ui.StyleId
@@ -69,6 +70,8 @@ pub struct UiKit {
     pub desk_footer_btn_dis: ui.StyleId
     pub desk_keycap: ui.StyleId
     pub desk_accent_bar: ui.StyleId
+    pub desk_card: ui.StyleId
+    pub desk_eval_pill: ui.StyleId
     pub desk_overlay: ui.StyleId
     pub desk_overlay_nav: ui.StyleId
     pub desk_input_bg: ui.StyleId
@@ -87,13 +90,11 @@ pub struct UiKit {
     pub desk_eyebrow: ui.StyleId
 }
 
-pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
+pub fn UiKit.build_with_faces(mut v: ui.View<Msg>, pal: Palette, faces: ui_kit.FontFaces) -> UiKit {
     let dtok = pal.to_ui_tokens()
-    let base = ui_kit.Kit.build(mut v, dtok)
-    let flat_tint = if pal.is_light { 0x1C1B1Au32 } else { 0xFFFFFFu32 }
-    let flat_alpha: f32 = if pal.is_light { 0.030 } else { 0.040 }
-    let ctrl_tint = if pal.is_light { 0x1C1B1Au32 } else { 0xFFFFFFu32 }
+    let base = ui_kit.Kit.build_with_metrics_and_faces(mut v, dtok, ui_kit.Metrics.for_density(ui_kit.PointerDensity.Touch), faces)
     UiKit {
+        faces,
         bg: base.bg,
         card: base.card,
         group_card: base.group_card,
@@ -118,7 +119,7 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
         }),
         eval_white_text: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(0x0F172Au32, 1.0)),
-            font: font_eval_mono(),
+            font: font_eval_mono_face(faces.tabular_mono),
             text_trim: ui.TextTrim.Cap,
         }),
         eval_black_box: v.style(ui.Style {
@@ -129,7 +130,7 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
         }),
         eval_black_text: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 1.0)),
-            font: font_eval_mono(),
+            font: font_eval_mono_face(faces.tabular_mono),
             text_trim: ui.TextTrim.Cap,
         }),
         text_heading: base.text_heading,
@@ -178,6 +179,8 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
         desk_footer_btn_dis: base.desk_footer_btn_dis,
         desk_keycap: base.desk_keycap,
         desk_accent_bar: base.desk_accent_bar,
+        desk_card: base.desk_card,
+        desk_eval_pill: base.desk_eval_pill,
         desk_overlay: base.desk_overlay,
         desk_overlay_nav: base.desk_overlay_nav,
         desk_input_bg: base.desk_input_bg,
@@ -187,20 +190,20 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
         desk_menu_item_hl: base.desk_menu_item_hl,
         desk_menu_item_destr: base.desk_menu_item_destr,
         desk_group_flat: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(flat_tint, flat_alpha)),
+            bg: .Some(ui.Color.from_rgb(dtok.desk_overlay_nav_rgb, 1.0)),
             corners: ui.CornerShape.Squircle,
             radius: 14.0,
             pad: ui.Insets.xy(12.0, 2.0),
         }),
         desk_hairline_soft: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(if pal.is_light { 0x1C1B1Au32 } else { 0xFFFFFFu32 }, if pal.is_light { 0.075 } else { 0.070 })),
+            bg: .Some(ui.Color.from_rgb(dtok.desk_sep_rgb, 1.0)),
         }),
         desk_step_btn: v.style(ui.Style {
-            bg: .Some(ui.Color.from_rgb(ctrl_tint, if pal.is_light { 0.045 } else { 0.055 })),
-            hover_bg: .Some(ui.Color.from_rgb(ctrl_tint, if pal.is_light { 0.080 } else { 0.095 })),
-            pressed_bg: .Some(ui.Color.from_rgb(ctrl_tint, if pal.is_light { 0.110 } else { 0.130 })),
+            bg: .Some(ui.Color.from_rgb(dtok.desk_inspector_rgb, 1.0)),
+            hover_bg: .Some(ui.Color.from_rgb(dtok.desk_hover_rgb, 1.0)),
+            pressed_bg: .Some(ui.Color.from_rgb(dtok.desk_pressed_rgb, 1.0)),
             color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 14.0, explicit_face: true },
+            font: ui.Font { face: faces.medium, size_pt: 14.0, explicit_face: true },
             text_align: .Some(.Center),
             text_trim: ui.TextTrim.Cap,
             corners: ui.CornerShape.Squircle,
@@ -223,17 +226,17 @@ pub fn UiKit.build(mut v: ui.View<Msg>, pal: Palette) -> UiKit {
         }),
         desk_pane_title: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 17.0, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 17.0, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
         desk_pane_sub: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(pal.ink_secondary, 1.0)),
-            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true },
+            font: ui.Font { face: faces.regular, size_pt: 12.0, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
         desk_eyebrow: v.style(ui.Style {
             color: .Some(ui.Color.from_rgb(pal.ink_muted, 1.0)),
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.5, explicit_face: true },
+            font: ui.Font { face: faces.semibold, size_pt: 10.5, explicit_face: true },
             text_trim: ui.TextTrim.Cap,
         }),
         base,
@@ -279,6 +282,7 @@ pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.
 /// - Explicit `dXs` shield badge when Simple Delay is protecting the clock
 pub fn draw_clock_pill(
     mut v: ui.View<Msg>,
+    kit: UiKit,
     pal: Palette,
     id: str,
     ms: i64,
@@ -312,7 +316,7 @@ pub fn draw_clock_pill(
     })
     let tx_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(ink_rgb, 1.0)),
-        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true },
+        font: ui.Font { face: kit.faces.mono, size_pt: 11.5, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     let delay_st = v.style(ui.Style {
@@ -324,7 +328,7 @@ pub fn draw_clock_pill(
     })
     let delay_tx = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xFEF3C7u32, 1.0)),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: 10.5, explicit_face: true },
+        font: ui.Font { face: kit.faces.bold, size_pt: 10.5, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     let rep_st = v.style(ui.Style {
@@ -336,7 +340,7 @@ pub fn draw_clock_pill(
     })
     let rep_tx = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xECFDF5u32, 1.0)),
-        font: ui.Font { face: ui.FACE_BOLD, size_pt: 10.5, explicit_face: true },
+        font: ui.Font { face: kit.faces.bold, size_pt: 10.5, explicit_face: true },
         text_trim: ui.TextTrim.Cap,
     })
     v.row(id, ui.Box { w: .Hug, h: .Fixed(22.0), gap: 4.0, align: .Center }) { mut v =>
