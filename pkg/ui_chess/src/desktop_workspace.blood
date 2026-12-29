@@ -418,7 +418,13 @@ pub fn draw_desktop_compact_inspector(
         // 1. 34dp Compact Engine Strip (Primary eval/name/depth + PV1 + Pause/Engines)
         if !hide_eval_now {
             v.row("dci_eng", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: kit.desk_docbar }) { mut v =>
-                if !s.live_analysis.pvs.is_empty() {
+                if !s.engine_host_note.is_empty() {
+                    v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("dci_pv_t", s.engine_host_note, kit.text_destructive)
+                    }
+                    v.button_styled("dci_retry", "Retry", kit.desk_tab_active, Msg.RetryEngine)
+                    v.button_styled("dci_cfg", "Switch", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+                } else if !s.live_analysis.pvs.is_empty() {
                     let top = s.live_analysis.pvs[0u64]
                     let ev_s = format_desktop_eval_2dp(top.score)
                     let pv_s = format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
@@ -430,14 +436,16 @@ pub fn draw_desktop_compact_inspector(
                         v.on_click(Msg.PlayPvLine { index: 0u64 })
                         v.text("dci_pv_t", pv_s, kit.text_primary)
                     }
+                    v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
+                    v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
                 } else {
                     v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         let st_txt = if s.engine_paused { "${s.running_engine_label()} · Paused" } else { "${s.running_engine_label()} · Analyzing…" }
                         v.text("dci_pv_t", st_txt, kit.text_side_muted)
                     }
+                    v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
+                    v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
                 }
-                v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
-                v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
             }
             // Optional 1-at-a-time expanded secondary kibitzer PV row
             if s.desk_kibitzer_expanded >= 0i32 {
@@ -558,17 +566,18 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
             }
             v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
                 v.rect("k_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0), style: accent_st })
+                let k_faulted = !k.status_note.is_empty()
                 let meta_lbl = if !k.enabled {
                     "${k.label} · Off"
                 } else if k.paused_by_lease {
                     "${k.label} · Paused"
-                } else if !k.status_note.is_empty() && k.depth == 0u32 {
-                    "${k.label} · ${k.status_note}"
+                } else if k_faulted {
+                    "${k.label} · Faulted"
                 } else {
                     "${k.label} · d${k.depth}"
                 }
-                v.text("k_nm", meta_lbl, kit.desk_move_num)
-                if k.enabled && !k.paused_by_lease && k.depth > 0u32 {
+                v.text("k_nm", meta_lbl, if k_faulted && k.enabled { kit.text_destructive } else { kit.desk_move_num })
+                if k.enabled && !k.paused_by_lease && !k_faulted && k.depth > 0u32 {
                     let ev_s = format_desktop_eval_2dp(engine.Score.Cp { white_cp: k.eval_cp })
                     v.text("k_ev", ev_s, kit.desk_eval_col)
                 }
@@ -577,14 +586,21 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
                         "Click to enable"
                     } else if k.paused_by_lease {
                         "Paused for primary lease"
+                    } else if k_faulted {
+                        k.status_note
                     } else if !k.pv_san.is_empty() {
                         k.pv_san
-                    } else if !k.status_note.is_empty() {
-                        k.status_note
                     } else {
                         "Analyzing..."
                     }
-                    v.text("k_pvt", pv_t, if k.enabled && !k.paused_by_lease { kit.text_primary } else { kit.text_side_muted })
+                    let pv_st = if k_faulted && k.enabled {
+                        kit.text_destructive
+                    } else if k.enabled && !k.paused_by_lease {
+                        kit.text_primary
+                    } else {
+                        kit.text_side_muted
+                    }
+                    v.text("k_pvt", pv_t, pv_st)
                 }
                 if badge is .Some(b_txt) {
                     v.text("k_dis", b_txt, kit.text_destructive)

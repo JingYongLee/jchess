@@ -2445,3 +2445,48 @@ test "board_editor_strict_standard_chess_validation_and_castling_cleanup" {
     assert app.import_fen("7k/8/8/8/8/QQ1QQQ2/Q1QQQ3/4K3 w - - 0 1")
     assert check_invariants(app).is_empty()
 }
+
+test "slice_1c_ai_clock_freeze_during_recovery_and_review_interrupted_recovery" {
+    // 1. Local AI game freezes both clocks & rebases last_tick_ns during engine recovery (no false flag!)
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.Stockfish
+    app.play.human_side = chess.Side.White
+    app.play.tc = TimeControl { base_ms: 5_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    app.play.clock = ClockState.for_tc(app.play.tc)
+    app.play.result = GameResult.Ongoing
+    assert app.play.is_active()
+    let _ = app.advance_play_time(10_000_000_000u64, 16i64)
+    let w_before = app.play.clock.white_ms
+    app.engine_recovering = true
+    // Advance 20 seconds while engine is recovering -> clock must NOT flag or lose time!
+    let _ = app.advance_play_time(30_000_000_000u64, 20_000i64)
+    assert app.play.result == GameResult.Ongoing
+    assert app.play.clock.white_ms == w_before
+    assert app.play.clock.last_tick_ns == 30_000_000_000u64
+    // Once engine recovers, ticking 1s deducts only 1s (not the 20s recovery pause)
+    app.engine_recovering = false
+    let _ = app.advance_play_time(31_000_000_000u64, 1_000i64)
+    assert app.play.result == GameResult.Ongoing
+    assert app.play.clock.white_ms == w_before - 1_000i64
+
+    // 2. Game Review engine death -> ReviewState.Interrupted retaining progress, Resume & Cancel work cleanly
+    let r_app = BoardApp.new()
+    let _ = r_app.import_pgn("1. e4 e5 2. Nf3 Nc6")
+    r_app.update(Msg.RunGameReview)
+    assert r_app.review_state is ReviewState.Running { .. }
+    assert r_app.interrupt_game_review("Engine exited")
+    assert r_app.review_state is ReviewState.Interrupted { idx: 0u64, .. }
+    r_app.update(Msg.ResumeGameReview)
+    assert r_app.review_state is ReviewState.Running { idx: 0u64, sent_idx: .None, .. }
+    let effs = r_app.drain_host_effects()
+    let saw_retry = false
+    for e in move effs {
+        if e is HostEffect.RetryEngine { saw_retry = true }
+    }
+    assert saw_retry
+    assert r_app.interrupt_game_review("Timed out")
+    r_app.update(Msg.CancelGameReview)
+    assert r_app.review_state is ReviewState.Idle
+    assert check_invariants(r_app).is_empty()
+}

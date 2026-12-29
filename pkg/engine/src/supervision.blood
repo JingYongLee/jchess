@@ -1,0 +1,159 @@
+namespace engine
+
+/// Bounded exponential-backoff restart budget (max 3 restarts in 60s).
+/// Resets ONLY after sustained healthy uptime (>= 15s), never on a single PV line.
+pub struct RestartBudget {
+    pub timestamps_ns: Vec<u64> = Vec.new<u64>()
+    pub started_at_ns: u64 = 0u64
+    pub next_allowed_ns: u64 = 0u64
+    pub exhausted: bool = false
+    pub total_restarts: u32 = 0u32
+}
+
+const RESTART_WINDOW_NS: u64 = 60_000_000_000u64
+const HEALTHY_RESET_NS: u64 = 15_000_000_000u64
+
+pub fn RestartBudget.record_start(mut b: RestartBudget, now_ns: u64) {
+    b.started_at_ns = now_ns
+    b.next_allowed_ns = 0u64
+}
+
+pub fn RestartBudget.record_healthy_progress(mut b: RestartBudget, now_ns: u64) {
+    if b.started_at_ns > 0u64 && now_ns >= b.started_at_ns && now_ns - b.started_at_ns >= HEALTHY_RESET_NS {
+        b.timestamps_ns.clear()
+        b.exhausted = false
+    }
+}
+
+/// Records a fault at `now_ns` and returns `.Some(delay_ns)` for the next backoff retry,
+/// or `.None` if the 3-in-60s restart budget is exhausted.
+pub fn RestartBudget.record_fault(mut b: RestartBudget, now_ns: u64) -> Option<u64> {
+    let kept = Vec.new<u64>()
+    for ts in b.timestamps_ns {
+        if now_ns >= ts && now_ns - ts <= RESTART_WINDOW_NS {
+            kept.push(ts)
+        }
+    }
+    b.timestamps_ns = move kept
+    let count = b.timestamps_ns.len()
+    if count >= 3u64 {
+        b.exhausted = true
+        return .None
+    }
+    let delay_ns: u64 = if count == 0u64 {
+        250_000_000u64
+    } else if count == 1u64 {
+        750_000_000u64
+    } else {
+        2_000_000_000u64
+    }
+    b.timestamps_ns.push(now_ns)
+    b.total_restarts = b.total_restarts + 1u32
+    b.next_allowed_ns = now_ns + delay_ns
+    b.exhausted = false
+    .Some(delay_ns)
+}
+
+pub fn RestartBudget.can_retry_now(b: RestartBudget, now_ns: u64) -> bool {
+    !b.exhausted && (b.next_allowed_ns == 0u64 || now_ns >= b.next_allowed_ns)
+}
+
+pub fn RestartBudget.reset(mut b: RestartBudget) {
+    b.timestamps_ns.clear()
+    b.started_at_ns = 0u64
+    b.next_allowed_ns = 0u64
+    b.exhausted = false
+}
+
+/// Per-position poison-pill circuit breaker keyed on `(engine_id, effective_position, variant, options)`.
+/// Prevents deterministic engine crashes on a specific position from triggering restart storms.
+pub struct PoisonPillEntry {
+    pub key: str
+    pub crashes: u32
+    pub open: bool
+}
+
+pub struct PoisonPillBreaker {
+    pub entries: Vec<PoisonPillEntry> = Vec.new<PoisonPillEntry>()
+}
+
+pub fn poison_pill_key(engine_id: str, fen: str, chess960: bool, opts_sig: str) -> str {
+    let var_s = if chess960 { "960" } else { "std" }
+    "${engine_id}|${fen}|${var_s}|${opts_sig}"
+}
+
+/// Records a crash attributed to the actually dispatched `key`.
+/// Opens immediately on `FaultClass.CriticalDiagnostic`, or after 2 crashes on the same key.
+/// Returns `true` if the circuit breaker is now open for `key`.
+pub fn PoisonPillBreaker.record_crash(mut pb: PoisonPillBreaker, key: str, class: FaultClass) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let immediate = class == FaultClass.CriticalDiagnostic
+    let i = 0u64
+    while i < pb.entries.len() {
+        if pb.entries[i].key == key {
+            pb.entries[i].crashes = pb.entries[i].crashes + 1u32
+            if immediate || pb.entries[i].crashes >= 2u32 {
+                pb.entries[i].open = true
+            }
+            return pb.entries[i].open
+        }
+        i = i + 1u64
+    }
+    if pb.entries.len() >= 32u64 {
+        let kept = Vec.with_capacity<PoisonPillEntry>(32u64)
+        let k = 1u64
+        while k < pb.entries.len() {
+            kept.push(PoisonPillEntry {
+                key: pb.entries[k].key.clone(),
+                crashes: pb.entries[k].crashes,
+                open: pb.entries[k].open,
+            })
+            k = k + 1u64
+        }
+        pb.entries = move kept
+    }
+    let open = immediate
+    pb.entries.push(PoisonPillEntry { key: key.clone(), crashes: 1u32, open })
+    open
+}
+
+pub fn PoisonPillBreaker.is_blocked(pb: PoisonPillBreaker, key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for e in pb.entries {
+        if e.key == key && e.open {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PoisonPillBreaker.clear_all(mut pb: PoisonPillBreaker) {
+    pb.entries.clear()
+}
+
+/// State-specific watchdog deadlines (in nanoseconds).
+/// Never kills healthy infinite searches; bounds Starting, SyncingOptions, Stopping drain,
+/// and bounded AI/Review searches.
+pub fn watchdog_deadline_ns(state: State, is_bounded_search: bool) -> Option<u64> {
+    match state {
+        State.Starting => .Some(8_000_000_000u64),
+        State.SyncingOptions => .Some(5_000_000_000u64),
+        State.Stopping { .. } => .Some(3_000_000_000u64),
+        State.Searching { .. } => if is_bounded_search { .Some(10_000_000_000u64) } else { .None },
+        State.Idle | State.Ready | State.Faulted => .None,
+    }
+}
+
+pub fn is_watchdog_expired(state: State, state_entered_ns: u64, is_bounded_search: bool, now_ns: u64) -> bool {
+    if state_entered_ns == 0u64 || now_ns < state_entered_ns {
+        return false
+    }
+    match watchdog_deadline_ns(state, is_bounded_search) {
+        .Some(limit) => now_ns - state_entered_ns >= limit,
+        .None => false,
+    }
+}

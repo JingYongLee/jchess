@@ -25,6 +25,10 @@ pub struct Session {
     pub engine_session: engine.Session
     pub active_engine_epoch: u64 = 0u64
     pub engine_waiting_for_start: bool = true
+    pub poison_breaker: engine.PoisonPillBreaker = engine.PoisonPillBreaker {}
+    pub engine_state_entered_ns: u64 = 0u64
+    pub engine_last_state: engine.State = engine.State.Idle
+    pub engine_is_bounded: bool = false
     pub assets_dir: str = "assets"
     pub pending_uci_cmds: Vec<str> = Vec.new<str>()
     pub pending_uci_head: u64 = 0u64
@@ -416,14 +420,21 @@ priv fn sync_android_engine_focus(mut s: Session) {
         }
     }
     if s.last_engine_gen != .Some(want_gen) {
+        let pkey = engine.poison_pill_key(s.synced_engine_id, pos_now.to_fen(), pos_now.chess960, "t=${s.synced_threads},m=${s.synced_multipv}")
+        if s.poison_breaker.is_blocked(pkey) {
+            s.app.engine_host_note = "${s.app.running_engine_label()} skipped this position after repeated crashes"
+            return
+        }
         let req = s.app.current_search_request()
         match s.engine_session.request_search(move req) {
             engine.RequestOutcome.Emit { cmds } => {
                 enqueue_uci_cmds(mut s, move cmds)
                 s.last_engine_gen = .Some(want_gen)
+                s.engine_is_bounded = false
             },
             engine.RequestOutcome.Queued => {
                 s.last_engine_gen = .Some(want_gen)
+                s.engine_is_bounded = false
             },
             engine.RequestOutcome.Rejected { .. } => {},
         }
@@ -507,6 +518,9 @@ priv fn handle_android_lifecycle_event(mut s: Session, raw: str) {
             enqueue_uci_cmds(mut s, move start_cmds)
             s.last_engine_gen = .None
             s.app.engine_host_note = ""
+            s.app.engine_recovering = false
+            s.engine_state_entered_ns = s.last_tick_ns
+            s.engine_last_state = engine.State.Starting
             s.dirty = true
         }
     } else if kind == 2i64 || kind == 3i64 || kind == 4i64 {
@@ -532,14 +546,26 @@ priv fn handle_android_lifecycle_event(mut s: Session, raw: str) {
             "Engine exited (code $code)"
         }
         let _ = s.engine_session.on_transport_fault(cls, reason.clone(), .Some(code.to_i32()), detail)
+        let cur_pos = s.app.current_position()
+        let disp_fen = if s.engine_session.last_dispatched_fen.is_empty() { cur_pos.to_fen() } else { s.engine_session.last_dispatched_fen.clone() }
+        let pkey = engine.poison_pill_key(s.synced_engine_id, disp_fen, cur_pos.chess960, "t=${s.synced_threads},m=${s.synced_multipv}")
+        let _ = s.poison_breaker.record_crash(pkey, cls)
+        if s.app.interrupt_game_review(reason.clone()) {
+            s.review_multipv_overridden = false
+            s.review_active_gen = 0u64
+            s.review_sent_ns = 0u64
+        }
+        if s.threat_active_gen > 0u64 {
+            s.threat_multipv_overridden = false
+            s.threat_active_gen = 0u64
+            s.threat_main_score = .None
+        }
         s.engine_waiting_for_start = true
         s.pending_uci_cmds.clear()
         s.pending_uci_head = 0u64
         s.last_engine_gen = .None
-        s.review_active_gen = 0u64
-        s.threat_active_gen = 0u64
-        s.threat_main_score = .None
         s.app.engine_host_note = reason
+        s.app.engine_recovering = true
         s.dirty = true
     }
 }
@@ -561,6 +587,28 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
     let scratch = Vec.filled<u8>(2048u64, 0u8)
 
     // 0. Drain typed epoch-tagged lifecycle events FIRST (never dropped by stdout info flood)
+    if s.engine_session.state != s.engine_last_state {
+        s.engine_last_state = s.engine_session.state
+        s.engine_state_entered_ns = s.last_tick_ns
+    }
+    if s.last_tick_ns > 0u64
+        && !s.engine_waiting_for_start
+        && engine.is_watchdog_expired(s.engine_session.state, s.engine_state_entered_ns, s.engine_is_bounded, s.last_tick_ns)
+    {
+        let _ = s.engine_session.on_transport_fault(engine.FaultClass.WatchdogTimeout, "Engine timed out", .None, "")
+        let _ = s.app.interrupt_game_review("Engine timed out")
+        s.review_multipv_overridden = false
+        s.review_active_gen = 0u64
+        s.threat_multipv_overridden = false
+        s.threat_active_gen = 0u64
+        s.engine_waiting_for_start = true
+        s.pending_uci_cmds.clear()
+        s.pending_uci_head = 0u64
+        s.pending_uci_cmds.push("__RESTART__:${s.synced_engine_id}")
+        s.app.engine_host_note = "Engine timed out — restarting"
+        s.app.engine_recovering = true
+        s.dirty = true
+    }
     let lc_count = 0u64
     while lc_count < 16u64 {
         let ln = Bridge.pop_lifecycle(mut scratch.view_of_mut())
@@ -807,6 +855,17 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                     s.pending_uci_cmds.push("eval")
                     s.last_engine_gen = .None
                 }
+            },
+            ui_chess.HostEffect.RetryEngine => {
+                s.app.retry_engine_requested = false
+                s.poison_breaker.clear_all()
+                s.engine_waiting_for_start = true
+                s.pending_uci_cmds.clear()
+                s.pending_uci_head = 0u64
+                s.pending_uci_cmds.push("__RESTART__:${s.synced_engine_id}")
+                s.last_engine_gen = .None
+                s.app.engine_host_note = ""
+                s.dirty = true
             },
             ui_chess.HostEffect.PlaySfx { name } => {
                 let snd = if s.app.sound_enabled { "1" } else { "0" }

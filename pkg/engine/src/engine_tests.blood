@@ -575,3 +575,45 @@ test "session_admission_guard_transport_fault_and_critical_diagnostic" {
     assert s.state == State.Faulted
     assert s.last_fault is .Some(FaultInfo { class: FaultClass.CriticalDiagnostic, failed_gen: .Some(7u64), .. })
 }
+
+test "supervision_restart_budget_poison_pill_breaker_and_watchdogs" {
+    // 1. Bounded exponential backoff (3 restarts / 60s), resets only after sustained healthy uptime (>= 15s)
+    let b = RestartBudget {}
+    b.record_start(1_000_000_000u64)
+    assert b.record_fault(2_000_000_000u64) == .Some(250_000_000u64)
+    assert !b.can_retry_now(2_100_000_000u64)
+    assert b.can_retry_now(2_250_000_000u64)
+    assert b.record_fault(3_000_000_000u64) == .Some(750_000_000u64)
+    assert b.record_fault(4_000_000_000u64) == .Some(2_000_000_000u64)
+    // 4th crash within 60s exhausts budget (no restart storm!)
+    assert b.record_fault(5_000_000_000u64).is_none()
+    assert b.exhausted
+    assert !b.can_retry_now(10_000_000_000u64)
+    // Brief healthy progress (< 15s) does NOT reset budget
+    b.record_start(10_000_000_000u64)
+    b.record_healthy_progress(15_000_000_000u64)
+    assert b.exhausted
+    // Sustained healthy uptime (>= 15s) resets budget
+    b.record_healthy_progress(26_000_000_000u64)
+    assert !b.exhausted
+
+    // 2. Poison-pill circuit breaker: 2 crashes on same position opens breaker; CriticalDiagnostic opens immediately
+    let pb = PoisonPillBreaker {}
+    let k1 = poison_pill_key("stockfish", chess.Position.startpos().to_fen(), false, "t=2,m=3")
+    assert !pb.is_blocked(k1)
+    assert !pb.record_crash(k1, FaultClass.NonZeroExit)
+    assert !pb.is_blocked(k1)
+    assert pb.record_crash(k1, FaultClass.NonZeroExit)
+    assert pb.is_blocked(k1)
+    let k2 = poison_pill_key("stockfish", "8/8/8/8/8/8/4K3/4k3 w - - 0 1", false, "t=2,m=3")
+    assert pb.record_crash(k2, FaultClass.CriticalDiagnostic)
+    assert pb.is_blocked(k2)
+    pb.clear_all()
+    assert !pb.is_blocked(k1)
+
+    // 3. Watchdog deadlines: bounded for Starting/SyncingOptions/Stopping/bounded search, None for infinite search
+    assert is_watchdog_expired(State.Starting, 1_000_000_000u64, false, 9_500_000_000u64)
+    assert is_watchdog_expired(State.Stopping { draining_gen: 1u64, pending_next_gen: .None }, 1_000_000_000u64, false, 4_500_000_000u64)
+    assert is_watchdog_expired(State.Searching { gen: 1u64 }, 1_000_000_000u64, true, 11_500_000_000u64)
+    assert !is_watchdog_expired(State.Searching { gen: 1u64 }, 1_000_000_000u64, false, 999_000_000_000u64)
+}

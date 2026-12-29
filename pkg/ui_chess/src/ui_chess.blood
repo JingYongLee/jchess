@@ -230,6 +230,8 @@ pub enum Msg {
     EditorToggle960
     RunGameReview
     CancelGameReview
+    ResumeGameReview
+    RetryEngine
     ConfirmProceed
     ConfirmDismiss
     ToggleEngineStrip
@@ -442,6 +444,8 @@ pub struct BoardApp {
     pub active_engine_id: str = "stockfish"
     pub running_engine_name: str = ""
     pub engine_host_note: str = ""
+    pub engine_recovering: bool = false
+    pub retry_engine_requested: bool = false
     pub maia2_runtime_note: str = ""
     pub maia2_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
     pub lc0_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
@@ -3189,6 +3193,21 @@ priv fn BoardApp.build_ble_sync_payload(s: BoardApp) -> str {
     "${ply}|${digest}|${s.play.clock.white_ms}|${s.play.clock.black_ms}|${s.play.clock.turn_spent_ms}|${s.play.clock.delay_remaining_ms}"
 }
 
+/// Transitions an active full-game review into `ReviewState.Interrupted` when the engine faults,
+/// retaining partial progress so the user can Resume or Cancel without losing evaluated plies.
+pub fn BoardApp.interrupt_game_review(mut s: BoardApp, reason: str) -> bool {
+    match std.mem.replace(mut s.review_state, ReviewState.Idle) {
+        ReviewState.Running { queue, idx, sent_idx: _ } => {
+            s.review_state = ReviewState.Interrupted { queue: move queue, idx, reason: reason.clone() }
+            true
+        },
+        other => {
+            s.review_state = move other
+            false
+        },
+    }
+}
+
 /// Shared host-loop time advancement for Android, Desktop, and iOS.
 /// Enforces strict clock-before-AI ordering: elapsed time is charged and flags settle
 /// BEFORE any delayed AI move fires. Keeps chess clocks running during BLE disconnect recovery:
@@ -3236,20 +3255,28 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
             _ => {},
         }
         // 2. Keep active player's chess clock running (even during BLE disconnect recovery!)
+        //    EXCEPT during local AI engine recovery, where both clocks freeze and rebase cleanly.
         if s.play.tc.base_ms > 0i64 {
-            let active_side = s.current_position().side
-            if s.play.clock.tick(s.play.tc, active_side, now_ns) is .Some(flag_res) {
-                if is_ble_disconnected && active_side == s.play.human_side {
-                    // Case B: local player's clock hit 0 while opponent was absent & board locked -> No contest!
-                    s.finish_game(GameResult.Draw { reason: 10u8 })
-                } else {
-                    // Normal flag OR Case A (absent peer flagged on their own turn)
-                    s.finish_game(flag_res)
+            let freeze_local_ai = s.engine_recovering
+                && s.play.opponent != PlayOpponent.BluetoothPeer
+                && s.play.opponent != PlayOpponent.PassAndPlay
+            if freeze_local_ai {
+                s.play.clock.last_tick_ns = now_ns
+            } else {
+                let active_side = s.current_position().side
+                if s.play.clock.tick(s.play.tc, active_side, now_ns) is .Some(flag_res) {
+                    if is_ble_disconnected && active_side == s.play.human_side {
+                        // Case B: local player's clock hit 0 while opponent was absent & board locked -> No contest!
+                        s.finish_game(GameResult.Draw { reason: 10u8 })
+                    } else {
+                        // Normal flag OR Case A (absent peer flagged on their own turn)
+                        s.finish_game(flag_res)
+                    }
+                } else if s.play.clock.just_crossed_low {
+                    s.push_effect(HostEffect.PlaySfx { name: "low_time" })
                 }
-            } else if s.play.clock.just_crossed_low {
-                s.push_effect(HostEffect.PlaySfx { name: "low_time" })
+                dirty = true
             }
-            dirty = true
         }
     }
     if s.tick_pending_ai_move(dt_ms) {
@@ -4356,9 +4383,29 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.active_tab = PanelTab.Report
         },
         Msg.CancelGameReview => {
-            if s.review_state is ReviewState.Running { .. } {
+            if s.review_state is ReviewState.Running { .. } || s.review_state is ReviewState.Interrupted { .. } {
                 s.review_state = ReviewState.Idle
             }
+        },
+        Msg.ResumeGameReview => {
+            match std.mem.replace(mut s.review_state, ReviewState.Idle) {
+                ReviewState.Interrupted { queue, idx, reason: _ } => {
+                    s.review_state = ReviewState.Running { queue: move queue, idx, sent_idx: .None }
+                    s.engine_host_note = ""
+                    s.retry_engine_requested = true
+                    s.push_effect(HostEffect.RetryEngine)
+                },
+                other => {
+                    s.review_state = move other
+                },
+            }
+        },
+        Msg.RetryEngine => {
+            s.engine_host_note = ""
+            s.engine_recovering = false
+            s.retry_engine_requested = true
+            s.push_effect(HostEffect.RetryEngine)
+            s.on_position_changed()
         },
         Msg.ConfirmDismiss => {
             s.confirm_dialog = ConfirmDialogState.None
@@ -6605,7 +6652,9 @@ priv fn draw_desktop_split_workbench(
                             v.col("de_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                 let eng_nm = s.running_engine_label()
                                 v.text("de_nm", eng_nm, kit.text_heading)
-                                let meta_s = if s.engine_paused {
+                                let meta_s = if !s.engine_host_note.is_empty() {
+                                    s.engine_host_note
+                                } else if s.engine_paused {
                                     "Paused"
                                 } else if pv_count > 0u64 {
                                     let p0 = s.live_analysis.pvs[0u64]
@@ -6621,10 +6670,15 @@ priv fn draw_desktop_split_workbench(
                                 } else {
                                     "Analyzing..."
                                 }
-                                v.text("de_sub", meta_s, kit.desk_move_num)
+                                v.text("de_sub", meta_s, if !s.engine_host_note.is_empty() { kit.text_destructive } else { kit.desk_move_num })
                             }
-                            v.button_styled("de_add", "+ Eng", if s.add_engine_popover_open { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleAddEnginePopover)
-                            v.button_box("de_pause", if s.engine_paused { "Resume" } else { "Pause" }, .Fixed(64.0), .Fixed(30.0), if s.engine_paused { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleEnginePause)
+                            if !s.engine_host_note.is_empty() {
+                                v.button_styled("de_retry", "Retry", kit.desk_tab_active, Msg.RetryEngine)
+                                v.button_styled("de_switch", "Switch", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
+                            } else {
+                                v.button_styled("de_add", "+ Eng", if s.add_engine_popover_open { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleAddEnginePopover)
+                                v.button_box("de_pause", if s.engine_paused { "Resume" } else { "Pause" }, .Fixed(64.0), .Fixed(30.0), if s.engine_paused { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.ToggleEnginePause)
+                            }
                             draw_icon_btn(mut v, kit, s.icon_atlas, "de_cfg", IconId.Settings, 32.0, 32.0, 17.0, kit.desk_icon_btn, "Engine settings", "Eng", true, Msg.OpenSheet { kind: SheetKind.Engines })
                         }
 

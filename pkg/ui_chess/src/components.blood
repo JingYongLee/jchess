@@ -623,6 +623,15 @@ pub fn draw_engine_strip(
             }
             v.button_styled("es_full", "Full", kit.tab_idle, Msg.OpenSheet { kind: SheetKind.FullVariations })
         }
+        if !s.engine_host_note.is_empty() {
+            v.row("es_fault", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style: kit.pv_row_alt }) { mut v =>
+                v.row("es_flt_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("es_flt_t", s.engine_host_note, kit.text_destructive)
+                }
+                v.button_styled("es_retry", "Retry", kit.tape_active, Msg.RetryEngine)
+                v.button_styled("es_sw", "Switch", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.Engines })
+            }
+        }
         if pv_count == 0u64 {
             let out = chess.outcome(pos)
             let (term_badge, st_msg) = match out {
@@ -1162,6 +1171,11 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 v.text("rp_sp_t", "Analyzing position ${idx} of ${total}…", kit.text_primary)
             }
             draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
+        } else if s.review_state is ReviewState.Interrupted { queue, idx, reason } {
+            let total = if queue.is_empty() { 1u64 } else { queue.len() }
+            let frac = idx.to_f32() / total.to_f32()
+            v.text("rp_int_t", "Review paused (${idx}/${total}) · ${reason}", kit.text_destructive)
+            draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
         } else {
             v.text("rp_empty", "Analyze your game for accuracy and key moments.", kit.text_muted)
         }
@@ -1169,6 +1183,10 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
         v.row("rp_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
             match s.review_state {
                 ReviewState.Running { .. } => {
+                    v.button_styled("rp_cancel", "Cancel", kit.tape_chip, Msg.CancelGameReview)
+                },
+                ReviewState.Interrupted { .. } => {
+                    v.button_styled("rp_resume", "Resume", kit.tape_active, Msg.ResumeGameReview)
                     v.button_styled("rp_cancel", "Cancel", kit.tape_chip, Msg.CancelGameReview)
                 },
                 _ => {
