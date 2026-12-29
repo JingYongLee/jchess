@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -426,8 +427,14 @@ class BleChessTransport(
     fun sendPacket(payload: String) {
         val raw = payload.toByteArray(StandardCharsets.UTF_8)
         bleExecutor.execute {
-            val maxPayload = (negotiatedMtu - 3).coerceAtLeast(20)
-            val bytes = if (raw.size <= maxPayload) raw else raw.copyOf(maxPayload)
+            // Only enforce client-side negotiated MTU cap; on GATT server, Android's stack
+            // may not invoke onMtuChanged on all OEM builds even after the client negotiates 247.
+            val bytes = if (clientGatt != null && negotiatedMtu > 23) {
+                val maxPayload = (negotiatedMtu - 3).coerceAtLeast(20)
+                if (raw.size <= maxPayload) raw else raw.copyOf(maxPayload)
+            } else {
+                raw
+            }
             txQueue.addLast(bytes)
             drainTxQueueLocked()
         }
@@ -441,7 +448,7 @@ class BleChessTransport(
         if (guest != null && sChar != null) {
             txInFlight = true
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gattServer?.notifyCharacteristicChanged(guest, sChar, false, bytes) == BluetoothGatt.GATT_SUCCESS
+                gattServer?.notifyCharacteristicChanged(guest, sChar, false, bytes) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 sChar.value = bytes
@@ -458,7 +465,7 @@ class BleChessTransport(
         if (cGatt != null && cChar != null) {
             txInFlight = true
             val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                cGatt.writeCharacteristic(cChar, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+                cGatt.writeCharacteristic(cChar, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 cChar.value = bytes

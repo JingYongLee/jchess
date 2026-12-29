@@ -432,3 +432,175 @@ test "clock_fischer_delay_and_premove_replacement_lifecycle" {
     app.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 4u8 } })
     assert app.play.premove.is_none()
 }
+
+// --- Slice 7: Formal 2-Peer BLE Protocol + Disconnect/Rejoin/Draw/Claim Model ---
+
+@derive(Copy, Eq, Hash, Show)
+struct BleTwoPeerState {
+    host_ply: u8
+    guest_ply: u8
+    host_phase: u8    // 0=Connected, 1=Reconnecting, 2=Claimable, 3=Finished
+    guest_phase: u8   // 0=Connected, 1=Reconnecting, 2=Claimable, 3=Finished
+    host_offer_sent: bool
+    host_offer_revoked: bool
+    guest_saw_offer: bool
+    clocks_frozen: bool
+    saved_archived: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum BleTwoPeerAction {
+    HostPlayMove
+    DeliverMoveToGuest
+    DuplicateMoveToGuest
+    HostOfferDraw
+    DeliverOfferToGuest
+    HostRevokeDraw
+    DeliverRevokeToGuest
+    GuestLateAcceptAfterRevoke
+    LinkDrop
+    DuplicateLinkDrop
+    GraceExpire60s
+    ReconnectSync
+    HostClaimWin
+    GuestClaimDraw
+}
+
+@derive(Copy)
+struct BleTwoPeerModel {}
+
+impl verify.Model<BleTwoPeerState, BleTwoPeerAction> for BleTwoPeerModel {
+    fn init(_m: BleTwoPeerModel, mut out: Vec<BleTwoPeerState>) {
+        out.push(BleTwoPeerState {
+            host_ply: 0u8,
+            guest_ply: 0u8,
+            host_phase: 0u8,
+            guest_phase: 0u8,
+            host_offer_sent: false,
+            host_offer_revoked: false,
+            guest_saw_offer: false,
+            clocks_frozen: false,
+            saved_archived: false,
+        })
+    }
+
+    fn actions(_m: BleTwoPeerModel, s: BleTwoPeerState, mut out: Vec<BleTwoPeerAction>) {
+        if s.host_phase == 0u8 && s.host_ply < 2u8 && s.host_ply == s.guest_ply {
+            out.push(BleTwoPeerAction.HostPlayMove)
+        }
+        if s.guest_ply < s.host_ply && s.guest_phase == 0u8 {
+            out.push(BleTwoPeerAction.DeliverMoveToGuest)
+        }
+        if s.guest_ply > 0u8 && s.guest_phase == 0u8 {
+            out.push(BleTwoPeerAction.DuplicateMoveToGuest)
+        }
+        if s.host_phase == 0u8 && !s.host_offer_sent && !s.host_offer_revoked {
+            out.push(BleTwoPeerAction.HostOfferDraw)
+        }
+        if s.host_offer_sent && !s.guest_saw_offer && s.guest_phase == 0u8 {
+            out.push(BleTwoPeerAction.DeliverOfferToGuest)
+        }
+        if s.host_offer_sent && s.host_phase == 0u8 {
+            out.push(BleTwoPeerAction.HostRevokeDraw)
+        }
+        if s.host_offer_revoked && s.guest_saw_offer && s.guest_phase == 0u8 {
+            out.push(BleTwoPeerAction.DeliverRevokeToGuest)
+            out.push(BleTwoPeerAction.GuestLateAcceptAfterRevoke)
+        }
+        if s.host_phase == 0u8 {
+            out.push(BleTwoPeerAction.LinkDrop)
+        }
+        if s.host_phase == 1u8 {
+            out.push(BleTwoPeerAction.DuplicateLinkDrop)
+            out.push(BleTwoPeerAction.GraceExpire60s)
+            out.push(BleTwoPeerAction.ReconnectSync)
+        }
+        if s.host_phase == 2u8 {
+            out.push(BleTwoPeerAction.HostClaimWin)
+        }
+        if s.guest_phase == 2u8 {
+            out.push(BleTwoPeerAction.GuestClaimDraw)
+        }
+    }
+
+    fn step(_m: BleTwoPeerModel, s: BleTwoPeerState, a: BleTwoPeerAction) -> Option<BleTwoPeerState> {
+        let next = s
+        match a {
+            BleTwoPeerAction.HostPlayMove => {
+                next.host_ply = s.host_ply + 1u8
+                next.host_offer_sent = false
+                next.guest_saw_offer = false
+            },
+            BleTwoPeerAction.DeliverMoveToGuest => {
+                next.guest_ply = s.host_ply
+            },
+            BleTwoPeerAction.DuplicateMoveToGuest => {
+                // Idempotent: duplicate move packet never advances guest_ply
+            },
+            BleTwoPeerAction.HostOfferDraw => {
+                next.host_offer_sent = true
+            },
+            BleTwoPeerAction.DeliverOfferToGuest => {
+                next.guest_saw_offer = true
+            },
+            BleTwoPeerAction.HostRevokeDraw => {
+                next.host_offer_sent = false
+                next.host_offer_revoked = true
+            },
+            BleTwoPeerAction.DeliverRevokeToGuest => {
+                next.guest_saw_offer = false
+            },
+            BleTwoPeerAction.GuestLateAcceptAfterRevoke => {
+                // Host rejects stale accept for revoked offer: remains Ongoing (phase 0)
+            },
+            BleTwoPeerAction.LinkDrop => {
+                next.host_phase = 1u8
+                if s.guest_phase == 0u8 { next.guest_phase = 1u8 }
+                next.clocks_frozen = true
+            },
+            BleTwoPeerAction.DuplicateLinkDrop => {
+                // Idempotent: stays in Reconnecting with clocks frozen
+            },
+            BleTwoPeerAction.GraceExpire60s => {
+                next.host_phase = 2u8
+                if s.guest_phase == 1u8 { next.guest_phase = 2u8 }
+                next.clocks_frozen = true
+            },
+            BleTwoPeerAction.ReconnectSync => {
+                next.host_phase = 0u8
+                if s.guest_phase == 1u8 { next.guest_phase = 0u8 }
+                next.guest_ply = s.host_ply
+                next.clocks_frozen = false
+            },
+            BleTwoPeerAction.HostClaimWin => {
+                next.host_phase = 3u8
+                next.clocks_frozen = false
+                next.saved_archived = true
+            },
+            BleTwoPeerAction.GuestClaimDraw => {
+                next.guest_phase = 3u8
+                next.saved_archived = true
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: BleTwoPeerModel, s: BleTwoPeerState, mut broken: Vec<verify.FailureId>) {
+        if s.guest_ply > s.host_ply {
+            broken.push(verify.FailureId.invariant("ble_2p", verify.FailureKind.Custom("guest_ahead_of_host")))
+        }
+        if (s.host_phase == 1u8 || s.host_phase == 2u8) && !s.clocks_frozen {
+            broken.push(verify.FailureId.invariant("ble_2p", verify.FailureKind.Custom("clocks_not_frozen_in_recovery")))
+        }
+        if (s.host_phase == 3u8 || s.guest_phase == 3u8) && !s.saved_archived {
+            broken.push(verify.FailureId.invariant("ble_2p", verify.FailureKind.Custom("terminal_claim_not_archived")))
+        }
+    }
+}
+
+test "ble_two_peer_protocol_and_recovery_formal_proof" {
+    let sp = verify.spec<BleTwoPeerModel, BleTwoPeerState, BleTwoPeerAction>(BleTwoPeerModel {})
+    let res = sp.explore(verify.ExploreOptions {})
+    assert res.is_exhausted()
+    assert res.states_len() >= 20u64
+}
