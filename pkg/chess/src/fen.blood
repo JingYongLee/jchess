@@ -46,6 +46,157 @@ priv fn find_rook_file(board: Vec<Option<Piece>>, side: Side, from_king_right: b
     .None
 }
 
+/// Sanitizes castling rights and en-passant square against the current piece placement
+/// (e.g. after editing squares in the Board Editor).
+pub fn sanitize_castling_rights(mut p: Position) {
+    let wk_sq = p.king_square(Side.White)
+    let bk_sq = p.king_square(Side.Black)
+    let wk_ok = match wk_sq {
+        .Some(sq) => sq.rank == 0u8 && (p.chess960 || sq.file == 4u8),
+        .None => false,
+    }
+    let bk_ok = match bk_sq {
+        .Some(sq) => sq.rank == 7u8 && (p.chess960 || sq.file == 4u8),
+        .None => false,
+    }
+    if !wk_ok {
+        p.castling.white_king_side = .None
+        p.castling.white_queen_side = .None
+    } else {
+        if p.castling.white_king_side is .Some(rf) {
+            if p.piece_at(Square { file: rf, rank: 0u8 }) != .Some(Piece { side: Side.White, kind: PieceKind.Rook }) {
+                p.castling.white_king_side = .None
+            }
+        }
+        if p.castling.white_queen_side is .Some(rf) {
+            if p.piece_at(Square { file: rf, rank: 0u8 }) != .Some(Piece { side: Side.White, kind: PieceKind.Rook }) {
+                p.castling.white_queen_side = .None
+            }
+        }
+    }
+    if !bk_ok {
+        p.castling.black_king_side = .None
+        p.castling.black_queen_side = .None
+    } else {
+        if p.castling.black_king_side is .Some(rf) {
+            if p.piece_at(Square { file: rf, rank: 7u8 }) != .Some(Piece { side: Side.Black, kind: PieceKind.Rook }) {
+                p.castling.black_king_side = .None
+            }
+        }
+        if p.castling.black_queen_side is .Some(rf) {
+            if p.piece_at(Square { file: rf, rank: 7u8 }) != .Some(Piece { side: Side.Black, kind: PieceKind.Rook }) {
+                p.castling.black_queen_side = .None
+            }
+        }
+    }
+    if p.ep_square is .Some(ep) {
+        let valid_ep = match p.side {
+            Side.White => ep.rank == 5u8 && p.piece_at(Square { file: ep.file, rank: 4u8 }) == .Some(Piece { side: Side.Black, kind: PieceKind.Pawn }),
+            Side.Black => ep.rank == 2u8 && p.piece_at(Square { file: ep.file, rank: 3u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.Pawn }),
+        }
+        if !valid_ep {
+            p.ep_square = .None
+        }
+    }
+}
+
+/// Enforces strict standard-chess legality invariants matching Stockfish's `Position::set()`:
+/// - Exactly 1 White King and 1 Black King
+/// - No pawns on rank 1 or rank 8
+/// - Total pieces <= 32
+/// - Per side: pawns <= 8 and extra promoted pieces <= (8 - pawns)
+/// - Opponent king is not currently in check
+/// Returns `.None` if valid, or `.Some(reason)` with a human-readable validation message.
+pub fn validate_standard_position(p: Position) -> Option<str> {
+    let total = 0u32
+    let wk = 0u32
+    let bk = 0u32
+    let wp = 0u32
+    let bp = 0u32
+    let wn = 0u32
+    let bn = 0u32
+    let wb = 0u32
+    let bb = 0u32
+    let wr = 0u32
+    let br = 0u32
+    let wq = 0u32
+    let bq = 0u32
+
+    let idx = 0u64
+    while idx < 64u64 {
+        if p.board[idx] is .Some(pc) {
+            total = total + 1u32
+            let rank = idx / 8u64
+            match pc.side {
+                Side.White => match pc.kind {
+                    PieceKind.King => { wk = wk + 1u32 },
+                    PieceKind.Pawn => {
+                        if rank == 0u64 || rank == 7u64 {
+                            return .Some("Pawns cannot be on rank 1 or 8")
+                        }
+                        wp = wp + 1u32
+                    },
+                    PieceKind.Knight => { wn = wn + 1u32 },
+                    PieceKind.Bishop => { wb = wb + 1u32 },
+                    PieceKind.Rook => { wr = wr + 1u32 },
+                    PieceKind.Queen => { wq = wq + 1u32 },
+                },
+                Side.Black => match pc.kind {
+                    PieceKind.King => { bk = bk + 1u32 },
+                    PieceKind.Pawn => {
+                        if rank == 0u64 || rank == 7u64 {
+                            return .Some("Pawns cannot be on rank 1 or 8")
+                        }
+                        bp = bp + 1u32
+                    },
+                    PieceKind.Knight => { bn = bn + 1u32 },
+                    PieceKind.Bishop => { bb = bb + 1u32 },
+                    PieceKind.Rook => { br = br + 1u32 },
+                    PieceKind.Queen => { bq = bq + 1u32 },
+                },
+            }
+        }
+        idx = idx + 1u64
+    }
+
+    if wk != 1u32 || bk != 1u32 {
+        return .Some("Each side must have exactly one King")
+    }
+    if total > 32u32 {
+        return .Some("Too many pieces (max 32)")
+    }
+    if wp > 8u32 {
+        return .Some("Too many White pawns (max 8)")
+    }
+    if bp > 8u32 {
+        return .Some("Too many Black pawns (max 8)")
+    }
+    let extra_w = (if wn > 2u32 { wn - 2u32 } else { 0u32 })
+        + (if wb > 2u32 { wb - 2u32 } else { 0u32 })
+        + (if wr > 2u32 { wr - 2u32 } else { 0u32 })
+        + (if wq > 1u32 { wq - 1u32 } else { 0u32 })
+    if extra_w > 8u32 - wp {
+        if wq > 1u32 {
+            return .Some("Remove a White pawn to add another Queen")
+        }
+        return .Some("Too many promoted White pieces for remaining pawns")
+    }
+    let extra_b = (if bn > 2u32 { bn - 2u32 } else { 0u32 })
+        + (if bb > 2u32 { bb - 2u32 } else { 0u32 })
+        + (if br > 2u32 { br - 2u32 } else { 0u32 })
+        + (if bq > 1u32 { bq - 1u32 } else { 0u32 })
+    if extra_b > 8u32 - bp {
+        if bq > 1u32 {
+            return .Some("Remove a Black pawn to add another Queen")
+        }
+        return .Some("Too many promoted Black pieces for remaining pawns")
+    }
+    if is_in_check(p, p.side.other()) {
+        return .Some("Opponent king cannot already be in check")
+    }
+    .None
+}
+
 /// Parses a standard FEN or Shredder-FEN (Chess960) string (4 or 6 fields).
 pub fn Position.from_fen(fen: str) -> Position fails { FenError } {
     let trimmed = fen.trim()

@@ -592,7 +592,7 @@ test "adversarial_p0_p1_guards_tc_anim_and_editor_validation" {
     ed_app.update(Msg.OpenSheet { kind: SheetKind.BoardEditor })
     ed_app.editor_pos.board[4u64] = .None // erase White king
     ed_app.update(Msg.EditorApply)
-    assert ed_app.banner == StatusBanner.ImportError
+    assert ed_app.editor_error == "Each side must have exactly one King"
     assert ed_app.sheet == SheetState.Open { kind: SheetKind.BoardEditor }
 
     // 5. Imported PGN at root still reviews the full mainline
@@ -2403,4 +2403,45 @@ test "gameplay_settings_choose_piece_pill_premove_color_and_desktop_shift_overri
     assert !restored.premoves_enabled
     assert restored.auto_queen_mode == AutoQueenMode.WhenPremoving
     assert check_invariants(d_app).is_empty()
+}
+
+test "board_editor_strict_standard_chess_validation_and_castling_cleanup" {
+    let app = BoardApp.new()
+    app.update(Msg.OpenSheet { kind: SheetKind.BoardEditor })
+
+    // 1. Adding an extra White Queen to the 32-piece starting position (33 pieces) is rejected with clear message
+    app.update(Msg.EditorSelectBrush { piece: .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen }) })
+    app.update(Msg.EditorTapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    app.update(Msg.EditorApply)
+    assert app.editor_error == "Too many pieces (max 32)"
+    assert app.sheet is SheetState.Open { kind: SheetKind.BoardEditor }
+
+    // 2. Removing a Black pawn (32 pieces total) still violates White's promotion budget (8 White pawns + 2 White queens)
+    app.update(Msg.EditorSelectBrush { piece: .None })
+    app.update(Msg.EditorTapSquare { sq: chess.Square { file: 0u8, rank: 6u8 } })
+    app.update(Msg.EditorApply)
+    assert app.editor_error == "Remove a White pawn to add another Queen"
+
+    // 3. Removing a White pawn brings White within promotion budget (7 White pawns + 2 White queens) -> VALID!
+    app.update(Msg.EditorTapSquare { sq: chess.Square { file: 0u8, rank: 1u8 } })
+    app.update(Msg.EditorApply)
+    assert app.editor_error.is_empty()
+    assert app.sheet == SheetState.Closed
+
+    // 4. Stale castling rights cleared when rook is removed in Board Editor
+    app.update(Msg.EditorStartPos)
+    app.update(Msg.EditorSelectBrush { piece: .None })
+    app.update(Msg.EditorTapSquare { sq: chess.Square { file: 7u8, rank: 0u8 } }) // remove h1 rook
+    assert app.editor_pos.castling.white_king_side.is_none()
+    assert app.editor_pos.castling.white_queen_side.is_some()
+
+    // 5. Rejects 2 kings of same color, pawns on rank 1/8, 15 knights, and opponent in check via import_fen
+    assert !app.import_fen("4k3/8/8/8/8/8/8/3KK3 w - - 0 1")
+    assert !app.import_fen("4k2P/8/8/8/8/8/8/4K3 w - - 0 1")
+    assert !app.import_fen("4k3/8/8/8/8/8/8/4K2p w - - 0 1")
+    assert !app.import_fen("4k3/8/NNNNNNNN/NNNNNNN1/8/8/8/4K3 w - - 0 1")
+    assert !app.import_fen("4k3/4Q3/8/8/8/8/8/4K3 w - - 0 1")
+    // Valid 9-queen White position (0 White pawns, <= 32 pieces, Black king not in check) succeeds!
+    assert app.import_fen("7k/8/8/8/8/QQ1QQQ2/Q1QQQ3/4K3 w - - 0 1")
+    assert check_invariants(app).is_empty()
 }

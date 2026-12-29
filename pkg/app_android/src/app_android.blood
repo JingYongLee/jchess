@@ -445,6 +445,25 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         }
         let line = try { std.text.from_utf8_slice(scratch.slice(0u64, n))? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
         if !line.is_empty() {
+            if line == "__ENGINE_EXITED__" {
+                let cfg = engine.Config {
+                    hash_mb: s.synced_hash_mb,
+                    threads: s.synced_threads,
+                    multipv: s.synced_multipv,
+                    mobile_profile: true,
+                    syzygy_path: s.app.syzygy_path.clone(),
+                }
+                s.engine_session = engine.Session.new(cfg)
+                let start_cmds = s.engine_session.start()
+                enqueue_uci_cmds(mut s, move start_cmds)
+                s.last_engine_gen = .None
+                s.review_active_gen = 0u64
+                s.threat_active_gen = 0u64
+                s.threat_main_score = .None
+                s.dirty = true
+                count = count + 1u64
+                continue
+            }
             if line.contains("Final evaluation") || line.contains("Static evaluation") || line.contains("NNUE evaluation") {
                 s.app.static_eval_summary = line.trim()
                 s.dirty = true

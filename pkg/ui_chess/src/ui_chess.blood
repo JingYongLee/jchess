@@ -519,6 +519,7 @@ pub struct BoardApp {
     pub syzygy_path: str = ""
     pub syzygy_tables_count: u32 = 0u32
     pub editor_pos: chess.Position = chess.Position.startpos()
+    pub editor_error: str = ""
     pub editor_brush: Option<chess.Piece> = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen })
     pub play: PlaySession = PlaySession.idle()
     pub play_hub_mode: u8 = 0u8
@@ -769,6 +770,7 @@ pub fn BoardApp.is_sheet_kind_valid(s: BoardApp, kind: SheetKind) -> bool {
 priv fn BoardApp.init_sheet_on_enter(mut s: BoardApp, kind: SheetKind) {
     if kind == SheetKind.BoardEditor {
         s.editor_pos = s.current_position().duplicate()
+        s.editor_error = ""
     } else if kind == SheetKind.PlaySetup || kind == SheetKind.BluetoothPlay {
         s.play_draft = PlaySetupDraft.from_session(s.play, s.play_setup_960, s.new_game_960_num)
         s.play_setup_step = 0u8
@@ -2508,17 +2510,22 @@ pub fn BoardApp.current_search_request(s: BoardApp) -> engine.SearchRequest {
 pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
     let ok = try {
         let pos = chess.Position.from_fen(fen)?
-        s.chess960 = pos.chess960
-        s.tree = chess.MoveTree.new(pos)
-        s.node_eval_ids.clear()
-        s.node_eval_scores.clear()
-        s.node_eval_best.clear()
-        s.interaction = BoardInteraction.Idle
-        s.review_state = ReviewState.Idle
-        s.banner = StatusBanner.None
-        s.prune_invalid_sheets()
-        s.on_position_changed()
-        true
+        chess.sanitize_castling_rights(mut pos)
+        if chess.validate_standard_position(pos).is_some() {
+            false
+        } else {
+            s.chess960 = pos.chess960
+            s.tree = chess.MoveTree.new(pos)
+            s.node_eval_ids.clear()
+            s.node_eval_scores.clear()
+            s.node_eval_best.clear()
+            s.interaction = BoardInteraction.Idle
+            s.review_state = ReviewState.Idle
+            s.banner = StatusBanner.None
+            s.prune_invalid_sheets()
+            s.on_position_changed()
+            true
+        }
     } catch {
         chess.FenError { .. } => false
     }
@@ -5342,9 +5349,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 s.editor_pos.board[sq.index()] = s.editor_brush
             }
+            chess.sanitize_castling_rights(mut s.editor_pos)
+            s.editor_error = ""
         },
         Msg.EditorToggleSide => {
             s.editor_pos.side = s.editor_pos.side.other()
+            s.editor_error = ""
         },
         Msg.EditorClearBoard => {
             let empty = chess.Position.startpos()
@@ -5358,21 +5368,22 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             empty.castling = chess.CastlingRights.none()
             empty.ep_square = .None
             s.editor_pos = empty
+            s.editor_error = ""
         },
         Msg.EditorStartPos => {
             s.editor_pos = chess.Position.startpos()
+            s.editor_error = ""
         },
         Msg.EditorApply => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            let has_wk = s.editor_pos.king_square(chess.Side.White).is_some()
-            let has_bk = s.editor_pos.king_square(chess.Side.Black).is_some()
-            let opp_in_check = has_wk && has_bk && chess.is_in_check(s.editor_pos, s.editor_pos.side.other())
-            if !has_wk || !has_bk || opp_in_check {
-                s.banner = StatusBanner.ImportError
+            chess.sanitize_castling_rights(mut s.editor_pos)
+            if chess.validate_standard_position(s.editor_pos) is .Some(err_msg) {
+                s.editor_error = err_msg
                 return
             }
+            s.editor_error = ""
             let fen = s.editor_pos.to_fen()
             if s.import_fen(fen) {
                 s.close_all_sheets()
@@ -9355,6 +9366,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                             v.row("ed_er", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
                                 v.button_styled("eb_clr", "Erase Square", if s.editor_brush.is_none() { kit.tape_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .None })
+                            }
+                            if !s.editor_error.is_empty() {
+                                v.text("ed_err", s.editor_error, kit.text_destructive)
                             }
                             v.row("ed_act", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
                                 let side_lbl = match s.editor_pos.side {

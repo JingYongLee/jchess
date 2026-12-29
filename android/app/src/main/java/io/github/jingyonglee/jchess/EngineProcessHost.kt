@@ -25,14 +25,23 @@ class EngineProcessHost(
     private val running = AtomicBoolean(false)
     @Volatile private var process: Process? = null
     @Volatile private var activeWriter: BufferedWriter? = null
+    @Volatile private var currentEngineId: String = initialEngineId
+    @Volatile private var recentRespawns: Int = 0
+    @Volatile private var lastSpawnMs: Long = 0L
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
 
-    private fun spawnEngine(engineId: String) {
+    private fun spawnEngine(engineId: String, isRespawn: Boolean = false) {
         stopActiveProcess()
+        currentEngineId = engineId
         val path = enginePaths[engineId] ?: return
         val bin = File(path)
         if (!bin.exists()) return
+        val nowMs = System.currentTimeMillis()
+        if (!isRespawn || nowMs - lastSpawnMs > 10_000L) {
+            recentRespawns = 0
+        }
+        lastSpawnMs = nowMs
         try {
             val proc = ProcessBuilder(bin.absolutePath)
                 .redirectErrorStream(true)
@@ -55,6 +64,25 @@ class EngineProcessHost(
                 } catch (t: Throwable) {
                     if (running.get() && process === proc) {
                         Log.e("jchess_uci", "reader error ($engineId)", t)
+                    }
+                } finally {
+                    // Unexpected EOF/exit of the active engine: notify Blood to reset engine.Session
+                    // and attempt a bounded respawn without tearing down writerThread.
+                    if (running.get() && process === proc) {
+                        Log.w("jchess_uci", "[$engineId] exited unexpectedly")
+                        activeWriter = null
+                        nativeFeedLine("__ENGINE_EXITED__".toByteArray(StandardCharsets.UTF_8))
+                        if (recentRespawns < 3) {
+                            recentRespawns += 1
+                            try {
+                                Thread.sleep(250L)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                            }
+                            if (running.get() && process === proc) {
+                                spawnEngine(currentEngineId, isRespawn = true)
+                            }
+                        }
                     }
                 }
             }, "jchess-uci-reader-$engineId").apply {
@@ -94,13 +122,20 @@ class EngineProcessHost(
                         val cmd = String(cmdBytes, StandardCharsets.UTF_8)
                         if (cmd.startsWith("__SWITCH__:")) {
                             val nextId = cmd.removePrefix("__SWITCH__:").trim()
-                            spawnEngine(nextId)
+                            spawnEngine(nextId, isRespawn = false)
                         } else {
                             val bw = activeWriter
                             if (bw != null) {
-                                bw.write(cmd)
-                                bw.newLine()
-                                bw.flush()
+                                try {
+                                    bw.write(cmd)
+                                    bw.newLine()
+                                    bw.flush()
+                                } catch (ioe: java.io.IOException) {
+                                    // Never let a broken engine stdin pipe kill writerThread
+                                    // (which also services __SWITCH__ and nativePopClipReq).
+                                    Log.w("jchess_uci", "stdin write failed (${currentEngineId}): ${ioe.message}")
+                                    activeWriter = null
+                                }
                             }
                         }
                     } else {

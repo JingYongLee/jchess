@@ -113,6 +113,8 @@ pub struct DesktopEngineHost {
     pub syzygy_path: str = ""
     pub failed_primary_id: str = ""
     pub failed_primary_weights: str = ""
+    pub primary_faulted_gen: Option<u64> = .None
+    pub primary_respawn_count: u32 = 0u32
     pub review_multipv_overridden: bool = false
     pub review_active_gen: u64 = 0u64
     pub rr_cursor: u64 = 0u64
@@ -231,8 +233,50 @@ priv fn sync_primary_slot(
         return false
     }
     if host.slots[0u64].engine_id == app.active_engine_id {
+        // Bounded respawn if primary slot previously faulted and the user moved to a new position
+        if host.slots[0u64].faulted
+            && !has_host_eng(host, 0u64)
+            && host.primary_faulted_gen != .Some(app.analysis_inbox.focus_gen)
+            && host.primary_respawn_count < 3u32
+        {
+            host.primary_respawn_count = host.primary_respawn_count + 1u32
+            let bin_path = host.slots[0u64].bin_path.clone()
+            let args = build_engine_args(host.slots[0u64].engine_id, app.lc0_weight_path)
+            let cfg = engine.Config {
+                hash_mb: app.engine_hash_mb,
+                threads: app.engine_threads,
+                multipv: app.multipv,
+                mobile_profile: false,
+                syzygy_path: host.syzygy_path.clone(),
+            }
+            let respawned: Option<engine.SubprocessEngine> = try {
+                let eng = engine.SubprocessEngine.spawn(bin_path, args.view_of(), "", move cfg)?
+                let ok = try { eng.start()?; true } catch { engine.TransportError { .. } => false }
+                if ok {
+                    .Some(move eng)
+                } else {
+                    eng.shutdown()
+                    .None
+                }
+            } catch {
+                engine.TransportError { .. } => .None
+            }
+            if move respawned is .Some(eng) {
+                put_host_eng(mut host, 0u64, .Some(move eng))
+                host.slots[0u64].args = move args
+                host.slots[0u64].faulted = false
+                host.slots[0u64].status_note = ""
+                host.slots[0u64].last_gen = .None
+                host.slots[0u64].pending_opts_sync = true
+                host.primary_faulted_gen = .None
+                app.engine_host_note = ""
+                return true
+            }
+            host.primary_faulted_gen = .Some(app.analysis_inbox.focus_gen)
+            return false
+        }
         let cleared = false
-        if !app.engine_host_note.is_empty() {
+        if !host.slots[0u64].faulted && !app.engine_host_note.is_empty() {
             app.engine_host_note = ""
             cleared = true
         }
@@ -793,7 +837,10 @@ pub fn DesktopEngineHost.step(
                         eng.shutdown()
                         host.slots[idx].faulted = true
                         host.slots[idx].status_note = "Engine exited"
-                        if idx > 0u64 && idx - 1u64 < app.kibitzers.len() {
+                        if idx == 0u64 {
+                            host.primary_faulted_gen = .Some(app.analysis_inbox.focus_gen)
+                            app.engine_host_note = "${host.slots[0u64].label} exited unexpectedly — will restart on next move"
+                        } else if idx - 1u64 < app.kibitzers.len() {
                             app.kibitzers[idx - 1u64].status_note = "Engine exited"
                         }
                         dirty = true
@@ -817,6 +864,7 @@ pub fn DesktopEngineHost.step(
                                         }
                                     }
                                 } else if !eng.session.snapshot.pvs.is_empty() {
+                                    host.primary_respawn_count = 0u32
                                     if app.is_analysis_suppressed() {
                                         if app.play.is_active() {
                                             app.record_ai_opponent_score(eng.session.snapshot.pvs[0u64].score)
