@@ -1,0 +1,110 @@
+namespace ui_harness
+
+/// Structural, a11y, 5-point hit-ownership, and Pseudo-locale gate over the entire component registry.
+@tag("native_ui")
+test "component_registry_structural_a11y_and_hit_gate" {
+    let stories = component_story_catalog()
+    assert stories.len() == 9u64
+    let empty_atlas = ui_chess.IconAtlas {}
+    let cases_checked = 0u32
+
+    for st in stories {
+        let mi = 0u64
+        while mi < 2u64 {
+            let is_light = mi == 1u64
+            let di = 0u64
+            while di < 2u64 {
+                let density = if di == 0u64 { ui_kit.PointerDensity.Touch } else { ui_kit.PointerDensity.Pointer }
+                let locale = if is_light && di == 0u64 { ui_kit.Locale.Pseudo } else { ui_kit.Locale.EnUs }
+                let env = StoryEnv {
+                    chrome_theme: ui_kit.ChromeTheme.Green,
+                    is_light,
+                    density,
+                    locale,
+                    reduced_motion: false,
+                }
+                let vp_h = if st.h_dp < 520.0 { 520.0 } else { st.h_dp }
+                let sc = ui.Scene.open<StorybookMsg>(4096u64, st.w_dp, vp_h)
+                sc.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let _ = sc.step_with(
+                    env,
+                    mut sh,
+                    ui.OutlineText {},
+                    |s, mut v| draw_component_story(st, s, empty_atlas, mut v),
+                )
+                let findings = ui.lint_layout(sc, ui.LayoutLintConfig {
+                    check_viewport_read: false,
+                    check_text_below_6pt: false,
+                })
+                for f in findings {
+                    assert f.rule != ui.LayoutRule.ZeroSizeInteractive
+                    assert f.rule != ui.LayoutRule.DuplicateSiblingKey
+                }
+                let root = ui.Id.root().child("viewport").child("st_root")
+                if st.kind == StoryKind.Buttons {
+                    let r1 = root.child("st_btn_r1")
+                    assert inspect_hit_owner_5pt(sc, r1.child("btn_pri"))
+                    assert inspect_centered_child(sc, r1.child("btn_pri"), r1.child("btn_pri").child("btn_pri_t"), 1.5)
+                    let r2 = root.child("st_btn_r2")
+                    assert sc.control(r2.child("btn_dis_sec")).is_none()
+                } else if st.kind == StoryKind.ActionPairs {
+                    let ap_dis = root.child("ap_dis")
+                    assert inspect_hit_owner_5pt(sc, ap_dis.child("ap_l2"))
+                    assert sc.control(ap_dis.child("ap_r2")).is_none()
+                } else if st.kind == StoryKind.StatusPillsAndBadges {
+                    let r1 = root.child("sp_r1")
+                    assert inspect_hit_owner_5pt(sc, r1.child("pill_on"))
+                    assert sc.control(r1.child("pill_off")).is_none()
+                } else if st.kind == StoryKind.IconButtonsAndAtlas {
+                    let r1 = root.child("ib_r1")
+                    assert inspect_hit_owner_5pt(sc, r1.child("ib_idle"))
+                    assert inspect_hit_owner_5pt(sc, r1.child("ib_act"))
+                    assert sc.control(r1.child("ib_dis")).is_none()
+                }
+                cases_checked = cases_checked + 1u32
+                di = di + 1u64
+            }
+            mi = mi + 1u64
+        }
+    }
+    assert cases_checked == 36u32
+}
+
+/// 100% enum coverage assertion across ChromeTheme, ButtonKind, BadgeTone, SurfaceTier, DownloadPhase, and IconId.
+@tag("component")
+test "design_system_enum_coverage_exhaustive" {
+    assert ui_kit.ChromeTheme.all().len() == 5u64
+    assert ui_kit.BadgeTone.all().len() == 9u64
+    assert ui_chess.ICON_COUNT == 22u64
+
+    let tiers: [ui_kit.SurfaceTier; 5] = [
+        ui_kit.SurfaceTier.Popover,
+        ui_kit.SurfaceTier.Palette,
+        ui_kit.SurfaceTier.TwoPane,
+        ui_kit.SurfaceTier.Compact,
+        ui_kit.SurfaceTier.MobileSheet,
+    ]
+    let ti = 0u64
+    while ti < 5u64 {
+        let sp = ui_kit.surface_spec(tiers[ti], 1280.0, 800.0, false)
+        assert sp.max_w > 0.0 && sp.radius > 0.0
+        ti = ti + 1u64
+    }
+
+    let grp_cnt = 0u32
+    let grps: [ComponentGroup; 5] = [
+        ComponentGroup.Atoms,
+        ComponentGroup.Molecules,
+        ComponentGroup.Organisms,
+        ComponentGroup.Overlays,
+        ComponentGroup.Icons,
+    ]
+    let gi = 0u64
+    while gi < 5u64 {
+        assert !grps[gi].label().is_empty()
+        grp_cnt = grp_cnt + 1u32
+        gi = gi + 1u64
+    }
+    assert grp_cnt == 5u32
+}

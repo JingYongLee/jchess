@@ -5994,30 +5994,17 @@ priv fn review_badge_for_ply(s: BoardApp, ply: u64) -> str {
 priv fn draw_game_over_card(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp, board_px: f32) {
     let caps = play_capabilities(s)
     let presence = derive_peer_presence(s)
-    let res_card_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(pal.surface, 0.96)),
-        border_w: 1.0,
-        border: .Some(ui.Color.from_rgb(pal.accent, 0.70)),
-        corners: ui.CornerShape.Squircle,
-        radius: 16.0,
-        shadow_blur: 20.0,
-        shadow_dy: 6.0,
-        shadow_alpha: 0.45,
-        pad: ui.Insets.all(14.0),
-    })
+    let res_card_st = ui_kit.overlay_card_style(mut v, pal.to_ui_tokens(), true)
     v.col("res_ov", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Center, justify: .Center }) { mut v =>
         v.col("res_card", ui.Box { w: .Fixed(std.num.min(board_px - 24.0, 292.0)), h: .Hug, gap: 10.0, align: .Center, style: res_card_st }) { mut v =>
             v.text("res_t", s.play.result.label(), kit.text_heading)
             if s.play.opponent == PlayOpponent.BluetoothPeer {
-                let dot_st = match presence {
-                    PeerPresence.Online => kit.base.dot_online,
-                    PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => kit.base.dot_warning,
-                    _ => kit.base.dot_offline,
+                let tone = match presence {
+                    PeerPresence.Online => ui_kit.BadgeTone.Online,
+                    PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => ui_kit.BadgeTone.Reconnecting,
+                    _ => ui_kit.BadgeTone.Offline,
                 }
-                v.row("res_pres", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
-                    v.rect("res_pdot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
-                    v.text("res_plbl", presence.label(s.play.ble_peer_name), kit.text_muted)
-                }
+                ui_kit.presence_row(mut v, kit.base, "res_pres", presence.label(s.play.ble_peer_name), tone)
             }
             if s.play.opponent == PlayOpponent.BluetoothPeer && s.play.rematch_offered_by_peer && caps.can_respond_rematch {
                 let who = if s.play.ble_peer_name.is_empty() { "Opponent" } else { s.play.ble_peer_name }
