@@ -274,7 +274,7 @@ static LookupStatus atlas_get_or_insert(BloodAndroidTextAtlas *a, uint32_t face,
     }
 
     BloodAndroidTextBitmap bmp = {0};
-    float size_pt = (float)size_milli / 16.0f;
+    float size_pt = (float)size_milli / 64.0f;
     if (!atlas_rasterize(&a->src, text, byte_len, size_pt, face, locale, loc_len, a->scale, paint, &bmp)) {
         return LOOKUP_SKIP;
     }
@@ -381,7 +381,7 @@ static bool atlas_font_metrics(BloodAndroidTextAtlas *a, uint8_t face, uint16_t 
     }
 
     float m[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float size_pt = (float)size_milli / 16.0f;
+    float size_pt = (float)size_milli / 64.0f;
     bool ok = a->src.font_metrics(a->src.ctx, size_pt, (uint32_t)face, m)
         && isfinite(m[0]) && m[0] > 0.0f
         && isfinite(m[1]) && m[1] >= 0.0f

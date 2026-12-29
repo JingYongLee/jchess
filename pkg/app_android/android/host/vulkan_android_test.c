@@ -805,7 +805,7 @@ static int run_android_text_tests(void) {
     int calls = g_width_calls;
     const uint8_t word[] = "one";
     CHECK(blood_android_text_measure(text, word, 3, 14, 0, NULL, 0) > 0);
-    CHECK(blood_android_text_measure(text, word, 3, 14.01f, 0, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 14.005f, 0, NULL, 0) > 0);
     CHECK(g_width_calls == calls + 1);
     CHECK(blood_android_text_measure(text, word, 3, 14, 1, NULL, 0) > 0);
     CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
@@ -1436,7 +1436,7 @@ static int run_text_locale_tests(void) {
 }
 
 static int run_text_atlas_descender_clip_tests(void) {
-    // At 15 pt (size_milli 240), fake primary metrics are asc=12, desc=3 (h=15).
+    // At 15 pt (size_milli 960), fake primary metrics are asc=12, desc=3 (h=15).
     // At scale 2.0, simulate a fallback glyph bitmap extending to asc=13 dp and
     // desc=9 dp (h=44 px, baseline_y=26 px), overhanging both edges of rh=15.
     AtlasFakeCtx fc = { .w = 40u, .h = 44u, .baseline_y = 26 };
@@ -1457,7 +1457,7 @@ static int run_text_atlas_descender_clip_tests(void) {
 
     // 1. No parent clip: vertical clip expands to cover the full quad while
     //    horizontal [rx, rx + rw] stays exact.
-    TextRun tr = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    TextRun tr = make_test_run(0u, wlen, 960u, 0u, 0u, 0u);
     tr.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
     CHECK(blood_android_text_atlas_shape(a, &tr, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
     CHECK(bn == 1u && on == 0u);
@@ -1486,7 +1486,7 @@ static int run_text_atlas_descender_clip_tests(void) {
         .rect = { 10.0f, 40.0f, 80.0f, 28.0f },
         .radii = { 4.0f, 4.0f, 4.0f, 4.0f },
     };
-    TextRun itr = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    TextRun itr = make_test_run(0u, wlen, 960u, 0u, 0u, 0u);
     itr.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
     itr.align = UI_RUN_CLIP_INDEX | UI_RUN_BANDED;
     uint32_t ref_ix = 0u;
@@ -1500,7 +1500,7 @@ static int run_text_atlas_descender_clip_tests(void) {
     CHECK(nearf(q[0].clip_radii[2], 4.0f) && nearf(q[0].clip_radii[3], 4.0f));
 
     // 5. Run fitting inside rh stays at [ry, ry + rh].
-    TextRun fit = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    TextRun fit = make_test_run(0u, wlen, 960u, 0u, 0u, 0u);
     fit.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 40.0f };
     CHECK(blood_android_text_atlas_shape(a, &fit, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
     CHECK(bn == 1u);
@@ -2961,7 +2961,7 @@ static int run_text_tests(void) {
     CHECK(g_gpu_destroy_calls == gpu_before);
     CHECK(g_live_host_allocs == 0);
 
-    // blood_vk_text_measure quantizes finite positive pt to 1/16 pt before
+    // blood_vk_text_measure quantizes finite positive pt to 1/64 pt before
     // multiplying by measure_scale, matching TextRun's size_pt_to_milli.
     BloodVkTextVk vk_enc = vk;
     vk_enc.encoded = true;
@@ -2972,25 +2972,25 @@ static int run_text_tests(void) {
     const uint8_t mword[] = "abc";
     g_measure_calls = 0;
     float mw = blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
-    CHECK(g_measure_calls == 1 && g_measure_last_size == 15.625f * 2.625f);
+    CHECK(g_measure_calls == 1 && g_measure_last_size == (998.0f / 64.0f) * 2.625f);
     CHECK(fabsf(mw - 11.0f / 2.625f) < 1e-6f);
-    (void)blood_vk_text_measure(vt_enc, mword, 3u, 15.625f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == 15.625f * 2.625f);
-    // Exact 1/16 pt sizes (including 1.0x UI sizes) do not shift.
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 998.0f / 64.0f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (998.0f / 64.0f) * 2.625f);
+    // Exact 1/64 pt sizes (including 1.0x UI sizes) do not shift.
     const float exact_pts[] = { 11.0f, 12.0f, 12.5f, 14.0f, 15.0f, 16.0f, 19.5f, 28.0f };
     for (size_t i = 0u; i < sizeof(exact_pts) / sizeof(exact_pts[0]); ++i) {
         (void)blood_vk_text_measure(vt_enc, mword, 3u, exact_pts[i], 0u, NULL, 0u);
         CHECK(g_measure_last_size == exact_pts[i] * 2.625f);
     }
-    // Clamp boundaries match size_pt_to_milli ([1, 65535] / 16).
+    // Clamp boundaries match size_pt_to_milli ([1, 65535] / 64).
     (void)blood_vk_text_measure(vt_enc, mword, 3u, FLT_TRUE_MIN, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (1.0f / 16.0f) * 2.625f);
+    CHECK(g_measure_last_size == (1.0f / 64.0f) * 2.625f);
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 0.001f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (1.0f / 16.0f) * 2.625f);
-    (void)blood_vk_text_measure(vt_enc, mword, 3u, 4095.9375f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (65535.0f / 16.0f) * 2.625f);
+    CHECK(g_measure_last_size == (1.0f / 64.0f) * 2.625f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 1023.984375f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (65535.0f / 64.0f) * 2.625f);
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 5000.0f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (65535.0f / 16.0f) * 2.625f);
+    CHECK(g_measure_last_size == (65535.0f / 64.0f) * 2.625f);
     // Non-positive and non-finite sizes pass through unquantized.
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 0.0f, 0u, NULL, 0u);
     CHECK(g_measure_last_size == 0.0f);
@@ -3007,7 +3007,7 @@ static int run_text_tests(void) {
     blood_vk_text_set_scale(vt_enc, 3.0f);
     g_atlas_set_scale_ok = false;
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == 15.625f * 3.0f);
+    CHECK(g_measure_last_size == (998.0f / 64.0f) * 3.0f);
     blood_vk_text_destroy(vt_enc, false);
     CHECK(g_live_host_allocs == 0);
     CHECK(g_stub_errors == 0);

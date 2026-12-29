@@ -293,12 +293,12 @@ static jstring jni_new_string_utf8(
     return s;
 }
 
-// Matches `ft_size_milli` in `pkg/ui/linux/text_linux.c`; invalid sizes return `0.0f`.
+// Matches `size_pt_to_milli` in `pkg/ui/gpu/abi.blood` (1/64 pt); invalid sizes return `0.0f`.
 static float size_milli_quantize(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0.0f;
-    if (size_pt >= 4095.9375f) return 65535.0f / 16.0f;
-    long long sm = llround((double)size_pt * 16.0);
-    return (float)(sm < 1 ? 1 : sm) / 16.0f;
+    if (size_pt >= 1023.984375f) return 65535.0f / 64.0f;
+    long long sm = llround((double)size_pt * 64.0);
+    return (float)(sm < 1 ? 1 : sm) / 64.0f;
 }
 
 static void text_release_refs(BloodAndroidText *t, JNIEnv *env) {
@@ -878,7 +878,7 @@ bool blood_android_text_font_metrics(
     bool attached = false;
     if (!text_enter(t, &env, &attached)) return false;
 
-    uint32_t size = (uint32_t)(pt * 16.0f);
+    uint32_t size = (uint32_t)(pt * 64.0f);
     TextMetrics *slot = &t->metrics[(size ^ (size >> 4) ^ face) % BLOOD_TEXT_METRICS];
     if (slot->pt == pt && slot->face == face) {
         memcpy(out, slot->values, sizeof(slot->values));
