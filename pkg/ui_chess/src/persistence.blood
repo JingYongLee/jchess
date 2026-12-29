@@ -88,7 +88,8 @@ pub fn BoardApp.auto_restore_from_db(
         return false
     }
     s.storage_db_path = .Some(db_path.clone())
-    s.saved_games = storage.try_list_saved_games(db_path)
+    s.saved_games = storage.try_list_saved_games_page(db_path, s.saved_games_limit, 0u64)
+    s.resume_match_offer = storage.try_load_active_match(db_path)
     match storage.try_load_session(db_path) {
         .Some(snap) => {
             s.apply_storage_snapshot(snap)
@@ -119,16 +120,33 @@ pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Persists the newest saved game row to SQLite (triggered by `HostEffect.SaveCurrentGame`).
-pub fn BoardApp.persist_latest_saved_game(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+/// Persists an immutable `SavedGameRow` record directly to SQLite (and optionally clears `active_match` atomically).
+pub fn BoardApp.persist_saved_game_record(mut s: BoardApp, row: storage.SavedGameRow, clear_active: bool) -> bool needs { std.sys.Fs } {
     if s.storage_db_path is .Some(path) {
-        if !s.saved_games.is_empty() {
-            let g = s.saved_games[0u64]
-            if storage.try_save_game_with_source(path, g.title, g.pgn, g.ply_count, g.source, g.external_id) {
-                s.saved_games = storage.try_list_saved_games(path)
-                return true
+        if storage.try_save_game_record(path, row, clear_active) {
+            s.saved_games = storage.try_list_saved_games_page(path, s.saved_games_limit, 0u64)
+            if clear_active {
+                s.resume_match_offer = .None
             }
+            return true
         }
+    }
+    false
+}
+
+/// Persists an active-match checkpoint row to SQLite (called on committed moves & recovery transitions).
+pub fn BoardApp.persist_active_match(s: BoardApp, row: storage.ActiveMatchRow) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        return storage.try_save_active_match(path, row)
+    }
+    false
+}
+
+/// Clears any stored active-match checkpoint row from SQLite.
+pub fn BoardApp.persist_clear_active_match(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    s.resume_match_offer = .None
+    if s.storage_db_path is .Some(path) {
+        return storage.try_clear_active_match(path)
     }
     false
 }
@@ -137,7 +155,7 @@ pub fn BoardApp.persist_latest_saved_game(mut s: BoardApp) -> bool needs { std.s
 pub fn BoardApp.persist_delete_saved_game(mut s: BoardApp, del_id: i64) -> bool needs { std.sys.Fs } {
     if s.storage_db_path is .Some(path) {
         if storage.try_delete_saved_game(path, del_id) {
-            s.saved_games = storage.try_list_saved_games(path)
+            s.saved_games = storage.try_list_saved_games_page(path, s.saved_games_limit, 0u64)
             return true
         }
     }

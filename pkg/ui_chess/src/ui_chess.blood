@@ -265,7 +265,10 @@ pub enum Msg {
     ToggleSound
     SaveCurrentGame
     LoadSavedGame { index: u64 }
+    AnalyzeSavedGame { index: u64 }
     DeleteSavedGame { id: i64 }
+    ResumeSavedMatch
+    AbandonSavedMatch
     StepSkillLevel { delta: i32 }
     SetSkillPreset { level: u32 }
     ToggleUciElo
@@ -486,6 +489,8 @@ pub struct BoardApp {
     pub human_trap_uci: Option<str> = .None
     pub sound_enabled: bool = true
     pub saved_games: Vec<storage.SavedGameRow> = Vec.new<storage.SavedGameRow>()
+    pub saved_games_limit: u64 = 50u64
+    pub resume_match_offer: Option<storage.ActiveMatchRow> = .None
     pub drag_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     pub engine_skill_level: u32 = 20u32
     pub engine_contempt: i32 = 0i32
@@ -2239,9 +2244,174 @@ priv fn BoardApp.after_move_played(
         }
         if term_res != GameResult.Ongoing {
             s.finish_game(term_res)
+        } else {
+            s.checkpoint_active_match()
         }
     }
     s.on_position_changed()
+}
+
+priv fn clone_saved_game_row(g: storage.SavedGameRow) -> storage.SavedGameRow {
+    storage.SavedGameRow {
+        id: g.id,
+        title: g.title.clone(),
+        pgn: g.pgn.clone(),
+        ply_count: g.ply_count,
+        source: g.source.clone(),
+        external_id: g.external_id.clone(),
+        match_id: g.match_id.clone(),
+        mode: g.mode.clone(),
+        white_name: g.white_name.clone(),
+        black_name: g.black_name.clone(),
+        result: g.result.clone(),
+        reason: g.reason.clone(),
+        variant: g.variant.clone(),
+        chess960_num: g.chess960_num,
+        base_ms: g.base_ms,
+        bonus_ms: g.bonus_ms,
+        bonus_mode: g.bonus_mode,
+        finished_at_ms: g.finished_at_ms,
+    }
+}
+
+priv fn play_mode_tag(opp: PlayOpponent) -> str {
+    match opp {
+        PlayOpponent.PassAndPlay => "pass_play",
+        PlayOpponent.BluetoothPeer => "nearby",
+        _ => "computer",
+    }
+}
+
+priv fn play_white_black_names(s: BoardApp) -> (str, str) {
+    let local_name = s.safe_player_handle()
+    match s.play.opponent {
+        PlayOpponent.PassAndPlay => ("White", "Black"),
+        PlayOpponent.BluetoothPeer => {
+            let peer = if s.play.ble_peer_name.is_empty() { "Opponent" } else { s.play.ble_peer_name.clone() }
+            match s.play.human_side {
+                chess.Side.White => (local_name, peer),
+                chess.Side.Black => (peer, local_name),
+            }
+        },
+        _ => {
+            let opp_name = s.play.opponent.display_name()
+            match s.play.human_side {
+                chess.Side.White => (local_name, opp_name),
+                chess.Side.Black => (opp_name, local_name),
+            }
+        },
+    }
+}
+
+priv fn build_active_match_row(s: BoardApp) -> storage.ActiveMatchRow {
+    let path = s.tree.branch_path()
+    let moves_uci = ""
+    let pi = 1u64
+    while pi < path.len() {
+        let nid = path[pi]
+        let p_pos = s.tree.nodes[path[pi - 1u64]].pos
+        if s.tree.nodes[nid].mv is .Some(mv) {
+            let u = mv.to_uci(p_pos.chess960)
+            moves_uci = if moves_uci.is_empty() { u } else { "${moves_uci} ${u}" }
+        }
+        pi = pi + 1u64
+    }
+    let role_s = match s.ble {
+        BleSessionState.Playing { role, .. } => match role {
+            BleRole.Host => "host",
+            BleRole.Guest => "guest",
+        },
+        _ => "local",
+    }
+    let side_s = match s.play.human_side {
+        chess.Side.White => "white",
+        chess.Side.Black => "black",
+    }
+    let mid_s = if s.play.ble_match_id != 0u64 {
+        "${s.play.ble_match_id}"
+    } else {
+        "local-${s.last_tick_ns}"
+    }
+    let ply_u32 = if path.len() > 0u64 { (path.len() - 1u64).to_u32() } else { 0u32 }
+    storage.ActiveMatchRow {
+        format_version: 1u32,
+        match_id: mid_s,
+        mode: play_mode_tag(s.play.opponent),
+        role: role_s,
+        local_side: side_s,
+        peer_name: if s.play.opponent == PlayOpponent.BluetoothPeer { s.play.ble_peer_name.clone() } else { s.play.opponent.display_name() },
+        root_fen: s.tree.nodes[0u64].pos.to_fen(),
+        chess960_num: if s.chess960 { s.new_game_960_num } else { 518u32 },
+        moves_uci,
+        ply: ply_u32,
+        epoch: 1u32,
+        white_ms: s.play.clock.white_ms,
+        black_ms: s.play.clock.black_ms,
+        delay_ms: s.play.clock.delay_remaining_ms,
+        turn_spent_ms: s.play.clock.turn_spent_ms,
+        base_ms: s.play.tc.base_ms,
+        bonus_ms: s.play.tc.bonus_ms,
+        bonus_mode: s.play.tc.bonus_mode.code(),
+        phase: "playing",
+        deadline_ms: 0i64,
+        updated_at_ms: (s.last_tick_ns / 1_000_000u64).to_i64(),
+        resume_data: if s.chess960 { "960" } else { "std" },
+    }
+}
+
+priv fn build_completed_game_row(s: BoardApp, result: GameResult) -> storage.SavedGameRow {
+    let (w_name, b_name) = play_white_black_names(s)
+    let res_tag = result.pgn_tag()
+    let mode_s = play_mode_tag(s.play.opponent)
+    let hdrs = Map.new<str, str>()
+    let ev_lbl = if mode_s == "nearby" { "Nearby Match" } else if mode_s == "pass_play" { "Pass & Play" } else { "Casual Game" }
+    hdrs.insert("Event", ev_lbl)
+    hdrs.insert("Site", "JChess")
+    hdrs.insert("White", w_name.clone())
+    hdrs.insert("Black", b_name.clone())
+    hdrs.insert("Result", res_tag.clone())
+    if s.chess960 {
+        hdrs.insert("Variant", "Chess960")
+    }
+    hdrs.insert("TimeControl", s.play.tc.label())
+    hdrs.insert("Termination", result.termination_tag())
+    let pgn = chess.export_pgn_branch_with_headers(s.tree, hdrs, res_tag)
+    let path_len = s.tree.branch_path().len()
+    let ply_count = if path_len > 0u64 { (path_len - 1u64).to_u32() } else { 0u32 }
+    let title = "${w_name} vs ${b_name}"
+    let mid_s = if s.play.ble_match_id != 0u64 {
+        "ble-${s.play.ble_match_id}"
+    } else {
+        ""
+    }
+    storage.SavedGameRow {
+        id: 0i64,
+        title,
+        pgn,
+        ply_count,
+        source: "local",
+        external_id: "",
+        match_id: mid_s,
+        mode: mode_s,
+        white_name: w_name,
+        black_name: b_name,
+        result: res_tag,
+        reason: result.label(),
+        variant: if s.chess960 { "chess960" } else { "standard" },
+        chess960_num: if s.chess960 { s.new_game_960_num } else { 518u32 },
+        base_ms: s.play.tc.base_ms,
+        bonus_ms: s.play.tc.bonus_ms,
+        bonus_mode: s.play.tc.bonus_mode.code(),
+        finished_at_ms: (s.last_tick_ns / 1_000_000u64).to_i64(),
+    }
+}
+
+pub fn BoardApp.checkpoint_active_match(mut s: BoardApp) {
+    if !s.play.is_active() || s.play.result != GameResult.Ongoing {
+        return
+    }
+    let row = build_active_match_row(s)
+    s.push_effect(HostEffect.CheckpointActiveMatch { row })
 }
 
 /// Clears all transient in-game offers, timers, premoves, and pending promotions.
@@ -2261,14 +2431,36 @@ pub fn BoardApp.clear_pending_play_actions(mut s: BoardApp) {
 }
 
 /// Single authoritative terminal transition for Play mode (idempotent).
+/// Auto-saves completed games (>= 1 ply, or explicit 0-ply flag/resign/claim) and clears `active_match`.
 pub fn BoardApp.finish_game(mut s: BoardApp, result: GameResult) {
     if !s.play.is_active() || s.play.result != GameResult.Ongoing || result == GameResult.Ongoing {
         return
     }
     s.play.result = result
     s.clear_pending_play_actions()
-    if result.reason_code() == 2u8 {
+    let code = result.reason_code()
+    if code == 2u8 {
         s.push_effect(HostEffect.PlaySfx { name: "flag_fall" })
+    }
+    let path_len = s.tree.branch_path().len()
+    let ply_count = if path_len > 0u64 { (path_len - 1u64).to_u32() } else { 0u32 }
+    let explicit_zero_ply = code == 2u8 || code == 3u8 || code == 7u8 || code == 8u8
+    if ply_count >= 1u32 || explicit_zero_ply {
+        let row = build_completed_game_row(s, result)
+        let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+        next_list.push(clone_saved_game_row(row))
+        for prev in s.saved_games {
+            let is_dup = !row.match_id.is_empty() && prev.match_id == row.match_id
+            if !is_dup {
+                next_list.push(clone_saved_game_row(prev))
+            }
+        }
+        s.saved_games = next_list
+        s.resume_match_offer = .None
+        s.push_effect(HostEffect.SaveGameRecord { row, clear_active: true })
+    } else {
+        s.resume_match_offer = .None
+        s.push_effect(HostEffect.ClearActiveMatch)
     }
 }
 
@@ -3878,32 +4070,30 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         .Some(n) => if n > 0u64 { (n - 1u64).to_u32() } else { 0u32 },
                         .None => 0u32,
                     }
-                    let title = "${g.white} vs ${g.black} (${g.result})"
-                    let next_games = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
-                    next_games.push(storage.SavedGameRow {
+                    let title = "${g.white} vs ${g.black}"
+                    let cc_row = storage.SavedGameRow {
                         id: 0i64,
                         title,
                         pgn: g.pgn.clone(),
                         ply_count: ply_cnt,
                         source: "chesscom",
                         external_id: g.external_id.clone(),
-                    })
+                        mode: "chesscom",
+                        white_name: g.white.clone(),
+                        black_name: g.black.clone(),
+                        result: g.result.clone(),
+                    }
+                    let next_games = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+                    next_games.push(clone_saved_game_row(cc_row))
                     for prev in s.saved_games {
                         let is_dup = prev.source == "chesscom" && !g.external_id.is_empty() && prev.external_id == g.external_id
                         if !is_dup {
-                            next_games.push(storage.SavedGameRow {
-                                id: prev.id,
-                                title: prev.title.clone(),
-                                pgn: prev.pgn.clone(),
-                                ply_count: prev.ply_count,
-                                source: prev.source.clone(),
-                                external_id: prev.external_id.clone(),
-                            })
+                            next_games.push(clone_saved_game_row(prev))
                         }
                     }
                     s.saved_games = next_games
                     s.chesscom_games[index].saved_locally = true
-                    s.push_effect(HostEffect.SaveCurrentGame)
+                    s.push_effect(HostEffect.SaveGameRecord { row: cc_row, clear_active: false })
                 }
             }
         },
@@ -4048,23 +4238,23 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 "Saved Game"
             }
             let next_id: i64 = (s.saved_games.len() + 1u64).to_i64()
-            let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
-            next_list.push(storage.SavedGameRow {
+            let save_row = storage.SavedGameRow {
                 id: next_id,
                 title,
                 pgn,
                 ply_count,
-            })
+                mode: if s.play.is_active() { play_mode_tag(s.play.opponent) } else { "analysis" },
+                result: s.play.result.pgn_tag(),
+                variant: if s.chess960 { "chess960" } else { "standard" },
+                chess960_num: if s.chess960 { s.new_game_960_num } else { 518u32 },
+            }
+            let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+            next_list.push(clone_saved_game_row(save_row))
             for g in s.saved_games {
-                next_list.push(storage.SavedGameRow {
-                    id: g.id,
-                    title: g.title.clone(),
-                    pgn: g.pgn.clone(),
-                    ply_count: g.ply_count,
-                })
+                next_list.push(clone_saved_game_row(g))
             }
             s.saved_games = next_list
-            s.push_effect(HostEffect.SaveCurrentGame)
+            s.push_effect(HostEffect.SaveGameRecord { row: save_row, clear_active: false })
         },
         Msg.LoadSavedGame { index } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
@@ -4073,9 +4263,92 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if index < s.saved_games.len() {
                 let pgn = s.saved_games[index].pgn.clone()
                 if s.import_pgn(pgn) {
+                    s.play.mode = AppMode.Analysis
                     s.close_all_sheets()
                 }
             }
+        },
+        Msg.AnalyzeSavedGame { index } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if index < s.saved_games.len() {
+                let pgn = s.saved_games[index].pgn.clone()
+                if s.import_pgn(pgn) {
+                    s.play.mode = AppMode.Analysis
+                    s.close_all_sheets()
+                    s.update(Msg.RunGameReview)
+                }
+            }
+        },
+        Msg.ResumeSavedMatch => {
+            if std.mem.take(mut s.resume_match_offer) is .Some(am) {
+                let root_pos = try {
+                    let rp = chess.Position.from_fen(am.root_fen)?
+                    if am.resume_data == "960" {
+                        rp.chess960 = true
+                    }
+                    rp
+                } catch {
+                    chess.FenError { .. } => chess.Position.startpos()
+                }
+                let tree = chess.MoveTree.new(root_pos)
+                if !am.moves_uci.is_empty() {
+                    let mvs = am.moves_uci.split(" ")
+                    for u in mvs {
+                        if !u.is_empty() {
+                            let cur = tree.current_position()
+                            let legals = chess.legal_moves(cur)
+                            for lm in legals {
+                                if lm.to_uci(cur.chess960) == u {
+                                    let _ = try { let _ = tree.play_move(lm)?; true } catch { chess.NotationError { .. } => false }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                s.tree = tree
+                s.chess960 = am.resume_data == "960"
+                s.new_game_960_num = am.chess960_num
+                s.play.mode = AppMode.Playing
+                s.play.result = GameResult.Ongoing
+                s.play.opponent = if am.mode == "pass_play" {
+                    PlayOpponent.PassAndPlay
+                } else if am.mode == "nearby" {
+                    PlayOpponent.BluetoothPeer
+                } else if am.peer_name.contains("Stockfish") {
+                    PlayOpponent.Stockfish
+                } else if am.peer_name.contains("Patricia") {
+                    PlayOpponent.Patricia
+                } else if am.peer_name.contains("Berserk") {
+                    PlayOpponent.Berserk
+                } else {
+                    PlayOpponent.Maia2
+                }
+                s.play.human_side = if am.local_side == "black" { chess.Side.Black } else { chess.Side.White }
+                s.flipped = s.play.human_side == chess.Side.Black
+                s.play.tc = TimeControl {
+                    base_ms: am.base_ms,
+                    bonus_ms: am.bonus_ms,
+                    bonus_mode: bonus_mode_from_code(am.bonus_mode),
+                }
+                s.play.clock = ClockState.for_tc(s.play.tc)
+                s.play.clock.white_ms = am.white_ms
+                s.play.clock.black_ms = am.black_ms
+                s.play.clock.delay_remaining_ms = am.delay_ms
+                s.play.clock.turn_spent_ms = am.turn_spent_ms
+                s.play.clock.last_tick_ns = s.last_tick_ns
+                s.play.ble_peer_name = am.peer_name.clone()
+                s.clear_pending_play_actions()
+                s.interaction = BoardInteraction.Idle
+                s.close_all_sheets()
+                s.on_position_changed()
+            }
+        },
+        Msg.AbandonSavedMatch => {
+            s.resume_match_offer = .None
+            s.push_effect(HostEffect.ClearActiveMatch)
         },
         Msg.DeleteSavedGame { id } => {
             s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DeleteSavedGame { id } }
@@ -5244,6 +5517,18 @@ priv fn draw_desktop_split_workbench(
                         v.button_styled("banner_close", "Dismiss", kit.desk_tab_idle, Msg.DismissBanner)
                     }
                 }
+                if !s.play.is_active() {
+                    if s.resume_match_offer is .Some(am) {
+                        let rm_lbl = if am.mode == "nearby" { "Unfinished Nearby match (${am.ply} ply)" } else if am.mode == "pass_play" { "Unfinished Pass & Play (${am.ply} ply)" } else { "Unfinished game vs ${am.peer_name} (${am.ply} ply)" }
+                        v.row("resume_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
+                            v.row("rm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.text("rm_t", rm_lbl, kit.text_primary)
+                            }
+                            v.button_styled("rm_go", "Resume Game", kit.desk_icon_btn_active, Msg.ResumeSavedMatch)
+                            v.button_styled("rm_ab", "Abandon", kit.desk_tab_idle, Msg.AbandonSavedMatch)
+                        }
+                    }
+                }
                 if s.play.draw_offered_by_peer {
                     v.row("dr_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, style: kit.desk_pv_best }) { mut v =>
                         v.row("dr_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
@@ -5397,6 +5682,19 @@ priv fn draw_two_tab_workspace(
                     v.text("banner_text", banner_msg, kit.text_muted)
                 }
                 v.button_styled("banner_close", "Dismiss", kit.tape_chip, Msg.DismissBanner)
+            }
+        }
+
+        if !s.play.is_active() {
+            if s.resume_match_offer is .Some(am) {
+                let rm_lbl = if am.mode == "nearby" { "Unfinished Nearby (${am.ply} ply)" } else if am.mode == "pass_play" { "Unfinished Pass & Play (${am.ply} ply)" } else { "Unfinished vs ${am.peer_name}" }
+                v.row("resume_banner", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, style: kit.metric_tile }) { mut v =>
+                    v.row("rm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("rm_t", rm_lbl, kit.text_primary)
+                    }
+                    v.button_styled("rm_go", "Resume", kit.tape_active, Msg.ResumeSavedMatch)
+                    v.button_styled("rm_ab", "Abandon", kit.tape_chip, Msg.AbandonSavedMatch)
+                }
             }
         }
 
@@ -7316,7 +7614,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("sg_save_now", "Save Current Game", kit.btn_active, Msg.SaveCurrentGame)
                             }
                             if s.saved_games.is_empty() {
-                                v.text("sg_empty", "No saved games yet. Tap Save Current Game to bookmark this analysis.", kit.text_muted)
+                                v.text("sg_empty", "No saved games yet. Completed games auto-save here.", kit.text_muted)
                             } else {
                                 v.col("sg_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                     let gi = 0u64
@@ -7325,13 +7623,50 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         if gi > 0u64 {
                                             draw_hairline(mut v, kit, "sg_hl_${gi}")
                                         }
-                                        v.row_at("sg_row", gi, ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
-                                            v.row("sg_tap", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
-                                                v.on_click(Msg.LoadSavedGame { index: gi })
-                                                let src_prefix = if row.source == "chesscom" { "Chess.com · " } else { "" }
-                                                let sg_lbl = if row.title.contains(" ply)") { "${src_prefix}${row.title}" } else { "${src_prefix}${row.title} (${row.ply_count} ply)" }
-                                                v.text("sg_t", sg_lbl, kit.text_primary)
+                                        let res_disp = if row.result == "1/2-1/2" { "½-½" } else if row.result.is_empty() { "*" } else { row.result.clone() }
+                                        let res_st = if row.result == "1-0" {
+                                            kit.tape_active
+                                        } else if row.result == "0-1" {
+                                            kit.btn_destructive
+                                        } else {
+                                            kit.tape_chip
+                                        }
+                                        let mode_tag = if row.source == "chesscom" || row.mode == "chesscom" {
+                                            "Chess.com"
+                                        } else if row.mode == "nearby" {
+                                            "Nearby"
+                                        } else if row.mode == "pass_play" {
+                                            "Pass & Play"
+                                        } else if row.mode == "computer" {
+                                            "Computer"
+                                        } else {
+                                            "Analysis"
+                                        }
+                                        let var_tag = if row.variant == "chess960" { " · 960 #${row.chess960_num}" } else { "" }
+                                        let tc_tag = if row.base_ms > 0i64 {
+                                            let tc_tmp = TimeControl { base_ms: row.base_ms, bonus_ms: row.bonus_ms, bonus_mode: bonus_mode_from_code(row.bonus_mode) }
+                                            " · ${tc_tmp.label()}"
+                                        } else {
+                                            ""
+                                        }
+                                        let line1 = if !row.white_name.is_empty() && !row.black_name.is_empty() {
+                                            "${row.white_name} vs ${row.black_name}"
+                                        } else {
+                                            row.title.clone()
+                                        }
+                                        let line2 = "${mode_tag}${var_tag}${tc_tag} · ${row.ply_count} ply"
+                                        v.row_at("sg_row", gi, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                                            v.row("sg_tap", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                v.on_click(Msg.AnalyzeSavedGame { index: gi })
+                                                v.row("sg_res_b", ui.Box { w: .Fixed(46.0), h: .Fixed(26.0), style: res_st, justify: .Center, align: .Center }) { mut v =>
+                                                    v.text("sg_res_t", res_disp, kit.text_side_active)
+                                                }
+                                                v.col("sg_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                                    v.text("sg_t", line1, kit.text_primary)
+                                                    v.text("sg_sub", line2, kit.text_side_muted)
+                                                }
                                             }
+                                            v.button_styled("sg_open", "Board", kit.tape_chip, Msg.LoadSavedGame { index: gi })
                                             v.button_styled("sg_del", "Delete", kit.tape_chip, Msg.DeleteSavedGame { id: row.id })
                                         }
                                         gi = gi + 1u64

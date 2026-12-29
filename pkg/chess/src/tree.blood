@@ -677,9 +677,38 @@ priv fn export_node_pgn(t: MoveTree, node_id: u64, force_move_num: bool, mut out
     export_node_pgn(t, main_id, next_force, mut out)
 }
 
-pub fn export_pgn_with_headers(tree: MoveTree, headers: Map<str, str>, result: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    let ordered_keys = ["Event", "Site", "Date", "Round", "White", "Black", "Result", "ECO", "WhiteElo", "BlackElo"]
+priv fn export_path_pgn(t: MoveTree, path: Vec<u64>, mut out: std.bytes.Bytes) {
+    let pi = 1u64
+    let force_move_num = true
+    while pi < path.len() {
+        let parent_id = path[pi - 1u64]
+        let nid = path[pi]
+        let parent_pos = t.nodes[parent_id].pos
+        let move_num = parent_pos.fullmove.to_u64()
+        if !out.is_empty() {
+            out.push_byte(32u8)
+        }
+        match parent_pos.side {
+            Side.White => {
+                out.push_u64(move_num)
+                out.push_str(". ")
+            },
+            Side.Black => {
+                if force_move_num {
+                    out.push_u64(move_num)
+                    out.push_str("... ")
+                }
+            },
+        }
+        out.push_str(t.nodes[nid].san)
+        let has_ann = emit_node_annotations(t.nodes[nid], mut out)
+        force_move_num = has_ann
+        pi = pi + 1u64
+    }
+}
+
+priv fn emit_pgn_headers(tree: MoveTree, headers: Map<str, str>, mut out: std.bytes.Bytes) {
+    let ordered_keys = ["Event", "Site", "Date", "Round", "White", "Black", "Result", "Variant", "TimeControl", "Termination", "ECO", "WhiteElo", "BlackElo"]
     let any_hdr = false
     for k in ordered_keys {
         if headers.get_view(k) is .Some(v) && !v.is_empty() {
@@ -691,9 +720,10 @@ pub fn export_pgn_with_headers(tree: MoveTree, headers: Map<str, str>, result: s
             any_hdr = true
         }
     }
-    let root_fen = tree.nodes[0u64].pos.to_fen()
+    let root_pos = tree.nodes[0u64].pos
+    let root_fen = root_pos.to_fen()
     let std_fen = Position.startpos().to_fen()
-    if root_fen != std_fen {
+    if root_fen != std_fen || root_pos.chess960 {
         out.push_str("[SetUp \"1\"]\n[FEN \"")
         out.push_str(root_fen)
         out.push_str("\"]\n")
@@ -702,6 +732,11 @@ pub fn export_pgn_with_headers(tree: MoveTree, headers: Map<str, str>, result: s
     if any_hdr {
         out.push_byte(10u8)
     }
+}
+
+pub fn export_pgn_with_headers(tree: MoveTree, headers: Map<str, str>, result: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    emit_pgn_headers(tree, headers, mut out)
     let body = std.bytes.Bytes.with_capacity(256u64)
     let root_cblk = format_node_comment_block(tree.nodes[0u64])
     if !root_cblk.is_empty() {
@@ -710,6 +745,27 @@ pub fn export_pgn_with_headers(tree: MoveTree, headers: Map<str, str>, result: s
         body.push_str("}")
     }
     export_node_pgn(tree, 0u64, true, mut body)
+    if !body.is_empty() {
+        out.push_bytes(body.view_of())
+        out.push_byte(32u8)
+    }
+    out.push_str(result)
+    try { out.to_str()? } catch { std.Malformed { .. } => "*" }
+}
+
+/// Exports ONLY the active root-to-cursor played line (ignoring abandoned takeback sidelines).
+pub fn export_pgn_branch_with_headers(tree: MoveTree, headers: Map<str, str>, result: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    emit_pgn_headers(tree, headers, mut out)
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    let root_cblk = format_node_comment_block(tree.nodes[0u64])
+    if !root_cblk.is_empty() {
+        body.push_str("{")
+        body.push_str(root_cblk)
+        body.push_str("}")
+    }
+    let path = tree.branch_path()
+    export_path_pgn(tree, path, mut body)
     if !body.is_empty() {
         out.push_bytes(body.view_of())
         out.push_byte(32u8)
@@ -836,6 +892,11 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
     let root_pos = match headers.get_view("FEN") {
         .Some(fen_v) => Position.from_fen(fen_v.clone())?,
         .None => Position.startpos(),
+    }
+    if headers.get_view("Variant") is .Some(v_hdr) {
+        if v_hdr == "Chess960" || v_hdr == "Fischerandom" {
+            root_pos.chess960 = true
+        }
     }
     let tree = MoveTree.new(root_pos)
     let stack = Vec.new<u64>()

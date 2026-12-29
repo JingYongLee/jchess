@@ -151,3 +151,84 @@ test "sqlite_chesscom_migration_and_dedup" {
         assert games[1u64].title == "Old Local"
     }
 }
+
+test "sqlite_active_match_dedup_and_pagination" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-hist-")?
+        defer {
+            let cleaned = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+            assert cleaned
+        }
+        let db_path = dir.join("history.sqlite")?
+
+        // 1. Active match save + reload
+        save_active_match(db_path, ActiveMatchRow {
+            match_id: "ble-42",
+            mode: "nearby",
+            role: "host",
+            local_side: "white",
+            peer_name: "Alex",
+            root_fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            moves_uci: "e2e4 e7e5",
+            ply: 2u32,
+            white_ms: 290_000i64,
+            black_ms: 295_000i64,
+            base_ms: 300_000i64,
+        })?
+        let loaded = load_active_match(db_path)?
+        assert loaded is .Some(_)
+        if loaded is .Some(am) {
+            assert am.match_id == "ble-42"
+            assert am.moves_uci == "e2e4 e7e5"
+            assert am.white_ms == 290_000i64
+        }
+
+        // 2. Atomic archive + clear active_match + match_id dedup
+        let row = SavedGameRow {
+            id: 0i64,
+            title: "Player vs Alex",
+            pgn: "1. e4 e5 1-0",
+            ply_count: 2u32,
+            match_id: "ble-42",
+            mode: "nearby",
+            white_name: "Player",
+            black_name: "Alex",
+            result: "1-0",
+            reason: "White wins · Black resigned",
+            base_ms: 300_000i64,
+        }
+        save_game_record(db_path, row, true)?
+        assert load_active_match(db_path)?.is_none()
+        // Duplicate match_id upserts cleanly without creating a second row
+        save_game_record(db_path, SavedGameRow {
+            id: 0i64,
+            title: "Player vs Alex",
+            pgn: "1. e4 e5 1-0",
+            ply_count: 2u32,
+            match_id: "ble-42",
+            mode: "nearby",
+            white_name: "Player",
+            black_name: "Alex",
+            result: "1-0",
+            reason: "White wins · Black resigned",
+            base_ms: 300_000i64,
+        }, false)?
+        assert list_saved_games(db_path)?.len() == 1u64
+
+        // 3. 55-row pagination (lifts old 50-row cap)
+        let gi = 0u64
+        while gi < 54u64 {
+            save_game_record(db_path, SavedGameRow {
+                id: 0i64,
+                title: "Game ${gi}",
+                pgn: "1. e4 e5 *",
+                ply_count: 2u32,
+            }, false)?
+            gi = gi + 1u64
+        }
+        let page1 = list_saved_games_page(db_path, 30u64, 0u64)?
+        let page2 = list_saved_games_page(db_path, 30u64, 30u64)?
+        assert page1.len() == 30u64
+        assert page2.len() == 25u64
+    }
+}

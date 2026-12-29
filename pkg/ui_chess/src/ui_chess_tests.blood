@@ -1603,3 +1603,79 @@ test "slice1 clock before ai ordering, resign deadline, and snapshot preservatio
     assert d_ab.termination_tag() == "Abandoned"
     assert check_invariants(app).is_empty()
 }
+
+test "slice2 takeback branch pgn, chess960 headers, auto-save and resume" {
+    // 1. Takeback mainline fix: branch export serializes only the active played path
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.PassAndPlay
+    app.play.tc = TimeControl { base_ms: 300_000i64, bonus_ms: 2000i64, bonus_mode: BonusMode.Fischer }
+    app.play.clock = ClockState.for_tc(app.play.tc)
+    let _ = app.apply_external_uci_move("e2e4")
+    let _ = app.apply_external_uci_move("e7e5")
+    // Take back e7e5 and play c7c5 instead
+    app.update(Msg.PlayTakeback)
+    let _ = app.apply_external_uci_move("c7c5")
+    let _ = app.drain_host_effects()
+
+    // Finish game -> emits SaveGameRecord with exact played branch (1. e4 c5, NOT e5!)
+    app.finish_game(GameResult.WhiteWins { reason: 3u8 })
+    let effs = app.drain_host_effects()
+    let saw_save = false
+    for e in effs {
+        if e is HostEffect.SaveGameRecord { row, clear_active } {
+            assert clear_active
+            assert row.ply_count == 2u32
+            assert row.pgn.contains("1. e4 c5 1-0")
+            assert !row.pgn.contains("e5")
+            assert row.pgn.contains("[TimeControl \"5+2\"]")
+            assert row.pgn.contains("[Termination \"Normal\"]")
+            saw_save = true
+        }
+    }
+    assert saw_save
+
+    // 2. Chess960 #518 always emits [Variant "Chess960"] + [SetUp "1"] + [FEN ...] and parses chess960=true
+    let pos960 = chess.chess960_startpos(518u32)
+    let t960 = chess.MoveTree.new(pos960)
+    let h960 = Map.new<str, str>()
+    h960.insert("Variant", "Chess960")
+    let pgn960 = chess.export_pgn_branch_with_headers(t960, h960, "*")
+    assert pgn960.contains("[Variant \"Chess960\"]")
+    assert pgn960.contains("[SetUp \"1\"]")
+    assert pgn960.contains("[FEN \"")
+    let ok960 = try {
+        let parsed960 = chess.parse_pgn(pgn960)?
+        parsed960.tree.nodes[0u64].pos.chess960
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => false
+    }
+    assert ok960
+
+    // 3. ActiveMatchRow resume restores board, moves, and clocks cleanly
+    let app2 = BoardApp.new()
+    app2.resume_match_offer = .Some(storage.ActiveMatchRow {
+        match_id: "local-1",
+        mode: "computer",
+        role: "local",
+        local_side: "white",
+        peer_name: "Stockfish 19",
+        root_fen: chess.Position.startpos().to_fen(),
+        chess960_num: 518u32,
+        moves_uci: "e2e4 e7e5",
+        ply: 2u32,
+        white_ms: 280_000i64,
+        black_ms: 295_000i64,
+        base_ms: 300_000i64,
+        bonus_ms: 0i64,
+        bonus_mode: 0u8,
+        resume_data: "std",
+    })
+    app2.update(Msg.ResumeSavedMatch)
+    assert app2.resume_match_offer.is_none()
+    assert app2.play.is_active()
+    assert app2.tree.branch_path().len() == 3u64
+    assert app2.play.clock.white_ms == 280_000i64
+    assert app2.play.clock.black_ms == 295_000i64
+    assert check_invariants(app2).is_empty()
+}
