@@ -234,6 +234,7 @@ pub enum Msg {
     RequestLichessAuth
     RequestLichessDisconnect
     ChessComSetInput { value: str, rev: u64, anchor: u64, caret: u64 }
+    ChessComClearInput
     ChessComLoadArchives
     ChessComForgetUsername
     ChessComSelectMonth { year_month: str }
@@ -385,6 +386,7 @@ pub struct BoardApp {
     pub inset_top: f32 = 40.0
     pub inset_right: f32 = 0.0
     pub inset_bottom: f32 = 20.0
+    pub inset_ime_bottom: f32 = 0.0
     pub inset_left: f32 = 0.0
     pub reduced_motion: bool = false
     pub user_reduced_motion: bool = false
@@ -3378,6 +3380,18 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.chesscom_input_rev = rev
             s.chesscom_input_anchor = anchor
             s.chesscom_input_caret = caret
+            if s.chesscom_status is ChessComLoadStatus.Error { .. } {
+                s.chesscom_status = ChessComLoadStatus.Idle
+            }
+        },
+        Msg.ChessComClearInput => {
+            s.chesscom_input = ""
+            s.chesscom_input_rev = s.chesscom_input_rev + 1u64
+            s.chesscom_input_anchor = 0u64
+            s.chesscom_input_caret = 0u64
+            if s.chesscom_status is ChessComLoadStatus.Error { .. } {
+                s.chesscom_status = ChessComLoadStatus.Idle
+            }
         },
         Msg.ChessComLoadArchives => {
             let raw = s.chesscom_input.trim()
@@ -6312,7 +6326,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 if !is_desktop_modal {
                     ui_kit.sheet_scrim_dismiss(mut v, Msg.CloseSheet)
                 }
-                let max_sheet_h: f32 = spec.max_h
+                let max_sheet_h: f32 = if !is_desktop_modal && s.inset_ime_bottom > 0.0 {
+                    std.num.max(spec.max_h, vp_h - s.inset_top - 12.0)
+                } else {
+                    spec.max_h
+                }
                 let panel_max_w: f32 = if tier == ui_kit.SurfaceTier.Compact {
                     let cw: f32 = match kind {
                         SheetKind.NewGame => 440.0,
@@ -6323,8 +6341,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 } else {
                     spec.max_w
                 }
+                let pinned_top_h: f32 = if kind == SheetKind.ChessComImport { 104.0 } else { 0.0 }
                 let footer_reserve: f32 = if kind == SheetKind.PlaySetup { 60.0 } else { 0.0 }
-                let scroll_max_h: f32 = std.num.max(140.0f32, max_sheet_h - 86.0 - s.inset_bottom - footer_reserve)
+                let scroll_max_h: f32 = std.num.max(96.0f32, max_sheet_h - 86.0 - pinned_top_h - s.inset_bottom - footer_reserve)
                 let sh_title = match kind {
                     SheetKind.Appearance => "Appearance",
                     SheetKind.Variations => "Lines",
@@ -6369,6 +6388,95 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                     } else {
                         draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0)
+                    }
+                    if kind == SheetKind.ChessComImport {
+                        let is_touch_in = s.input_modality == InputModality.TouchMobile
+                        let field_h: f32 = if is_touch_in { 44.0 } else { 36.0 }
+                        let field_rad: f32 = if is_touch_in { 12.0 } else { 8.0 }
+                        let is_err = s.chesscom_status is ChessComLoadStatus.Error { .. }
+                        v.col("cc_pinned_in", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            v.text("cc_sub", "Public archive import · Read-only (no password required)", kit.text_side_muted)
+                            v.row("cc_input_row", ui.Box { w: .Fill, h: .Fixed(field_h), gap: 8.0, align: .Center }) { mut v =>
+                                let cur_in = s.chesscom_input.clone()
+                                let cur_rev = s.chesscom_input_rev
+                                let cur_anc = s.chesscom_input_anchor
+                                let cur_car = s.chesscom_input_caret
+                                v.col("cc_in_wrap", ui.Box { w: .Fill, h: .Fixed(field_h) }) { mut v =>
+                                    let fid = v.scope_id().child("cc_user_in")
+                                    let f_border_col = if is_err {
+                                        ui.Color.from_rgb(if pal.is_light { 0xB3261Eu32 } else { 0xFF8A80u32 }, 0.95)
+                                    } else {
+                                        ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)
+                                    }
+                                    let f_st = v.style(ui.Style {
+                                        bg: .Some(ui.Color.from_rgb(if pal.is_light { 0xFFFFFFu32 } else { pal.surface_l3 }, 1.0)),
+                                        color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+                                        border_w: if is_err { 1.5 } else { 1.0 },
+                                        border: .Some(f_border_col),
+                                        radius: field_rad,
+                                        pad: ui.Insets.xy(if is_touch_in { 14.0 } else { 10.0 }, if is_touch_in { 10.0 } else { 7.0 }),
+                                        focus_for: fid,
+                                    })
+                                    if is_touch_in {
+                                        v.platform_field_with_hint(
+                                            "cc_user_in",
+                                            "Chess.com username",
+                                            "Chess.com username",
+                                            cur_in.clone(),
+                                            ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                                            cur_rev,
+                                            false,
+                                            ui.FieldSpec { h: .Fixed(field_h), style: f_st },
+                                        )
+                                    } else {
+                                        let field_model = ui.TextField {
+                                            value: cur_in.clone(),
+                                            rev: cur_rev,
+                                            selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                                        }
+                                        v.text_field("cc_user_in", "Chess.com username", field_model, ui.FieldSpec { h: .Fixed(field_h), style: f_st }, |move c| {
+                                            let next_f = ui.TextField {
+                                                value: cur_in.clone(),
+                                                rev: cur_rev,
+                                                selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+                                            }
+                                            let _ = next_f.apply_change(c)
+                                            Msg.ChessComSetInput {
+                                                value: next_f.value,
+                                                rev: next_f.rev,
+                                                anchor: next_f.selection.anchor,
+                                                caret: next_f.selection.caret,
+                                            }
+                                        })
+                                        v.on_key(.Enter, ui.Mods {}, Msg.ChessComLoadArchives)
+                                    }
+                                }
+                                if !s.chesscom_input.is_empty() {
+                                    v.button_box("cc_clr_btn", "×", .Fixed(if is_touch_in { 40.0 } else { 32.0 }), .Fixed(field_h), kit.tape_chip, Msg.ChessComClearInput)
+                                }
+                                v.button_box("cc_load_btn", "Load", .Fixed(if is_touch_in { 68.0 } else { 60.0 }), .Fixed(field_h), kit.btn_active, Msg.ChessComLoadArchives)
+                                if !s.chesscom_username.is_empty() {
+                                    v.button_box("cc_forget_btn", "Forget", .Fixed(if is_touch_in { 66.0 } else { 58.0 }), .Fixed(field_h), kit.tape_chip, Msg.ChessComForgetUsername)
+                                }
+                            }
+                            match s.chesscom_status {
+                                ChessComLoadStatus.Idle => {
+                                    if s.chesscom_archives.is_empty() {
+                                        v.text("cc_hint", "Enter a public Chess.com username to browse monthly game archives.", kit.text_side_muted)
+                                    }
+                                },
+                                ChessComLoadStatus.LoadingArchives => {
+                                    v.text("cc_loading", "Loading public archives from Chess.com…", kit.text_side_active)
+                                },
+                                ChessComLoadStatus.LoadingMonth { year_month } => {
+                                    v.text("cc_loading_m", "Loading games for ${year_month}…", kit.text_side_active)
+                                },
+                                ChessComLoadStatus.Error { message, .. } => {
+                                    v.text("cc_err", message.clone(), kit.text_destructive)
+                                },
+                                ChessComLoadStatus.Ready => {},
+                            }
+                        }
                     }
                     if tier == ui_kit.SurfaceTier.TwoPane && kind == SheetKind.Settings {
                         let tpm = ui_kit.two_pane_metrics(panel_max_w)
@@ -7364,63 +7472,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
                         },
                         SheetKind.ChessComImport => {
-                            v.text("cc_sub", "Public archive import · Read-only (no password required)", kit.text_side_muted)
-                            v.row("cc_input_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                let fid = v.scope_id().child("cc_user_in")
-                                let f_st = v.style(ui.Style {
-                                    bg: .Some(ui.Color.from_rgb(pal.surface_l3, 1.0)),
-                                    color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
-                                    border_w: 1.0,
-                                    border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-                                    radius: 10.0,
-                                    pad: ui.Insets.xy(10.0, 8.0),
-                                    focus_for: fid,
-                                })
-                                let cur_in = s.chesscom_input.clone()
-                                let cur_rev = s.chesscom_input_rev
-                                let cur_anc = s.chesscom_input_anchor
-                                let cur_car = s.chesscom_input_caret
-                                let field_model = ui.TextField {
-                                    value: cur_in.clone(),
-                                    rev: cur_rev,
-                                    selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
-                                }
-                                v.col("cc_in_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                    v.text_field("cc_user_in", "Chess.com username", field_model, ui.FieldSpec { style: f_st }, |move c| {
-                                        let next_f = ui.TextField {
-                                            value: cur_in.clone(),
-                                            rev: cur_rev,
-                                            selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
-                                        }
-                                        let _ = next_f.apply_change(c)
-                                        Msg.ChessComSetInput {
-                                            value: next_f.value,
-                                            rev: next_f.rev,
-                                            anchor: next_f.selection.anchor,
-                                            caret: next_f.selection.caret,
-                                        }
-                                    })
-                                }
-                                v.button_styled("cc_load_btn", "Load", kit.btn_active, Msg.ChessComLoadArchives)
-                                if !s.chesscom_username.is_empty() {
-                                    v.button_styled("cc_forget_btn", "Forget", kit.tape_chip, Msg.ChessComForgetUsername)
-                                }
-                            }
-                            match s.chesscom_status {
-                                ChessComLoadStatus.Idle => {
-                                    v.text("cc_hint", "Enter a public Chess.com username to browse monthly game archives.", kit.text_side_muted)
-                                },
-                                ChessComLoadStatus.LoadingArchives => {
-                                    v.text("cc_loading", "Loading public archives from Chess.com…", kit.text_side_active)
-                                },
-                                ChessComLoadStatus.LoadingMonth { year_month } => {
-                                    v.text("cc_loading_m", "Loading games for ${year_month}…", kit.text_side_active)
-                                },
-                                ChessComLoadStatus.Error { message, .. } => {
-                                    v.text("cc_err", message.clone(), kit.text_destructive)
-                                },
-                                ChessComLoadStatus.Ready => {},
-                            }
                             if !s.chesscom_archives.is_empty() {
                                 v.text("cc_arch_h", "Archives (newest first)", kit.text_side_muted)
                                 v.col("cc_months", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
@@ -7886,15 +7937,37 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     }
 }
 
+/// Stable `ui.Id` of the pinned Chess.com username field (shared by Android `BloodEditor` and Desktop focus).
+pub fn chesscom_input_field_id() -> ui.Id {
+    ui.Id.root()
+        .child("viewport")
+        .child("sheet_scrim")
+        .child("sheet_track")
+        .child("sheet_panel")
+        .child("cc_pinned_in")
+        .child("cc_input_row")
+        .child("cc_in_wrap")
+        .child("cc_user_in")
+}
+
 pub fn on(mut s: BoardApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let was_palette = s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette })
     let hover_enter_idx: Option<u64> = match msg {
         Msg.HoverPvEnter { index } => .Some(index),
         _ => .None,
     }
+    let is_cc_submit = msg is Msg.ChessComLoadArchives
+    let is_cc_clear = msg is Msg.ChessComClearInput
     s.update(msg)
     if hover_enter_idx is .Some(hi) {
         cmds.after(std.time.Duration { ns: 130_000_000i64 }, Msg.ActivateHoverPv { index: hi, gen: s.hover_pv_gen })
+    }
+    if is_cc_submit && !s.chesscom_input.trim().is_empty() {
+        // Blur input on submit so Android IME hides immediately and loaded archives are visible
+        cmds.focus(ui.Id.none())
+    }
+    if is_cc_clear {
+        cmds.focus(chesscom_input_field_id())
     }
     let is_palette = s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette })
     if !was_palette && is_palette {
