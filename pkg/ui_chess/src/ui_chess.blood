@@ -115,6 +115,22 @@ pub enum Msg {
     DeleteVariationLine { node_id: u64 }
     ToggleCompactKibitzer { index: i32 }
     ResetHalfscreenSplitter
+    OpenContextMenu { target: ContextTarget, x: f32, y: f32, by_keyboard: bool }
+    CloseContextMenu
+    BoardRightDown { sq: chess.Square, x: f32, y: f32, color: chess.AnnotColor }
+    BoardRightMove { sq: chess.Square, x: f32, y: f32 }
+    BoardRightUp { sq: chess.Square }
+    BoardRightCancel
+    ToggleVariationCollapse { root_id: u64 }
+    CopyFenAtNode { node_id: u64 }
+    CopyPgnFromNode { node_id: u64 }
+    HighlightSquareColor { sq: chess.Square, color: chess.AnnotColor }
+    ClearSquareAnnotations { sq: chess.Square }
+    PlayPvMoves { moves_uci: Vec<str> }
+    CopyText { text: str }
+    TogglePinGameTab { index: u64 }
+    CloseOtherGameTabs { index: u64 }
+    CloseRightGameTabs { index: u64 }
     FlipBoard
     SetBoardTheme { theme: BoardTheme }
     CycleBoardTheme
@@ -455,6 +471,9 @@ pub struct BoardApp {
     pub palette_query_anchor: u64 = 0u64
     pub palette_query_caret: u64 = 0u64
     pub palette_selected: u64 = 0u64
+    pub context_menu: Option<ContextMenuState> = .None
+    pub board_right_gesture: Option<BoardRightGesture> = .None
+    pub collapsed_variations: Vec<u64> = Vec.new<u64>()
     pub invariant_mode: InvariantMode = InvariantMode.Off
 }
 
@@ -678,6 +697,10 @@ pub fn BoardApp.push_sheet(mut s: BoardApp, kind: SheetKind) {
 pub fn BoardApp.pop_sheet_or_close(mut s: BoardApp) {
     if s.confirm_dialog is ConfirmDialogState.Pending { .. } {
         s.confirm_dialog = ConfirmDialogState.None
+        return
+    }
+    if s.context_menu.is_some() {
+        s.context_menu = .None
         return
     }
     if s.interaction.pending_promotion().is_some() {
@@ -2874,6 +2897,195 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.desk_inspector_h = 240.0
             s.storage_dirty = true
         },
+        Msg.OpenContextMenu { target, x, y, by_keyboard } => {
+            let cloned_target = match target {
+                ContextTarget.MoveNode { node_id } => ContextTarget.MoveNode { node_id },
+                ContextTarget.PvLine { rank, moves_uci, moves_san } => {
+                    let mv_copy = Vec.with_capacity<str>(moves_uci.len())
+                    for u in moves_uci {
+                        mv_copy.push(u.clone())
+                    }
+                    ContextTarget.PvLine { rank, moves_uci: move mv_copy, moves_san: moves_san.clone() }
+                },
+                ContextTarget.GameTab { tab_id } => ContextTarget.GameTab { tab_id },
+                ContextTarget.Square { sq } => ContextTarget.Square { sq },
+            }
+            s.context_menu = .Some(ContextMenuState {
+                target: move cloned_target,
+                anchor_x: x,
+                anchor_y: y,
+                highlighted: 0u64,
+                opened_by_keyboard: by_keyboard,
+            })
+        },
+        Msg.CloseContextMenu => {
+            s.context_menu = .None
+        },
+        Msg.BoardRightDown { sq, x, y, color } => {
+            s.context_menu = .None
+            s.board_right_gesture = .Some(BoardRightGesture {
+                from_sq: sq,
+                cur_sq: sq,
+                start_x: x,
+                start_y: y,
+                crossed_slop: false,
+                color,
+            })
+        },
+        Msg.BoardRightMove { sq, x, y } => {
+            if s.board_right_gesture is .Some(g) {
+                let dx = x - g.start_x
+                let dy = y - g.start_y
+                let crossed = g.crossed_slop || (dx * dx + dy * dy >= 36.0)
+                s.board_right_gesture = .Some(BoardRightGesture {
+                    from_sq: g.from_sq,
+                    cur_sq: sq,
+                    start_x: g.start_x,
+                    start_y: g.start_y,
+                    crossed_slop: crossed,
+                    color: g.color,
+                })
+            }
+        },
+        Msg.BoardRightUp { sq } => {
+            if s.board_right_gesture is .Some(g) {
+                s.board_right_gesture = .None
+                let nid = s.tree.cursor
+                if !g.crossed_slop {
+                    s.tree.toggle_highlight(nid, chess.SquareHighlight { sq: g.from_sq, color: g.color })
+                    s.storage_dirty = true
+                } else if sq != g.from_sq {
+                    s.tree.toggle_arrow(nid, chess.BoardArrow { from: g.from_sq, to: sq, color: g.color })
+                    s.storage_dirty = true
+                }
+            }
+        },
+        Msg.BoardRightCancel => {
+            s.board_right_gesture = .None
+        },
+        Msg.ToggleVariationCollapse { root_id } => {
+            if s.collapsed_variations.contains(root_id) {
+                let kept = Vec.new<u64>()
+                for id in s.collapsed_variations {
+                    if id != root_id {
+                        kept.push(id)
+                    }
+                }
+                s.collapsed_variations = kept
+            } else {
+                s.collapsed_variations.push(root_id)
+            }
+        },
+        Msg.CopyFenAtNode { node_id } => {
+            s.context_menu = .None
+            if node_id < s.tree.nodes.len() && s.tree.is_attached(node_id) {
+                s.push_effect(HostEffect.ClipboardCopyFen { fen: s.tree.nodes[node_id].pos.to_fen() })
+            }
+        },
+        Msg.CopyPgnFromNode { node_id } => {
+            s.context_menu = .None
+            if node_id < s.tree.nodes.len() && s.tree.is_attached(node_id) {
+                let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                s.push_effect(HostEffect.CopyPgn { pgn })
+            }
+        },
+        Msg.HighlightSquareColor { sq, color } => {
+            s.context_menu = .None
+            s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { sq, color })
+            s.storage_dirty = true
+        },
+        Msg.ClearSquareAnnotations { sq } => {
+            s.context_menu = .None
+            let nid = s.tree.cursor
+            let kept_hl = Vec.new<chess.SquareHighlight>()
+            for h in s.tree.nodes[nid].highlights {
+                if h.sq != sq {
+                    kept_hl.push(h)
+                }
+            }
+            s.tree.nodes[nid].highlights = kept_hl
+            let kept_ar = Vec.new<chess.BoardArrow>()
+            for a in s.tree.nodes[nid].arrows {
+                if a.from != sq && a.to != sq {
+                    kept_ar.push(a)
+                }
+            }
+            s.tree.nodes[nid].arrows = kept_ar
+            s.storage_dirty = true
+        },
+        Msg.PlayPvMoves { moves_uci } => {
+            s.context_menu = .None
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            let played_any = false
+            for u in moves_uci {
+                if parse_uci_squares(u) is .Some((from, to)) {
+                    if try_move_squares(mut s, from, to) {
+                        played_any = true
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            if played_any {
+                s.on_position_changed()
+            }
+        },
+        Msg.CopyText { text } => {
+            s.context_menu = .None
+            s.push_effect(HostEffect.CopyPgn { pgn: text.clone() })
+        },
+        Msg.TogglePinGameTab { index } => {
+            s.context_menu = .None
+            if index < s.game_tabs.len() {
+                s.game_tabs[index].pinned = !s.game_tabs[index].pinned
+            }
+        },
+        Msg.CloseOtherGameTabs { index } => {
+            s.context_menu = .None
+            if index < s.game_tabs.len() {
+                let kept = Vec.new<GameTab>()
+                let new_active = 0u64
+                let i = 0u64
+                while i < s.game_tabs.len() {
+                    if i == index || s.game_tabs[i].pinned {
+                        if i == index {
+                            new_active = kept.len()
+                        }
+                        let t = s.game_tabs[i]
+                        kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, pinned: t.pinned })
+                    }
+                    i = i + 1u64
+                }
+                if !kept.is_empty() {
+                    s.game_tabs = kept
+                    s.active_game_tab = new_active
+                }
+            }
+        },
+        Msg.CloseRightGameTabs { index } => {
+            s.context_menu = .None
+            if index < s.game_tabs.len() {
+                let kept = Vec.new<GameTab>()
+                let i = 0u64
+                while i < s.game_tabs.len() {
+                    if i <= index || s.game_tabs[i].pinned {
+                        let t = s.game_tabs[i]
+                        kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, pinned: t.pinned })
+                    }
+                    i = i + 1u64
+                }
+                if !kept.is_empty() {
+                    s.game_tabs = kept
+                    if s.active_game_tab >= s.game_tabs.len() {
+                        s.active_game_tab = s.game_tabs.len() - 1u64
+                    }
+                }
+            }
+        },
         Msg.SnapBoardSize => {
             let is_land = s.layout_mode == LayoutMode.Landscape || s.viewport_w > s.viewport_h
             if is_land {
@@ -3650,6 +3862,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.on_position_changed()
         },
         Msg.SelectNode { node_id } => {
+            s.context_menu = .None
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
@@ -3659,14 +3872,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.PromoteVariation { node_id } => {
+            s.context_menu = .None
             let _ = s.tree.promote_variation(node_id)
             s.close_all_sheets()
         },
         Msg.PromoteToMainline { node_id } => {
+            s.context_menu = .None
             let _ = s.tree.promote_to_mainline(node_id)
             s.close_all_sheets()
         },
         Msg.DeleteVariation { node_id } => {
+            s.context_menu = .None
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
@@ -3679,6 +3895,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.DeleteRemainingMoves { node_id } => {
+            s.context_menu = .None
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
@@ -3689,6 +3906,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.DeleteVariationLine { node_id } => {
+            s.context_menu = .None
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
@@ -4983,6 +5201,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             v.key(.Char('k'), ui.Mods { cmd: true }, Msg.OpenSheet { kind: SheetKind.CommandPalette })
             v.key(.Char(','), ui.Mods { cmd: true }, Msg.OpenSheet { kind: SheetKind.Settings })
             v.key(.Char('r'), ui.Mods { cmd: true }, Msg.RunGameReview)
+            if s.tree.cursor != 0u64 {
+                v.key(.F { n: 10u8 }, ui.Mods { shift: true }, Msg.OpenContextMenu {
+                    target: ContextTarget.MoveNode { node_id: s.tree.cursor },
+                    x: vp_w * 0.65,
+                    y: vp_h * 0.35,
+                    by_keyboard: true,
+                })
+            }
             v.key(.Char('c'), ui.Mods { cmd: true }, Msg.RequestClipboardCopyFen)
             v.key(.Char('v'), ui.Mods { cmd: true }, Msg.RequestClipboardImport)
             v.key(.Char('z'), ui.Mods { cmd: true }, Msg.StepBack)
@@ -5123,7 +5349,56 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 row_i = row_i + 1u64
                             }
                         }
-                        if !hide_eval_now {
+                        if s.input_modality == InputModality.PointerDesktop {
+                            let rg_active = s.board_right_gesture.is_some()
+                            let fl_cap = s.flipped
+                            v.on_input(|move ev| -> ui.Reply<Msg> {
+                                match ev.kind {
+                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            if ev.mods.cmd && ev.mods.shift {
+                                                return ui.Reply.Send(Msg.OpenContextMenu {
+                                                    target: ContextTarget.Square { sq },
+                                                    x: ev.rect.x + ev.x,
+                                                    y: ev.rect.y + ev.y,
+                                                    by_keyboard: false,
+                                                })
+                                            }
+                                            return ui.Reply.Send(Msg.BoardRightDown {
+                                                sq,
+                                                x: ev.x,
+                                                y: ev.y,
+                                                color: annot_color_from_mods(ev.mods),
+                                            })
+                                        }
+                                        ui.Reply.Pass
+                                    },
+                                    ui.InputKind.Move => {
+                                        if !rg_active {
+                                            return ui.Reply.Pass
+                                        }
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
+                                        }
+                                        ui.Reply.Take
+                                    },
+                                    ui.InputKind.Up { button: ui.Button.Right } => {
+                                        if !rg_active {
+                                            return ui.Reply.Pass
+                                        }
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            return ui.Reply.Send(Msg.BoardRightUp { sq })
+                                        }
+                                        ui.Reply.Send(Msg.BoardRightCancel)
+                                    },
+                                    ui.InputKind.Cancel => {
+                                        if rg_active { ui.Reply.Send(Msg.BoardRightCancel) } else { ui.Reply.Pass }
+                                    },
+                                    _ => ui.Reply.Pass,
+                                }
+                            })
+                        }
+                        if !hide_eval_now && s.board_right_gesture.is_none() {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                             }
@@ -5373,7 +5648,56 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 row_i = row_i + 1u64
                             }
                         }
-                        if !hide_eval_now {
+                        if s.input_modality == InputModality.PointerDesktop {
+                            let rg_active = s.board_right_gesture.is_some()
+                            let fl_cap = s.flipped
+                            v.on_input(|move ev| -> ui.Reply<Msg> {
+                                match ev.kind {
+                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            if ev.mods.cmd && ev.mods.shift {
+                                                return ui.Reply.Send(Msg.OpenContextMenu {
+                                                    target: ContextTarget.Square { sq },
+                                                    x: ev.rect.x + ev.x,
+                                                    y: ev.rect.y + ev.y,
+                                                    by_keyboard: false,
+                                                })
+                                            }
+                                            return ui.Reply.Send(Msg.BoardRightDown {
+                                                sq,
+                                                x: ev.x,
+                                                y: ev.y,
+                                                color: annot_color_from_mods(ev.mods),
+                                            })
+                                        }
+                                        ui.Reply.Pass
+                                    },
+                                    ui.InputKind.Move => {
+                                        if !rg_active {
+                                            return ui.Reply.Pass
+                                        }
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
+                                        }
+                                        ui.Reply.Take
+                                    },
+                                    ui.InputKind.Up { button: ui.Button.Right } => {
+                                        if !rg_active {
+                                            return ui.Reply.Pass
+                                        }
+                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                            return ui.Reply.Send(Msg.BoardRightUp { sq })
+                                        }
+                                        ui.Reply.Send(Msg.BoardRightCancel)
+                                    },
+                                    ui.InputKind.Cancel => {
+                                        if rg_active { ui.Reply.Send(Msg.BoardRightCancel) } else { ui.Reply.Pass }
+                                    },
+                                    _ => ui.Reply.Pass,
+                                }
+                            })
+                        }
+                        if !hide_eval_now && s.board_right_gesture.is_none() {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
                             }
@@ -7038,6 +7362,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
             }
         }
+        // Root-level anchored right-click / Shift+F10 context menu overlay (above sheets, below ConfirmDialog)
+        draw_context_menu_overlay(mut v, kit, pal, s, vp_w, vp_h)
+
         // Material 3 / Apple HIG Confirmation Dialog overlay for destructive actions
         if s.confirm_dialog is ConfirmDialogState.Pending { action } {
             let (dlg_title, dlg_body, dlg_verb) = match action {

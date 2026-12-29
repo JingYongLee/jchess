@@ -1,0 +1,207 @@
+namespace ui_chess
+
+/// Transient right-click / right-drag board annotation gesture on PointerDesktop.
+@derive(Copy, Eq)
+pub struct BoardRightGesture {
+    pub from_sq: chess.Square
+    pub cur_sq: chess.Square
+    pub start_x: f32
+    pub start_y: f32
+    pub crossed_slop: bool
+    pub color: chess.AnnotColor
+}
+
+/// Target for root-level anchored right-click / Shift+F10 context menus.
+/// Never mutates `tree.cursor` or `sheet_back_stack`.
+pub enum ContextTarget {
+    MoveNode { node_id: u64 }
+    PvLine { rank: u64, moves_uci: Vec<str>, moves_san: str }
+    GameTab { tab_id: u64 }
+    Square { sq: chess.Square }
+}
+
+pub struct ContextMenuState {
+    pub target: ContextTarget
+    pub anchor_x: f32
+    pub anchor_y: f32
+    pub highlighted: u64 = 0u64
+    pub opened_by_keyboard: bool = false
+}
+
+/// Maps a local `(x, y)` coordinate inside the `board_px × board_px` board container to a `chess.Square`.
+pub fn board_local_to_square(x: f32, y: f32, board_px: f32, flipped: bool) -> Option<chess.Square> {
+    if board_px <= 0.0 || x < 0.0 || y < 0.0 || x >= board_px || y >= board_px {
+        return .None
+    }
+    let sq_px = board_px / 8.0
+    let col = std.num.clamp((x / sq_px).to_i64(), 0i64, 7i64).to_u8()
+    let row = std.num.clamp((y / sq_px).to_i64(), 0i64, 7i64).to_u8()
+    let file = if flipped { 7u8 - col } else { col }
+    let rank = if flipped { row } else { 7u8 - row }
+    .Some(chess.Square { file, rank })
+}
+
+/// Resolves right-click annotation color from Blood `0.0.25` modifier flags:
+/// Plain = Green, Shift = Red, Alt/Opt = Blue, Shift+Alt = Yellow.
+pub fn annot_color_from_mods(mods: ui.Mods) -> chess.AnnotColor {
+    if mods.shift && mods.opt {
+        chess.AnnotColor.Yellow
+    } else if mods.shift {
+        chess.AnnotColor.Red
+    } else if mods.opt {
+        chess.AnnotColor.Blue
+    } else {
+        chess.AnnotColor.Green
+    }
+}
+
+/// Renders the root-level anchored S0 `ContextMenuState` overlay with transparent click-catcher scrim,
+/// deterministic viewport flip/clamp via `ui_kit.place_popover`, and Escape dismissal.
+pub fn draw_context_menu_overlay(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    pal: Palette,
+    s: BoardApp,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let .Some(cm) = s.context_menu else { return }
+    let menu_w: f32 = 248.0
+    let est_h: f32 = match cm.target {
+        ContextTarget.MoveNode { .. } => 310.0,
+        ContextTarget.PvLine { .. } => 140.0,
+        ContextTarget.GameTab { .. } => 210.0,
+        ContextTarget.Square { .. } => 270.0,
+    }
+    let (px, py) = ui_kit.place_popover(cm.anchor_x, cm.anchor_y, 0.0, 0.0, menu_w, est_h, vp_w, vp_h)
+
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.0)),
+        overlay: true,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if pal.is_light { 0xFFFFFFu32 } else { 0x1E2329u32 }, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, 0.16)),
+        corners: ui.CornerShape.Squircle,
+        radius: 14.0,
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if pal.is_light { 0.12 } else { 0.32 },
+        pad: ui.Insets.all(4.0),
+    })
+
+    v.col("ctx_scrim", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets { top: py, right: 8.0, bottom: 8.0, left: px },
+        style: scrim_st,
+    }) { mut v =>
+        v.on_click(Msg.CloseContextMenu)
+        v.key(.Escape, ui.Mods {}, Msg.CloseContextMenu)
+        v.col("ctx_card", ui.Box { w: .Fixed(menu_w), h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+            match cm.target {
+                ContextTarget.MoveNode { node_id } => {
+                    if node_id < s.tree.nodes.len() && s.tree.is_attached(node_id) {
+                        let nd = s.tree.nodes[node_id]
+                        let is_side = s.tree.is_in_sideline(node_id)
+                        let sib_gt0 = match s.tree.sibling_index(node_id) {
+                            .Some(si) => si > 0u64,
+                            .None => false,
+                        }
+                        let has_ann = !nd.comment.is_empty() || !nd.nags.is_empty() || !nd.arrows.is_empty() || !nd.highlights.is_empty()
+                        v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            v.text("ctx_ht", "Move · ${nd.san}", kit.text_side_muted)
+                        }
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_go", label: "Go to move" }, Msg.SelectNode { node_id })
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_note", label: "Edit note & NAG…", keycap: "N" }, Msg.OpenMoveNote { node_id })
+                        if has_ann {
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_clr", label: "Clear annotations" }, Msg.ClearMoveAnnotations { node_id })
+                        }
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_rpt", label: "Run Game Report" }, Msg.RunGameReview)
+                        draw_hairline(mut v, kit, "cx_h1")
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_fen", label: "Copy FEN at this move" }, Msg.CopyFenAtNode { node_id })
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pgn", label: "Copy PGN from here" }, Msg.CopyPgnFromNode { node_id })
+                        if sib_gt0 || is_side {
+                            draw_hairline(mut v, kit, "cx_h2")
+                            if sib_gt0 {
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pr1", label: "Promote variation (1 level)" }, Msg.PromoteVariation { node_id })
+                            }
+                            if is_side {
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_prm", label: "Promote to main line" }, Msg.PromoteToMainline { node_id })
+                            }
+                        }
+                        draw_hairline(mut v, kit, "cx_h3")
+                        if !nd.children.is_empty() {
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delr", label: "Delete remaining moves", destructive: true }, Msg.DeleteRemainingMoves { node_id })
+                        }
+                        if is_side {
+                            let del_lbl = if s.tree.variation_depth(node_id) > 1u64 { "Delete subvariation" } else { "Delete variation" }
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delv", label: del_lbl, destructive: true }, Msg.DeleteVariationLine { node_id })
+                        } else if node_id != 0u64 {
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_delm", label: "Delete from here", destructive: true }, Msg.DeleteVariation { node_id })
+                        }
+                    }
+                },
+                ContextTarget.PvLine { rank, moves_uci, moves_san } => {
+                    v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        v.text("ctx_ht", "Engine Line #${rank + 1u64}", kit.text_side_muted)
+                    }
+                    let first_mv = Vec.new<str>()
+                    if !moves_uci.is_empty() {
+                        first_mv.push(moves_uci[0u64].clone())
+                    }
+                    let full_mvs = Vec.with_capacity<str>(moves_uci.len())
+                    for u in moves_uci {
+                        full_mvs.push(u.clone())
+                    }
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pv1", label: "Play first move" }, Msg.PlayPvMoves { moves_uci: move first_mv })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pva", label: "Play line to end" }, Msg.PlayPvMoves { moves_uci: move full_mvs })
+                    draw_hairline(mut v, kit, "cx_pvh")
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pvc", label: "Copy PV (SAN)" }, Msg.CopyText { text: moves_san.clone() })
+                },
+                ContextTarget.GameTab { tab_id } => {
+                    if tab_id < s.game_tabs.len() {
+                        let tab = s.game_tabs[tab_id]
+                        let t_lbl = if tab.title.is_empty() { "Game ${tab_id + 1u64}" } else { tab.title.clone() }
+                        v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            v.text("ctx_ht", t_lbl, kit.text_side_muted)
+                        }
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_pin", label: if tab.pinned { "Unpin tab" } else { "Pin tab" } }, Msg.TogglePinGameTab { index: tab_id })
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tsav", label: "Save a copy…" }, Msg.SaveCurrentGame)
+                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tpgn", label: "Copy PGN" }, Msg.RequestCopyPgn)
+                        if s.game_tabs.len() > 1u64 {
+                            draw_hairline(mut v, kit, "cx_th")
+                            if !tab.pinned {
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tcl", label: "Close tab", destructive: true }, Msg.CloseGameTab { index: tab_id })
+                            }
+                            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tco", label: "Close other tabs" }, Msg.CloseOtherGameTabs { index: tab_id })
+                            if tab_id + 1u64 < s.game_tabs.len() {
+                                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_tcr", label: "Close tabs to the right" }, Msg.CloseRightGameTabs { index: tab_id })
+                            }
+                        }
+                    }
+                },
+                ContextTarget.Square { sq } => {
+                    let sq_name = sq.to_str()
+                    v.row("ctx_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        v.text("ctx_ht", "Square · ${sq_name}", kit.text_side_muted)
+                    }
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hg", label: "Highlight Green", detail: "Right-click" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Green })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hr", label: "Highlight Red", detail: "Shift" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Red })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hb", label: "Highlight Blue", detail: "Alt" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Blue })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_hy", label: "Highlight Yellow", detail: "Shift+Alt" }, Msg.HighlightSquareColor { sq, color: chess.AnnotColor.Yellow })
+                    draw_hairline(mut v, kit, "cx_sh1")
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_csq", label: "Clear annotations on ${sq_name}" }, Msg.ClearSquareAnnotations { sq })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_cal", label: "Clear all on move" }, Msg.ClearMoveAnnotations { node_id: s.tree.cursor })
+                    draw_hairline(mut v, kit, "cx_sh2")
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sfen", label: "Copy FEN" }, Msg.RequestClipboardCopyFen)
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sed", label: "Edit board…" }, Msg.OpenSheet { kind: SheetKind.BoardEditor })
+                    ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cx_sflp", label: "Flip board", keycap: "F" }, Msg.FlipBoard)
+                },
+            }
+        }
+    }
+}
