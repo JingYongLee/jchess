@@ -190,6 +190,7 @@ def check_ui_glyph_coverage() -> None:
         ROOT / "assets/fonts/outfit_medium.ttf",
         ROOT / "assets/fonts/outfit_semibold.ttf",
         ROOT / "assets/fonts/outfit_bold.ttf",
+        ROOT / "assets/fonts/ibm_plex_mono_regular.ttf",
         ROOT / "assets/fonts/ibm_plex_mono_bold.ttf",
     ]
     font_cps: list[tuple[str, set[int]]] = []
@@ -219,6 +220,34 @@ def check_ui_glyph_coverage() -> None:
         fail(f"UI string literals use glyphs missing from bundled Outfit TTF weights (tofu box): {missing[:5]}")
         return
     print(f"OK: all UI string literals across {len(ui_pkgs)} UI packages covered by all {len(fonts)} bundled TTF fonts ({len(outfit_common)} common Outfit glyphs)")
+
+
+def check_piece_svg_assets() -> None:
+    themes = ("regent", "vertex", "pebble")
+    pieces = (
+        "white_king.svg",
+        "white_queen.svg",
+        "white_rook.svg",
+        "white_bishop.svg",
+        "white_knight.svg",
+        "white_pawn.svg",
+        "black_king.svg",
+        "black_queen.svg",
+        "black_rook.svg",
+        "black_bishop.svg",
+        "black_knight.svg",
+        "black_pawn.svg",
+    )
+    missing: list[str] = []
+    for th in themes:
+        for pc in pieces:
+            p = ROOT / "assets/pieces" / th / pc
+            if not p.is_file() or p.stat().st_size == 0:
+                missing.append(f"{th}/{pc}")
+    if missing:
+        fail(f"missing or empty piece SVG asset(s): {missing[:6]}")
+        return
+    print(f"OK: all {len(themes) * len(pieces)} piece SVGs present and non-empty across {len(themes)} themes")
 
 
 def check_vrt_catalog_integrity(require_goldens: bool) -> None:
@@ -270,6 +299,7 @@ def main() -> None:
     require_goldens = "--require-goldens" in sys.argv[1:]
     check_font_face_bindings()
     check_ui_glyph_coverage()
+    check_piece_svg_assets()
     check_no_glyph_only_buttons()
     check_package_caps_manifests()
     check_ios_oauth_redirect_parity()

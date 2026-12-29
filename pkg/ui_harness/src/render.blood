@@ -7,6 +7,7 @@ pub struct StateReport {
     pub quads: u64 = 0u64
     pub hits: u64 = 0u64
     pub a11y: u64 = 0u64
+    pub contrast_findings: u64 = 0u64
     pub gpu_rendered: bool = false
 }
 
@@ -182,7 +183,7 @@ priv fn render_viewport_bucket(
     }
     if count == 0u64 { return }
 
-    let (vw, vh, _) = vp.dims()
+    let (vw, vh, vp_lm) = vp.dims()
     let win = ui.Window.open(vw, vh, "jchess-headless", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: opts.scale })
     if !win.is_open() {
         if opts.strict_gpu {
@@ -199,6 +200,11 @@ priv fn render_viewport_bucket(
         return
     }
     defer win.close()
+
+    let fonts_bound = bind_harness_user_fonts(mut win)
+    if opts.strict_gpu && !fonts_bound {
+        return
+    }
 
     // Upload dark-mode and light-mode icon atlases once for this offscreen GPU window
     let dark_icon_carrier = ui_chess.BoardApp.new()
@@ -244,6 +250,7 @@ priv fn render_viewport_bucket(
             scene.prefer(.Instant)
             let _ = win.set_theme(spec.ui_theme)
             let app = build_app(spec)
+            app.desktop_fonts_bound = fonts_bound
             app.icon_atlas = match spec.ui_theme {
                 ui.tokens.Theme.Light => light_icons.clone(),
                 ui.tokens.Theme.Dark => dark_icons.clone(),
@@ -253,10 +260,16 @@ priv fn render_viewport_bucket(
                 assets_svg.PieceTheme.Pebble => pebble_atlas.clone(),
                 _ => regent_atlas.clone(),
             }
-            app.arrow_overlay_id = shared_arrow_id
-            app.arrow_overlay_key = ""
-            let _ = app.sync_arrow_overlay_to_host(win.host_handle(), 512u64)?
-            shared_arrow_id = app.arrow_overlay_id
+            // Desktop presets render native GPU canvas arrows (`draw_engine_arrows_canvas`), matching app_desktop.
+            if vp_lm != ui_chess.LayoutMode.Desktop {
+                app.arrow_overlay_id = shared_arrow_id
+                app.arrow_overlay_key = ""
+                let _ = app.sync_arrow_overlay_to_host(win.host_handle(), 512u64)?
+                shared_arrow_id = app.arrow_overlay_id
+            } else {
+                app.arrow_overlay_id = .None
+                app.arrow_overlay_key = ""
+            }
 
             // Warm-up pass 1 + steady-state pass 2
             scene.invalidate()
@@ -274,10 +287,21 @@ priv fn render_viewport_bucket(
             }
 
             let read_ok = false
+            let contrast_n = 0u64
             if byte_len > 0u64 {
                 let got = win.read_pixels(mut px_buf)
                 if got == byte_len {
                     read_ok = true
+                    let grid = ui.PixelGrid {
+                        width: px_size.w,
+                        height: px_size.h,
+                        stride: 0u32,
+                        px_per_pt: if vw > 0.0 { px_size.w.to_f32() / vw } else { 1.0 },
+                        bgra: true,
+                    }
+                    let c_out = Vec.new<ui.LayoutFinding>()
+                    ui.lint_contrast_pixels(scene, px_buf.view_of(), grid, ui.ContrastConfig { theme: spec.ui_theme }, mut c_out)
+                    contrast_n = c_out.len()
                     let copy = Vec.filled<u8>(byte_len, 0u8)
                     let bi = 0u64
                     while bi < byte_len {
@@ -299,6 +323,7 @@ priv fn render_viewport_bucket(
                 quads: win.core.fb.quads.len(),
                 hits: scene.node_count(),
                 a11y: scene.a11y_count(),
+                contrast_findings: contrast_n,
                 gpu_rendered: shot_ok && read_ok,
             })
         }
@@ -404,16 +429,13 @@ pub fn render_components_gpu(
     out_dir: str,
     scale: ui.BackingScale,
     strict_gpu: bool,
-) -> (u64, u64) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error } {
+) -> (u64, u64, u64) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error } {
     let _ = std.sys.Fs.make_dir_all(out_dir)?
     let stories = ui_stories.component_story_catalog()
-    let lint_cfg = ui.LayoutLintConfig {
-        check_viewport_read: false,
-        check_text_below_6pt: false,
-    }
     let manifest = ""
     let total = 0u64
     let gpu_ok = 0u64
+    let lint_fail_total = 0u64
 
     let si = 0u64
     while si < stories.len() {
@@ -421,6 +443,9 @@ pub fn render_components_gpu(
         let win = ui.Window.open(st.w_dp, st.h_dp, "jchess-components", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
         let has_gpu = win.is_open()
         let fonts_bound = if has_gpu { bind_harness_user_fonts(mut win) } else { false }
+        let px_size = if has_gpu { win.pixel_size() } else { ui.PixelSize { w: 0u32, h: 0u32 } }
+        let byte_len = px_size.byte_len()
+        let px_buf = Vec.filled<u8>(byte_len, 0u8)
         let dark_icons = ui_chess.IconAtlas {}
         let light_icons = ui_chess.IconAtlas {}
         if has_gpu && st.kind == ui_stories.StoryKind.IconButtonsAndAtlas {
@@ -485,29 +510,52 @@ pub fn render_components_gpu(
 
                     let shot_ok = false
                     let quads = 0u64
+                    let contrast_n = 0u64
+                    let ui_th = if is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
                     if has_gpu {
-                        let _ = win.set_theme(if is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+                        let _ = win.set_theme(ui_th)
                         scene.invalidate()
                         let k1 = scene.step_host_with(env, mut win, |s, mut v| ui_stories.draw_component_story(st, s, atlas, mut v))
                         let _ = win.present_offscreen(mut scene, k1, false)
                         scene.invalidate()
                         let k2 = scene.step_host_with(env, mut win, |s, mut v| ui_stories.draw_component_story(st, s, atlas, mut v))
                         let _ = win.present_offscreen(mut scene, k2, false)
-                        shot_ok = win.screenshot(png_path)
+                        shot_ok = win.screenshot(png_path) && (!strict_gpu || fonts_bound)
                         quads = win.core.fb.quads.len()
+                        if byte_len > 0u64 {
+                            let got = win.read_pixels(mut px_buf)
+                            if got == byte_len {
+                                let grid = ui.PixelGrid {
+                                    width: px_size.w,
+                                    height: px_size.h,
+                                    stride: 0u32,
+                                    px_per_pt: if vw > 0.0 { px_size.w.to_f32() / vw } else { 1.0 },
+                                    bgra: true,
+                                }
+                                let c_out = Vec.new<ui.LayoutFinding>()
+                                ui.lint_contrast_pixels(scene, px_buf.view_of(), grid, ui.ContrastConfig { theme: ui_th }, mut c_out)
+                                contrast_n = c_out.len()
+                            }
+                        }
                     } else if !strict_gpu {
                         let sh = ui.FakeShell {}
                         let _ = scene.step_with(env, mut sh, ui.OutlineText {}, |s, mut v| ui_stories.draw_component_story(st, s, atlas, mut v))
                         quads = sh.quads
                     }
 
+                    let lint_cfg = ui.LayoutLintConfig {
+                        theme: ui_th,
+                        check_viewport_read: false,
+                        check_text_below_6pt: true,
+                    }
                     let findings = ui.lint_layout(scene, lint_cfg)
+                    lint_fail_total = lint_fail_total + findings.len()
                     let root_rect = scene.rect_of(ui.Id.root().child("st_root"))
                     let (rx, ry, rw, rh) = match root_rect {
                         .Some(r) => (r.x.to_i64(), r.y.to_i64(), r.w.to_i64(), r.h.to_i64()),
                         .None => (0i64, 0i64, vw.to_i64(), vh.to_i64()),
                     }
-                    let line = "{\"id\":\"${json_escape(spec_id)}\",\"story_id\":\"${json_escape(st.id)}\",\"component\":\"${json_escape(st.component)}\",\"title\":\"${json_escape(st.title)}\",\"group\":\"${json_escape(st.group.label())}\",\"description\":\"${json_escape(st.description)}\",\"theme\":\"${th.id()}\",\"mode\":\"${mode_s}\",\"density\":\"${dens_s}\",\"w_dp\":${vw.to_i64()},\"h_dp\":${vh.to_i64()},\"rect\":[${rx},${ry},${rw},${rh}],\"png\":\"${png_rel}\",\"quads\":${quads},\"nodes\":${scene.node_count()},\"a11y\":${scene.a11y_count()},\"lint_findings\":${findings.len()},\"gpu_rendered\":${if shot_ok { "true" } else { "false" }}}\n"
+                    let line = "{\"id\":\"${json_escape(spec_id)}\",\"story_id\":\"${json_escape(st.id)}\",\"component\":\"${json_escape(st.component)}\",\"title\":\"${json_escape(st.title)}\",\"group\":\"${json_escape(st.group.label())}\",\"description\":\"${json_escape(st.description)}\",\"theme\":\"${th.id()}\",\"mode\":\"${mode_s}\",\"density\":\"${dens_s}\",\"w_dp\":${vw.to_i64()},\"h_dp\":${vh.to_i64()},\"rect\":[${rx},${ry},${rw},${rh}],\"png\":\"${png_rel}\",\"quads\":${quads},\"nodes\":${scene.node_count()},\"a11y\":${scene.a11y_count()},\"lint_findings\":${findings.len()},\"contrast_findings\":${contrast_n},\"gpu_rendered\":${if shot_ok { "true" } else { "false" }}}\n"
                     manifest = "${manifest}${line}"
                     total = total + 1u64
                     if shot_ok { gpu_ok = gpu_ok + 1u64 }
@@ -524,5 +572,5 @@ pub fn render_components_gpu(
     }
 
     let _ = std.sys.Fs.write("${out_dir}/manifest.jsonl", std.bytes.of_str(manifest))?
-    (total, gpu_ok)
+    (total, gpu_ok, lint_fail_total)
 }

@@ -38,24 +38,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
 
     if mode == "components" {
         let strict_gpu = env_or("JCHESS_HARNESS_STRICT_GPU", "") == "1"
-        let (total, gpu_ok) = provide { ui.WindowHost } {
+        let (total, gpu_ok, lint_fail_total) = provide { ui.WindowHost } {
             render_components_gpu(out_dir, scale, strict_gpu)?
         }
         let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
-        std.sys.Stdio.write_out("ui_harness: exported ${total} component specimens (${gpu_ok} GPU PNGs) in ${dt_ms} ms -> ${out_dir}/manifest.jsonl\n")?
+        std.sys.Stdio.write_out("ui_harness: exported ${total} component specimens (${gpu_ok} GPU PNGs, ${lint_fail_total} lint findings) in ${dt_ms} ms -> ${out_dir}/manifest.jsonl\n")?
         if strict_gpu && gpu_ok != total {
             std.sys.Stdio.eprintln("FAIL: strict GPU components expected ${total} PNGs, got ${gpu_ok}")
+            return 1u8
+        }
+        if strict_gpu && lint_fail_total > 0u64 {
+            std.sys.Stdio.eprintln("FAIL: strict GPU components had ${lint_fail_total} layout lint finding(s)")
             return 1u8
         }
         return 0u8
     }
 
     if mode == "lint" {
-        let cfg = ui.LayoutLintConfig {
-            check_viewport_read: false,
-            check_text_below_6pt: false,
-        }
         let total_findings = 0u64
+        let hard_fails = 0u64
         let i = 0u64
         while i < specs.len() {
             let spec = specs[i]
@@ -65,23 +66,36 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             scene.prefer(.Instant)
             let shell = ui.FakeShell {}
             let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+            let cfg = ui.LayoutLintConfig {
+                theme: spec.ui_theme,
+                check_viewport_read: false,
+                check_text_below_6pt: true,
+            }
             let findings = ui.lint_layout(scene, cfg)
             total_findings = total_findings + findings.len()
             let j = 0u64
             while j < findings.len() {
-                if findings[j].rule == ui.LayoutRule.ZeroSizeInteractive
-                    || findings[j].rule == ui.LayoutRule.DuplicateSiblingKey
-                    || findings[j].rule == ui.LayoutRule.SiblingOverlap
+                let rule = findings[j].rule
+                let slug = ui.LayoutRule.slug(rule)
+                std.sys.Stdio.write_out("[lint:${slug}] ${spec.id}: ${findings[j].detail}\n")?
+                if rule == ui.LayoutRule.ZeroSizeInteractive
+                    || rule == ui.LayoutRule.DuplicateSiblingKey
+                    || rule == ui.LayoutRule.SiblingOverlap
+                    || rule == ui.LayoutRule.CanvasOverflow
+                    || rule == ui.LayoutRule.TextBelow6pt
                 {
-                    let slug = ui.LayoutRule.slug(findings[j].rule)
-                    std.sys.Stdio.write_out("[lint:${slug}] ${spec.id}: ${findings[j].detail}\n")?
+                    hard_fails = hard_fails + 1u64
                 }
                 j = j + 1u64
             }
             i = i + 1u64
         }
         let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
-        std.sys.Stdio.write_out("ui_harness: linted ${specs.len()} states (${total_findings} total findings) in ${dt_ms} ms\n")?
+        std.sys.Stdio.write_out("ui_harness: linted ${specs.len()} states (${total_findings} total findings, ${hard_fails} hard fails) in ${dt_ms} ms\n")?
+        if hard_fails > 0u64 {
+            std.sys.Stdio.eprintln("FAIL: ui_harness lint reported ${hard_fails} hard layout failure(s)")
+            return 1u8
+        }
         return 0u8
     }
 
@@ -114,7 +128,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let r = reports[i]
         if r.gpu_rendered { gpu_count = gpu_count + 1u64 }
         let tag = if r.gpu_rendered { "gpu" } else { "fakeshell" }
-        std.sys.Stdio.write_out("[${tag}] ${r.id} (${r.label}): quads=${r.quads} nodes=${r.hits} a11y=${r.a11y}\n")?
+        std.sys.Stdio.write_out("[${tag}] ${r.id} (${r.label}): quads=${r.quads} nodes=${r.hits} a11y=${r.a11y} contrast=${r.contrast_findings}\n")?
         i = i + 1u64
     }
     let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
