@@ -1,0 +1,80 @@
+namespace ui_chess
+
+/// A single runtime invariant violation discovered on `BoardApp`.
+@derive(Eq, Show)
+pub struct Violation {
+    pub code: str
+    pub detail: str
+}
+
+/// Runtime invariant enforcement mode. Compiled into release binaries, `Off` by default
+/// so production has zero overhead unless enabled via `JCHESS_DEV_INVARIANTS` or tests.
+@derive(Copy, Eq, Show)
+pub enum InvariantMode {
+    Off
+    Log
+    Fail
+}
+
+pub fn parse_invariant_mode(raw: str) -> InvariantMode {
+    if raw == "fail" || raw == "FAIL" || raw == "1" {
+        InvariantMode.Fail
+    } else if raw == "log" || raw == "LOG" {
+        InvariantMode.Log
+    } else {
+        InvariantMode.Off
+    }
+}
+
+/// Pure, side-effect-free invariant checker over `BoardApp`.
+pub fn check_invariants(s: BoardApp) -> Vec<Violation> {
+    let out = Vec.new<Violation>()
+    if s.tree.cursor >= s.tree.nodes.len() {
+        out.push(Violation {
+            code: "tree_cursor_oob",
+            detail: "cursor=${s.tree.cursor} nodes=${s.tree.nodes.len()}",
+        })
+    }
+    if !s.game_tabs.is_empty() && s.active_game_tab >= s.game_tabs.len() {
+        out.push(Violation {
+            code: "game_tab_oob",
+            detail: "active=${s.active_game_tab} tabs=${s.game_tabs.len()}",
+        })
+    }
+    if s.review_state is ReviewState.Running { queue, idx, .. } {
+        if idx > queue.len() {
+            out.push(Violation {
+                code: "review_idx_oob",
+                detail: "idx=${idx} queue=${queue.len()}",
+            })
+        }
+    }
+    if s.sheet == SheetState.Closed && (s.sheet_dragging || s.sheet_settle != SheetSettleState.Idle) {
+        out.push(Violation {
+            code: "sheet_drag_while_closed",
+            detail: "sheet_dragging=${s.sheet_dragging}",
+        })
+    }
+    if s.play.resign_armed && (!s.play.is_active() || s.play.result != GameResult.Ongoing) {
+        out.push(Violation {
+            code: "resign_armed_when_inactive",
+            detail: "active=${s.play.is_active()}",
+        })
+    }
+    out
+}
+
+/// Evaluates invariants according to `mode`:
+/// - `Off`: returns immediately with zero checks.
+/// - `Log`: returns any violations for the host to emit (`INVARIANT_VIOLATION: ...`).
+/// - `Fail`: panics immediately on the first violation.
+pub fn enforce_invariants(s: BoardApp, mode: InvariantMode) -> Vec<Violation> {
+    if mode == InvariantMode.Off {
+        return Vec.new<Violation>()
+    }
+    let violations = check_invariants(s)
+    if mode == InvariantMode.Fail && !violations.is_empty() {
+        assert violations.is_empty()
+    }
+    violations
+}

@@ -154,6 +154,12 @@ class MainActivity : ComponentActivity() {
         if (File(stockfishPath).exists()) {
             Os.setenv("JCHESS_ENGINE_PATH", stockfishPath, true)
         }
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            val invExtra = intent?.getStringExtra("dev_invariants")
+            val invMode = invExtra?.takeIf { it.isNotBlank() } ?: "log"
+            Os.setenv("JCHESS_DEV_INVARIANTS", invMode, true)
+        }
 
         System.loadLibrary("jchess")
         val view = BloodView(this, BloodView.Blending.SRGB)

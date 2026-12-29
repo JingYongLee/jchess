@@ -956,3 +956,61 @@ test "running_engine_label_download_lifecycle_and_lichess_settings_deeplink" {
     assert app.active_tab == PanelTab.Masters
     assert app.desktop_top_tab == 1u8
 }
+
+test "dev_invariants_detect_violations_and_flag_expiration_disarms_resign" {
+    // 1. Valid fresh BoardApp passes with 0 violations
+    let valid = BoardApp.new()
+    assert check_invariants(valid).is_empty()
+    assert parse_invariant_mode("fail") == InvariantMode.Fail
+    assert parse_invariant_mode("log") == InvariantMode.Log
+    assert parse_invariant_mode("") == InvariantMode.Off
+
+    // 2. Tree cursor OOB
+    let bad_cursor = BoardApp.new()
+    bad_cursor.tree.cursor = 99u64
+    let v1 = check_invariants(bad_cursor)
+    assert v1.len() == 1u64 && v1[0u64].code == "tree_cursor_oob"
+
+    // 3. Active game tab OOB
+    let bad_tab = BoardApp.new()
+    bad_tab.game_tabs.push(GameTab { title: "Game 1", pgn: "*", cursor: 0u64 })
+    bad_tab.active_game_tab = 3u64
+    let v2 = check_invariants(bad_tab)
+    assert v2.len() == 1u64 && v2[0u64].code == "game_tab_oob"
+
+    // 4. Review queue idx OOB
+    let bad_rev = BoardApp.new()
+    let q = Vec.new<u64>()
+    q.push(1u64)
+    bad_rev.review_state = ReviewState.Running { queue: move q, idx: 5u64, sent_idx: .None }
+    let v3 = check_invariants(bad_rev)
+    assert v3.len() == 1u64 && v3[0u64].code == "review_idx_oob"
+
+    // 5. Sheet dragging while closed
+    let bad_drag = BoardApp.new()
+    bad_drag.sheet = SheetState.Closed
+    bad_drag.sheet_dragging = true
+    let v4 = check_invariants(bad_drag)
+    assert v4.len() == 1u64 && v4[0u64].code == "sheet_drag_while_closed"
+
+    // 6. Resign armed while inactive
+    let bad_resign = BoardApp.new()
+    bad_resign.play.resign_armed = true
+    let v5 = check_invariants(bad_resign)
+    assert v5.len() == 1u64 && v5[0u64].code == "resign_armed_when_inactive"
+
+    // 7. Flag expiration while resign_armed == true must disarm resign and preserve all invariants
+    let flagged = BoardApp.new()
+    flagged.play_draft.opponent = PlayOpponent.PassAndPlay
+    flagged.play_draft.tc = TimeControl { base_ms: 1_000i64 }
+    flagged.update(Msg.PlayStartGame)
+    flagged.play.clock.white_ms = 50i64
+    flagged.play.clock.last_tick_ns = 1_000_000_000u64
+    flagged.play.resign_armed = true
+    flagged.play.resign_arm_elapsed_ms = 500i64
+    let changed = android_tick_state(mut flagged, 1_500_000_000u64, 500i64)
+    assert changed
+    assert flagged.play.result != GameResult.Ongoing
+    assert !flagged.play.resign_armed
+    assert check_invariants(flagged).is_empty()
+}

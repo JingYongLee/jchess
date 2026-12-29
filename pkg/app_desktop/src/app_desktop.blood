@@ -340,7 +340,7 @@ priv fn tick_desktop_frame(
     mut s: ui_chess.BoardApp,
     mut st: DesktopSyncState,
     assets_dir: str,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let dirty = false
     sync_desktop_auto_queries(mut s, mut st)
     let now_ns = std.sys.Clock.now()
@@ -375,11 +375,22 @@ priv fn tick_desktop_frame(
     if s.play.is_active() && s.play.result == ui_chess.GameResult.Ongoing && s.play.tc.base_ms > 0i64 {
         if s.play.clock.tick(s.play.tc, s.current_position().side, now_ns) is .Some(flag_res) {
             s.play.result = flag_res
+            s.play.resign_armed = false
+            s.play.resign_arm_elapsed_ms = 0i64
             s.push_effect(ui_chess.HostEffect.PlaySfx { name: "flag_fall" })
         } else if s.play.clock.just_crossed_low {
             s.push_effect(ui_chess.HostEffect.PlaySfx { name: "low_time" })
         }
         dirty = true
+    }
+    let inv_violations = ui_chess.enforce_invariants(s, s.invariant_mode)
+    if !inv_violations.is_empty() {
+        let vi = 0u64
+        while vi < inv_violations.len() {
+            let v = inv_violations[vi]
+            std.sys.Stdio.eprintln("INVARIANT_VIOLATION: ${v.code} (${v.detail})")
+            vi = vi + 1u64
+        }
     }
     if drain_desktop_host_effects(mut s, assets_dir) {
         dirty = true
@@ -391,7 +402,7 @@ priv fn run_desktop_with_engine(
     move state: ui_chess.BoardApp,
     move engine_proc: engine.SubprocessEngine,
     assets_dir: str,
-) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
     r.set_idle_wait_ms(33u64)
@@ -509,7 +520,7 @@ priv fn run_desktop_with_engine(
 priv fn run_desktop_no_engine(
     move state: ui_chess.BoardApp,
     assets_dir: str,
-) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
     r.set_idle_wait_ms(33u64)
@@ -639,6 +650,10 @@ pub fn main() -> u8 {
         app.active_game_tab = 0u64
     }
     app.syzygy_path = syzygy_path.clone()
+    let inv_raw = provide { std.sys.SystemEnv } {
+        env_or_default("JCHESS_DEV_INVARIANTS", "")
+    }
+    app.invariant_mode = ui_chess.parse_invariant_mode(inv_raw)
     let cfg = engine.Config {
         hash_mb: 256u32,
         threads: 4u32,
@@ -657,7 +672,7 @@ pub fn main() -> u8 {
             }
         }
     }
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
         init_desktop_lichess_auth(mut app)
         let spawned: Option<engine.SubprocessEngine> = try {
             let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?

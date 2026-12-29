@@ -689,13 +689,14 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
 
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw) = provide { std.sys.SystemEnv } {
         (
             std.sys.Env.var("JCHESS_DB_PATH") ?? "",
             std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
             std.sys.Env.var("JCHESS_ASSETS_DIR") ?? "assets",
             std.sys.Env.var("JCHESS_SYZYGY_PATH") ?? "",
             std.sys.Env.var("JCHESS_SYZYGY_COUNT") ?? "0",
+            std.sys.Env.var("JCHESS_DEV_INVARIANTS") ?? "",
         )
     }
     let app = if !snapshot.is_empty() {
@@ -714,6 +715,7 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
     }
     app.syzygy_path = syzygy_path.clone()
     app.syzygy_tables_count = std.num.parse_u32(syzygy_cnt_str) ?? 0u32
+    app.invariant_mode = ui_chess.parse_invariant_mode(inv_raw)
     let cfg = engine.Config {
         hash_mb: 32u32,
         threads: 2u32,
@@ -957,6 +959,17 @@ pub fn blood_android_event(
             }
             if ui_chess.android_post_route_check(mut s.app, kind, prev_cursor, prev_theme, prev_piece, prev_flip, prev_sheet) {
                 s.dirty = true
+            }
+        }
+        let inv_violations = ui_chess.enforce_invariants(s.app, s.app.invariant_mode)
+        if !inv_violations.is_empty() {
+            provide { std.sys.SystemStdio } {
+                let vi = 0u64
+                while vi < inv_violations.len() {
+                    let v = inv_violations[vi]
+                    std.sys.Stdio.eprintln("INVARIANT_VIOLATION: ${v.code} (${v.detail})")
+                    vi = vi + 1u64
+                }
             }
         }
 
