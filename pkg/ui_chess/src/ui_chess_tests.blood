@@ -1807,17 +1807,33 @@ test "slice5_6 ble j2 protocol, draw revoke, rematch handshake & 60s disconnect 
     host.apply_ble_payload("J2|500|1|END|0|CLAIM_WIN")
     assert host.banner == StatusBanner.MatchDisputed
 
-    // 4. Rematch handshake requires explicit accept and preserves Chess960 #
+    // 4. Rematch is blocked while Disputed/Offline; on a clean connected game-over,
+    //    Rematch requires explicit accept and preserves Chess960 #
     host.chess960 = true
     host.new_game_960_num = 321u32
+    let _ = host.drain_host_effects()
     host.update(Msg.PlayRematch)
-    assert host.play.rematch_offer_sent
-    assert host.play.result != GameResult.Ongoing // waiting for peer ACC!
-    host.apply_ble_payload("J2|500|1|REMATCH|501|ACC")
-    assert host.play.result == GameResult.Ongoing
-    assert host.play.ble_match_id == 501u64
-    assert host.chess960 && host.new_game_960_num == 321u32
-    assert check_invariants(host).is_empty()
+    assert !host.play.rematch_offer_sent
+    assert host.drain_host_effects().is_empty()
+
+    let rematch_host = BoardApp.new()
+    rematch_host.play.mode = AppMode.Playing
+    rematch_host.play.opponent = PlayOpponent.BluetoothPeer
+    rematch_host.play.human_side = chess.Side.White
+    rematch_host.play.ble_match_id = 500u64
+    rematch_host.play.ble_epoch = 1u32
+    rematch_host.play.result = GameResult.WhiteWins { reason: 3u8 }
+    rematch_host.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 4u32, pending_offer: false }
+    rematch_host.chess960 = true
+    rematch_host.new_game_960_num = 321u32
+    rematch_host.update(Msg.PlayRematch)
+    assert rematch_host.play.rematch_offer_sent
+    assert rematch_host.play.result != GameResult.Ongoing // waiting for peer ACC!
+    rematch_host.apply_ble_payload("J2|500|1|REMATCH|501|ACC")
+    assert rematch_host.play.result == GameResult.Ongoing
+    assert rematch_host.play.ble_match_id == 501u64
+    assert rematch_host.chess960 && rematch_host.new_game_960_num == 321u32
+    assert check_invariants(rematch_host).is_empty()
 }
 
 test "famous_games_fools_mate_berlin_threefold_laskers_trap_and_clocks" {
@@ -1899,4 +1915,138 @@ test "famous_games_fools_mate_berlin_threefold_laskers_trap_and_clocks" {
     lt.update(Msg.PlayResignTap)
     assert lt.play.result == GameResult.BlackWins { reason: 3u8 }
     assert check_invariants(lt).is_empty()
+}
+
+test "slice1_transition_safety_caps_and_p0_guards" {
+    // 1. P0 Archive Overwrite Fix: finishing a BLE match then starting a local game
+    //    must clear ble_match_id so the local game never overwrites the BLE archive.
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.BluetoothPeer
+    app.play.human_side = chess.Side.White
+    app.play.ble_match_id = 777u64
+    app.play.ble_role = BleRole.Host
+    app.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 0u32, pending_offer: false }
+    assert app.apply_external_uci_move("e2e4")
+    app.finish_game(GameResult.WhiteWins { reason: 3u8 })
+    assert app.saved_games.len() == 1u64
+    assert app.saved_games[0u64].match_id == "ble-777"
+
+    app.play_draft.opponent = PlayOpponent.PassAndPlay
+    app.update(Msg.PlayStartGame)
+    assert app.play.ble_match_id == 0u64
+    assert app.apply_external_uci_move("d2d4")
+    app.finish_game(GameResult.BlackWins { reason: 3u8 })
+    assert app.saved_games.len() == 2u64
+    assert app.saved_games[1u64].match_id == "ble-777"
+
+    // 2. P0 Clock-Before-Checkpoint Fix: incoming BLE_MOVE must checkpoint synced peer clocks
+    let g = BoardApp.new()
+    g.play.mode = AppMode.Playing
+    g.play.opponent = PlayOpponent.BluetoothPeer
+    g.play.human_side = chess.Side.White
+    g.play.ble_match_id = 888u64
+    g.play.ble_role = BleRole.Guest
+    g.play.tc = TimeControl { base_ms: 180_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    g.play.clock = ClockState.for_tc(g.play.tc)
+    g.ble = BleSessionState.Playing { role: BleRole.Guest, peer_name: "Host", seq: 0u32, pending_offer: false }
+    assert g.apply_external_uci_move("e2e4")
+    let _ = g.drain_host_effects()
+    g.apply_ble_payload("BLE_MOVE|888|2|e7e5|175000|162000")
+    assert g.play.clock.white_ms == 175_000i64
+    assert g.play.clock.black_ms == 162_000i64
+    let fx = g.drain_host_effects()
+    let saw_synced_cp = false
+    for e in fx {
+        if e is HostEffect.CheckpointActiveMatch { row } {
+            if row.white_ms == 175_000i64 && row.black_ms == 162_000i64 {
+                saw_synced_cp = true
+            }
+        }
+    }
+    assert saw_synced_cp
+
+    // 3. P0 Stale Packet & Role Preservation + Recovery Blocking
+    // Wrong match_id / wrong epoch / unsolicited DRAW ACCEPT must be ignored
+    g.apply_ble_payload("J2|999|1|DRAW|1|OFFER")
+    assert !g.play.draw_offered_by_peer
+    g.apply_ble_payload("J2|888|2|DRAW|1|OFFER")
+    assert !g.play.draw_offered_by_peer
+    g.apply_ble_payload("J2|888|1|DRAW|1|ACCEPT")
+    assert g.play.result == GameResult.Ongoing
+    // Disconnect -> board moves blocked & BLE_MOVE blocked; RESUME preserves Guest role!
+    g.last_tick_ns = 5_000_000_000u64
+    g.apply_ble_payload("BLE_LINK_LOST|disc")
+    assert !play_capabilities(g).can_move_board
+    assert !play_capabilities(g).can_premove
+    g.update(Msg.TapSquare { sq: chess.Square { file: 6u8, rank: 0u8 } })
+    assert g.interaction == BoardInteraction.Idle
+    g.apply_ble_payload("J2|888|1|RESUME|2|0|0|174000|161000")
+    assert g.play.ble_recovery == BleRecoveryPhase.Connected
+    if g.ble is BleSessionState.Playing { role, .. } {
+        assert role == BleRole.Guest
+    } else {
+        assert false
+    }
+
+    // 4. P0 Disabled Actions emit zero HostEffects
+    let _ = g.drain_host_effects()
+    g.update(Msg.PlayRematch)
+    g.update(Msg.BleAcceptDraw)
+    g.update(Msg.BleAcceptRematch)
+    g.update(Msg.PlayAnalyzeAfterGame)
+    assert g.drain_host_effects().is_empty()
+
+    // 5. P0 Undo clears pending AI move & premove; SheetHeaderDrag ignored when Closed
+    let ai_app = BoardApp.new()
+    ai_app.play.mode = AppMode.Playing
+    ai_app.play.opponent = PlayOpponent.Stockfish
+    ai_app.play.human_side = chess.Side.White
+    assert ai_app.apply_external_uci_move("e2e4")
+    ai_app.play.pending_ai_move = .Some("e7e5")
+    ai_app.play.premove = .Some(Premove { from: chess.Square { file: 6u8, rank: 0u8 }, to: chess.Square { file: 5u8, rank: 2u8 } })
+    ai_app.update(Msg.PlayTakeback)
+    assert ai_app.play.pending_ai_move.is_none()
+    assert ai_app.play.premove.is_none()
+
+    ai_app.sheet = SheetState.Closed
+    ai_app.update(Msg.SheetHeaderDrag {
+        ev: ui.DragEvent { kind: ui.DragKind.Move, x: 100.0, y: 200.0, start_x: 100.0, start_y: 80.0, dx: 0.0, dy: 120.0, rect: ui.Rect.new(0.0, 0.0, 400.0, 40.0) },
+    })
+    assert !ai_app.sheet_dragging && ai_app.sheet_drag_dy == 0.0
+
+    // 6. P0 Corrupt ResumeSavedMatch is rejected and clears active_match
+    let bad = BoardApp.new()
+    bad.resume_match_offer = .Some(storage.ActiveMatchRow {
+        format_version: 1u32,
+        match_id: "bad-1",
+        mode: "pass_play",
+        role: "local",
+        local_side: "white",
+        peer_name: "Player 2",
+        root_fen: "not-a-valid-fen",
+        chess960_num: 518u32,
+        moves_uci: "",
+        ply: 0u32,
+        epoch: 1u32,
+        white_ms: 180_000i64,
+        black_ms: 180_000i64,
+        delay_ms: 0i64,
+        turn_spent_ms: 0i64,
+        base_ms: 180_000i64,
+        bonus_ms: 0i64,
+        bonus_mode: 0u8,
+        phase: "playing",
+        deadline_ms: 0i64,
+        updated_at_ms: 0i64,
+        resume_data: "std",
+    })
+    let _ = bad.drain_host_effects()
+    bad.update(Msg.ResumeSavedMatch)
+    assert !bad.play.is_active()
+    let bad_fx = bad.drain_host_effects()
+    assert bad_fx.len() == 1u64
+    assert bad_fx[0u64] is HostEffect.ClearActiveMatch
+    assert derive_peer_presence(g).label("Host") == "Host online"
+    assert check_invariants(g).is_empty()
 }

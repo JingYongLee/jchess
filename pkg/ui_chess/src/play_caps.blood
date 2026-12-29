@@ -1,0 +1,107 @@
+namespace ui_chess
+
+/// Unified live peer presence for Nearby (BLE) matches across Header, Game Over, and Lobby UI.
+@derive(Copy, Eq, Show)
+pub enum PeerPresence {
+    NotApplicable
+    Online
+    Reconnecting { remaining_sec: i32 }
+    Synchronizing { remaining_sec: i32 }
+    Offline
+    Abandoned
+    Disputed
+}
+
+pub fn PeerPresence.is_online(p: PeerPresence) -> bool {
+    p == PeerPresence.Online
+}
+
+pub fn PeerPresence.label(p: PeerPresence, peer_name: str) -> str {
+    let who = if peer_name.is_empty() { "Opponent" } else { peer_name }
+    match p {
+        PeerPresence.NotApplicable => "",
+        PeerPresence.Online => "${who} online",
+        PeerPresence.Reconnecting { remaining_sec } => "Reconnecting · ${remaining_sec}s",
+        PeerPresence.Synchronizing { remaining_sec } => "Syncing · ${remaining_sec}s",
+        PeerPresence.Offline => "${who} offline",
+        PeerPresence.Abandoned => "${who} left the game",
+        PeerPresence.Disputed => "Result disputed",
+    }
+}
+
+/// Derives authoritative live peer presence from `BoardApp` BLE transport, recovery, and result state.
+pub fn derive_peer_presence(s: BoardApp) -> PeerPresence {
+    if s.play.opponent != PlayOpponent.BluetoothPeer {
+        return PeerPresence.NotApplicable
+    }
+    if s.banner == StatusBanner.MatchDisputed {
+        return PeerPresence.Disputed
+    }
+    if s.play.result != GameResult.Ongoing {
+        let code = s.play.result.reason_code()
+        if code == 7u8 || code == 8u8 {
+            return PeerPresence.Abandoned
+        }
+        if s.ble is BleSessionState.Playing { .. } && s.play.ble_recovery == BleRecoveryPhase.Connected {
+            return PeerPresence.Online
+        }
+        return PeerPresence.Offline
+    }
+    match s.play.ble_recovery {
+        BleRecoveryPhase.Reconnecting { remaining_sec, .. } => PeerPresence.Reconnecting { remaining_sec },
+        BleRecoveryPhase.Synchronizing { remaining_sec, .. } => PeerPresence.Synchronizing { remaining_sec },
+        BleRecoveryPhase.Claimable => PeerPresence.Offline,
+        BleRecoveryPhase.Connected => {
+            if s.ble is BleSessionState.Playing { .. } {
+                PeerPresence.Online
+            } else if s.ble is BleSessionState.Reconnecting { .. } {
+                PeerPresence.Reconnecting { remaining_sec: 60i32 }
+            } else {
+                PeerPresence.Offline
+            }
+        },
+    }
+}
+
+/// Single source of truth for which Play-mode actions are legal right now.
+/// Shared by both `BoardApp.update()` guards and UI button enablement/visibility.
+@derive(Copy, Eq, Show)
+pub struct ActionCaps {
+    pub can_move_board: bool
+    pub can_premove: bool
+    pub can_offer_draw: bool
+    pub can_cancel_draw: bool
+    pub can_respond_draw: bool
+    pub can_resign: bool
+    pub can_takeback: bool
+    pub can_claim_abandon: bool
+    pub can_request_rematch: bool
+    pub can_respond_rematch: bool
+    pub can_analyze_after_game: bool
+    pub can_resume_saved: bool
+}
+
+pub fn play_capabilities(s: BoardApp) -> ActionCaps {
+    let active = s.play.is_active()
+    let ongoing = s.play.result == GameResult.Ongoing
+    let is_ble = s.play.opponent == PlayOpponent.BluetoothPeer
+    let is_pass_play = s.play.opponent == PlayOpponent.PassAndPlay
+    let presence = derive_peer_presence(s)
+    let ble_live = !is_ble || presence.is_online()
+    let is_threefold = s.tree.repetition_level() == chess.RepetitionLevel.Threefold
+
+    ActionCaps {
+        can_move_board: if !active { true } else { ongoing && ble_live },
+        can_premove: s.play.allows_premove() && ble_live,
+        can_offer_draw: active && ongoing && ble_live && (is_threefold || !is_ble || (!s.play.draw_offer_sent && !s.play.draw_offered_by_peer)),
+        can_cancel_draw: active && ongoing && ((is_pass_play && s.play.pass_play_draw_armed) || (is_ble && s.play.draw_offer_sent)),
+        can_respond_draw: active && ongoing && is_ble && s.play.draw_offered_by_peer && ble_live,
+        can_resign: active && ongoing,
+        can_takeback: active && ongoing && !is_ble,
+        can_claim_abandon: active && ongoing && is_ble && s.play.ble_recovery == BleRecoveryPhase.Claimable,
+        can_request_rematch: active && !ongoing && (!is_ble || (presence.is_online() && !s.play.rematch_offer_sent && !s.play.rematch_offered_by_peer)),
+        can_respond_rematch: active && !ongoing && is_ble && s.play.rematch_offered_by_peer && presence.is_online(),
+        can_analyze_after_game: active && !ongoing,
+        can_resume_saved: s.resume_match_offer.is_some() && !(active && ongoing),
+    }
+}
