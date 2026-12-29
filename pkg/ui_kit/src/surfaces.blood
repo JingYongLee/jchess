@@ -1,0 +1,267 @@
+namespace ui_kit
+
+/// Desktop & Mobile surface taxonomy (S0 Popover, S1 Command Palette, S2 Two-Pane Dialog,
+/// S3 Compact Utility Dialog, S4 Mobile Bottom Sheet).
+@derive(Copy, Eq, Hash, Show)
+pub enum SurfaceTier {
+    Popover
+    Palette
+    TwoPane
+    Compact
+    MobileSheet
+}
+
+/// Geometry, concentric radius, shadow, and scrim parameters for a surface tier.
+@derive(Copy)
+pub struct SurfaceSpec {
+    pub max_w: f32
+    pub max_h: f32
+    pub radius: f32
+    pub pad: f32
+    pub item_radius: f32
+    pub shadow_blur: f32
+    pub shadow_dy: f32
+    pub shadow_alpha: f32
+    pub has_scrim: bool
+    pub top_offset_y: f32
+}
+
+/// Computes concentric geometry & shadow specs for `tier` on viewport `(vp_w, vp_h)`.
+pub fn surface_spec(tier: SurfaceTier, vp_w: f32, vp_h: f32, is_light: bool) -> SurfaceSpec {
+    let sh_a: f32 = if is_light { 0.12 } else { 0.32 }
+    match tier {
+        SurfaceTier.Popover => SurfaceSpec {
+            max_w: 248.0,
+            max_h: std.num.min(460.0f32, vp_h - 32.0),
+            radius: 14.0,
+            pad: 4.0,
+            item_radius: 10.0,
+            shadow_blur: 24.0,
+            shadow_dy: 8.0,
+            shadow_alpha: sh_a,
+            has_scrim: false,
+            top_offset_y: 44.0,
+        },
+        SurfaceTier.Palette => SurfaceSpec {
+            max_w: std.num.min(520.0f32, vp_w - 32.0),
+            max_h: std.num.min(480.0f32, vp_h * 0.72),
+            radius: 16.0,
+            pad: 0.0,
+            item_radius: 10.0,
+            shadow_blur: 28.0,
+            shadow_dy: 10.0,
+            shadow_alpha: sh_a,
+            has_scrim: true,
+            top_offset_y: vp_h * 0.14,
+        },
+        SurfaceTier.TwoPane => SurfaceSpec {
+            max_w: std.num.min(820.0f32, vp_w - 32.0),
+            max_h: std.num.min(620.0f32, vp_h * 0.84),
+            radius: 16.0,
+            pad: 0.0,
+            item_radius: 10.0,
+            shadow_blur: 28.0,
+            shadow_dy: 10.0,
+            shadow_alpha: sh_a,
+            has_scrim: true,
+            top_offset_y: 0.0,
+        },
+        SurfaceTier.Compact => SurfaceSpec {
+            max_w: std.num.min(480.0f32, vp_w - 32.0),
+            max_h: std.num.min(580.0f32, vp_h * 0.84),
+            radius: 16.0,
+            pad: 18.0,
+            item_radius: 10.0,
+            shadow_blur: 24.0,
+            shadow_dy: 8.0,
+            shadow_alpha: sh_a,
+            has_scrim: true,
+            top_offset_y: 0.0,
+        },
+        SurfaceTier.MobileSheet => SurfaceSpec {
+            max_w: vp_w,
+            max_h: vp_h * 0.80,
+            radius: 20.0,
+            pad: 16.0,
+            item_radius: 12.0,
+            shadow_blur: 18.0,
+            shadow_dy: 6.0,
+            shadow_alpha: if is_light { 0.14 } else { 0.36 },
+            has_scrim: true,
+            top_offset_y: 0.0,
+        },
+    }
+}
+
+/// Deterministic popover placement with 8dp viewport margin, 4dp anchor gap,
+/// bottom-overflow flip-above, and horizontal clamping.
+pub fn place_popover(
+    ax: f32,
+    ay: f32,
+    aw: f32,
+    ah: f32,
+    w: f32,
+    h: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> (f32, f32) {
+    let margin: f32 = 8.0
+    let gap: f32 = 4.0
+    let max_x = std.num.max(margin, vp_w - w - margin)
+    let raw_x = if ax + w + margin <= vp_w {
+        ax
+    } else if ax + aw - w >= margin {
+        ax + aw - w
+    } else {
+        vp_w - w - margin
+    }
+    let px = std.num.clamp(raw_x, margin, max_x)
+
+    let below_y = ay + ah + gap
+    let above_y = ay - h - gap
+    let raw_y = if below_y + h + margin <= vp_h {
+        below_y
+    } else if above_y >= margin {
+        above_y
+    } else {
+        vp_h - h - margin
+    }
+    let max_y = std.num.max(margin, vp_h - h - margin)
+    let py = std.num.clamp(raw_y, margin, max_y)
+    (px, py)
+}
+
+/// Adaptive left-nav metrics for S2 Two-Pane dialogs (`Settings`, `Engines`).
+@derive(Copy, Eq)
+pub struct TwoPaneMetrics {
+    pub nav_w: f32
+    pub use_top_pills: bool
+}
+
+pub fn two_pane_metrics(panel_w: f32) -> TwoPaneMetrics {
+    if panel_w >= 820.0 {
+        TwoPaneMetrics { nav_w: 200.0, use_top_pills: false }
+    } else if panel_w >= 728.0 {
+        TwoPaneMetrics { nav_w: 168.0, use_top_pills: false }
+    } else {
+        TwoPaneMetrics { nav_w: 0.0, use_top_pills: true }
+    }
+}
+
+/// Structured specification for a concentric 32dp desktop menu / palette / context-menu item row.
+pub struct MenuItemSpec {
+    pub id: str
+    pub label: str
+    pub detail: str = ""
+    pub keycap: str = ""
+    pub highlighted: bool = false
+    pub destructive: bool = false
+}
+
+/// Concentric 32dp fixed-height desktop menu / palette / context-menu item row:
+/// `[label] [detail] [mono keycap]` with hover & destructive semantic styling.
+pub fn menu_item_row<M>(
+    mut v: ui.View<M>,
+    kit: Kit,
+    item: MenuItemSpec,
+    move msg: M,
+) {
+    let row_st = if item.highlighted {
+        kit.desk_menu_item_hl
+    } else if item.destructive {
+        kit.desk_menu_item_destr
+    } else {
+        kit.desk_menu_item
+    }
+    let lbl_st = if item.destructive { kit.text_destructive } else { kit.text_primary }
+    v.row(item.id, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.row("${item.id}_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("${item.id}_lt", item.label, lbl_st)
+        }
+        if !item.detail.is_empty() {
+            v.text("${item.id}_d", item.detail, kit.text_side_muted)
+        }
+        if !item.keycap.is_empty() {
+            v.row("${item.id}_k", ui.Box { w: .Hug, h: .Hug, align: .Center, style: kit.desk_keycap }) { mut v =>
+                v.text("${item.id}_kt", item.keycap, kit.desk_move_num)
+            }
+        }
+    }
+}
+
+/// Sticky 52dp right-aligned S3 dialog footer (`[Cancel] [Confirm]`).
+pub fn dialog_footer<M>(
+    mut v: ui.View<M>,
+    kit: Kit,
+    id: str,
+    cancel_lbl: str,
+    move on_cancel: M,
+    confirm_lbl: str,
+    confirm_kind: ButtonKind,
+    move on_confirm: M,
+) {
+    v.col("${id}_wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.rect("${id}_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+        v.row(id, ui.Box { w: .Fill, h: .Fixed(52.0), gap: 8.0, align: .Center, justify: .End, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.button_styled("${id}_cancel", cancel_lbl, kit.btn_default, move on_cancel)
+            let ok_st = match confirm_kind {
+                ButtonKind.Primary => kit.btn_active,
+                ButtonKind.Secondary => kit.btn_default,
+                ButtonKind.Destructive => kit.btn_destructive,
+            }
+            v.button_styled("${id}_ok", confirm_lbl, ok_st, move on_confirm)
+        }
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn score_token(tok: [u8], hay: [u8]) -> i32 {
+    if tok.len() == 0u64 {
+        return 1i32
+    }
+    let ti = 0u64
+    let hi = 0u64
+    let score = 0i32
+    let consecutive = 0i32
+    while hi < hay.len() && ti < tok.len() {
+        let tc = ascii_lower_byte(tok[ti])
+        let hc = ascii_lower_byte(hay[hi])
+        if tc == hc {
+            consecutive = consecutive + 1i32
+            let boundary = hi == 0u64 || hay[hi - 1u64] == 32u8 || hay[hi - 1u64] == 47u8 || hay[hi - 1u64] == 45u8
+            score = score + 10i32 + (consecutive * 4i32) + (if boundary { 12i32 } else { 0i32 })
+            ti = ti + 1u64
+        } else {
+            consecutive = 0i32
+        }
+        hi = hi + 1u64
+    }
+    if ti == tok.len() { score } else { -1i32 }
+}
+
+/// Token-AND case-insensitive subsequence fuzzy scorer (`>= 0` on match, `-1` on mismatch).
+pub fn fuzzy_score(query: str, haystack: str) -> i32 {
+    let q = query.trim()
+    if q.is_empty() {
+        return 1i32
+    }
+    let hay_bytes = std.bytes.of_str(haystack)
+    let total = 0i32
+    for part in std.text.split(q, " ") {
+        let pt = part.trim()
+        if pt.is_empty() {
+            continue
+        }
+        let pb = std.bytes.of_str(pt)
+        let s = score_token(pb.view_of(), hay_bytes.view_of())
+        if s < 0i32 {
+            return -1i32
+        }
+        total = total + s
+    }
+    total
+}

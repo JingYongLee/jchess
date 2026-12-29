@@ -28,6 +28,7 @@ pub enum SheetKind {
     Tablebase
     SavedGames
     ChessComImport
+    CommandPalette
 }
 
 /// Stable semantic scroll-container key per `SheetKind` (never derived from dynamic titles),
@@ -54,6 +55,7 @@ pub fn SheetKind.scroll_key(kind: SheetKind) -> str {
         SheetKind.Tablebase => "sheet_scroll_tablebase",
         SheetKind.SavedGames => "sheet_scroll_saved_games",
         SheetKind.ChessComImport => "sheet_scroll_chesscom_import",
+        SheetKind.CommandPalette => "sheet_scroll_command_palette",
     }
 }
 
@@ -120,6 +122,12 @@ pub enum Msg {
     CyclePieceTheme
     ToggleReducedMotion
     ToggleSurfaceMode
+    SetSurfaceMode { mode: SurfaceMode }
+    SelectSettingsCategory { cat: u8 }
+    PaletteSetQuery { value: str, rev: u64, anchor: u64, caret: u64 }
+    PaletteStep { delta: i32 }
+    PaletteExecute
+    PaletteRunId { id: u8 }
     OpenSheet { kind: SheetKind }
     PushSheet { kind: SheetKind }
     SheetBack
@@ -441,6 +449,12 @@ pub struct BoardApp {
     pub chesscom_status: ChessComLoadStatus = ChessComLoadStatus.Idle
     pub chesscom_req_gen: u64 = 0u64
     pub chesscom_req_active: bool = false
+    pub settings_category: u8 = 0u8
+    pub palette_query: str = ""
+    pub palette_query_rev: u64 = 0u64
+    pub palette_query_anchor: u64 = 0u64
+    pub palette_query_caret: u64 = 0u64
+    pub palette_selected: u64 = 0u64
     pub invariant_mode: InvariantMode = InvariantMode.Off
 }
 
@@ -567,6 +581,12 @@ priv fn BoardApp.init_sheet_on_enter(mut s: BoardApp, kind: SheetKind) {
             s.chesscom_status = ChessComLoadStatus.LoadingArchives
             s.push_effect(HostEffect.FetchChessComArchives { username: s.chesscom_username.clone() })
         }
+    } else if kind == SheetKind.CommandPalette {
+        s.palette_query = ""
+        s.palette_query_rev = s.palette_query_rev + 1u64
+        s.palette_query_anchor = 0u64
+        s.palette_query_caret = 0u64
+        s.palette_selected = 0u64
     }
 }
 
@@ -662,6 +682,14 @@ pub fn BoardApp.pop_sheet_or_close(mut s: BoardApp) {
     }
     if s.interaction.pending_promotion().is_some() {
         s.interaction = BoardInteraction.Idle
+        return
+    }
+    if s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette }) && !s.palette_query.is_empty() {
+        s.palette_query = ""
+        s.palette_query_rev = s.palette_query_rev + 1u64
+        s.palette_query_anchor = 0u64
+        s.palette_query_caret = 0u64
+        s.palette_selected = 0u64
         return
     }
     if s.sheet == (SheetState.Open { kind: SheetKind.PlaySetup }) && s.play_setup_step == 1u8 {
@@ -2030,6 +2058,39 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 SurfaceMode.Light => SurfaceMode.Dark,
             }
             s.storage_dirty = true
+        },
+        Msg.SetSurfaceMode { mode } => {
+            s.surface_mode = mode
+            s.storage_dirty = true
+        },
+        Msg.SelectSettingsCategory { cat } => {
+            s.settings_category = if cat <= 6u8 { cat } else { 0u8 }
+            s.storage_dirty = true
+        },
+        Msg.PaletteSetQuery { value, rev, anchor, caret } => {
+            s.palette_query = value.clone()
+            s.palette_query_rev = rev
+            s.palette_query_anchor = anchor
+            s.palette_query_caret = caret
+            s.palette_selected = 0u64
+        },
+        Msg.PaletteStep { delta } => {
+            let matches = filter_desktop_commands(s.palette_query)
+            if !matches.is_empty() {
+                let n = matches.len().to_i64()
+                let next = ((s.palette_selected.to_i64() + delta.to_i64()) % n + n) % n
+                s.palette_selected = next.to_u64()
+            }
+        },
+        Msg.PaletteExecute => {
+            let matches = filter_desktop_commands(s.palette_query)
+            if !matches.is_empty() {
+                let idx = if s.palette_selected < matches.len() { s.palette_selected } else { 0u64 }
+                execute_palette_command(mut s, matches[idx].id)
+            }
+        },
+        Msg.PaletteRunId { id } => {
+            execute_palette_command(mut s, id)
         },
         Msg.OpenSheet { kind } => {
             s.open_sheet_root(kind)
@@ -4919,6 +4980,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             v.key(.Char('n'), ui.Mods {}, Msg.OpenMoveNote { node_id: s.tree.cursor })
             v.key(.Char('?'), ui.Mods {}, Msg.OpenSheet { kind: SheetKind.BoardActions })
             v.key(.Char('b'), ui.Mods { cmd: true }, Msg.ToggleDesktopSidebar)
+            v.key(.Char('k'), ui.Mods { cmd: true }, Msg.OpenSheet { kind: SheetKind.CommandPalette })
+            v.key(.Char(','), ui.Mods { cmd: true }, Msg.OpenSheet { kind: SheetKind.Settings })
+            v.key(.Char('r'), ui.Mods { cmd: true }, Msg.RunGameReview)
             v.key(.Char('c'), ui.Mods { cmd: true }, Msg.RequestClipboardCopyFen)
             v.key(.Char('v'), ui.Mods { cmd: true }, Msg.RequestClipboardImport)
             v.key(.Char('z'), ui.Mods { cmd: true }, Msg.StepBack)
@@ -5473,13 +5537,22 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             }
         }
 
-        // Bottom Sheet (mobile) or Centered Floating Modal Card (Desktop >= 960dp)
+        // Surface Taxonomy: S0 Popover / S1 Command Palette / S2 Two-Pane / S3 Compact (PointerDesktop)
+        // vs S4 Mobile Bottom Sheet (TouchMobile — untouched!)
         if s.sheet is SheetState.Open { kind } {
-            let is_desktop_modal = s.layout_mode == LayoutMode.Desktop || vp_w >= 960.0
+            let tier = surface_tier(kind, s.input_modality, vp_w)
+            let spec = ui_kit.surface_spec(tier, vp_w, vp_h, pal.is_light)
+            let is_desktop_modal = tier != ui_kit.SurfaceTier.MobileSheet
             let drag_dy: f32 = if is_desktop_modal || s.sheet_drag_dy <= 0.0 { 0.0 } else { s.sheet_drag_dy }
             let scrim_frac_raw: f32 = 1.0 - (drag_dy / 300.0)
             let scrim_frac: f32 = if scrim_frac_raw < 0.15 { 0.15 } else if scrim_frac_raw > 1.0 { 1.0 } else { scrim_frac_raw }
-            let scrim_alpha: f32 = if is_desktop_modal { 0.54 } else { 0.48 * scrim_frac }
+            let scrim_alpha: f32 = if !spec.has_scrim {
+                0.0
+            } else if is_desktop_modal {
+                if pal.is_light { 0.26 } else { 0.44 }
+            } else {
+                0.48 * scrim_frac
+            }
             let scrim_style = v.style(ui.Style {
                 bg: .Some(ui.Color.from_rgb(0x000000u32, scrim_alpha)),
                 overlay: true,
@@ -5487,46 +5560,82 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 fade_enter: true,
                 fade_exit: true,
             })
+            let panel_bg_rgb: u32 = if is_desktop_modal {
+                if pal.is_light { 0xFFFFFFu32 } else { 0x1E2329u32 }
+            } else {
+                pal.surface
+            }
+            let enter_dy_px: f32 = if s.reduced_motion {
+                0.0
+            } else if tier == ui_kit.SurfaceTier.Popover {
+                -6.0
+            } else if is_desktop_modal {
+                12.0
+            } else {
+                220.0
+            }
             let sheet_style = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(pal.surface, 1.0)),
+                bg: .Some(ui.Color.from_rgb(panel_bg_rgb, 1.0)),
                 border_w: 1.0,
-                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+                border: .Some(ui.Color.from_rgb(pal.border_rgb, if is_desktop_modal { 0.16 } else { pal.border_alpha })),
                 corners: ui.CornerShape.Squircle,
-                radius: if is_desktop_modal { 20.0 } else { 0.0 },
+                radius: if is_desktop_modal { spec.radius } else { 0.0 },
                 radii: if is_desktop_modal { .None } else { .Some(ui.CornerRadii.new(20.0, 20.0, 0.0, 0.0)) },
-                shadow_blur: 24.0,
-                shadow_dy: if is_desktop_modal { 8.0 } else { -4.0 },
-                shadow_alpha: if is_desktop_modal { 0.35 } else { 0.25 },
+                shadow_blur: spec.shadow_blur,
+                shadow_dy: if is_desktop_modal { spec.shadow_dy } else { -4.0 },
+                shadow_alpha: spec.shadow_alpha,
                 animate: false,
                 fade_enter: true,
                 fade_exit: true,
-                enter_dy: if is_desktop_modal { 16.0 } else { 220.0 },
+                enter_dy: enter_dy_px,
                 pad: if is_desktop_modal {
-                    ui.Insets.all(18.0)
+                    ui.Insets.all(spec.pad)
                 } else {
                     ui.Insets { top: 10.0, right: 16.0 + s.inset_right, bottom: 16.0 + s.inset_bottom, left: 16.0 + s.inset_left }
                 },
             })
-            let scrim_align = ui.Align.Center
-            let scrim_just = if is_desktop_modal { ui.Justify.Center } else { ui.Justify.Start }
+            let scrim_align = if tier == ui_kit.SurfaceTier.Popover { ui.Align.End } else { ui.Align.Center }
+            let scrim_just = if tier == ui_kit.SurfaceTier.Popover || tier == ui_kit.SurfaceTier.Palette {
+                ui.Justify.Start
+            } else if is_desktop_modal {
+                ui.Justify.Center
+            } else {
+                ui.Justify.Start
+            }
+            let scrim_pad = if tier == ui_kit.SurfaceTier.Popover {
+                ui.Insets { top: spec.top_offset_y, right: 8.0, bottom: 8.0, left: 8.0 }
+            } else if tier == ui_kit.SurfaceTier.Palette {
+                ui.Insets { top: spec.top_offset_y, right: 16.0, bottom: 16.0, left: 16.0 }
+            } else {
+                ui.Insets.all(0.0)
+            }
             let track_h: f32 = if is_desktop_modal { vp_h } else { vp_h + drag_dy }
-            v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, align: scrim_align, justify: scrim_just, style: scrim_style }) { mut v =>
+            v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, align: scrim_align, justify: scrim_just, pad: scrim_pad, style: scrim_style }) { mut v =>
                 v.key(.Escape, ui.Mods {}, Msg.SheetBack)
                 v.key(.Left, ui.Mods { opt: true }, Msg.SheetBack)
                 v.key(.Char('['), ui.Mods { cmd: true }, Msg.SheetBack)
                 if is_desktop_modal {
                     v.on_click(Msg.CloseSheet)
                 }
-                v.col("sheet_track", ui.Box { w: .Fill, h: if is_desktop_modal { .Fill } else { .Fixed(track_h) }, align: .Center, justify: if is_desktop_modal { .Center } else { .End } }) { mut v =>
+                v.col("sheet_track", ui.Box {
+                    w: if tier == ui_kit.SurfaceTier.Popover { .Fixed(spec.max_w) } else { .Fill },
+                    h: if tier == ui_kit.SurfaceTier.Popover || tier == ui_kit.SurfaceTier.Palette { .Hug } else if is_desktop_modal { .Fill } else { .Fixed(track_h) },
+                    align: if tier == ui_kit.SurfaceTier.Popover { .End } else { .Center },
+                    justify: if is_desktop_modal { .Center } else { .End },
+                }) { mut v =>
                 if !is_desktop_modal {
                     ui_kit.sheet_scrim_dismiss(mut v, Msg.CloseSheet)
                 }
-                let max_sheet_h: f32 = if is_desktop_modal { vp_h * 0.84 } else { vp_h * 0.80 }
-                let panel_max_w: f32 = if is_desktop_modal {
-                    let mw: f32 = if kind == SheetKind.Engines { 740.0 } else { 640.0 }
-                    std.num.min(mw, vp_w - 48.0)
+                let max_sheet_h: f32 = spec.max_h
+                let panel_max_w: f32 = if tier == ui_kit.SurfaceTier.Compact {
+                    let cw: f32 = match kind {
+                        SheetKind.NewGame => 440.0,
+                        SheetKind.PlaySetup | SheetKind.ChessComImport => 500.0,
+                        _ => spec.max_w,
+                    }
+                    std.num.min(cw, vp_w - 32.0)
                 } else {
-                    vp_w
+                    spec.max_w
                 }
                 let footer_reserve: f32 = if kind == SheetKind.PlaySetup { 60.0 } else { 0.0 }
                 let scroll_max_h: f32 = std.num.max(140.0f32, max_sheet_h - 86.0 - s.inset_bottom - footer_reserve)
@@ -5539,6 +5648,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.SavedGames => "Saved Games",
                     SheetKind.Settings => "Settings",
                     SheetKind.CommandMenu => "Menu",
+                    SheetKind.CommandPalette => "Command Palette",
                     SheetKind.FullVariations => "${s.running_engine_label()} - Full Lines",
                     SheetKind.BoardEditor => "Board Editor",
                     SheetKind.PlaySetup => "Play Game",
@@ -5553,7 +5663,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.ChessComImport => "Chess.com Games",
                 }
                 let show_hdr_back = !s.sheet_back_stack.is_empty() || (kind == SheetKind.PlaySetup && s.play_setup_step == 1u8)
-                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, max_w: panel_max_w, max_h: max_sheet_h, gap: 10.0, style: sheet_style }) { mut v =>
+                v.col("sheet_panel", ui.Box { w: .Fill, h: .Hug, max_w: panel_max_w, max_h: max_sheet_h, gap: if tier == ui_kit.SurfaceTier.Popover || tier == ui_kit.SurfaceTier.Palette { 0.0 } else { 10.0 }, style: sheet_style }) { mut v =>
+                    if tier == ui_kit.SurfaceTier.Popover && kind == SheetKind.CommandMenu {
+                        draw_desktop_command_popover(mut v, kit, s, budget.show_rail)
+                    } else if tier == ui_kit.SurfaceTier.Palette && kind == SheetKind.CommandPalette {
+                        draw_desktop_command_palette(mut v, kit, pal, s)
+                    } else {
                     let grab_st = if is_desktop_modal {
                         SheetGrabState.Hidden
                     } else if s.sheet_dragging {
@@ -5561,8 +5676,123 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     } else {
                         SheetGrabState.Idle
                     }
-                    draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0)
-                    v.scroll(kind.scroll_key(), ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 10.0 }) { mut v =>
+                    let hdr_pad = if tier == ui_kit.SurfaceTier.TwoPane { ui.Insets { top: 14.0, right: 16.0, bottom: 0.0, left: 16.0 } } else { ui.Insets.all(0.0) }
+                    v.col("sh_hdr_pad", ui.Box { w: .Fill, h: .Hug, pad: hdr_pad }) { mut v =>
+                        draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0)
+                    }
+                    if tier == ui_kit.SurfaceTier.TwoPane && kind == SheetKind.Settings {
+                        let tpm = ui_kit.two_pane_metrics(panel_max_w)
+                        let cat_names: [str; 7] = ["Accounts", "Appearance", "Analysis", "Engines", "Storage", "Shortcuts", "About"]
+                        v.rect("tp_sep_top", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                        if tpm.use_top_pills {
+                            v.row("tp_pills", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0), style: kit.base.desk_overlay_nav }) { mut v =>
+                                let ci = 0u64
+                                while ci < 7u64 {
+                                    let active = s.settings_category == ci.to_u8()
+                                    v.button_styled("tp_p_${ci}", cat_names[ci], if active { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SelectSettingsCategory { cat: ci.to_u8() })
+                                    ci = ci + 1u64
+                                }
+                            }
+                        }
+                        v.row("tp_body", ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 0.0 }) { mut v =>
+                            if !tpm.use_top_pills {
+                                v.col("tp_nav", ui.Box { w: .Fixed(tpm.nav_w), h: .Fill, gap: 2.0, style: kit.base.desk_overlay_nav }) { mut v =>
+                                    let ci = 0u64
+                                    while ci < 7u64 {
+                                        let active = s.settings_category == ci.to_u8()
+                                        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "tp_n_${ci}", label: cat_names[ci].clone(), highlighted: active }, Msg.SelectSettingsCategory { cat: ci.to_u8() })
+                                        ci = ci + 1u64
+                                    }
+                                }
+                                v.rect("tp_vsep", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
+                            }
+                            v.scroll(kind.scroll_key(), ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                                if s.settings_category == 0u8 {
+                                    v.text("set_acc_h", "Online Accounts", kit.text_side_muted)
+                                    v.col("set_li_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        match s.lichess_auth {
+                                            LichessAuthState.SignedOut => {
+                                                v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                                    v.col("li_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                                        v.text("li_acc_l", "Lichess", kit.text_primary)
+                                                        v.text("li_acc_s", "Sign in for Masters & My Games.", kit.text_side_muted)
+                                                    }
+                                                    v.button_styled("li_conn", "Connect", kit.btn_active, Msg.RequestLichessAuth)
+                                                }
+                                            },
+                                            LichessAuthState.Authorizing => {
+                                                v.row("li_acc_row", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+                                                    v.text("li_acc_l", "Opening Lichess sign-in in browser...", kit.text_side_active)
+                                                }
+                                            },
+                                            LichessAuthState.Connected { username } => {
+                                                v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                                    v.col("li_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                                        v.text("li_acc_l", "Lichess · @${username}", kit.text_side_active)
+                                                        v.text("li_acc_s", "Connected", kit.text_side_muted)
+                                                    }
+                                                    v.button_styled("li_disc", "Disconnect", kit.btn_destructive, Msg.RequestLichessDisconnect)
+                                                }
+                                            },
+                                        }
+                                        draw_hairline(mut v, kit, "hl_acc_cc")
+                                        if s.chesscom_username.is_empty() {
+                                            draw_menu_row(mut v, kit, "cc_acc_row", "Chess.com", "Public username · Read-only ›", false, Msg.PushSheet { kind: SheetKind.ChessComImport })
+                                        } else {
+                                            v.row("cc_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                                v.col("cc_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                                    v.on_click(Msg.PushSheet { kind: SheetKind.ChessComImport })
+                                                    v.text("cc_acc_l", "Chess.com · @${s.chesscom_username}", kit.text_primary)
+                                                    v.text("cc_acc_s", "Public username · Read-only", kit.text_side_muted)
+                                                }
+                                                v.button_styled("cc_chg", "Browse", kit.tape_chip, Msg.PushSheet { kind: SheetKind.ChessComImport })
+                                                v.button_styled("cc_fgt", "Forget", kit.btn_destructive, Msg.ChessComForgetUsername)
+                                            }
+                                        }
+                                    }
+                                } else if s.settings_category == 1u8 {
+                                    draw_desktop_appearance_pane(mut v, kit, pal, s)
+                                } else if s.settings_category == 2u8 {
+                                    v.text("set_an_h", "Analysis & Feedback", kit.text_side_muted)
+                                    v.col("set_grp_1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        draw_toggle_row(mut v, kit, "s_arr", "Best-move arrows", s.show_arrows, Msg.ToggleArrows)
+                                        draw_hairline(mut v, kit, "hl_s1")
+                                        ui_kit.toggle_row_sub(mut v, kit.base, "s_thr", "Threat arrow", "Flags opponent tactical threats via fast null-move search.", s.show_threat, Msg.ToggleThreat)
+                                        draw_hairline(mut v, kit, "hl_s_cld")
+                                        ui_kit.toggle_row_sub(mut v, kit.base, "s_cld", "Lichess cloud evaluation", "Works anonymously without sign-in; sends positions to Lichess.", s.cloud_eval_enabled, Msg.ToggleCloudEval)
+                                        draw_hairline(mut v, kit, "hl_s2")
+                                        draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
+                                        draw_hairline(mut v, kit, "hl_s3")
+                                        draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
+                                    }
+                                } else if s.settings_category == 3u8 {
+                                    v.text("set_eng_h", "Active Engine", kit.text_side_muted)
+                                    v.col("set_eng_g", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        draw_menu_row(mut v, kit, "s_eng_open", s.running_engine_label(), "Configure Engines ›", false, Msg.PushSheet { kind: SheetKind.Engines })
+                                    }
+                                } else if s.settings_category == 4u8 {
+                                    v.text("set_st_h", "Storage & Tablebases", kit.text_side_muted)
+                                    v.col("set_st_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                        let tb_status = if s.syzygy_tables_count > 0u32 {
+                                            "Syzygy tablebases: ${s.syzygy_tables_count} files ready"
+                                        } else {
+                                            "Syzygy: set JCHESS_SYZYGY_PATH for offline probing."
+                                        }
+                                        v.row("st_syz_r", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                                            v.text("syzygy_lbl", tb_status, kit.text_side_muted)
+                                        }
+                                    }
+                                } else if s.settings_category == 5u8 {
+                                    draw_desktop_shortcuts_content(mut v, kit)
+                                } else {
+                                    v.text("ab_ver", "jchess v0.1.0 · Written in Blood", kit.text_primary)
+                                    v.text("ab_lic", "GPL-3.0-or-later · github.com/JingYongLee/jchess", kit.text_side_muted)
+                                    v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
+                                }
+                            }
+                        }
+                    } else {
+                    v.scroll(kind.scroll_key(), ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h, gap: 10.0, pad: if tier == ui_kit.SurfaceTier.TwoPane { ui.Insets.all(16.0) } else { ui.Insets.all(0.0) } }) { mut v =>
                     match kind {
                         SheetKind.Appearance => {
                             let is_wide_app = ui_kit.size_class_for_width(s.viewport_w) == ui_kit.SizeClass.Expanded
@@ -6785,6 +7015,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                         },
+                        SheetKind.CommandPalette => {
+                            draw_desktop_command_palette(mut v, kit, pal, s)
+                        },
+                    }
                     }
                     }
                     if kind == SheetKind.PlaySetup {
@@ -6798,6 +7032,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_fill_button(mut v, kit, "btn_start_play", "Start Game", ui_kit.ButtonKind.Primary, Msg.PlayStartGame)
                             }
                         }
+                    }
                     }
                 }
                 }
@@ -6958,8 +7193,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn on(mut s: BoardApp, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+pub fn on(mut s: BoardApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let was_palette = s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette })
     s.update(msg)
+    let is_palette = s.sheet == (SheetState.Open { kind: SheetKind.CommandPalette })
+    if !was_palette && is_palette {
+        let pal_in_id = ui.Id.root()
+            .child("viewport")
+            .child("sheet_scrim")
+            .child("sheet_track")
+            .child("sheet_panel")
+            .child("pal_hdr")
+            .child("pal_in")
+        cmds.focus(pal_in_id)
+    }
     let _ = enforce_invariants(s, s.invariant_mode)
 }
 

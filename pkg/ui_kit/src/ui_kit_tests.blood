@@ -89,3 +89,40 @@ test "download_phase_formatting_and_clock_advance" {
     assert p3.is_installed()
     assert !p3.is_active()
 }
+
+test "desktop_surface_specs_popover_placement_two_pane_and_fuzzy_score" {
+    // Desktop overlay WCAG AA contrast verification (Dark & Porcelain Light)
+    assert meets_aa_normal(0xF1F3F5u32, 0x1E2329u32)
+    assert meets_aa_normal(0xF1F3F5u32, 0x181C21u32)
+    assert meets_aa_normal(0xA5E8CEu32, 0x203B34u32)
+    assert meets_aa_normal(0x1B1A19u32, 0xFFFFFFu32)
+    assert meets_aa_normal(0x1B1A19u32, 0xF3F1EBu32)
+    assert meets_aa_normal(0x16765Cu32, 0xDFECE7u32)
+
+    // Surface specs & concentric radii
+    let pop = surface_spec(SurfaceTier.Popover, 1280.0, 800.0, false)
+    assert pop.max_w == 248.0 && pop.radius == 14.0 && pop.pad == 4.0 && !pop.has_scrim
+    let pal = surface_spec(SurfaceTier.Palette, 1280.0, 800.0, false)
+    assert pal.max_w == 520.0 && pal.radius == 16.0 && pal.has_scrim
+    let tp = surface_spec(SurfaceTier.TwoPane, 1280.0, 800.0, true)
+    assert tp.max_w == 820.0 && tp.shadow_alpha < 0.15
+
+    // Popover placement: normal, bottom-flip, and right-edge clamp
+    let (x1, y1) = place_popover(100.0, 100.0, 40.0, 32.0, 248.0, 200.0, 1280.0, 800.0)
+    assert x1 == 100.0 && y1 == 136.0
+    let (x2, y2) = place_popover(1200.0, 700.0, 40.0, 32.0, 248.0, 200.0, 1280.0, 800.0)
+    assert x2 <= 1280.0 - 248.0 - 8.0
+    assert y2 == 700.0 - 200.0 - 4.0
+
+    // Two-pane metrics across all 3 widths
+    assert two_pane_metrics(820.0).nav_w == 200.0 && !two_pane_metrics(820.0).use_top_pills
+    assert two_pane_metrics(760.0).nav_w == 168.0 && !two_pane_metrics(760.0).use_top_pills
+    assert two_pane_metrics(680.0).nav_w == 0.0 && two_pane_metrics(680.0).use_top_pills
+
+    // Token-AND fuzzy scoring
+    assert fuzzy_score("", "Analyze Game") > 0i32
+    assert fuzzy_score("eng sf", "Engines · Stockfish 19") > 0i32
+    assert fuzzy_score("cc imp", "Import Chess.com games") > 0i32
+    assert fuzzy_score("xyz", "Analyze Game") < 0i32
+    assert fuzzy_score("an", "Analyze Game") > fuzzy_score("ag", "Analyze Game")
+}

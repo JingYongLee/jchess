@@ -1,0 +1,359 @@
+namespace ui_chess
+
+/// Maps `(SheetKind, InputModality, vp_w)` to a surface tier (S0–S4).
+/// `TouchMobile` ALWAYS stays on `MobileSheet` (S4) so phone ergonomics never regress.
+pub fn surface_tier(kind: SheetKind, modality: InputModality, _vp_w: f32) -> ui_kit.SurfaceTier {
+    if modality == InputModality.TouchMobile {
+        return ui_kit.SurfaceTier.MobileSheet
+    }
+    match kind {
+        SheetKind.CommandMenu => ui_kit.SurfaceTier.Popover,
+        SheetKind.CommandPalette => ui_kit.SurfaceTier.Palette,
+        SheetKind.Settings | SheetKind.Engines => ui_kit.SurfaceTier.TwoPane,
+        _ => ui_kit.SurfaceTier.Compact,
+    }
+}
+
+/// Shared Command Registry entry used by both S1 Command Palette (`Ctrl/Cmd+K`) and fuzzy search.
+pub struct CommandSpec {
+    pub id: u8
+    pub group: str
+    pub label: str
+    pub keywords: str
+    pub keycap: str
+    pub destructive: bool
+}
+
+pub fn desktop_command_registry() -> Vec<CommandSpec> {
+    let out = Vec.with_capacity<CommandSpec>(16u64)
+    out.push(CommandSpec { id: 1u8, group: "Game", label: "Play Game", keywords: "play engine bot nearby pass", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 2u8, group: "Game", label: "Analyze Game (Game Report)", keywords: "report review blunder accuracy", keycap: "Ctrl+R", destructive: false })
+    out.push(CommandSpec { id: 3u8, group: "Game", label: "New Game / Chess960…", keywords: "new reset 960 fischer", keycap: "", destructive: true })
+    out.push(CommandSpec { id: 4u8, group: "Game", label: "Board Editor", keywords: "setup fen position editor", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 5u8, group: "Game", label: "Saved Games", keywords: "bookmarks local library", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 6u8, group: "Board", label: "Flip Board", keywords: "rotate orientation black white", keycap: "F", destructive: false })
+    out.push(CommandSpec { id: 7u8, group: "Board", label: "Pause / Resume Engine", keywords: "stop start stockfish toggle", keycap: "Space", destructive: false })
+    out.push(CommandSpec { id: 8u8, group: "Import & Export", label: "Import & Export…", keywords: "pgn fen gif png share", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 9u8, group: "Import & Export", label: "Import Chess.com Games…", keywords: "chesscom archive pubapi", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 10u8, group: "Import & Export", label: "Paste PGN / FEN / Lichess URL", keywords: "clipboard paste study", keycap: "Ctrl+V", destructive: false })
+    out.push(CommandSpec { id: 11u8, group: "Import & Export", label: "Copy FEN", keywords: "clipboard copy position", keycap: "Ctrl+C", destructive: false })
+    out.push(CommandSpec { id: 12u8, group: "Import & Export", label: "Copy PGN", keywords: "clipboard copy moves", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 13u8, group: "Configure", label: "Engines…", keywords: "stockfish lc0 maia patricia berserk threads hash", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 14u8, group: "Configure", label: "Settings…", keywords: "preferences lichess cloud eval sound motion", keycap: "Ctrl+,", destructive: false })
+    out.push(CommandSpec { id: 15u8, group: "Configure", label: "Appearance & Themes…", keywords: "dark light porcelain walnut ruby indigo pieces", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 16u8, group: "Configure", label: "Keyboard Shortcuts", keywords: "help keys hotkeys", keycap: "?", destructive: false })
+    out
+}
+
+/// Returns up to 12 fuzzy-matched commands sorted by descending match score.
+pub fn filter_desktop_commands(query: str) -> Vec<CommandSpec> {
+    let all = desktop_command_registry()
+    let scored = Vec.new<(i32, u64)>()
+    let i = 0u64
+    while i < all.len() {
+        let c = all[i]
+        let hay = "${c.group} ${c.label} ${c.keywords}"
+        let sc = ui_kit.fuzzy_score(query, hay)
+        if sc >= 0i32 {
+            scored.push((sc, i))
+        }
+        i = i + 1u64
+    }
+    // Simple insertion sort descending by score (N <= 16)
+    let a = 1u64
+    while a < scored.len() {
+        let cur = scored[a]
+        let b = a
+        while b > 0u64 && scored[b - 1u64].0 < cur.0 {
+            scored[b] = scored[b - 1u64]
+            b = b - 1u64
+        }
+        scored[b] = cur
+        a = a + 1u64
+    }
+    let lim = std.num.min(scored.len(), 12u64)
+    let out = Vec.with_capacity<CommandSpec>(lim)
+    let k = 0u64
+    while k < lim {
+        let src = all[scored[k].1]
+        out.push(CommandSpec {
+            id: src.id,
+            group: src.group.clone(),
+            label: src.label.clone(),
+            keywords: src.keywords.clone(),
+            keycap: src.keycap.clone(),
+            destructive: src.destructive,
+        })
+        k = k + 1u64
+    }
+    out
+}
+
+/// Dispatches a Command Palette command ID cleanly on `BoardApp`.
+pub fn execute_palette_command(mut s: BoardApp, cmd_id: u8) {
+    match cmd_id {
+        1u8 => s.open_sheet_root(SheetKind.PlaySetup),
+        2u8 => s.update(Msg.RunGameReview),
+        3u8 => s.open_sheet_root(SheetKind.NewGame),
+        4u8 => s.open_sheet_root(SheetKind.BoardEditor),
+        5u8 => s.open_sheet_root(SheetKind.SavedGames),
+        6u8 => {
+            s.close_all_sheets()
+            s.update(Msg.FlipBoard)
+        },
+        7u8 => {
+            s.close_all_sheets()
+            s.update(Msg.ToggleEnginePause)
+        },
+        8u8 => s.open_sheet_root(SheetKind.ImportExport),
+        9u8 => s.open_sheet_root(SheetKind.ChessComImport),
+        10u8 => {
+            s.close_all_sheets()
+            s.update(Msg.RequestClipboardImport)
+        },
+        11u8 => {
+            s.close_all_sheets()
+            s.update(Msg.RequestClipboardCopyFen)
+        },
+        12u8 => {
+            s.close_all_sheets()
+            s.update(Msg.RequestCopyPgn)
+        },
+        13u8 => s.open_sheet_root(SheetKind.Engines),
+        14u8 => s.open_sheet_root(SheetKind.Settings),
+        15u8 => {
+            s.settings_category = 1u8
+            s.open_sheet_root(SheetKind.Settings)
+        },
+        16u8 => s.open_sheet_root(SheetKind.BoardActions),
+        _ => s.close_all_sheets(),
+    }
+}
+
+/// S0 Anchored Desktop Command Menu Dropdown (`248dp`, concentric `r=14 / pad=4 / item r=10`).
+/// Preserves `cm_*` IDs and `PushSheet` chains (`CommandMenu -> Settings -> Engines`).
+pub fn draw_desktop_command_popover(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    s: BoardApp,
+    rail_visible: bool,
+) {
+    let has_moves = s.tree.nodes.len() > 1u64
+    v.col("cm_g1", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        if !rail_visible {
+            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_play", label: "Play Game" }, Msg.PushSheet { kind: SheetKind.PlaySetup })
+        }
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_rpt", label: "Analyze Game", keycap: "Ctrl+R", highlighted: true }, Msg.RunGameReview)
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_pal", label: "Command Palette…", keycap: "Ctrl+K" }, Msg.OpenSheet { kind: SheetKind.CommandPalette })
+        draw_hairline(mut v, kit, "cm_h0")
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_new", label: "New Game / Chess960…", detail: if s.chess960 { "960" } else { "" }, destructive: has_moves }, Msg.PushSheet { kind: SheetKind.NewGame })
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_ed", label: "Board Editor" }, Msg.PushSheet { kind: SheetKind.BoardEditor })
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_sg", label: "Saved Games", detail: "${s.saved_games.len()}" }, Msg.PushSheet { kind: SheetKind.SavedGames })
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_ie", label: "Import & Export" }, Msg.PushSheet { kind: SheetKind.ImportExport })
+        draw_hairline(mut v, kit, "cm_h4")
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_set", label: "Settings", keycap: "Ctrl+," }, Msg.PushSheet { kind: SheetKind.Settings })
+        ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_keys", label: "Keyboard Shortcuts", keycap: "?" }, Msg.PushSheet { kind: SheetKind.BoardActions })
+    }
+}
+
+/// S1 Desktop Command Palette (`Ctrl/Cmd+K`, `520dp`, top `14vh`).
+pub fn draw_desktop_command_palette(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    pal: Palette,
+    s: BoardApp,
+) {
+    let matches = filter_desktop_commands(s.palette_query)
+    v.key(.Up, ui.Mods {}, Msg.PaletteStep { delta: -1i32 })
+    v.key(.Down, ui.Mods {}, Msg.PaletteStep { delta: 1i32 })
+    v.key(.Enter, ui.Mods {}, Msg.PaletteExecute)
+
+    v.row("pal_hdr", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        let fid = v.scope_id().child("pal_in")
+        let in_st = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(if pal.is_light { 0xFFFFFFu32 } else { 0x1E2329u32 }, 1.0)),
+            color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+            pad: ui.Insets.xy(4.0, 6.0),
+            focus_for: fid,
+        })
+        let cur_q = s.palette_query.clone()
+        let cur_rev = s.palette_query_rev
+        let cur_anc = s.palette_query_anchor
+        let cur_car = s.palette_query_caret
+        let f_model = ui.TextField {
+            value: cur_q.clone(),
+            rev: cur_rev,
+            selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+        }
+        v.text_field("pal_in", "Type a command or search…", f_model, ui.FieldSpec { style: in_st }, |move c| {
+            let nf = ui.TextField {
+                value: cur_q.clone(),
+                rev: cur_rev,
+                selection: ui.FieldSelection { anchor: cur_anc, caret: cur_car },
+            }
+            let _ = nf.apply_change(c)
+            Msg.PaletteSetQuery {
+                value: nf.value,
+                rev: nf.rev,
+                anchor: nf.selection.anchor,
+                caret: nf.selection.caret,
+            }
+        })
+    }
+    v.rect("pal_sep1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+    v.scroll("sheet_scroll_command_palette", ui.Box { w: .Fill, h: .Hug, max_h: 340.0, gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        if matches.is_empty() {
+            v.col("pal_empty", ui.Box { w: .Fill, h: .Fixed(88.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("pal_e1", "No matching commands", kit.text_primary)
+                v.text("pal_e2", "Try searching for Play, Engines, Chess.com, or Theme.", kit.text_side_muted)
+            }
+        } else {
+            let i = 0u64
+            let last_group = ""
+            while i < matches.len() {
+                let c = matches[i]
+                if c.group != last_group {
+                    last_group = c.group.clone()
+                    v.row("pal_grp_${i}", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+                        v.text("pal_gt_${i}", c.group, kit.text_side_muted)
+                    }
+                }
+                let is_sel = i == s.palette_selected
+                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "pal_it_${i}", label: c.label.clone(), keycap: c.keycap.clone(), highlighted: is_sel, destructive: c.destructive }, Msg.PaletteRunId { id: c.id })
+                i = i + 1u64
+            }
+        }
+    }
+    v.rect("pal_sep2", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+    v.row("pal_ft", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.text("pal_f1", "Up/Down Navigate", kit.text_side_muted)
+        v.text("pal_f2", "Enter Select", kit.text_side_muted)
+        v.text("pal_f3", "Esc Close", kit.text_side_muted)
+    }
+}
+
+/// Visual Appearance pane inside S2 Settings (Category 1):
+/// 2-way Dark/Light tiles, 2×2 miniature board swatches, 3 piece-set preview cards, and 120dp live preview strip.
+pub fn draw_desktop_appearance_pane(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp) {
+    v.text("ap_mode_h", "Surface Mode", kit.text_side_muted)
+    v.row("ap_modes", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
+        let is_light = s.surface_mode == SurfaceMode.Light
+        v.button_box("ap_dark", "Dark Graphite", .Fill, .Fixed(42.0), if !is_light { kit.base.selected_card } else { kit.btn_default }, Msg.SetSurfaceMode { mode: SurfaceMode.Dark })
+        v.button_box("ap_light", "Porcelain Light", .Fill, .Fixed(42.0), if is_light { kit.base.selected_card } else { kit.btn_default }, Msg.SetSurfaceMode { mode: SurfaceMode.Light })
+    }
+
+    v.text("ap_thm_h", "Board Theme", kit.text_side_muted)
+    let themes: [BoardTheme; 6] = [
+        BoardTheme.Green,
+        BoardTheme.Walnut,
+        BoardTheme.SlateBlue,
+        BoardTheme.BloodDark,
+        BoardTheme.RadiantIndigo,
+        BoardTheme.WarmGray,
+    ]
+    let r = 0u64
+    while r < 6u64 {
+        v.row_at("ap_trow", r, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let c = 0u64
+            while c < 3u64 && r + c < 6u64 {
+                let ti = r + c
+                let th = themes[ti]
+                let active = s.board_theme == th
+                let lt_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(th.light_rgb(), 1.0)) })
+                let dk_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(th.dark_rgb(), 1.0)) })
+                v.row("ap_th_${ti}", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 8.0, align: .Center, style: if active { kit.base.selected_card } else { kit.btn_default } }) { mut v =>
+                    v.on_click(Msg.SetBoardTheme { theme: th })
+                    // 2x2 miniature board swatch
+                    v.col("ap_sw_${ti}", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), gap: 0.0 }) { mut v =>
+                        v.row("sw_r0", ui.Box { w: .Fixed(28.0), h: .Fixed(14.0), gap: 0.0 }) { mut v =>
+                            v.rect("sw_00", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: lt_st })
+                            v.rect("sw_01", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: dk_st })
+                        }
+                        v.row("sw_r1", ui.Box { w: .Fixed(28.0), h: .Fixed(14.0), gap: 0.0 }) { mut v =>
+                            v.rect("sw_10", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: dk_st })
+                            v.rect("sw_11", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: lt_st })
+                        }
+                    }
+                    v.text("ap_tl_${ti}", th.display_name(), if active { kit.text_side_active } else { kit.text_primary })
+                }
+                c = c + 1u64
+            }
+        }
+        r = r + 3u64
+    }
+
+    v.text("ap_pc_h", "Piece Set", kit.text_side_muted)
+    let psets: [assets_svg.PieceTheme; 3] = [
+        assets_svg.PieceTheme.Regent,
+        assets_svg.PieceTheme.Pebble,
+        assets_svg.PieceTheme.Vertex,
+    ]
+    let plbls: [str; 3] = ["Regent", "Pebble", "Vertex"]
+    v.row("ap_pcs", ui.Box { w: .Fill, h: .Fixed(56.0), gap: 8.0, align: .Center }) { mut v =>
+        let pi = 0u64
+        while pi < 3u64 {
+            let pt = psets[pi]
+            let active = s.piece_theme == pt
+            v.row("ap_pc_${pi}", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 8.0, align: .Center, justify: .Center, style: if active { kit.base.selected_card } else { kit.btn_default } }) { mut v =>
+                v.on_click(Msg.SetPieceTheme { theme: pt })
+                let wn = chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight }
+                let bn = chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.Knight }
+                if s.piece_atlas.get(wn) is .Some(wn_id) {
+                    v.image("ap_wn_${pi}", ui.Size { w: 22.0, h: 22.0 }, wn_id)
+                }
+                if s.piece_atlas.get(bn) is .Some(bn_id) {
+                    v.image("ap_bn_${pi}", ui.Size { w: 22.0, h: 22.0 }, bn_id)
+                }
+                v.text("ap_pl_${pi}", plbls[pi], if active { kit.text_side_active } else { kit.text_primary })
+            }
+            pi = pi + 1u64
+        }
+    }
+
+    // 120dp Live Board Preview Strip
+    v.text("ap_prv_h", "Live Preview", kit.text_side_muted)
+    let lt_p = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.board_theme.light_rgb(), 1.0)) })
+    let dk_p = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.board_theme.dark_rgb(), 1.0)) })
+    let pv_wrap = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        corners: ui.CornerShape.Squircle,
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    v.row("ap_live_prev", ui.Box { w: .Fill, h: .Fixed(104.0), gap: 12.0, align: .Center, style: pv_wrap }) { mut v =>
+        v.col("ap_mini_b", ui.Box { w: .Fixed(84.0), h: .Fixed(84.0), gap: 0.0 }) { mut v =>
+            let mr = 0u64
+            while mr < 2u64 {
+                v.row_at("ap_mr", mr, ui.Box { w: .Fixed(84.0), h: .Fixed(42.0), gap: 0.0 }) { mut v =>
+                    let mc = 0u64
+                    while mc < 2u64 {
+                        let is_lt = (mr + mc) % 2u64 == 0u64
+                        v.row_at("ap_ms", mc, ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: if is_lt { lt_p } else { dk_p } }) { mut v =>
+                            let pc = if mr == 0u64 && mc == 0u64 {
+                                chess.Piece { side: chess.Side.White, kind: chess.PieceKind.King }
+                            } else if mr == 0u64 && mc == 1u64 {
+                                chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.Knight }
+                            } else if mr == 1u64 && mc == 0u64 {
+                                chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight }
+                            } else {
+                                chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.Queen }
+                            }
+                            if s.piece_atlas.get(pc) is .Some(pid) {
+                                v.image("ap_mp", ui.Size { w: 32.0, h: 32.0 }, pid)
+                            }
+                        }
+                        mc = mc + 1u64
+                    }
+                }
+                mr = mr + 1u64
+            }
+        }
+        v.col("ap_prv_info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("ap_pi_1", s.board_theme.display_name(), kit.text_heading)
+            v.text("ap_pi_2", if s.surface_mode == SurfaceMode.Light { "Porcelain Light surface" } else { "Dark Graphite surface" }, kit.text_side_muted)
+            v.text("ap_pi_3", "Instant apply across all open tabs.", kit.text_side_muted)
+        }
+    }
+}
