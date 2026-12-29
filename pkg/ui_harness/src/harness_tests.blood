@@ -695,3 +695,72 @@ test "e2e_compact_all_three_workspace_tabs_bounded_scroll" {
     assert d.click_id(tabs.child("tab_report"))
     assert d.is_mounted(ws.child("rpt_scroll"))
 }
+
+@tag("native_ui")
+test "e2e_desktop_shortcuts_and_gameplay_settings" {
+    let d = E2EDriver.open(1280.0, 800.0, ui_chess.LayoutMode.Desktop, true)
+    assert !d.app.engine_paused
+
+    // 1. Space toggles engine pause
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Space, mods: ui.Mods {} }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert d.app.engine_paused
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Space, mods: ui.Mods {} }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert !d.app.engine_paused
+
+    // 2. Shift+? opens Keyboard Shortcuts (zero DuplicateSiblingKey) and toggles closed
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Char('?'), mods: ui.Mods { shift: true } }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.BoardActions }
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Char('?'), mods: ui.Mods { shift: true } }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert d.app.sheet == ui_chess.SheetState.Closed
+
+    // 3. Ctrl+, opens Settings; Gameplay category (7u8) sticks; Ctrl+K switches to CommandPalette while Settings is open
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Char(','), mods: ui.Mods { cmd: true } }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings }
+    d.app.update(ui_chess.Msg.SelectSettingsCategory { cat: 7u8 })
+    assert d.app.settings_category == 7u8
+    d.scene.input_with(mut d.app, ui.Input.Key { key: .Char('k'), mods: ui.Mods { cmd: true } }, ui_chess.draw, e2e_on)
+    let _ = d.step()
+    assert d.app.sheet == ui_chess.SheetState.Open { kind: ui_chess.SheetKind.CommandPalette }
+    assert ui_chess.check_invariants(d.app).is_empty()
+}
+
+@tag("native_ui")
+test "e2e_desktop_halfscreen_split_vertical_splitter_and_left_drawers" {
+    // 1. Half-screen 780x950 mounts compact topbar, aligned side rows, splitter, and tabbed compact inspector
+    let d = E2EDriver.open(780.0, 950.0, ui_chess.LayoutMode.Desktop, true)
+    let vp = ui.Id.root().child("viewport")
+    let root = vp.child("root")
+    assert d.is_mounted(root.child("desk_ctop_wrap").child("desk_ctop"))
+    assert d.is_mounted(root.child("half_splitter"))
+    let cinsp = root.child("desk_compact_insp")
+    assert d.is_mounted(cinsp.child("dci_tabs"))
+    assert d.click_id(cinsp.child("dci_tabs").child("dci_t_exp"))
+    assert d.app.desktop_top_tab == 1u8
+    assert d.app.active_tab == ui_chess.PanelTab.Masters
+    assert d.click_id(cinsp.child("dci_tabs").child("dci_t_eng"))
+    assert d.app.desktop_top_tab == 0u8
+    assert d.app.active_tab == ui_chess.PanelTab.Moves
+
+    // 2. Standard 1280x800 Split Workbench mounts scrollable top pane + draggable vertical splitter
+    let d2 = E2EDriver.open(1280.0, 800.0, ui_chess.LayoutMode.Desktop, true)
+    let ws = vp.child("desk_shell").child("root_land").child("desk_insp_wrap").child("workspace")
+    assert d2.is_mounted(ws.child("desk_top_scroll"))
+    assert d2.is_mounted(ws.child("dwt_vsplit"))
+
+    // 3. Wide 1576x950 Left-Drawer mounts Game Database, Repertoire Trainer, and Live Broadcasts
+    let d3 = E2EDriver.open(1576.0, 950.0, ui_chess.LayoutMode.Desktop, true)
+    let rail = vp.child("desk_shell").child("root_land").child("desk_rail_wrap").child("desk_rail")
+    let _ = d3.app.drain_host_effects()
+    assert d3.click_id(rail.child("rail_db").child("rail_db_hit"))
+    assert d3.app.desktop_sidebar_open && d3.app.desktop_sidebar_tab == 0u8
+    assert d3.click_id(rail.child("rail_rep").child("rail_rep_hit"))
+    assert d3.app.desktop_sidebar_tab == 1u8
+    assert d3.click_id(rail.child("rail_bc").child("rail_bc_hit"))
+    assert d3.app.desktop_sidebar_tab == 2u8
+    assert ui_chess.check_invariants(d3.app).is_empty()
+}
