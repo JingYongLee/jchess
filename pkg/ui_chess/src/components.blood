@@ -1097,16 +1097,23 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                     "Result: All"
                 }
                 let opp_lbl = if s.chesscom_filter_opponent.is_empty() { "Opponent…" } else { "Opp: ${s.chesscom_filter_opponent}" }
-                let any_flt = s.chesscom_filter_color != 0u8 || s.chesscom_filter_tc != 0u8 || s.chesscom_filter_result != 0u8 || !s.chesscom_filter_opponent.is_empty()
+                let any_flt = s.chesscom_filter_color != 0u8 || s.chesscom_filter_tc != 0u8 || s.chesscom_filter_result != 0u8 || s.chesscom_filter_position || !s.chesscom_filter_opponent.is_empty()
                 v.row("ex_cc_flt1", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
                     v.button_styled("ex_cc_fo", opp_lbl, if !s.chesscom_filter_opponent.is_empty() { kit.tape_active } else { kit.tape_chip }, Msg.OpenChessComOpponentSearch)
                     v.button_styled("ex_cc_fc", col_lbl, if s.chesscom_filter_color != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterColor)
                     v.button_styled("ex_cc_ft", tc_lbl, if s.chesscom_filter_tc != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterTc)
                 }
                 v.row("ex_cc_flt2", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("ex_cc_fp", "This position", if s.chesscom_filter_position { kit.tape_active } else { kit.tape_chip }, Msg.ChessComToggleFilterPosition)
                     v.button_styled("ex_cc_fr", res_lbl, if s.chesscom_filter_result != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterResult)
+                    if s.chesscom_sync_active {
+                        v.button_styled("ex_cc_stop", "Sync ${s.chesscom_synced_months.len()}/${s.chesscom_sync_target} · Stop", kit.tape_active, Msg.ChessComStopSync)
+                    } else if s.chesscom_archives.len() > 1u64 && s.chesscom_synced_months.len() < std.num.min(s.chesscom_archives.len(), 24u64) {
+                        let sync_n = std.num.min(s.chesscom_archives.len(), 24u64)
+                        v.button_styled("ex_cc_sync", "Sync ${sync_n}m", kit.tape_chip, Msg.ChessComStartSync)
+                    }
                     if any_flt {
-                        v.button_styled("ex_cc_fclr", "Clear filters", kit.tape_chip, Msg.ChessComClearFilters)
+                        v.button_styled("ex_cc_fclr", "Clear", kit.tape_chip, Msg.ChessComClearFilters)
                     }
                 }
 
@@ -1116,7 +1123,11 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                         v.text("ex_cc_la", "Loading Chess.com archives…", kit.text_side_active)
                     },
                     ChessComLoadStatus.LoadingMonth { year_month } => {
-                        v.text("ex_cc_lm", "Loading ${year_month.replace("/", "-")}…", kit.text_side_active)
+                        if s.chesscom_sync_active {
+                            v.text("ex_cc_lm", "Syncing ${year_month.replace("/", "-")} (${s.chesscom_synced_months.len()}/${s.chesscom_sync_target} months · ${s.chesscom_games.len()} games)…", kit.text_side_active)
+                        } else {
+                            v.text("ex_cc_lm", "Loading ${year_month.replace("/", "-")}…", kit.text_side_active)
+                        }
                     },
                     ChessComLoadStatus.Error { message, .. } => {
                         v.text("ex_cc_err", message.clone(), kit.text_destructive)
@@ -1125,30 +1136,72 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                         }
                     },
                     ChessComLoadStatus.Idle | ChessComLoadStatus.Ready => {
-                        let matched_idxs = Vec.new<u64>()
-                        let gi = 0u64
-                        while gi < s.chesscom_games.len() {
-                            if chesscom_game_matches(
-                                s.chesscom_games[gi],
-                                s.chesscom_username,
-                                s.chesscom_filter_color,
-                                s.chesscom_filter_tc,
-                                s.chesscom_filter_result,
-                                s.chesscom_filter_opponent,
-                            ) {
-                                matched_idxs.push(gi)
+                        let matched_idxs = if s.chesscom_filter_position {
+                            s.chesscom_pos_games.clone()
+                        } else {
+                            let tmp_idxs = Vec.new<u64>()
+                            let gi = 0u64
+                            while gi < s.chesscom_games.len() {
+                                if chesscom_game_matches(
+                                    s.chesscom_games[gi],
+                                    s.chesscom_username,
+                                    s.chesscom_filter_color,
+                                    s.chesscom_filter_tc,
+                                    s.chesscom_filter_result,
+                                    s.chesscom_filter_opponent,
+                                ) {
+                                    tmp_idxs.push(gi)
+                                }
+                                gi = gi + 1u64
                             }
-                            gi = gi + 1u64
+                            tmp_idxs
+                        }
+                        if s.chesscom_filter_position && !s.chesscom_pos_moves.is_empty() {
+                            v.text("ex_cc_pm_h", "Your moves from this position (${s.chesscom_synced_months.len()}m indexed)", kit.text_side_muted)
+                            let pmi = 0u64
+                            while pmi < s.chesscom_pos_moves.len() {
+                                let pm = s.chesscom_pos_moves[pmi]
+                                v.row_at("ex_cc_pm", pmi, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                                    v.on_click(Msg.ChessComPlayPosMove { index: pmi })
+                                    v.row("ccpm_s", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
+                                        v.text("ccpm_st", pm.san, kit.text_primary)
+                                    }
+                                    v.row("ccpm_c", ui.Box { w: .Fixed(44.0), h: .Hug, align: .Center }) { mut v =>
+                                        v.text("ccpm_ct", "${pm.total}", kit.text_side_muted)
+                                    }
+                                    let bar_tot: f32 = 120.0
+                                    let ww = (pm.w_pct.to_f32() / 100.0) * bar_tot
+                                    let dw = (pm.d_pct.to_f32() / 100.0) * bar_tot
+                                    let bw = std.num.max(0.0f32, bar_tot - ww - dw)
+                                    v.row("ccpm_b", ui.Box { w: .Fixed(bar_tot), h: .Fixed(8.0), gap: 0.0 }) { mut v =>
+                                        if ww > 0.5 { v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st }) }
+                                        if dw > 0.5 { v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st }) }
+                                        if bw > 0.5 { v.rect("bb", ui.Box { w: .Fixed(bw), h: .Fixed(8.0), style: bar_b_st }) }
+                                    }
+                                    v.text("ccpm_wdl", "${pm.w_pct}/${pm.d_pct}/${pm.b_pct}%", kit.text_side_muted)
+                                }
+                                pmi = pmi + 1u64
+                            }
                         }
                         if s.chesscom_games.is_empty() {
                             v.text("ex_cc_emp", "No completed games in ${s.chesscom_selected_month.replace("/", "-")}.", kit.text_muted)
                         } else if matched_idxs.is_empty() {
-                            v.text("ex_cc_nom", "No games match these filters.", kit.text_muted)
-                            v.row("ex_cc_c2", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
+                            let nom_txt = if s.chesscom_filter_position {
+                                "No synced Chess.com games reached this position."
+                            } else {
+                                "No games match these filters."
+                            }
+                            v.text("ex_cc_nom", nom_txt, kit.text_muted)
+                            v.row("ex_cc_c2", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
                                 v.button_styled("ex_cc_clr2", "Clear all filters", kit.tape_chip, Msg.ChessComClearFilters)
                             }
                         } else {
-                            v.text("ex_cc_cnt", "${matched_idxs.len()} of ${s.chesscom_games.len()} games", kit.text_side_muted)
+                            let scope_tag = if s.chesscom_synced_months.len() > 1u64 {
+                                " across ${s.chesscom_synced_months.len()} months"
+                            } else {
+                                ""
+                            }
+                            v.text("ex_cc_cnt", "${matched_idxs.len()} of ${s.chesscom_games.len()} games${scope_tag}", kit.text_side_muted)
                             v.col("ex_cc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 let mi = 0u64
                                 let lim = std.num.min(matched_idxs.len(), 24u64)

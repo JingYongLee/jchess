@@ -1491,5 +1491,40 @@ test "phase_e_hover_pv_preview_splitter_presets_and_maia2_payload" {
     assert app.chesscom_filter_color == 1u8 && app.chesscom_filter_tc == 1u8 && app.chesscom_filter_result == 1u8
     app.update(Msg.ChessComClearFilters)
     assert app.chesscom_filter_color == 0u8 && app.chesscom_filter_tc == 0u8 && app.chesscom_filter_result == 0u8
+
+    // 7. Local Chess.com EPD position filter + move stats + strictly serial multi-month sync
+    app.apply_chesscom_payload("CHESSCOM_ARCHIVES|Hikaru|2026/04,2026/03")
+    let _ = app.drain_host_effects()
+    app.apply_chesscom_payload(cc_p)
+    assert app.chesscom_synced_months.len() == 1u64
+    assert !app.chesscom_pos_entries.is_empty()
+
+    // Start serial sync -> skips already-synced 2026/04 and dispatches ONLY ONE request for 2026/03
+    app.update(Msg.ChessComStartSync)
+    assert app.chesscom_sync_active
+    let sync_effs = app.drain_host_effects()
+    assert sync_effs.len() == 1u64
+    assert sync_effs[0u64] is HostEffect.FetchChessComMonthGames { .. }
+
+    // Deliver 2026/03 (includes a duplicate of g/1 + a new Sicilian game g/3)
+    let cc_p2 = "CHESSCOM_GAMES|2026/03\nhttps://chess.com/g/1\tHikaru\t3200\tCarlsen\t3250\t1-0\tblitz\tchess\t2026-04-10\t1. e4 e5 *\nhttps://chess.com/g/3\tHikaru\t3200\tNepo\t3190\t1/2-1/2\tblitz\tchess\t2026-03-15\t1. e4 c5 *"
+    app.apply_chesscom_payload(cc_p2)
+    assert !app.chesscom_sync_active
+    assert app.chesscom_synced_months.len() == 2u64
+    assert app.chesscom_games.len() == 3u64
+
+    // Toggle "This position" on startpos -> 2 moves (e4 with 2 games, d4 with 1 game)
+    app.update(Msg.ChessComToggleFilterPosition)
+    assert app.chesscom_filter_position
+    assert app.chesscom_pos_games.len() == 3u64
+    assert app.chesscom_pos_moves.len() == 2u64
+    assert app.chesscom_pos_moves[0u64].san == "e4"
+    assert app.chesscom_pos_moves[0u64].total == 2u64
+
+    // Tap "e4" in Chess.com move stats -> plays 1. e4 on board and narrows matched games to 2 (g/1 & g/3)
+    app.update(Msg.ChessComPlayPosMove { index: 0u64 })
+    assert app.tree.cursor == 1u64
+    assert app.chesscom_pos_games.len() == 2u64
+    assert app.chesscom_pos_moves.len() == 2u64
     assert check_invariants(app).is_empty()
 }

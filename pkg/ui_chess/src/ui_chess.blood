@@ -249,6 +249,10 @@ pub enum Msg {
     ChessComCycleFilterColor
     ChessComCycleFilterTc
     ChessComCycleFilterResult
+    ChessComToggleFilterPosition
+    ChessComStartSync
+    ChessComStopSync
+    ChessComPlayPosMove { index: u64 }
     ChessComClearFilters
     PlayMastersMove { index: u64 }
     LoadMastersGame { index: u64 }
@@ -465,6 +469,7 @@ pub struct BoardApp {
     pub chesscom_filter_color: u8 = 0u8
     pub chesscom_filter_tc: u8 = 0u8
     pub chesscom_filter_result: u8 = 0u8
+    pub chesscom_filter_position: bool = false
     pub chesscom_filter_opponent: str = ""
     pub chesscom_sheet_mode: u8 = 0u8
     pub cloud_eval_enabled: bool = false
@@ -507,6 +512,13 @@ pub struct BoardApp {
     pub chesscom_archives: Vec<str> = Vec.new<str>()
     pub chesscom_selected_month: str = ""
     pub chesscom_games: Vec<ChessComGameItem> = Vec.new<ChessComGameItem>()
+    pub chesscom_pos_entries: Vec<ChessComPosEntry> = Vec.new<ChessComPosEntry>()
+    pub chesscom_synced_months: Vec<str> = Vec.new<str>()
+    pub chesscom_sync_active: bool = false
+    pub chesscom_sync_cursor: u64 = 0u64
+    pub chesscom_sync_target: u64 = 0u64
+    pub chesscom_pos_moves: Vec<ChessComMoveStat> = Vec.new<ChessComMoveStat>()
+    pub chesscom_pos_games: Vec<u64> = Vec.new<u64>()
     pub chesscom_status: ChessComLoadStatus = ChessComLoadStatus.Idle
     pub chesscom_req_gen: u64 = 0u64
     pub chesscom_req_active: bool = false
@@ -923,6 +935,58 @@ pub fn BoardApp.prune_invalid_sheets(mut s: BoardApp) {
     }
 }
 
+/// Recomputes cached Chess.com local EPD position move stats & matching game indices
+/// for the current board position and active filters.
+pub fn BoardApp.refresh_chesscom_pos_cache(mut s: BoardApp) {
+    if !s.chesscom_filter_position {
+        s.chesscom_pos_moves.clear()
+        s.chesscom_pos_games.clear()
+        return
+    }
+    let epd = s.current_position().to_epd()
+    let (mvs, gidxs) = query_chesscom_position(
+        epd,
+        s.chesscom_pos_entries.view_of(),
+        s.chesscom_games.view_of(),
+        s.chesscom_username,
+        s.chesscom_filter_color,
+        s.chesscom_filter_tc,
+        s.chesscom_filter_result,
+        s.chesscom_filter_opponent,
+    )
+    s.chesscom_pos_moves = move mvs
+    s.chesscom_pos_games = move gidxs
+}
+
+/// Strictly serial (ToS-compliant: 1 request at a time) Chess.com archive sync driver.
+priv fn BoardApp.dispatch_next_chesscom_sync_month(mut s: BoardApp) {
+    while s.chesscom_sync_cursor < s.chesscom_sync_target && s.chesscom_sync_cursor < s.chesscom_archives.len() {
+        let ym = s.chesscom_archives[s.chesscom_sync_cursor].clone()
+        s.chesscom_sync_cursor = s.chesscom_sync_cursor + 1u64
+        let already = for sm in s.chesscom_synced_months {
+            if sm == ym {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            s.chesscom_selected_month = ym.clone()
+            s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+            s.chesscom_req_active = true
+            s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: ym.clone() }
+            s.push_effect(HostEffect.FetchChessComMonthGames {
+                username: s.chesscom_username.clone(),
+                year_month: ym,
+            })
+            return
+        }
+    }
+    s.chesscom_sync_active = false
+    s.chesscom_req_active = false
+    s.chesscom_status = ChessComLoadStatus.Ready
+}
+
 /// Applies a response payload from the Desktop or Android Chess.com PubAPI client.
 pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
     // Drop stale async responses if the user explicitly tapped Forget after issuing a request.
@@ -931,6 +995,7 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
     }
     if payload.starts_with("CHESSCOM_ERR|") {
         s.chesscom_req_active = false
+        s.chesscom_sync_active = false
         let parts = std.text.split(payload, "|")
         let code = if parts.len() > 1u64 { parts[1u64].clone() } else { "NET" }
         let msg = if parts.len() > 2u64 { parts[2u64].clone() } else { "Could not reach Chess.com." }
@@ -949,6 +1014,11 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
         }
         s.chesscom_archives.clear()
         s.chesscom_games.clear()
+        s.chesscom_pos_entries.clear()
+        s.chesscom_synced_months.clear()
+        s.chesscom_pos_moves.clear()
+        s.chesscom_pos_games.clear()
+        s.chesscom_sync_active = false
         s.chesscom_selected_month = ""
         if parts.len() > 2u64 && !parts[2u64].trim().is_empty() {
             for m in std.text.split(parts[2u64], ",") {
@@ -982,7 +1052,11 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
             return
         }
         s.chesscom_req_active = false
-        s.chesscom_games.clear()
+        if !s.chesscom_sync_active {
+            s.chesscom_games.clear()
+            s.chesscom_pos_entries.clear()
+            s.chesscom_synced_months.clear()
+        }
         let first = true
         for line in payload.split("\n") {
             if first {
@@ -999,6 +1073,20 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
             let cols = std.text.split(line, "\t")
             if cols.len() >= 10u64 {
                 let ext_id = cols[0u64].clone()
+                let dup_loaded = if s.chesscom_sync_active && !ext_id.is_empty() {
+                    for eg in s.chesscom_games {
+                        if eg.external_id == ext_id {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if dup_loaded {
+                    continue
+                }
                 let already_saved = for sg in s.saved_games {
                     if sg.source == "chesscom" && !ext_id.is_empty() && sg.external_id == ext_id {
                         break true
@@ -1006,6 +1094,8 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
                 } else {
                     false
                 }
+                let pgn_clean = cols[9u64].replace("\\n", "\n")
+                let g_idx = s.chesscom_games.len()
                 s.chesscom_games.push(ChessComGameItem {
                     external_id: ext_id,
                     white: cols[1u64].clone(),
@@ -1016,12 +1106,32 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
                     time_class: cols[6u64].clone(),
                     rules: cols[7u64].clone(),
                     end_date: cols[8u64].clone(),
-                    pgn: cols[9u64].replace("\\n", "\n"),
+                    pgn: pgn_clean.clone(),
                     saved_locally: already_saved,
                 })
+                if cols[7u64] == "chess" && !pgn_clean.is_empty() {
+                    index_chesscom_game_positions(pgn_clean, g_idx, mut s.chesscom_pos_entries)
+                }
             }
         }
-        s.chesscom_status = ChessComLoadStatus.Ready
+        if !s.chesscom_selected_month.is_empty() {
+            let has_ym = for sm in s.chesscom_synced_months {
+                if sm == s.chesscom_selected_month {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_ym {
+                s.chesscom_synced_months.push(s.chesscom_selected_month.clone())
+            }
+        }
+        s.refresh_chesscom_pos_cache()
+        if s.chesscom_sync_active {
+            s.dispatch_next_chesscom_sync_month()
+        } else {
+            s.chesscom_status = ChessComLoadStatus.Ready
+        }
     }
 }
 
@@ -1259,6 +1369,7 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     s.tablebase = TablebaseState.Idle
     s.storage_dirty = true
     s.refresh_opening()
+    s.refresh_chesscom_pos_cache()
 }
 
 priv fn static_material_cp(pos: chess.Position) -> i32 {
@@ -3600,22 +3711,55 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.ChessComCycleFilterColor => {
             s.chesscom_filter_color = (s.chesscom_filter_color + 1u8) % 3u8
+            s.refresh_chesscom_pos_cache()
         },
         Msg.ChessComCycleFilterTc => {
             s.chesscom_filter_tc = (s.chesscom_filter_tc + 1u8) % 5u8
+            s.refresh_chesscom_pos_cache()
         },
         Msg.ChessComCycleFilterResult => {
             s.chesscom_filter_result = (s.chesscom_filter_result + 1u8) % 4u8
+            s.refresh_chesscom_pos_cache()
+        },
+        Msg.ChessComToggleFilterPosition => {
+            s.chesscom_filter_position = !s.chesscom_filter_position
+            s.refresh_chesscom_pos_cache()
+        },
+        Msg.ChessComStartSync => {
+            if !s.chesscom_username.is_empty() && !s.chesscom_archives.is_empty() && !s.chesscom_sync_active {
+                s.chesscom_sync_active = true
+                s.chesscom_sync_cursor = 0u64
+                s.chesscom_sync_target = std.num.min(s.chesscom_archives.len(), 24u64)
+                s.dispatch_next_chesscom_sync_month()
+            }
+        },
+        Msg.ChessComStopSync => {
+            s.chesscom_sync_active = false
+            s.chesscom_req_active = false
+            s.chesscom_status = ChessComLoadStatus.Ready
+        },
+        Msg.ChessComPlayPosMove { index } => {
+            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if index < s.chesscom_pos_moves.len() {
+                if parse_uci_squares(s.chesscom_pos_moves[index].uci) is .Some((from, to)) {
+                    let _ = try_move_squares(mut s, from, to)
+                }
+            }
         },
         Msg.ChessComClearFilters => {
             s.chesscom_filter_color = 0u8
             s.chesscom_filter_tc = 0u8
             s.chesscom_filter_result = 0u8
+            s.chesscom_filter_position = false
             s.chesscom_filter_opponent = ""
+            s.refresh_chesscom_pos_cache()
         },
         Msg.ChessComForgetUsername => {
             s.chesscom_req_gen = s.chesscom_req_gen + 1u64
             s.chesscom_req_active = false
+            s.chesscom_sync_active = false
             s.chesscom_username = ""
             s.chesscom_input = ""
             s.chesscom_input_rev = s.chesscom_input_rev + 1u64
@@ -3624,6 +3768,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.chesscom_archives.clear()
             s.chesscom_selected_month = ""
             s.chesscom_games.clear()
+            s.chesscom_pos_entries.clear()
+            s.chesscom_synced_months.clear()
+            s.chesscom_pos_moves.clear()
+            s.chesscom_pos_games.clear()
+            s.chesscom_filter_position = false
             s.chesscom_status = ChessComLoadStatus.Idle
             s.storage_dirty = true
         },

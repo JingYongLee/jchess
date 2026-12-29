@@ -1,0 +1,179 @@
+namespace ui_chess
+
+/// One mainline position occurrence inside a loaded/synced Chess.com game.
+pub struct ChessComPosEntry {
+    pub epd: str
+    pub next_san: str
+    pub next_uci: str
+    pub game_idx: u64
+}
+
+/// Aggregated next-move statistics from local Chess.com games reaching the current board EPD.
+pub struct ChessComMoveStat {
+    pub san: str
+    pub uci: str
+    pub white_wins: u64
+    pub draws: u64
+    pub black_wins: u64
+    pub total: u64
+    pub w_pct: u32
+    pub d_pct: u32
+    pub b_pct: u32
+}
+
+/// Parses a single Chess.com PGN and appends up to 40 mainline EPD occurrences into `entries`.
+pub fn index_chesscom_game_positions(
+    pgn: str,
+    game_idx: u64,
+    mut entries: Vec<ChessComPosEntry>,
+) {
+    if pgn.trim().is_empty() {
+        return
+    }
+    let parsed = try {
+        chess.parse_pgn(pgn)?
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => return
+    }
+    if parsed.tree.nodes.is_empty() {
+        return
+    }
+    let cur = 0u64
+    let ply = 0u64
+    while ply < 40u64 && cur < parsed.tree.nodes.len() {
+        let nd = parsed.tree.nodes[cur]
+        let epd = nd.pos.to_epd()
+        let next_san = ""
+        let next_uci = ""
+        let has_next = !nd.children.is_empty()
+        if has_next {
+            let nxt_id = nd.children[0u64]
+            if nxt_id < parsed.tree.nodes.len() {
+                let nxt = parsed.tree.nodes[nxt_id]
+                next_san = nxt.san.clone()
+                if nxt.mv is .Some(mv) {
+                    next_uci = mv.to_uci(nd.pos.chess960)
+                }
+            }
+        }
+        entries.push(ChessComPosEntry {
+            epd,
+            next_san,
+            next_uci,
+            game_idx,
+        })
+        if !has_next {
+            break
+        }
+        cur = nd.children[0u64]
+        ply = ply + 1u64
+    }
+}
+
+/// Queries the local Chess.com EPD index for all games reaching `target_epd` (respecting active
+/// color/speed/result/opponent filters) and returns `(top_moves_sorted, matching_game_indices)`.
+pub fn query_chesscom_position(
+    target_epd: str,
+    entries: [ChessComPosEntry],
+    games: [ChessComGameItem],
+    username: str,
+    filter_color: u8,
+    filter_tc: u8,
+    filter_result: u8,
+    opp_query: str,
+) -> (Vec<ChessComMoveStat>, Vec<u64>) {
+    let moves = Vec.new<ChessComMoveStat>()
+    let matched_games = Vec.new<u64>()
+
+    let ei = 0u64
+    while ei < entries.len() {
+        let e = entries[ei]
+        if e.epd == target_epd && e.game_idx < games.len() {
+            let g = games[e.game_idx]
+            if chesscom_game_matches(g, username, filter_color, filter_tc, filter_result, opp_query) {
+                let seen_g = false
+                let gi = 0u64
+                while gi < matched_games.len() {
+                    if matched_games[gi] == e.game_idx {
+                        seen_g = true
+                        break
+                    }
+                    gi = gi + 1u64
+                }
+                if !seen_g {
+                    matched_games.push(e.game_idx)
+                }
+
+                if !e.next_san.is_empty() && !e.next_uci.is_empty() {
+                    let is_w = g.result == "1-0"
+                    let is_b = g.result == "0-1"
+                    let is_d = !is_w && !is_b
+                    let found = false
+                    let mi = 0u64
+                    while mi < moves.len() {
+                        if moves[mi].uci == e.next_uci {
+                            if is_w {
+                                moves[mi].white_wins = moves[mi].white_wins + 1u64
+                            } else if is_b {
+                                moves[mi].black_wins = moves[mi].black_wins + 1u64
+                            } else if is_d {
+                                moves[mi].draws = moves[mi].draws + 1u64
+                            }
+                            moves[mi].total = moves[mi].total + 1u64
+                            found = true
+                            break
+                        }
+                        mi = mi + 1u64
+                    }
+                    if !found {
+                        moves.push(ChessComMoveStat {
+                            san: e.next_san.clone(),
+                            uci: e.next_uci.clone(),
+                            white_wins: if is_w { 1u64 } else { 0u64 },
+                            draws: if is_d { 1u64 } else { 0u64 },
+                            black_wins: if is_b { 1u64 } else { 0u64 },
+                            total: 1u64,
+                            w_pct: 0u32,
+                            d_pct: 0u32,
+                            b_pct: 0u32,
+                        })
+                    }
+                }
+            }
+        }
+        ei = ei + 1u64
+    }
+
+    // Compute W/D/L percentages and sort descending by total games (insertion sort; small N)
+    let i = 0u64
+    while i < moves.len() {
+        let tot = std.num.max(moves[i].total, 1u64)
+        let wp = ((moves[i].white_wins * 100u64) / tot).to_u32()
+        let bp = ((moves[i].black_wins * 100u64) / tot).to_u32()
+        let dp = if wp + bp <= 100u32 { 100u32 - wp - bp } else { 0u32 }
+        moves[i].w_pct = wp
+        moves[i].d_pct = dp
+        moves[i].b_pct = bp
+        i = i + 1u64
+    }
+    let si = 1u64
+    while si < moves.len() {
+        let sj = si
+        while sj > 0u64 && moves[sj].total > moves[sj - 1u64].total {
+            let tmp = moves[sj - 1u64].clone()
+            moves[sj - 1u64] = moves[sj].clone()
+            moves[sj] = tmp
+            sj = sj - 1u64
+        }
+        si = si + 1u64
+    }
+    let top = Vec.new<ChessComMoveStat>()
+    let ti = 0u64
+    let lim = std.num.min(moves.len(), 8u64)
+    while ti < lim {
+        top.push(moves[ti].clone())
+        ti = ti + 1u64
+    }
+
+    (move top, move matched_games)
+}
