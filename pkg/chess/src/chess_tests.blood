@@ -278,3 +278,89 @@ test "nested_variation_helpers_promote_and_delete_ops" {
     assert !t.is_attached(e5_id)
     assert !t.is_attached(nf3_main_old)
 }
+
+test "chess960_seven_special_castling_fixtures_and_halfmove" {
+    // 1. Stationary king (Kg1 + Rh1 -> g1h1), non-zero halfmove clock MUST increment (5 -> 6)
+    let p1 = Position.from_fen("4k3/8/8/8/8/8/8/6KR w H - 5 1")?
+    p1.chess960 = true
+    let m1 = legal_moves(p1)
+    let found1 = false
+    for m in m1 {
+        if m.is_castle() && m.to_uci(true) == "g1h1" {
+            let n1 = apply_move_unchecked(p1, m)
+            assert n1.halfmove == 6u32
+            assert n1.piece_at(Square { file: 6u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.King })
+            assert n1.piece_at(Square { file: 5u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.Rook })
+            found1 = true
+        }
+    }
+    assert found1
+
+    // 2. King-rook swap (Kf1 + Rg1 -> f1g1), halfmove increments (7 -> 8)
+    let p2 = Position.from_fen("4k3/8/8/8/8/8/8/5KR1 w G - 7 1")?
+    p2.chess960 = true
+    let found2 = false
+    for m in legal_moves(p2) {
+        if m.is_castle() && m.to_uci(true) == "f1g1" {
+            let n2 = apply_move_unchecked(p2, m)
+            assert n2.halfmove == 8u32
+            assert n2.piece_at(Square { file: 6u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.King })
+            assert n2.piece_at(Square { file: 5u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.Rook })
+            found2 = true
+        }
+    }
+    assert found2
+
+    // 3. Stationary rook (Ke1 + Rf1 -> e1f1), halfmove increments (9 -> 10)
+    let p3 = Position.from_fen("4k3/8/8/8/8/8/8/4KR2 w F - 9 1")?
+    p3.chess960 = true
+    let found3 = false
+    for m in legal_moves(p3) {
+        if m.is_castle() && m.to_uci(true) == "e1f1" {
+            let n3 = apply_move_unchecked(p3, m)
+            assert n3.halfmove == 10u32
+            found3 = true
+        }
+    }
+    assert found3
+
+    // 4. Queenside stationary king (Kc1 + Ra1 -> c1a1), halfmove increments (11 -> 12)
+    let p4 = Position.from_fen("4k3/8/8/8/8/8/8/R1K5 w A - 11 1")?
+    p4.chess960 = true
+    let found4 = false
+    for m in legal_moves(p4) {
+        if m.is_castle() && m.to_uci(true) == "c1a1" {
+            let n4 = apply_move_unchecked(p4, m)
+            assert n4.halfmove == 12u32
+            assert n4.piece_at(Square { file: 2u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.King })
+            assert n4.piece_at(Square { file: 3u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.Rook })
+            found4 = true
+        }
+    }
+    assert found4
+
+    // 5. Disambiguation: Kf1 + Rh1 has BOTH normal King move f1g1 AND castle f1h1
+    let p5 = Position.from_fen("4k3/8/8/8/8/8/8/5K1R w H - 3 1")?
+    p5.chess960 = true
+    let has_normal_g1 = false
+    let has_castle_h1 = false
+    for m in legal_moves(p5) {
+        if !m.is_castle() && m.to_uci(true) == "f1g1" { has_normal_g1 = true }
+        if m.is_castle() && m.to_uci(true) == "f1h1" { has_castle_h1 = true }
+    }
+    assert has_normal_g1 && has_castle_h1
+
+    // 6. Pinned rook (5KRr): black rook on h1 pins white rook on g1 -> castling is ILLEGAL
+    let p6 = Position.from_fen("4k3/8/8/8/8/8/8/5KRr w G - 4 1")?
+    p6.chess960 = true
+    for m in legal_moves(p6) {
+        assert !m.is_castle()
+    }
+
+    // 7. Missing friendly rook on declared castling file -> castling is ILLEGAL
+    let p7 = Position.from_fen("4k3/8/8/8/8/8/8/4K3 w H - 4 1")?
+    p7.chess960 = true
+    for m in legal_moves(p7) {
+        assert !m.is_castle()
+    }
+}

@@ -6,6 +6,8 @@ namespace ui_chess
 pub struct Premove {
     pub from: chess.Square
     pub to: chess.Square
+    pub promo: Option<chess.PieceKind> = .None
+    pub castle_rook_from: Option<chess.Square> = .None
 }
 
 priv fn push_ray(mut out: Vec<chess.Square>, f0: i32, r0: i32, df: i32, dr: i32) {
@@ -103,17 +105,60 @@ pub fn premove_targets(pos: chess.Position, from: chess.Square, side: chess.Side
                 }
                 df = df + 1i32
             }
-            // Castling premove targets if king is on home square and castling rights remain
-            if side == chess.Side.White && from.file == 4u8 && from.rank == 0u8 {
-                if pos.castling.white_king_side.is_some() { out.push(chess.Square { file: 6u8, rank: 0u8 }) }
-                if pos.castling.white_queen_side.is_some() { out.push(chess.Square { file: 2u8, rank: 0u8 }) }
-            } else if side == chess.Side.Black && from.file == 4u8 && from.rank == 7u8 {
-                if pos.castling.black_king_side.is_some() { out.push(chess.Square { file: 6u8, rank: 7u8 }) }
-                if pos.castling.black_queen_side.is_some() { out.push(chess.Square { file: 2u8, rank: 7u8 }) }
+            // Castling premove targets (standard & Chess960) if king is on home rank and rights remain
+            let home_rank: u8 = if side == chess.Side.White { 0u8 } else { 7u8 }
+            if from.rank == home_rank {
+                let ks_rf = if side == chess.Side.White { pos.castling.white_king_side } else { pos.castling.black_king_side }
+                let qs_rf = if side == chess.Side.White { pos.castling.white_queen_side } else { pos.castling.black_queen_side }
+                if ks_rf is .Some(rf) {
+                    let rsq = chess.Square { file: rf, rank: home_rank }
+                    if !out.contains(rsq) { out.push(rsq) }
+                    let gsq = chess.Square { file: 6u8, rank: home_rank }
+                    if !out.contains(gsq) { out.push(gsq) }
+                }
+                if qs_rf is .Some(rf) {
+                    let rsq = chess.Square { file: rf, rank: home_rank }
+                    if !out.contains(rsq) { out.push(rsq) }
+                    let csq = chess.Square { file: 2u8, rank: home_rank }
+                    if !out.contains(csq) { out.push(csq) }
+                }
             }
         },
     }
     out
+}
+
+/// Returns `true` iff `from -> to` is a pawn premove reaching the promotion rank.
+pub fn premove_needs_promo(pos: chess.Position, from: chess.Square, to: chess.Square, side: chess.Side) -> bool {
+    if pos.piece_at(from) is .Some(pc) {
+        if pc.side == side && pc.kind == chess.PieceKind.Pawn {
+            let promo_rank: u8 = if side == chess.Side.White { 7u8 } else { 0u8 }
+            return to.rank == promo_rank
+        }
+    }
+    false
+}
+
+/// Constructs a `Premove` capturing explicit promotion choice and Chess960 castling rook target.
+pub fn build_premove(
+    pos: chess.Position,
+    from: chess.Square,
+    to: chess.Square,
+    side: chess.Side,
+    promo: Option<chess.PieceKind>,
+) -> Premove {
+    let castle_rook_from: Option<chess.Square> = .None
+    if pos.piece_at(from) is .Some(pc) {
+        let home_rank: u8 = if side == chess.Side.White { 0u8 } else { 7u8 }
+        if pc.side == side && pc.kind == chess.PieceKind.King && from.rank == home_rank && to.rank == home_rank {
+            let ks_rf = if side == chess.Side.White { pos.castling.white_king_side } else { pos.castling.black_king_side }
+            let qs_rf = if side == chess.Side.White { pos.castling.white_queen_side } else { pos.castling.black_queen_side }
+            if ks_rf == .Some(to.file) || qs_rf == .Some(to.file) {
+                castle_rook_from = .Some(to)
+            }
+        }
+    }
+    Premove { from, to, promo, castle_rook_from }
 }
 
 /// Returns `true` iff `from -> to` is an unobstructed Lichess-style premove for `side`.

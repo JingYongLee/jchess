@@ -1679,3 +1679,72 @@ test "slice2 takeback branch pgn, chess960 headers, auto-save and resume" {
     assert app2.play.clock.black_ms == 295_000i64
     assert check_invariants(app2).is_empty()
 }
+
+test "slice3 ble premove ordering, chess960 highlights & queue-time promo premove" {
+    // 1. BLE premove ordering: incoming move commits seq=1 + clock BEFORE premove sends seq=2
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.BluetoothPeer
+    app.play.human_side = chess.Side.Black
+    app.play.ble_match_id = 77u64
+    app.play.tc = TimeControl { base_ms: 300_000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    app.play.clock = ClockState.for_tc(app.play.tc)
+    app.ble = BleSessionState.Playing { role: BleRole.Guest, peer_name: "Host", seq: 0u32, pending_offer: false }
+
+    // Queue Black premove e7e5 while it is White's turn
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 6u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 4u8 } })
+    assert app.play.premove.is_some()
+    let _ = app.drain_host_effects()
+
+    // Receive White's 1. e4 (seq=1, white_ms=291000, black_ms=300000)
+    app.apply_ble_payload("BLE_MOVE|77|1|e2e4|291000|300000")
+    // Incoming clock (291000) committed, premove executed as ply 2, and BLE reply sent with seq=2!
+    assert app.tree.branch_path().len() == 3u64
+    assert app.play.clock.white_ms == 291_000i64
+    assert app.play.premove.is_none()
+    if app.ble is BleSessionState.Playing { seq, .. } {
+        assert seq == 2u32
+    } else {
+        assert false
+    }
+    let effs = app.drain_host_effects()
+    let saw_reply = false
+    for e in effs {
+        if e is HostEffect.BleSendMove { uci } {
+            assert uci.starts_with("77|2|e7e5|291000|")
+            saw_reply = true
+        }
+    }
+    assert saw_reply
+
+    // 2. Chess960 stationary-king castle highlight: Kg1 + Rh1 includes h1 in legal_targets_for(g1)
+    let p960 = try { chess.Position.from_fen("4k3/8/8/8/8/8/8/6KR w H - 5 1")? } catch { chess.FenError { .. } => chess.Position.startpos() }
+    p960.chess960 = true
+    let app960 = BoardApp.new()
+    app960.tree = chess.MoveTree.new(p960)
+    let tgts = app960.legal_targets_for(chess.Square { file: 6u8, rank: 0u8 })
+    assert tgts.contains(chess.Square { file: 7u8, rank: 0u8 })
+
+    // 3. Queue-time promotion premove when auto_queen == false
+    let p_pr = try { chess.Position.from_fen("4k3/P7/8/8/8/8/8/4K3 b - - 0 1")? } catch { chess.FenError { .. } => chess.Position.startpos() }
+    let app_pr = BoardApp.new()
+    app_pr.tree = chess.MoveTree.new(p_pr)
+    app_pr.play.mode = AppMode.Playing
+    app_pr.play.opponent = PlayOpponent.Stockfish
+    app_pr.play.human_side = chess.Side.White
+    app_pr.play.auto_queen = false
+    app_pr.play.natural_ai_pacing = false
+    // Tap a7 -> a8 on Black's turn -> opens promotion picker at queue time!
+    app_pr.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 6u8 } })
+    app_pr.update(Msg.TapSquare { sq: chess.Square { file: 0u8, rank: 7u8 } })
+    assert app_pr.interaction is BoardInteraction.Promoting { .. }
+    app_pr.update(Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
+    assert app_pr.interaction == BoardInteraction.Idle
+    assert app_pr.play.premove is .Some(Premove { promo: .Some(chess.PieceKind.Knight), .. })
+    // When Black plays e8f8, White's Knight promotion premove executes immediately with no picker!
+    assert app_pr.enqueue_ai_move("e8f8")
+    assert app_pr.tree.branch_path().len() == 3u64
+    assert app_pr.current_position().piece_at(chess.Square { file: 0u8, rank: 7u8 }) == .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Knight })
+    assert check_invariants(app_pr).is_empty()
+}
