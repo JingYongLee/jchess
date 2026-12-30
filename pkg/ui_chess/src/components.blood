@@ -702,7 +702,7 @@ pub fn draw_engine_strip(
     }
     draw_hairline(mut v, kit, "es_div")
     let cfg_pvs: u64 = std.num.clamp(s.multipv.to_i64(), 1i64, 5i64).to_u64()
-    let max_pvs: u64 = if is_compact { 0u64 } else if s.active_tab != PanelTab.Moves { 1u64 } else { cfg_pvs }
+    let max_pvs: u64 = if s.active_tab != PanelTab.Moves { 1u64 } else { cfg_pvs }
     let pv_count = std.num.min(s.live_analysis.pvs.len(), max_pvs)
     v.col("engine_strip", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
         v.row("es_hdr", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
@@ -754,6 +754,25 @@ pub fn draw_engine_strip(
                     v.text("eval_badge", term_badge, kit.eval_white_text)
                 }
                 v.text("pv_line", st_msg, kit.text_muted)
+            }
+        } else if is_compact {
+            let pv0 = s.live_analysis.pvs[0u64]
+            let sc0 = format_eval_label(pv0.score)
+            let white_adv0 = match pv0.score {
+                engine.Score.Cp { white_cp } => white_cp >= 0i32,
+                engine.Score.Mate { white_mate } => white_mate > 0i32,
+            }
+            let pill_bg0 = if white_adv0 { kit.eval_white_box } else { kit.eval_black_box }
+            let pill_tx0 = if white_adv0 { kit.eval_white_text } else { kit.eval_black_text }
+            let line_san0 = format_pv_preview(pos, pv0.pv_uci.view_of(), 3u64)
+            v.row("es_compact_row", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center, style: kit.pv_row_best }) { mut v =>
+                v.on_click(Msg.OpenSheet { kind: SheetKind.FullVariations })
+                v.row("ev_p0", ui.Box { w: .Fixed(44.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: pill_bg0 }) { mut v =>
+                    v.text("eval_badge", sc0, pill_tx0)
+                }
+                v.row("ln_g0", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("pv_line", line_san0, kit.text_primary)
+                }
             }
         } else {
             let max_list_h: f32 = if pv_count > 3u64 { 118.0 } else { 106.0 }

@@ -41,9 +41,12 @@ pub fn apply_vrt_preset(mut app: BoardApp, is_release_build: bool, preset_id: st
     app.play = PlaySession.idle()
     app.board_theme = BoardTheme.Green
     app.surface_mode = SurfaceMode.Dark
-    let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
+    let imported = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
+    if !imported {
+        return false
+    }
     app.update(Msg.StepEnd)
-    // Seed deterministic engine analysis lines so VRT captures are rich and non-flaky.
+    // Inject deterministic engine analysis lines through AnalysisInbox (matching ui_harness).
     let pvs = Vec.new<engine.PvLine>()
     pvs.push(engine.PvLine {
         rank: 1u32,
@@ -63,10 +66,14 @@ pub fn apply_vrt_preset(mut app: BoardApp, is_release_build: bool, preset_id: st
         pv_uci: ["f1e2", "e7e5", "d4b3", "f8e7", "e1g1"],
         wdl: .Some(engine.Wdl { win: 240u16, draw: 635u16, loss: 125u16 }),
     })
-    app.live_analysis.has_eval = true
-    app.live_analysis.pvs = move pvs
-    app.live_analysis.best_uci = .Some("c1e3")
-    app.live_analysis.white_win_pct = 55.2
+    let snap = engine.AnalysisSnapshot {
+        gen: app.analysis_inbox.focus_gen,
+        engine_name: "Stockfish 19",
+        pvs: move pvs,
+        bestmove: .Some("c1e3"),
+    }
+    app.analysis_inbox.post_snapshot(move snap)
+    let _ = app.pump_analysis()
 
     if id == "analysis_light" {
         app.surface_mode = SurfaceMode.Light

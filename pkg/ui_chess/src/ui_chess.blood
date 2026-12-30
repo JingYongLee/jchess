@@ -32,6 +32,8 @@ pub enum SheetKind {
     ChessComImport
     CommandPalette
     BroadcastBrowser
+    GameDatabase
+    RepertoireTrainer
 }
 
 /// Stable semantic scroll-container key per `SheetKind` (never derived from dynamic titles),
@@ -60,6 +62,8 @@ pub fn SheetKind.scroll_key(kind: SheetKind) -> str {
         SheetKind.ChessComImport => "sheet_scroll_chesscom_import",
         SheetKind.CommandPalette => "sheet_scroll_command_palette",
         SheetKind.BroadcastBrowser => "sheet_scroll_broadcast_browser",
+        SheetKind.GameDatabase => "sheet_scroll_game_database",
+        SheetKind.RepertoireTrainer => "sheet_scroll_repertoire_trainer",
     }
 }
 
@@ -858,12 +862,69 @@ priv fn BoardApp.init_sheet_on_enter(mut s: BoardApp, kind: SheetKind) {
 
 /// Closes all open sheets, clears the navigation back-stack, and resets drag/settle state.
 pub fn BoardApp.close_all_sheets(mut s: BoardApp) {
+    let was_sidebar_sheet = match s.sheet {
+        SheetState.Open { kind } => kind == SheetKind.GameDatabase
+            || kind == SheetKind.RepertoireTrainer
+            || kind == SheetKind.BroadcastBrowser,
+        SheetState.Closed => false,
+    }
     s.sheet = SheetState.Closed
     s.sheet_back_stack.clear()
     s.sheet_dragging = false
     s.sheet_drag_dy = 0.0
     s.sheet_settle = SheetSettleState.Idle
     s.play_setup_step = 0u8
+    if was_sidebar_sheet {
+        s.desktop_sidebar_open = false
+    }
+}
+
+/// Centralized Desktop sidebar opener shared by left rail, `Ctrl+B`, Command Palette, and fallback sheets.
+/// Derives inline drawer (`>= 1280dp`) vs fallback compact sheet (`< 1280dp`) from one logical state.
+pub fn BoardApp.open_desktop_sidebar_tab(mut s: BoardApp, tab: u8) {
+    s.desktop_sidebar_tab = tab
+    s.desktop_sidebar_open = true
+    if s.viewport_w >= 1280.0 {
+        if s.sheet is SheetState.Open { kind } {
+            if kind == SheetKind.GameDatabase || kind == SheetKind.RepertoireTrainer || kind == SheetKind.BroadcastBrowser {
+                s.sheet = SheetState.Closed
+                s.sheet_back_stack.clear()
+            }
+        }
+    } else {
+        let target_sheet = if tab == 0u8 {
+            SheetKind.GameDatabase
+        } else if tab == 1u8 {
+            SheetKind.RepertoireTrainer
+        } else {
+            SheetKind.BroadcastBrowser
+        }
+        s.open_sheet_root(target_sheet)
+    }
+    if tab == 0u8 {
+        s.push_effect(HostEffect.QueryRefDb { epd: s.current_position().to_epd() })
+    } else if tab == 1u8 {
+        s.push_effect(HostEffect.RefreshSrsCards)
+    } else if tab == 2u8 {
+        if s.broadcast.nav == BroadcastNav.Closed {
+            s.broadcast.nav = BroadcastNav.TournamentList
+        }
+        if s.broadcast_rounds.is_empty() && s.broadcast.tournaments.is_empty() {
+            s.broadcast.loading_list = true
+            let _ = s.broadcast.next_req(BroadcastReqKind.List, "", "")
+            s.push_effect(HostEffect.FetchBroadcasts)
+        }
+    }
+}
+
+pub fn BoardApp.close_desktop_sidebar(mut s: BoardApp) {
+    s.desktop_sidebar_open = false
+    if s.sheet is SheetState.Open { kind } {
+        if kind == SheetKind.GameDatabase || kind == SheetKind.RepertoireTrainer || kind == SheetKind.BroadcastBrowser {
+            s.sheet = SheetState.Closed
+            s.sheet_back_stack.clear()
+        }
+    }
 }
 
 /// Opens a root-level sheet, clearing any previous back-stack.
@@ -4930,35 +4991,20 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.arrow_overlay_key = ""
         },
         Msg.ToggleDesktopSidebar => {
-            if s.viewport_w >= 1280.0 {
-                s.desktop_sidebar_open = !s.desktop_sidebar_open
+            if s.desktop_sidebar_open {
+                s.close_desktop_sidebar()
+            } else {
+                s.open_desktop_sidebar_tab(s.desktop_sidebar_tab)
             }
         },
         Msg.CloseDesktopSidebar => {
-            s.desktop_sidebar_open = false
+            s.close_desktop_sidebar()
         },
         Msg.SelectDesktopSidebar { tab } => {
-            if s.viewport_w < 1280.0 {
-                s.desktop_sidebar_open = false
-            } else if s.desktop_sidebar_open && s.desktop_sidebar_tab == tab {
-                s.desktop_sidebar_open = false
+            if s.desktop_sidebar_open && s.desktop_sidebar_tab == tab {
+                s.close_desktop_sidebar()
             } else {
-                s.desktop_sidebar_tab = tab
-                s.desktop_sidebar_open = true
-                if tab == 0u8 {
-                    s.push_effect(HostEffect.QueryRefDb { epd: s.current_position().to_epd() })
-                } else if tab == 1u8 {
-                    s.push_effect(HostEffect.RefreshSrsCards)
-                } else if tab == 2u8 {
-                    if s.broadcast.nav == BroadcastNav.Closed {
-                        s.broadcast.nav = BroadcastNav.TournamentList
-                    }
-                    if s.broadcast_rounds.is_empty() && s.broadcast.tournaments.is_empty() {
-                        s.broadcast.loading_list = true
-                        let _ = s.broadcast.next_req(BroadcastReqKind.List, "", "")
-                        s.push_effect(HostEffect.FetchBroadcasts)
-                    }
-                }
+                s.open_desktop_sidebar_tab(tab)
             }
         },
         Msg.SelectDesktopTopTab { tab } => {
@@ -4979,6 +5025,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let pgn = s.ref_db_games[index].pgn.clone()
                 if !pgn.is_empty() {
                     let _ = s.import_pgn(pgn)
+                    if s.sheet == (SheetState.Open { kind: SheetKind.GameDatabase }) {
+                        s.close_desktop_sidebar()
+                    }
                 }
             }
         },
@@ -4996,6 +5045,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.active_srs_card_id = card.id
                     s.active_srs_expected_uci = card.expected_uci.clone()
                     s.active_srs_feedback = "Drill: find the move for ${card.line_name}"
+                    if s.sheet == (SheetState.Open { kind: SheetKind.RepertoireTrainer }) {
+                        s.close_desktop_sidebar()
+                    }
                 }
             }
         },
@@ -8770,6 +8822,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 v.on_key(.Space, ui.Mods {}, Msg.TapSquare { sq })
                                             } else {
                                                 v.on_click(Msg.TapSquare { sq })
+                                                v.describe_label("${file_chars[file.to_u64()]}${rank_chars[rank.to_u64()]}")
                                             }
                                             if s.arrow_overlay_id.is_none() {
                                                 if best_dest == .Some(sq) {
@@ -9148,6 +9201,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 v.on_key(.Space, ui.Mods {}, Msg.TapSquare { sq })
                                             } else {
                                                 v.on_click(Msg.TapSquare { sq })
+                                                v.describe_label("${file_chars[file.to_u64()]}${rank_chars[rank.to_u64()]}")
                                             }
                                             if s.arrow_overlay_id.is_none() {
                                                 if best_dest == .Some(sq) {
@@ -9644,6 +9698,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.CommandMenu => "Menu",
                     SheetKind.CommandPalette => "Command Palette",
                     SheetKind.BroadcastBrowser => "Live Broadcasts",
+                    SheetKind.GameDatabase => "Game Database",
+                    SheetKind.RepertoireTrainer => "Repertoire Trainer",
                     SheetKind.FullVariations => "${s.running_engine_label()} - Full Lines",
                     SheetKind.BoardEditor => "Board Editor",
                     SheetKind.PlaySetup => "Play Game",
@@ -11189,6 +11245,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         SheetKind.BroadcastBrowser => {
                             if s.input_modality == InputModality.PointerDesktop {
                                 draw_desktop_broadcast_browser(mut v, kit, s)
+                            }
+                        },
+                        SheetKind.GameDatabase => {
+                            if s.input_modality == InputModality.PointerDesktop {
+                                draw_desktop_game_database_body(mut v, kit, s)
+                            }
+                        },
+                        SheetKind.RepertoireTrainer => {
+                            if s.input_modality == InputModality.PointerDesktop {
+                                draw_desktop_repertoire_body(mut v, kit, s)
                             }
                         },
                     }

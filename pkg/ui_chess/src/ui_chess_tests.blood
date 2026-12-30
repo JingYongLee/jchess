@@ -3028,3 +3028,40 @@ test "fold continuity preserves promotion, selection, sheet stack and enforces m
     assert !budget.desktop_chrome
     assert check_invariants(app).is_empty()
 }
+
+test "modality_firewall_contradictory_input_and_sidebar_fallback_sheets" {
+    // Contradictory input: LayoutMode.Desktop + TouchMobile MUST NOT leak desktop chrome
+    let b_contra = compute_desktop_layout_budget(1440.0, 900.0, LayoutMode.Desktop, InputModality.TouchMobile, true)
+    assert !b_contra.desktop_chrome
+    assert !b_contra.show_rail
+    assert !b_contra.show_drawer
+
+    // Desktop < 1280dp: sidebar tabs open dedicated fallback sheets and emit effects
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    app.layout_mode = LayoutMode.Desktop
+    app.viewport_w = 1120.0
+    app.viewport_h = 720.0
+
+    app.update(Msg.SelectDesktopSidebar { tab: 1u8 })
+    assert app.desktop_sidebar_open
+    assert app.sheet == SheetState.Open { kind: SheetKind.RepertoireTrainer }
+    app.update(Msg.CloseSheet)
+    assert !app.desktop_sidebar_open
+    assert app.sheet == SheetState.Closed
+
+    app.update(Msg.SelectDesktopSidebar { tab: 0u8 })
+    assert app.sheet == SheetState.Open { kind: SheetKind.GameDatabase }
+    app.update(Msg.SelectDesktopSidebar { tab: 2u8 })
+    assert app.sheet == SheetState.Open { kind: SheetKind.BroadcastBrowser }
+    app.update(Msg.CloseDesktopSidebar)
+    assert !app.desktop_sidebar_open
+    assert app.sheet == SheetState.Closed
+
+    // Verify VRT preset advances to Najdorf ply 10 and seeds deterministic engine PVs
+    let vrt = BoardApp.new()
+    assert apply_vrt_preset(mut vrt, false, "analysis_dark")
+    assert vrt.tree.branch_path().len() == 11u64
+    assert vrt.live_analysis.has_eval
+    assert vrt.live_analysis.pvs.len() == 2u64
+}

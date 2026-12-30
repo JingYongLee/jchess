@@ -76,11 +76,8 @@ pub fn compute_desktop_layout_budget(
     input: InputModality,
     sidebar_open: bool,
 ) -> DesktopLayoutBudget {
-    let eff_input = if input == InputModality.PointerDesktop || layout_mode == LayoutMode.Desktop {
-        InputModality.PointerDesktop
-    } else {
-        InputModality.TouchMobile
-    }
+    let _ = layout_mode
+    let eff_input = input
     let sc = classify_window_size(w, h, eff_input)
     let desktop_chrome = eff_input == InputModality.PointerDesktop
     let show_rail = desktop_chrome && (sc == WindowSizeClass.StandardDesktop || sc == WindowSizeClass.WideDesktop)
@@ -650,20 +647,21 @@ priv fn draw_rail_svg_item(
 pub fn draw_desktop_icon_rail(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, can_show_drawer: bool) {
     v.row("desk_rail_wrap", ui.Box { w: .Fixed(53.0), h: .Fill, gap: 0.0 }) { mut v =>
         v.col("desk_rail", ui.Box { w: .Fixed(52.0), h: .Fill, gap: 4.0, align: .Center, style: kit.desk_rail }) { mut v =>
-            let drawer_vis = can_show_drawer && s.desktop_sidebar_open
+            let _ = can_show_drawer
+            let drawer_vis = s.desktop_sidebar_open
             let board_act = !drawer_vis
-            let rep_act = drawer_vis && s.desktop_sidebar_tab == 1u8
-            let db_act = drawer_vis && s.desktop_sidebar_tab == 0u8
-            let bc_act = drawer_vis && s.desktop_sidebar_tab == 2u8
+            let rep_act = (drawer_vis && s.desktop_sidebar_tab == 1u8)
+                || s.sheet == SheetState.Open { kind: SheetKind.RepertoireTrainer }
+            let db_act = (drawer_vis && s.desktop_sidebar_tab == 0u8)
+                || s.sheet == SheetState.Open { kind: SheetKind.GameDatabase }
+            let bc_act = (drawer_vis && s.desktop_sidebar_tab == 2u8)
+                || s.sheet == SheetState.Open { kind: SheetKind.BroadcastBrowser }
 
             draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_board", IconId.BoardGrid, "B", "Analysis board", board_act, Msg.CloseDesktopSidebar)
             draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_play", IconId.PlayPawn, "P", "Play a game", false, Msg.OpenSheet { kind: SheetKind.PlaySetup })
-            let rep_msg = if can_show_drawer { Msg.SelectDesktopSidebar { tab: 1u8 } } else { Msg.OpenSheet { kind: SheetKind.SavedGames } }
-            let db_msg = if can_show_drawer { Msg.SelectDesktopSidebar { tab: 0u8 } } else { Msg.OpenSheet { kind: SheetKind.SavedGames } }
-            let bc_msg = if can_show_drawer { Msg.SelectDesktopSidebar { tab: 2u8 } } else { Msg.OpenSheet { kind: SheetKind.BroadcastBrowser } }
-            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_rep", IconId.Repertoire, "R", "Repertoire trainer", rep_act, move rep_msg)
-            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_db", IconId.Database, "D", "Game database", db_act, move db_msg)
-            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_bc", IconId.Broadcast, "L", "Live broadcasts", bc_act, move bc_msg)
+            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_rep", IconId.Repertoire, "R", "Repertoire trainer", rep_act, Msg.SelectDesktopSidebar { tab: 1u8 })
+            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_db", IconId.Database, "D", "Game database", db_act, Msg.SelectDesktopSidebar { tab: 0u8 })
+            draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_bc", IconId.Broadcast, "L", "Live broadcasts", bc_act, Msg.SelectDesktopSidebar { tab: 2u8 })
             v.col("rail_sp", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
             draw_rail_svg_item(mut v, kit, s.icon_atlas, "rail_set", IconId.Settings, "S", "Settings", false, Msg.OpenSheet { kind: SheetKind.Settings })
         }
@@ -1154,6 +1152,53 @@ pub fn draw_desktop_broadcast_browser(mut v: ui.View<Msg>, kit: UiKit, s: BoardA
     }
 }
 
+/// Shared Game Database body used by both the `>= 1280dp` inline drawer and the `< 1280dp` fallback sheet.
+pub fn draw_desktop_game_database_body(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if s.ref_db_games.is_empty() {
+        v.text("db_emp", "No local PGN games indexed for this position yet.", kit.text_muted)
+    } else {
+        let i = 0u64
+        let lim = std.num.min(s.ref_db_games.len(), 12u64)
+        while i < lim {
+            let g = s.ref_db_games[i]
+            if i > 0u64 { v.rect("db_h_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep }) }
+            draw_menu_row(mut v, kit, "db_g_${i}", "${g.white} vs ${g.black}", "${g.eco} · ${g.result}", false, Msg.LoadRefDbGame { index: i })
+            i = i + 1u64
+        }
+    }
+    v.row("db_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.button_styled("db_idx", "+ Index current game", kit.btn_default, Msg.IndexCurrentGameIntoRefDb)
+        v.button_styled("db_imp", "Paste PGN", kit.desk_tab_idle, Msg.RequestClipboardImport)
+    }
+}
+
+/// Shared Repertoire Trainer body used by both the `>= 1280dp` inline drawer and the `< 1280dp` fallback sheet.
+pub fn draw_desktop_repertoire_body(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if !s.active_srs_feedback.is_empty() {
+        v.row("rep_fb", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_best }) { mut v =>
+            v.text("rep_fbt", s.active_srs_feedback, kit.text_primary)
+        }
+    }
+    if s.repertoire_cards.is_empty() {
+        v.text("rep_emp", "Save lines to practice with spaced repetition.", kit.text_muted)
+    } else {
+        let ri = 0u64
+        let lim = std.num.min(s.repertoire_cards.len(), 10u64)
+        while ri < lim {
+            let card = s.repertoire_cards[ri]
+            v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
+                v.on_click(Msg.PracticeRepertoireCard { index: ri })
+                v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("rc_t", "${card.line_name} · ${card.expected_san}", kit.text_primary)
+                }
+                v.text("rc_lv", "Lv.${card.srs_level}", kit.desk_eval_col)
+            }
+            ri = ri + 1u64
+        }
+    }
+    v.button_styled("rep_add", "+ Save current move", kit.btn_default, Msg.AddCurrentToRepertoire)
+}
+
 /// Renders the flat 260dp Collapsible Left Drawer (`Ctrl+B` or clicking Rail icons) on `>= 1280dp` Desktop windows.
 pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     v.row("desk_left_wrap", ui.Box { w: .Fixed(261.0), h: .Fill, gap: 0.0 }) { mut v =>
@@ -1174,46 +1219,9 @@ pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             v.rect("dl_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
             v.scroll("dl_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
                 if s.desktop_sidebar_tab == 0u8 {
-                    if s.ref_db_games.is_empty() {
-                        v.text("db_emp", "No local PGN games indexed for this position yet.", kit.text_muted)
-                    } else {
-                        let i = 0u64
-                        let lim = std.num.min(s.ref_db_games.len(), 12u64)
-                        while i < lim {
-                            let g = s.ref_db_games[i]
-                            if i > 0u64 { v.rect("db_h_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep }) }
-                            draw_menu_row(mut v, kit, "db_g_${i}", "${g.white} vs ${g.black}", "${g.eco} · ${g.result}", false, Msg.LoadRefDbGame { index: i })
-                            i = i + 1u64
-                        }
-                    }
-                    v.row("db_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                        v.button_styled("db_idx", "+ Index current game", kit.btn_default, Msg.IndexCurrentGameIntoRefDb)
-                        v.button_styled("db_imp", "Paste PGN", kit.desk_tab_idle, Msg.RequestClipboardImport)
-                    }
+                    draw_desktop_game_database_body(mut v, kit, s)
                 } else if s.desktop_sidebar_tab == 1u8 {
-                    if !s.active_srs_feedback.is_empty() {
-                        v.row("rep_fb", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_best }) { mut v =>
-                            v.text("rep_fbt", s.active_srs_feedback, kit.text_primary)
-                        }
-                    }
-                    if s.repertoire_cards.is_empty() {
-                        v.text("rep_emp", "Save lines to practice with spaced repetition.", kit.text_muted)
-                    } else {
-                        let ri = 0u64
-                        let lim = std.num.min(s.repertoire_cards.len(), 10u64)
-                        while ri < lim {
-                            let card = s.repertoire_cards[ri]
-                            v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
-                                v.on_click(Msg.PracticeRepertoireCard { index: ri })
-                                v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                    v.text("rc_t", "${card.line_name} · ${card.expected_san}", kit.text_primary)
-                                }
-                                v.text("rc_lv", "Lv.${card.srs_level}", kit.desk_eval_col)
-                            }
-                            ri = ri + 1u64
-                        }
-                    }
-                    v.button_styled("rep_add", "+ Save current move", kit.btn_default, Msg.AddCurrentToRepertoire)
+                    draw_desktop_repertoire_body(mut v, kit, s)
                 } else {
                     draw_desktop_broadcast_browser(mut v, kit, s)
                 }
