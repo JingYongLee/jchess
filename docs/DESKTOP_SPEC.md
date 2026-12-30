@@ -78,7 +78,7 @@ Every `chess.MoveNode` in [`pkg/chess/src/tree.blood`](../pkg/chess/src/tree.blo
 - **Mouse Interactions:** Right-click drag draws colored arrows; right-click square toggles colored highlight; drag board resize divider tracks 1:1.
 - **Honest Running Engine Identity:** `BoardApp.running_engine_label()` always displays the actual spawned UCI engine binary (e.g. `Stockfish 19`) rather than mislabeling a fallback binary.
 - **Non-Blocking Background Weight Downloads:** `scripts/desktop_host_helper.py` streams Maia-2 (`~42 MB`) and Lc0 (`~35 MB`) weights in a detached background worker into `~/.local/share/jchess/weights/`, driving live `ui_kit.DownloadPhase` progress & shimmer animations in the Engines sheet.
-- **Linux BlueZ D-Bus Nearby Match:** Uses the exact GATT UUIDs from `BleChessTransport.kt` (`9b2d0001/0002/0003-6a63-6865-7373-626c65676174`) via [`scripts/bluez_ble_bridge.py`](../scripts/bluez_ble_bridge.py) for direct offline Desktop ↔ Android BLE matches.
+- **Linux BlueZ D-Bus Nearby Match:** Uses the exact GATT UUIDs from `BleChessTransport.kt` (`9b2d0001/0002/0003-6a63-6865-7373-626c65676174`) via the native C `sd-bus` helper [`native/bluez_ble_bridge.c`](../native/bluez_ble_bridge.c) (packaged as `bin/jchess-ble-bridge`) for direct offline Desktop ↔ Android BLE matches.
 
 ---
 
@@ -88,5 +88,5 @@ Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` package Linu
 
 1. Downloads and SHA-256 verifies official **`wgpu-native v29.0.1.1`** (`wgpu-linux-x86_64-release.zip`).
 2. Installs `webgpu/webgpu.h` and `webgpu/wgpu.h` into `/usr/include/webgpu` and compiles `pkg/app_desktop/` with `clang-19+` (required for C23 `#embed` in `shaders_wgsl.h`), mandatory `-DUI_LINUX_HAS_WGPU=1`, and relocatable `-Wl,-rpath,'$ORIGIN/lib'`.
-3. Bundles `lib/libwgpu_native.so` inside `jchess-linux-x86_64.tar.gz` alongside `jchess-desktop`, `assets/`, `scripts/desktop_host_helper.py`, and `scripts/bluez_ble_bridge.py` (leaving host Vulkan loader/drivers to the OS/NixOS wrapper).
+3. Bundles `lib/libwgpu_native.so` inside `jchess-linux-x86_64.tar.gz` alongside `jchess-desktop`, `assets/`, `scripts/desktop_host_helper.py`, and `bin/jchess-ble-bridge` (leaving host Vulkan loader/drivers to the OS/NixOS wrapper).
 4. Removes build-time `wgpu-native` files, unpacks the tarball into a clean directory, verifies `readelf -d` + `ldd` resolve `$ORIGIN/lib/libwgpu_native.so`, and runs `./jchess-desktop --headless-render ... --frames 2` on Mesa software Vulkan (`lavapipe`), asserting a valid non-empty rendered PNG.

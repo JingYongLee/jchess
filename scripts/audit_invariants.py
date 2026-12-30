@@ -342,6 +342,48 @@ def check_ios_parity() -> None:
         print("OK: native/patricia.json declares verified MIT license")
 
 
+def check_doc_catalog_sync() -> None:
+    """Verify docs/UI_STATES_CATALOG.md, README counts, and relative markdown links never drift."""
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/gen_ui_catalog.py"), "--check"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        fail(res.stderr.strip() or "scripts/gen_ui_catalog.py --check failed")
+
+    from gen_ui_catalog import parse_states
+
+    states_src = (ROOT / "pkg/ui_harness/src/states.blood").read_text(encoding="utf-8")
+    expected_count = len(parse_states(states_src))
+    for doc_rel in ("README.md", "pkg/ui_harness/README.md"):
+        doc_text = (ROOT / doc_rel).read_text(encoding="utf-8")
+        if str(expected_count) not in doc_text:
+            fail(f"{doc_rel} does not reference current VRT state count ({expected_count})")
+
+    link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+    broken: list[str] = []
+    md_files = [ROOT / "README.md", ROOT / "pkg/ui_harness/README.md", *sorted((ROOT / "docs").glob("*.md"))]
+    for md in md_files:
+        text = md.read_text(encoding="utf-8")
+        for m in link_re.finditer(text):
+            raw_target = m.group(1).strip()
+            if not raw_target or raw_target.startswith(("#", "http://", "https://", "mailto:", "file://")):
+                continue
+            target_no_anchor = raw_target.split("#", 1)[0].split("?", 1)[0]
+            if not target_no_anchor:
+                continue
+            resolved = (md.parent / target_no_anchor).resolve()
+            if not resolved.exists():
+                broken.append(f"{md.relative_to(ROOT)} -> {raw_target}")
+    if broken:
+        fail(f"Broken relative markdown link(s): {broken[:8]}")
+    else:
+        print(f"OK: doc catalog sync ({expected_count} states, {len(md_files)} markdown docs verified, 0 broken links)")
+
+
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
     require_goldens = "--require-goldens" in sys.argv[1:]
@@ -354,6 +396,7 @@ def main() -> None:
     check_ios_parity()
     check_state_machine_invariants()
     check_vrt_catalog_integrity(require_goldens=require_goldens)
+    check_doc_catalog_sync()
     check_jni_descriptor_parity()
     check_apk_16k_alignment(require_apk=require_apk)
     if ERRORS:

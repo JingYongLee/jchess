@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import argparse
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -97,17 +99,18 @@ def render_doc(entries: list[StateEntry]) -> str:
     lines.extend(
         [
             "",
-            "## Committed Visual Gallery & Contact Sheets",
+            "## Committed Visual Gallery & Live Review Site",
             "",
+            "- **Live 4-Platform Design System & VRT Gallery (GitHub Pages):** [`https://jingyonglee.github.io/jchess/`](https://jingyonglee.github.io/jchess/) (updated automatically on `main`)",
             f"- **GPU VRT Contact Sheets ({total} states):**",
             "  - [`docs/ui_states/vrt/grid_portrait.png`](ui_states/vrt/grid_portrait.png) — Portrait (`412 × 915`), Compact (`320 × 568`), and Tiled (`780 × 950`) aspect-preserving contact sheet",
             "  - [`docs/ui_states/vrt/grid_wide.png`](ui_states/vrt/grid_wide.png) — Landscape (`915 × 412`) & Desktop (`1120 × 720` / `960 × 640` / `1280 × 800` / `1576 × 950`) aspect-preserving contact sheet",
-            "- **Individual GPU VRT Renders:** [`docs/ui_states/vrt/`](ui_states/vrt/)",
-            "- **Desktop Gallery:** [`docs/ui_states/desktop/`](ui_states/desktop/) — Desktop GPU renders + live Hyprland Wayland cold launch (`01_live_hyprland_1576x950.png`)",
+            "- **Desktop Live Capture:** [`docs/ui_states/desktop/01_live_hyprland_1576x950.png`](ui_states/desktop/01_live_hyprland_1576x950.png) — Live Hyprland Wayland cold launch",
             "- **Motion Evidence GIF:** [`docs/ui_states/motion/workspace_tabs_and_report.gif`](ui_states/motion/workspace_tabs_and_report.gif)",
             "- **Live Physical Hardware Captures (System UI Demo Mode — zero notification icons):**",
             "  - **Google Pixel 11 (`1080 × 2424`):** [`docs/ui_states/hardware/pixel11/`](ui_states/hardware/pixel11/)",
             "  - **Nothing Phone (2a) (`1084 × 2412`):** [`docs/ui_states/hardware/nothing2a/`](ui_states/hardware/nothing2a/)",
+            "- **Full-Res Individual PNGs & 4-Platform L2 Goldens:** Fetch from CI via `./scripts/fetch_ci_vrt.sh` or browse the live Pages gallery above (individual per-state PNGs are not committed to Git to keep repository size lean).",
             "",
             "## How to Regenerate & Verify",
             "",
@@ -154,8 +157,13 @@ def render_doc(entries: list[StateEntry]) -> str:
         for e in grp_entries:
             num_prefix = e.state_id.split("_", 1)[0]
             dims = VIEWPORT_META[e.viewport][0]
+            grid_ref = (
+                "ui_states/vrt/grid_portrait.png"
+                if e.viewport in ("Portrait", "Compact", "DesktopTiled")
+                else "ui_states/vrt/grid_wide.png"
+            )
             lines.append(
-                f"| {num_prefix} | [`{e.state_id}`](ui_states/vrt/{e.state_id}.png) | "
+                f"| {num_prefix} | [`{e.state_id}`]({grid_ref}) | "
                 f"`{e.viewport}` ({dims}) | {e.board_theme} ({e.ui_theme}) | {e.label} |"
             )
 
@@ -163,11 +171,30 @@ def render_doc(entries: list[StateEntry]) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify docs/UI_STATES_CATALOG.md is up-to-date without modifying it",
+    )
+    args = parser.parse_args(argv)
     entries = parse_states(STATES_FILE.read_text(encoding="utf-8"))
-    OUT_DOC.write_text(render_doc(entries), encoding="utf-8")
+    rendered = render_doc(entries)
+    if args.check:
+        if not OUT_DOC.is_file() or OUT_DOC.read_text(encoding="utf-8") != rendered:
+            print(
+                f"FAIL: {OUT_DOC.relative_to(ROOT)} is out of sync with {STATES_FILE.relative_to(ROOT)} "
+                f"(run `python3 scripts/gen_ui_catalog.py`)",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"OK: {OUT_DOC.relative_to(ROOT)} is in sync ({len(entries)} states)")
+        return 0
+    OUT_DOC.write_text(rendered, encoding="utf-8")
     print(f"OK: generated {OUT_DOC.relative_to(ROOT)} ({len(entries)} states)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
