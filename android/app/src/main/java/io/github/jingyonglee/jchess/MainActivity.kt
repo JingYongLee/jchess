@@ -789,7 +789,7 @@ class MainActivity : ComponentActivity() {
                 pendingHostConfigPayload = cfgStr.toByteArray(StandardCharsets.UTF_8)
                 bloodView?.let { v ->
                     deliverPendingHostConfig(v)
-                    foldWindowBridge?.pushCurrent(force = true)
+                    foldWindowBridge?.pushCurrent(force = false)
                 }
             }
         }

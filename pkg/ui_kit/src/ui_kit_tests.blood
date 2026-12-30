@@ -91,6 +91,13 @@ test "wcag_contrast_math_and_shipped_accent_floors" {
     assert meets_aa_normal(0x92400Eu32, 0xFEF3C7u32) // Warning light
     assert meets_aa_normal(0x991B1Bu32, 0xFEE2E2u32) // Danger light
     assert meets_aa_normal(0x1E40AFu32, 0xDBEAFEu32) // Info light
+
+    // Move-quality board badges must pass WCAG AA Normal (>= 4.5:1) with white bold labels.
+    assert meets_aa_normal(0xFFFFFFu32, 0xDC2626u32) // Checkmate / Blunder
+    assert meets_aa_normal(0xFFFFFFu32, 0x0E7490u32) // Brilliant
+    assert meets_aa_normal(0xFFFFFFu32, 0x0369A1u32) // Great
+    assert meets_aa_normal(0xFFFFFFu32, 0xC2410Cu32) // Miss
+    assert meets_aa_normal(0xFFFFFFu32, 0xB45309u32) // Mistake
 }
 
 test "compiled_i18n_keys_and_pseudo_locale" {
@@ -252,4 +259,43 @@ test "desktop_surface_specs_popover_placement_two_pane_and_fuzzy_score" {
     assert fuzzy_score("cc imp", "Import Chess.com games") > 0i32
     assert fuzzy_score("xyz", "Analyze Game") < 0i32
     assert fuzzy_score("an", "Analyze Game") > fuzzy_score("ag", "Analyze Game")
+}
+
+@tag("native_ui")
+test "ghost_button_styles_explicit_transparent_bg" {
+    // Regression guard: Blood 0.0.26's resolve_quad_fill falls back to dark `#111113` or white `#FFFFFF`
+    // for Kind.Button nodes whose Style.bg is .None. Every ghost/idle button style in Kit MUST set
+    // explicit bg: .Some(ui.Color.clear()) across all 5 ChromeThemes x Dark/Light modes.
+    let themes = ChromeTheme.all()
+    let ti = 0u64
+    while ti < 5u64 {
+        let th = themes[ti]
+        let mi = 0u64
+        while mi < 2u64 {
+            let is_light = mi == 1u64
+            let tok = theme_tokens_for(th, is_light)
+            let v = ui.View.new<u8>(64u64, 400.0, 400.0)
+            v.begin()
+            let kit = Kit.build(mut v, tok)
+            let ghost_interactive = [
+                kit.tab_idle,
+                kit.desk_icon_btn,
+                kit.desk_dense_btn,
+                kit.desk_tab_idle,
+                kit.desk_move_num,
+                kit.desk_move_san,
+                kit.desk_footer_btn,
+            ]
+            for sid in ghost_interactive {
+                let st = v.lookup_style(sid)
+                assert st.bg == .Some(ui.Color.clear())
+                assert st.hover_bg.is_some()
+                assert st.pressed_bg.is_some()
+            }
+            let dis_st = v.lookup_style(kit.desk_footer_btn_dis)
+            assert dis_st.bg == .Some(ui.Color.clear())
+            mi = mi + 1u64
+        }
+        ti = ti + 1u64
+    }
 }
