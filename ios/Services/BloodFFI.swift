@@ -59,18 +59,27 @@ final class BloodFFI {
 }
 
 /// Thread-safe bounded FIFO ring for delivering async Swift service results to the main thread.
+/// Uses a high ceiling (4096) to prevent silent eviction under bursts and invokes `onWake` on
+/// main thread so a paused `CADisplayLink` wakes immediately when native async results arrive.
 final class InboundEventRing {
     private let lock = NSLock()
     private var items: [String] = []
-    private let capacity = 128
+    private let maxCapacity = 4096
+    var onWake: (() -> Void)?
 
     func enqueue(_ payload: String) {
+        var wake: (() -> Void)?
         lock.lock()
-        if items.count >= capacity {
-            items.removeFirst()
+        if items.count < maxCapacity {
+            items.append(payload)
+            wake = onWake
+        } else {
+            NSLog("jchess iOS InboundEventRing full (%d); refusing to silently drop older events", maxCapacity)
         }
-        items.append(payload)
         lock.unlock()
+        if let wake {
+            DispatchQueue.main.async(execute: wake)
+        }
     }
 
     func drain() -> [String] {

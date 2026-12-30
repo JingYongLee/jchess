@@ -452,6 +452,7 @@ pub struct BoardApp {
     pub sheet_drag_dy: f32 = 0.0
     pub sheet_settle: SheetSettleState = SheetSettleState.Idle
     pub surface_mode: SurfaceMode = SurfaceMode.Dark
+    pub net_status: NetStatus = NetStatus.Online
     pub board_theme: BoardTheme = BoardTheme.Green
     pub piece_theme: assets_svg.PieceTheme = assets_svg.PieceTheme.Regent
     pub viewport_w: f32 = 412.0
@@ -1836,6 +1837,31 @@ pub fn BoardApp.recompute_practicality(mut s: BoardApp) {
 }
 
 /// Applies on-demand 7-piece Lichess Tablebase payloads (`TB_OK|<cat>|<dtz>|<san:uci:cat:dtz,...>` or `TB_ERR`).
+@derive(Copy, Eq, Show)
+pub enum NetStatus {
+    Online
+    Offline
+    Metered
+}
+
+pub fn BoardApp.apply_net_status_payload(mut s: BoardApp, raw: str) -> bool {
+    let trimmed = raw.trim()
+    let next = if trimmed == "NET_STATUS|offline" {
+        NetStatus.Offline
+    } else if trimmed == "NET_STATUS|metered" {
+        NetStatus.Metered
+    } else if trimmed == "NET_STATUS|online" {
+        NetStatus.Online
+    } else {
+        return false
+    }
+    if s.net_status == next {
+        return false
+    }
+    s.net_status = next
+    true
+}
+
 pub fn BoardApp.apply_tablebase_payload(mut s: BoardApp, payload: str) {
     if payload == "TB_ERR" {
         s.tablebase = TablebaseState.Failed
@@ -6079,7 +6105,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         }
                     }
                     s.saved_games = next_games
-                    s.chesscom_games[index].saved_locally = true
+                    // Do not mark `saved_locally = true` until SQLite commits in `persist_saved_game_record`.
                     s.push_effect(HostEffect.SaveGameRecord { row: cc_row, clear_active: false })
                 }
             }

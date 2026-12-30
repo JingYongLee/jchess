@@ -181,16 +181,30 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
         var comps = URLComponents(string: "https://lichess.org/api/cloud-eval")!
         comps.queryItems = [
             URLQueryItem(name: "fen", value: fen),
-            URLQueryItem(name: "multiPv", value: "3"),
+            URLQueryItem(name: "multiPv", value: "1"),
         ]
         guard let url = comps.url else { return }
         var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let tok = loadToken() { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
         session.dataTask(with: req) { [weak self] data, resp, _ in
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let data, let body = String(data: data, encoding: .utf8) else { return }
-            self?.lruPut(key, body)
-            onResult("CLOUD_EVAL|\(gen)|\(fen)|\(body)")
+                  let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let pvs = obj["pvs"] as? [[String: Any]], let pv0 = pvs.first,
+                  let moves = pv0["moves"] as? String, !moves.isEmpty else { return }
+            let depth = obj["depth"] as? Int ?? 30
+            let cp: Int
+            if let c = pv0["cp"] as? Int {
+                cp = c
+            } else if let m = pv0["mate"] as? Int {
+                cp = m > 0 ? 9999 : -9999
+            } else {
+                cp = 0
+            }
+            let payload = "CLOUD_EVAL_OK|\(depth)|\(cp)|\(moves)"
+            self?.lruPut(key, payload)
+            onResult("CLOUD_EVAL|\(gen)|\(fen)|\(payload)")
         }.resume()
     }
 
@@ -200,14 +214,113 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
             onResult("TABLEBASE|\(fen)|\(cached)")
             return
         }
-        var comps = URLComponents(string: "https://tablebase.lichess.ovh/standard")!
-        comps.queryItems = [URLQueryItem(name: "fen", value: fen)]
-        guard let url = comps.url else { return }
-        session.dataTask(with: url) { [weak self] data, resp, _ in
+        var comps = URLComponents(string: "https://tablebase.lichess.org/standard")!
+        comps.queryItems = [
+            URLQueryItem(name: "fen", value: fen),
+            URLQueryItem(name: "dtc", value: "never"),
+        ]
+        guard let url = comps.url else {
+            onResult("TABLEBASE|\(fen)|TB_ERR")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        session.dataTask(with: req) { [weak self] data, resp, _ in
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let data, let body = String(data: data, encoding: .utf8) else { return }
-            self?.lruPut(key, body)
-            onResult("TABLEBASE|\(fen)|\(body)")
+                  let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                onResult("TABLEBASE|\(fen)|TB_ERR")
+                return
+            }
+            let cat = obj["category"] as? String ?? "unknown"
+            let dtz = obj["dtz"] as? Int ?? 0
+            var rows: [String] = []
+            if let moves = obj["moves"] as? [[String: Any]] {
+                for m in moves.prefix(8) {
+                    let san = m["san"] as? String ?? ""
+                    let uci = m["uci"] as? String ?? ""
+                    let mc = m["category"] as? String ?? ""
+                    let md = m["dtz"] as? Int ?? 0
+                    if !san.isEmpty && !uci.isEmpty {
+                        rows.append("\(san):\(uci):\(mc):\(md)")
+                    }
+                }
+            }
+            let payload = "TB_OK|\(cat)|\(dtz)|\(rows.joined(separator: ","))"
+            self?.lruPut(key, payload)
+            onResult("TABLEBASE|\(fen)|\(payload)")
+        }.resume()
+    }
+
+    func fetchExplorer(endpoint: String, fen: String, extraQuery: [URLQueryItem] = [], onResult: @escaping (String) -> Void) {
+        let key = "ex|\(endpoint)|\(extraQuery.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))|\(fen)"
+        if let cached = lruGet(key) {
+            onResult("MASTERS|\(cached)")
+            return
+        }
+        var comps = URLComponents(string: "https://explorer.lichess.org/\(endpoint)")!
+        var items = [URLQueryItem(name: "fen", value: fen), URLQueryItem(name: "moves", value: "5")]
+        items.append(contentsOf: extraQuery)
+        comps.queryItems = items
+        guard let url = comps.url else {
+            onResult("MASTERS|MASTERS_ERR")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let tok = loadToken() { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        session.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let http = resp as? HTTPURLResponse else {
+                onResult("MASTERS|MASTERS_ERR")
+                return
+            }
+            if http.statusCode == 429 {
+                onResult("MASTERS|MASTERS_429")
+                return
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                onResult("MASTERS|MASTERS_401")
+                return
+            }
+            guard (200...299).contains(http.statusCode), let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                onResult("MASTERS|MASTERS_ERR")
+                return
+            }
+            var lines: [String] = ["MASTERS_OK"]
+            if let moves = obj["moves"] as? [[String: Any]] {
+                for m in moves.prefix(5) {
+                    let w = m["white"] as? Int ?? 0
+                    let d = m["draws"] as? Int ?? 0
+                    let b = m["black"] as? Int ?? 0
+                    let tot = max(1, w + d + b)
+                    let wp = (w * 100) / tot
+                    let dp = (d * 100) / tot
+                    let bp = max(0, 100 - wp - dp)
+                    let san = m["san"] as? String ?? ""
+                    let uci = m["uci"] as? String ?? ""
+                    lines.append("\(san)|\(uci)|\(tot)|\(wp)/\(dp)/\(bp)%|\(wp)|\(dp)|\(bp)")
+                }
+            }
+            if let topGames = obj["topGames"] as? [[String: Any]] {
+                for g in topGames.prefix(4) {
+                    let gid = g["id"] as? String ?? ""
+                    if gid.isEmpty { continue }
+                    let wName = ((g["white"] as? [String: Any])?["name"] as? String ?? "White").components(separatedBy: ",").first ?? "White"
+                    let bName = ((g["black"] as? [String: Any])?["name"] as? String ?? "Black").components(separatedBy: ",").first ?? "Black"
+                    let yr = (g["year"] as? Int).map(String.init) ?? ""
+                    let res: String
+                    switch g["winner"] as? String {
+                    case "white": res = "1-0"
+                    case "black": res = "0-1"
+                    default: res = "1/2"
+                    }
+                    lines.append("G|\(gid)|\(wName)|\(bName)|\(yr)|\(res)")
+                }
+            }
+            let payload = lines.joined(separator: "\n") + "\n"
+            self?.lruPut(key, payload)
+            onResult("MASTERS|\(payload)")
         }.resume()
     }
 

@@ -454,6 +454,7 @@ def cmd_broadcast_round_pgn(round_id: str, board_id: str = "") -> str:
         for g in games:
             if _extract_board_id_from_pgn(g) == safe_board:
                 return g
+        return "BC_ERR|BOARD_NOT_FOUND"
     return games[0]
 
 

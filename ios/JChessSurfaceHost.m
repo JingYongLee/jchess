@@ -452,6 +452,12 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     [self send:JcTick mods:0 a:jcFixed(_size.width) b:jcFixed(_size.height) text:nil];
 }
 
+- (void)wakeDisplayLink {
+    if (!_suspended && !_trapped && _link) {
+        _link.paused = NO;
+    }
+}
+
 - (NSRange)selection {
     NSString *current = _input.text ?: @"";
     UITextRange *r = _input.selectedTextRange;
@@ -729,6 +735,14 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
         [self.view layoutIfNeeded];
         [CATransaction commit];
     } completion:nil];
+}
+
+- (void)wakeDisplayLink {
+    for (UIView *sub in self.view.subviews) {
+        if ([sub isKindOfClass:[JChessSurfaceView class]]) {
+            [(JChessSurfaceView *)sub wakeDisplayLink];
+        }
+    }
 }
 
 - (void)viewDidLoad {

@@ -10,6 +10,8 @@
 
 #define JCHESS_QUEUE_CAP 256
 #define JCHESS_LINE_MAX 2048
+#define JCHESS_BLOB_QUEUE_CAP 512
+#define JCHESS_BLOB_MAX (4u * 1024u * 1024u)
 
 typedef struct {
     char lines[JCHESS_QUEUE_CAP][JCHESS_LINE_MAX];
@@ -20,12 +22,57 @@ typedef struct {
     pthread_mutex_t mu;
 } LineQueue;
 
+typedef struct {
+    uint8_t *items[JCHESS_BLOB_QUEUE_CAP];
+    size_t lens[JCHESS_BLOB_QUEUE_CAP];
+    size_t head;
+    size_t tail;
+    size_t count;
+    pthread_mutex_t mu;
+} BlobQueue;
+
 static LineQueue g_stdout_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_ctrl_q   = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_lifecycle_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_stdin_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
-static LineQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static BlobQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static LineQueue g_clip_in_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static bool blob_queue_push(BlobQueue *q, const uint8_t *ptr, size_t len) {
+    if (!ptr || len == 0 || len > JCHESS_BLOB_MAX) return false;
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return false;
+    memcpy(copy, ptr, len);
+    pthread_mutex_lock(&q->mu);
+    if (q->count >= JCHESS_BLOB_QUEUE_CAP) {
+        pthread_mutex_unlock(&q->mu);
+        free(copy);
+        return false;
+    }
+    q->items[q->tail] = copy;
+    q->lens[q->tail] = len;
+    q->tail = (q->tail + 1) % JCHESS_BLOB_QUEUE_CAP;
+    q->count++;
+    pthread_mutex_unlock(&q->mu);
+    return true;
+}
+
+static uint8_t *blob_queue_pop(BlobQueue *q, size_t *out_len) {
+    pthread_mutex_lock(&q->mu);
+    if (q->count == 0) {
+        pthread_mutex_unlock(&q->mu);
+        *out_len = 0;
+        return NULL;
+    }
+    uint8_t *ptr = q->items[q->head];
+    *out_len = q->lens[q->head];
+    q->items[q->head] = NULL;
+    q->lens[q->head] = 0;
+    q->head = (q->head + 1) % JCHESS_BLOB_QUEUE_CAP;
+    q->count--;
+    pthread_mutex_unlock(&q->mu);
+    return ptr;
+}
 
 static bool queue_push(LineQueue *q, const uint8_t *ptr, size_t len) {
     if (!ptr || len == 0) return false;
@@ -81,9 +128,9 @@ uint64_t jchess_engine_pop_lifecycle(uint8_t *out, size_t cap) {
     return (uint64_t)queue_pop(&g_lifecycle_q, out, cap);
 }
 
-// Clipboard bridge: Blood pushes "PASTE" or "COPY:<fen>" requests; Kotlin feeds pasted PGN/FEN.
+// Clipboard / host-effect outbound bridge: dynamically allocated (up to 4 MiB, zero 2,047B truncation).
 bool jchess_clip_push_req(const uint8_t *ptr, size_t len) {
-    return queue_push(&g_clip_req_q, ptr, len);
+    return blob_queue_push(&g_clip_req_q, ptr, len);
 }
 
 uint64_t jchess_clip_pop_in(uint8_t *out, size_t cap) {
@@ -96,12 +143,17 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq(
     jclass cls
 ) {
     (void)cls;
-    uint8_t buf[JCHESS_LINE_MAX];
-    size_t n = queue_pop(&g_clip_req_q, buf, sizeof(buf));
-    if (n == 0) return NULL;
+    size_t n = 0;
+    uint8_t *buf = blob_queue_pop(&g_clip_req_q, &n);
+    if (!buf || n == 0) {
+        free(buf);
+        return NULL;
+    }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
-    if (!arr) return NULL;
-    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)buf);
+    if (arr) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)buf);
+    }
+    free(buf);
     return arr;
 }
 

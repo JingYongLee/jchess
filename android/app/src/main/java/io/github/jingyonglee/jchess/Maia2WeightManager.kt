@@ -88,6 +88,9 @@ class Maia2WeightManager(private val weightsDir: File) {
             target
         } finally {
             conn.disconnect()
+            if (tmp.exists()) {
+                tmp.delete()
+            }
         }
     }
 

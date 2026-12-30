@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import UIKit
 
 /// System platform services: Clipboard, Share Sheet (with iPad popover anchor),
@@ -11,11 +12,29 @@ final class SystemServices {
     let engines = EngineSupervisor()
     let ble: BleChessTransportProtocol = BleChessTransport()
     let inboundRing = InboundEventRing()
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "io.github.jingyonglee.jchess.netpath")
 
     init() {
         ble.onEvent = { [weak self] ev in
             self?.inboundRing.enqueue("BLE|\(ev)")
         }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let status: String
+            if path.status != .satisfied {
+                status = "offline"
+            } else if path.isExpensive || path.isConstrained {
+                status = "metered"
+            } else {
+                status = "online"
+            }
+            self?.inboundRing.enqueue("NET_STATUS|\(status)")
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    deinit {
+        pathMonitor.cancel()
     }
 
     func dispatch(effectLine: String, assetsDir: String, presenter: UIViewController?) {
@@ -56,6 +75,21 @@ final class SystemServices {
             let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             if f.count == 2 {
                 lichess.fetchCloudEval(gen: f[0], fen: f[1]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            }
+        case "MASTERS":
+            lichess.fetchExplorer(endpoint: "masters", fen: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "EXPLORER_LICHESS":
+            lichess.fetchExplorer(endpoint: "lichess", fen: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "USER_GAMES":
+            let f = arg.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 3 {
+                let extra = [
+                    URLQueryItem(name: "player", value: f[0]),
+                    URLQueryItem(name: "color", value: f[1]),
+                ]
+                lichess.fetchExplorer(endpoint: "player", fen: f[2], extraQuery: extra) { [weak self] msg in
+                    self?.inboundRing.enqueue(msg)
+                }
             }
         case "TABLEBASE":
             lichess.fetchTablebase(fen: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }

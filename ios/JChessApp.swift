@@ -57,6 +57,9 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
         let coord = context.coordinator
         coord.assetsPath = assetsURL.path
         coord.controller = vc
+        coord.services.inboundRing.onWake = { [weak vc] in
+            vc?.wakeDisplayLink()
+        }
         vc.onPumpEffects = { handle in
             coord.pump(handle: handle)
         }

@@ -840,6 +840,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
                 s.last_cloud_eval_fen = fen.clone()
+                s.last_cloud_eval_gen = s.app.analysis_inbox.focus_gen
                 let _ = Bridge.clip_push_req(std.bytes.of_str("CLOUD_EVAL:${fen}").view_of())
             },
             ui_chess.HostEffect.LoadMasterGame { id } => {
@@ -865,7 +866,9 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("LC0_DL").view_of())
             },
             ui_chess.HostEffect.Maia2Infer { .. } => {},
-            ui_chess.HostEffect.CancelDownload { id: _ } => {},
+            ui_chess.HostEffect.CancelDownload { id } => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("CANCEL_DL:${id}").view_of())
+            },
             ui_chess.HostEffect.RequestStaticEval => {
                 let cur_pos = s.app.current_position()
                 if chess.validate_standard_position(cur_pos).is_none() {
@@ -1041,8 +1044,26 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
         } else {
             raw_clip_text
         }
-        if !clip_text.is_empty() {
-            if clip_text.starts_with("CHESSCOM_") {
+        let effective_clip = if clip_text.starts_with("FEN_TAG|") {
+            let nl_idx = try { clip_text.find("\n")? } catch { std.NotFound => 0u64 }
+            if nl_idx > 8u64 {
+                let expected_fen = clip_text[8u64..nl_idx].clone()
+                if expected_fen == s.app.current_position().to_fen() {
+                    clip_text[nl_idx + 1u64..clip_text.len()].clone()
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        } else {
+            clip_text
+        }
+        if !effective_clip.is_empty() {
+            let clip_text = effective_clip
+            if clip_text.starts_with("NET_STATUS|") {
+                let _ = s.app.apply_net_status_payload(clip_text)
+            } else if clip_text.starts_with("CHESSCOM_") {
                 s.app.apply_chesscom_payload(clip_text)
             } else if clip_text.starts_with("CLOUD_EVAL_") {
                 if !s.app.is_analysis_suppressed()

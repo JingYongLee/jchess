@@ -8,7 +8,8 @@ import onnxruntime_objc
 /// Reuses the exact upstream `maia2_rapid.onnx` model and Blood's `jchess_ios_maia2_*` tensor codec.
 final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     static let modelFileName = "maia2_rapid.onnx"
-    static let modelURL = URL(string: "https://github.com/CSSLab/maia-platform-frontend/raw/main/public/maia2/maia_rapid.onnx")!
+    static let modelURL = URL(string: "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx")!
+    static let expectedSHA256 = "0586eb4c157f10087789d0d94c595e07bbb4063646ea70aa5bfaf48f29f94326"
 
     private var downloadTask: URLSessionDownloadTask?
     private var onInbound: ((String) -> Void)?
@@ -138,23 +139,39 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        var moved = false
+        defer {
+            if !moved {
+                try? FileManager.default.removeItem(at: location)
+            }
+        }
+        guard let http = downloadTask.response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? -1
+            onInbound?("MAIA2|MAIA2_ERR|http_\(code)")
+            return
+        }
         do {
             let data = try Data(contentsOf: location)
             let digest = SHA256.hash(data: data)
-            let _ = digest.map { String(format: "%02x", $0) }.joined()
+            let hex = digest.map { String(format: "%02x", $0) }.joined()
+            guard hex.caseInsensitiveCompare(Self.expectedSHA256) == .orderedSame else {
+                onInbound?("MAIA2|MAIA2_ERR|sha256_mismatch")
+                return
+            }
             if FileManager.default.fileExists(atPath: modelFileURL.path) {
                 try FileManager.default.removeItem(at: modelFileURL)
             }
             try FileManager.default.moveItem(at: location, to: modelFileURL)
+            moved = true
             onInbound?("MAIA2|MAIA2_READY")
         } catch {
-            onInbound?("MAIA2|MAIA2_ERROR|\(error.localizedDescription)")
+            onInbound?("MAIA2|MAIA2_ERR|\(error.localizedDescription)")
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            onInbound?("MAIA2|MAIA2_ERROR|\(error.localizedDescription)")
+            onInbound?("MAIA2|MAIA2_ERR|\(error.localizedDescription)")
         }
     }
 }

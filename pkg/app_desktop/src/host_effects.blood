@@ -376,6 +376,33 @@ priv fn decode_maia2_helper_output(fen: str, elo_self: u32, legal_csv: str, raw:
     decoded
 }
 
+priv fn apply_async_job_failure(mut app: ui_chess.BoardApp, kind: AsyncJobKind, reason: str) -> bool {
+    match kind {
+        AsyncJobKind.OAuth => {
+            app.apply_masters_payload("LICHESS_SIGNED_OUT")
+            true
+        },
+        AsyncJobKind.Masters => {
+            app.apply_masters_payload("MASTERS_ERR")
+            true
+        },
+        AsyncJobKind.Tablebase => {
+            app.apply_tablebase_payload("TB_ERR")
+            true
+        },
+        AsyncJobKind.ChessCom => {
+            app.apply_chesscom_payload("CHESSCOM_ERR|NET|${reason}")
+            true
+        },
+        AsyncJobKind.BroadcastList => {
+            app.broadcast.loading_list = false
+            app.broadcast.status_note = reason.clone()
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn poll_async_slot(
     mut slot: Option<AsyncHelperJob>,
     mut app: ui_chess.BoardApp,
@@ -390,9 +417,9 @@ priv fn poll_async_slot(
     let cur = std.mem.replace(mut slot, .None)
     let .Some(job) = move cur else { return false }
     if now_ns > job.deadline_ns {
-        let AsyncHelperJob { child, .. } = move job
+        let AsyncHelperJob { kind, child, .. } = move job
         child.abort()
-        return false
+        return apply_async_job_failure(mut app, kind, "Request timed out")
     }
     let eof = false
     let reads = 0u32
@@ -431,7 +458,7 @@ priv fn poll_async_slot(
     child.abort()
     let payload = acc.trim()
     if payload.is_empty() {
-        return false
+        return apply_async_job_failure(mut app, kind, "Helper returned empty response (offline or error)")
     }
     match kind {
         AsyncJobKind.OAuth => {
@@ -748,9 +775,20 @@ pub fn DesktopAsyncJobs.poll(
             if trimmed == "BC_ERR|429" {
                 jobs.broadcast_live_backoff_ns = std.num.min(jobs.broadcast_live_backoff_ns * 2u64, 30_000_000_000u64)
                 jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
-                app.broadcast.status_note = "Lichess rate limit — backing off"
+                app.broadcast.status_note = "Lichess rate limit — retrying shortly"
                 changed = true
-            } else if !trimmed.is_empty() {
+            } else if trimmed == "BC_ERR|BOARD_NOT_FOUND" || trimmed.starts_with("BC_ERR|") || trimmed.is_empty() {
+                app.broadcast.streaming = false
+                app.broadcast.status_note = if trimmed == "BC_ERR|BOARD_NOT_FOUND" {
+                    "Selected broadcast board not found in round PGN"
+                } else {
+                    "Unable to load broadcast board (offline or server error)"
+                }
+                if !is_poll {
+                    app.broadcast.session = ui_chess.BroadcastSession.Detached
+                }
+                changed = true
+            } else {
                 let ongoing = pgn_is_ongoing(trimmed)
                 let ok = if is_poll {
                     app.reconcile_broadcast_live_pgn(req, trimmed, ongoing)
@@ -765,20 +803,27 @@ pub fn DesktopAsyncJobs.poll(
             }
         }
     }
-    // Bounded single-flight live refresh polling while spectating an ongoing broadcast board
-    if app.broadcast.streaming && jobs.broadcast_live.is_none() && now_ns >= jobs.broadcast_live_next_poll_ns {
-        if app.broadcast.active_board_key() is .Some((rid, bid)) {
-            let next_seq = app.broadcast.last_live_seq + 1u64
+    // Bounded single-flight live refresh polling while spectating OR retrying initial board load after 429
+    let need_live_or_retry = app.broadcast.streaming
+        || (app.broadcast.session is ui_chess.BroadcastSession.LoadingBoard { .. })
+    if need_live_or_retry && jobs.broadcast_live.is_none() && now_ns >= jobs.broadcast_live_next_poll_ns {
+        let board_key_opt: Option<(str, str)> = match app.broadcast.session {
+            ui_chess.BroadcastSession.LoadingBoard { round_id, board_id } => .Some((round_id.clone(), board_id.clone())),
+            _ => app.broadcast.active_board_key(),
+        }
+        if board_key_opt is .Some((rid, bid)) {
+            let is_initial_retry = app.broadcast.session is ui_chess.BroadcastSession.LoadingBoard { .. }
+            let next_seq = if is_initial_retry { 0u64 } else { app.broadcast.last_live_seq + 1u64 }
             let req = ui_chess.BroadcastReqId {
                 session_epoch: app.broadcast.session_epoch,
-                gen: app.broadcast.live_gen,
-                kind: ui_chess.BroadcastReqKind.LiveStream,
+                gen: if is_initial_retry { app.broadcast.board_gen } else { app.broadcast.live_gen },
+                kind: if is_initial_retry { ui_chess.BroadcastReqKind.BoardPgn } else { ui_chess.BroadcastReqKind.LiveStream },
                 round_id: rid.clone(),
                 board_id: bid.clone(),
                 seq: next_seq,
             }
             jobs.broadcast_live_req = .Some(req)
-            jobs.broadcast_live_is_poll = true
+            jobs.broadcast_live_is_poll = !is_initial_retry
             jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
             spawn_async_slot(
                 mut jobs.broadcast_live,
@@ -994,11 +1039,15 @@ pub fn drain_desktop_host_effects(
             },
             ui_chess.HostEffect.SafExportPgn { pgn } | ui_chess.HostEffect.SharePgn { pgn } => {
                 let out_path = desktop_export_path("jchess_export.pgn")
-                let _ = try {
+                let wrote = try {
                     std.sys.Fs.write(out_path, std.bytes.of_str(pgn))?
                     true
                 } catch {
                     std.sys.IoError { .. } => false
+                }
+                if !wrote {
+                    app.engine_host_note = "Failed to export PGN to ${out_path}"
+                    changed = true
                 }
             },
             ui_chess.HostEffect.BleCommand { cmd } => {

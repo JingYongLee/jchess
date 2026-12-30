@@ -158,12 +158,15 @@ pub enum AuxSmAction {
     DownloadMaia
     MaiaReady
     MaiaFail
+    MaiaCancel
     StartAuth
     CompleteAuth
+    CancelOrFailAuth
     DisconnectAuth
     FetchPublicExplorer
     FetchMyGamesExplorer
     ExplorerLoaded
+    ExplorerFail
     BleHost
     BlePlay
     BleMove
@@ -198,15 +201,22 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
         if s.maia_phase == 1u8 {
             out.push(AuxSmAction.MaiaReady)
             out.push(AuxSmAction.MaiaFail)
+            out.push(AuxSmAction.MaiaCancel)
         }
         if s.auth_phase == 0u8 { out.push(AuxSmAction.StartAuth) }
-        if s.auth_phase == 1u8 { out.push(AuxSmAction.CompleteAuth) }
+        if s.auth_phase == 1u8 {
+            out.push(AuxSmAction.CompleteAuth)
+            out.push(AuxSmAction.CancelOrFailAuth)
+        }
         if s.auth_phase == 2u8 {
             out.push(AuxSmAction.DisconnectAuth)
             if s.masters_phase != 1u8 { out.push(AuxSmAction.FetchMyGamesExplorer) }
         }
         if s.masters_phase != 1u8 { out.push(AuxSmAction.FetchPublicExplorer) }
-        if s.masters_phase == 1u8 { out.push(AuxSmAction.ExplorerLoaded) }
+        if s.masters_phase == 1u8 {
+            out.push(AuxSmAction.ExplorerLoaded)
+            out.push(AuxSmAction.ExplorerFail)
+        }
         if s.ble_phase == 0u8 { out.push(AuxSmAction.BleHost) }
         if s.ble_phase == 1u8 { out.push(AuxSmAction.BlePlay) }
         if s.ble_phase == 3u8 && s.ble_seq < 2u8 { out.push(AuxSmAction.BleMove) }
@@ -237,8 +247,10 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
             AuxSmAction.DownloadMaia => { next.maia_phase = 1u8 },
             AuxSmAction.MaiaReady => { next.maia_phase = 2u8 },
             AuxSmAction.MaiaFail => { next.maia_phase = 3u8 },
+            AuxSmAction.MaiaCancel => { next.maia_phase = 0u8 },
             AuxSmAction.StartAuth => { next.auth_phase = 1u8 },
             AuxSmAction.CompleteAuth => { next.auth_phase = 2u8 },
+            AuxSmAction.CancelOrFailAuth => { next.auth_phase = 0u8 },
             AuxSmAction.DisconnectAuth => {
                 next.auth_phase = 0u8
                 if next.explorer_source == 1u8 {
@@ -255,6 +267,7 @@ impl verify.Model<AuxSmState, AuxSmAction> for AuxSmModel {
                 next.masters_phase = 1u8
             },
             AuxSmAction.ExplorerLoaded => { next.masters_phase = 2u8 },
+            AuxSmAction.ExplorerFail => { next.masters_phase = 0u8 },
             AuxSmAction.BleHost => { next.ble_phase = 1u8; next.ble_seq = 0u8 },
             AuxSmAction.BlePlay => { next.ble_phase = 3u8; next.ble_seq = 0u8 },
             AuxSmAction.BleMove => { next.ble_seq = s.ble_seq + 1u8 },
@@ -772,6 +785,7 @@ pub enum BroadcastSmAction {
     SelectBoard
     ApplyLivePgn
     ApplyFinishedPgn
+    BoardLoadFail
     ScrubBack
     JumpToLive
     Detach
@@ -812,6 +826,7 @@ impl verify.Model<BroadcastSmState, BroadcastSmAction> for BroadcastSmModel {
         if s.session == 1u8 {
             out.push(BroadcastSmAction.ApplyLivePgn)
             out.push(BroadcastSmAction.ApplyFinishedPgn)
+            out.push(BroadcastSmAction.BoardLoadFail)
         } else if s.session == 2u8 {
             out.push(BroadcastSmAction.ScrubBack)
             out.push(BroadcastSmAction.ApplyFinishedPgn)
@@ -873,6 +888,13 @@ impl verify.Model<BroadcastSmState, BroadcastSmAction> for BroadcastSmModel {
                 next.session = 4u8
                 next.streaming = false
                 next.has_stash = true
+            },
+            BroadcastSmAction.BoardLoadFail => {
+                if s.session != 1u8 { return .None }
+                next.session = 0u8
+                next.streaming = false
+                next.has_stash = false
+                next.cursor_at_head = true
             },
             BroadcastSmAction.ScrubBack => {
                 if s.session != 2u8 { return .None }

@@ -434,6 +434,13 @@ class MainActivity : ComponentActivity() {
             downloadMaia2Async()
         } else if (req == "LC0_DL") {
             downloadLc0NetworkAsync()
+        } else if (req.startsWith("CANCEL_DL:")) {
+            val id = req.removePrefix("CANCEL_DL:")
+            if (id == "maia2") {
+                EngineProcessHost.nativeFeedClipText("MAIA2_ERR|cancelled".toByteArray(StandardCharsets.UTF_8))
+            } else if (id == "lc0") {
+                EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+            }
         } else if (req.startsWith("MAIA2_PRED|")) {
             val parts = req.split("|")
             if (parts.size >= 6) {
@@ -623,7 +630,7 @@ class MainActivity : ComponentActivity() {
                     setRequestProperty("Accept", "application/json")
                 }
                 if (conn.responseCode != 200) {
-                    EngineProcessHost.nativeFeedClipText("TB_ERR".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nTB_ERR".toByteArray(StandardCharsets.UTF_8))
                     return@execute
                 }
                 val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
@@ -645,10 +652,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                val payload = "TB_OK|$cat|$dtz|${rows.joinToString(",")}"
+                val payload = "FEN_TAG|$fen\nTB_OK|$cat|$dtz|${rows.joinToString(",")}"
                 EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("TB_ERR".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nTB_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }
@@ -683,9 +690,15 @@ class MainActivity : ComponentActivity() {
                 }
                 val digest = md.digest().joinToString("") { "%02x".format(it) }
                 if (digest == "bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406") {
-                    tmp.renameTo(dst)
-                    EngineProcessHost.nativeFeedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
-                    runOnUiThread { Toast.makeText(this, "Lc0 network ready", Toast.LENGTH_SHORT).show() }
+                    if (dst.exists()) dst.delete()
+                    if (tmp.renameTo(dst)) {
+                        EngineProcessHost.nativeFeedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+                        runOnUiThread { Toast.makeText(this, "Lc0 network ready", Toast.LENGTH_SHORT).show() }
+                    } else {
+                        tmp.delete()
+                        EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                        runOnUiThread { Toast.makeText(this, "Lc0 network install failed", Toast.LENGTH_SHORT).show() }
+                    }
                 } else {
                     tmp.delete()
                     EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
@@ -695,6 +708,8 @@ class MainActivity : ComponentActivity() {
                 tmp.delete()
                 EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread { Toast.makeText(this, "Lc0 network download failed", Toast.LENGTH_SHORT).show() }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
         }
     }
@@ -705,6 +720,31 @@ class MainActivity : ComponentActivity() {
             val payloadBytes = eng.predictPayload(fen, eloSelf, eloOppo, legals) ?: return@execute
             EngineProcessHost.nativeFeedClipText(payloadBytes)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Reconcile abandoned OAuth browser flows when user returns without a callback URI
+        if (activePkce != null && intent?.data == null) {
+            activePkce = null
+            EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
+        }
+        pushNetworkStatus()
+    }
+
+    private fun pushNetworkStatus() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        val net = cm?.activeNetwork
+        val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+        val validated = caps != null &&
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val status = when {
+            !validated -> "offline"
+            !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) -> "metered"
+            else -> "online"
+        }
+        EngineProcessHost.nativeFeedClipText("NET_STATUS|$status".toByteArray(StandardCharsets.UTF_8))
     }
 
     override fun onStop() {
@@ -954,13 +994,13 @@ class MainActivity : ComponentActivity() {
                     }
                     val payload = sb.toString()
                     synchronized(mastersCache) { mastersCache[cacheKey] = payload }
-                    EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\n$payload".toByteArray(StandardCharsets.UTF_8))
                 } else {
-                    EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }
@@ -986,7 +1026,7 @@ class MainActivity : ComponentActivity() {
                         val cp = if (pv0.has("cp")) pv0.optInt("cp", 0) else if (pv0.optInt("mate", 0) > 0) 9999 else -9999
                         val moves = pv0.optString("moves", "")
                         if (moves.isNotEmpty()) {
-                            val payload = "CLOUD_EVAL_OK|$depth|$cp|$moves"
+                            val payload = "FEN_TAG|$fen\nCLOUD_EVAL_OK|$depth|$cp|$moves"
                             EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
                         }
                     }
@@ -1002,7 +1042,7 @@ class MainActivity : ComponentActivity() {
         val cacheKey = "$endpoint|$fen"
         val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
         if (cached != null) {
-            EngineProcessHost.nativeFeedClipText(cached.toByteArray(StandardCharsets.UTF_8))
+            EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\n$cached".toByteArray(StandardCharsets.UTF_8))
             return
         }
         Thread({
@@ -1018,9 +1058,9 @@ class MainActivity : ComponentActivity() {
                 }
                 val code = conn.responseCode
                 if (code == 429) {
-                    EngineProcessHost.nativeFeedClipText("MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_429".toByteArray(StandardCharsets.UTF_8))
                 } else if (code == 401 || code == 403) {
-                    EngineProcessHost.nativeFeedClipText("MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_401".toByteArray(StandardCharsets.UTF_8))
                 } else if (code in 200..299) {
                     val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
                     val json = JSONObject(body)
@@ -1069,13 +1109,13 @@ class MainActivity : ComponentActivity() {
                     }
                     val payload = sb.toString()
                     synchronized(mastersCache) { mastersCache[cacheKey] = payload }
-                    EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\n$payload".toByteArray(StandardCharsets.UTF_8))
                 } else {
-                    EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }, "jchess-masters-http").apply {
             isDaemon = true

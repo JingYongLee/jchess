@@ -174,11 +174,23 @@ pub fn BoardApp.persist_saved_game_record(mut s: BoardApp, row: storage.SavedGam
     if s.storage_db_path is .Some(path) {
         if storage.try_save_game_record(path, row, clear_active) {
             s.saved_games = storage.try_list_saved_games_page(path, s.saved_games_limit, 0u64)
+            if row.source == "chesscom" && !row.external_id.is_empty() {
+                let ci = 0u64
+                while ci < s.chesscom_games.len() {
+                    if s.chesscom_games[ci].external_id == row.external_id {
+                        s.chesscom_games[ci].saved_locally = true
+                    }
+                    ci = ci + 1u64
+                }
+            }
             if clear_active {
                 s.resume_match_offer = .None
             }
             return true
         }
+    }
+    if row.source == "chesscom" {
+        s.chesscom_status = ChessComLoadStatus.Error { code: "DB", message: "Could not save game to local database" }
     }
     false
 }

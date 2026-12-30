@@ -90,10 +90,10 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         guard let c = central else { return }
         switch c.state {
         case .poweredOn: onEvent?("BLE_PREFLIGHT|READY")
-        case .poweredOff: onEvent?("BLE_PREFLIGHT|Turn on Bluetooth first")
-        case .unauthorized: onEvent?("BLE_PREFLIGHT|Bluetooth permission denied")
-        case .unsupported: onEvent?("BLE_PREFLIGHT|Bluetooth unavailable")
-        default: onEvent?("BLE_PREFLIGHT|Checking Bluetooth...")
+        case .poweredOff: onEvent?("BLE_PREFLIGHT|BT_OFF")
+        case .unauthorized: onEvent?("BLE_PREFLIGHT|PERM")
+        case .unsupported: onEvent?("BLE_PREFLIGHT|UNSUPPORTED")
+        default: onEvent?("BLE_PREFLIGHT|BT_OFF")
         }
     }
 
@@ -163,9 +163,9 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         if discovered.contains(where: { $0.peripheral.identifier == peripheral.identifier }) { return }
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "Nearby Player"
+        let idx = discovered.count
         discovered.append((peripheral, name))
-        let names = discovered.enumerated().map { "\($0.offset)~\($0.element.name)" }.joined(separator: "|")
-        onEvent?("BLE_PEERS|\(names)")
+        onEvent?("BLE_PEER|\(idx)|\(name)|\(RSSI.intValue)")
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -173,7 +173,8 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        onEvent?("BLE_DISCONNECTED")
+        let reason = error?.localizedDescription ?? "disconnected"
+        onEvent?("BLE_LINK_LOST|\(reason)")
     }
 
     // MARK: - CBPeripheralDelegate
