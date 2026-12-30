@@ -91,17 +91,26 @@ class JchessGoldenVrtTest {
         launchId: String,
         preset: String,
         expectSheetOpen: Boolean,
+        freshTask: Boolean = false,
+        minGen: Long = 1L,
     ): Long {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)
-            ?: error("Launch intent not found for $pkg")
-        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = if (freshTask) {
+            (ctx.packageManager.getLaunchIntentForPackage(pkg)
+                ?: error("Launch intent not found for $pkg")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(ctx, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
         intent.putExtra("dev_invariants", "log")
         intent.putExtra("vrt_disable_engine", true)
         intent.putExtra("vrt_state", preset)
         intent.putExtra("vrt_launch_id", launchId)
         ctx.startActivity(intent)
-        return waitForVrtFrame(launchId, preset, expectSheetOpen)
+        return waitForVrtFrame(launchId, preset, expectSheetOpen, minGen = minGen)
     }
 
     private fun capture(name: String) {
@@ -110,34 +119,34 @@ class JchessGoldenVrtTest {
 
     @Test
     fun captureSevenScreenAndroidGoldenSuite() {
-        // 1. Portrait Dark Analysis
-        launchPreset("g01", "analysis_dark", expectSheetOpen = false)
+        // 1. Portrait Dark Analysis (single cold task launch; reuse live Vulkan BloodView for 2..7)
+        var lastGen = launchPreset("g01", "analysis_dark", expectSheetOpen = false, freshTask = true, minGen = 1L)
         capture("01_analysis_dark")
 
         // 2. Portrait Porcelain Light Analysis
-        launchPreset("g02", "analysis_light", expectSheetOpen = false)
+        lastGen = launchPreset("g02", "analysis_light", expectSheetOpen = false, minGen = lastGen + 1L)
         capture("02_analysis_light")
 
         // 3. Portrait Menu Sheet + tap-scrim dismiss verification (requires fresh gen > g3)
-        val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true)
+        val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("03_menu_sheet")
         device.click(device.displayWidth / 2, 140)
-        waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 6_000L)
+        lastGen = waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 6_000L)
 
         // 4. Portrait Settings Dark
-        launchPreset("g04", "settings_dark", expectSheetOpen = true)
+        lastGen = launchPreset("g04", "settings_dark", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("04_settings_dark")
 
         // 5. Portrait Play Setup
-        launchPreset("g05", "play_setup", expectSheetOpen = true)
+        lastGen = launchPreset("g05", "play_setup", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("05_play_setup")
 
         // 6. Portrait Engines Sheet
-        launchPreset("g06", "engines_sheet", expectSheetOpen = true)
+        lastGen = launchPreset("g06", "engines_sheet", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("06_engines_sheet")
 
         // 7. Landscape Analysis (real Android cutout + nav-bar insets)
-        val g7 = launchPreset("g07", "landscape_analysis", expectSheetOpen = false)
+        val g7 = launchPreset("g07", "landscape_analysis", expectSheetOpen = false, minGen = lastGen + 1L)
         device.setOrientationLeft()
         waitForVrtFrame("g07", "landscape_analysis", expectSheetOpen = false, minGen = g7 + 1L, timeoutMs = 8_000L)
         capture("07_landscape_analysis")
