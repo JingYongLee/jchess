@@ -784,3 +784,41 @@ test "e2e_layout_invariance_on_hover_and_focus" {
     ui.lint_layout_invariance(before.view_of(), after.view_of(), 0.5, mut inv_findings)
     assert inv_findings.is_empty()
 }
+
+@tag("native_ui")
+test "e2e_slice1_sparkline_single_mount_and_zero_canvas_overflow" {
+    let specs = build_state_catalog()
+    let cfg = ui.LayoutLintConfig {
+        check_viewport_read: false,
+        check_text_below_6pt: false,
+    }
+    let checked = 0u64
+    let i = 0u64
+    while i < specs.len() {
+        let spec = specs[i]
+        if spec.id == "131_desktop_review_analysis_tab_sparkline"
+            || spec.id == "132_desktop_review_report_dock_sparkline"
+        {
+            let (vw, vh, _) = spec.viewport.dims()
+            let app = build_app(spec)
+            let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+            let findings = ui.lint_layout(scene, cfg)
+            let j = 0u64
+            while j < findings.len() {
+                let r = findings[j].rule
+                assert r != ui.LayoutRule.DuplicateSiblingKey
+                assert r != ui.LayoutRule.CanvasOverflow
+                assert r != ui.LayoutRule.SquircleClip
+                assert r != ui.LayoutRule.ZeroSizeInteractive
+                j = j + 1u64
+            }
+            assert ui_chess.check_invariants(app).is_empty()
+            checked = checked + 1u64
+        }
+        i = i + 1u64
+    }
+    assert checked == 2u64
+}

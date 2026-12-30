@@ -1005,75 +1005,191 @@ pub fn draw_modal_stepper_row(
     }
 }
 
+/// Explicit single-mount site discriminator for the Advantage Sparkline.
+/// Prevents duplicate sibling keys when switching between Report and Analysis/Moves views.
+@derive(Copy, Eq, Show)
+pub enum SparklineMountSite {
+    PortraitReport
+    DesktopMovesPinned
+    DesktopReportDock
+}
+
+pub fn SparklineMountSite.key(site: SparklineMountSite) -> str {
+    match site {
+        SparklineMountSite.PortraitReport => "pr",
+        SparklineMountSite.DesktopMovesPinned => "dmp",
+        SparklineMountSite.DesktopReportDock => "drd",
+    }
+}
+
+/// Returns the single active mount site for the advantage sparkline (or `.None` during live play / retry drill).
+pub fn active_sparkline_site(s: BoardApp, is_split_desktop: bool) -> Option<SparklineMountSite> {
+    if s.play.is_active() || s.retry_drill.is_active() {
+        return .None
+    }
+    if is_split_desktop {
+        if s.desktop_top_tab == 2u8 {
+            .Some(SparklineMountSite.DesktopReportDock)
+        } else {
+            .Some(SparklineMountSite.DesktopMovesPinned)
+        }
+    } else {
+        .Some(SparklineMountSite.PortraitReport)
+    }
+}
+
+/// Builds the canonical ordered `(node_ids, scores)` series shared by both sparkline rendering and `Msg.ScrubSparkline`.
+pub fn sparkline_ordered_series(s: BoardApp) -> (Vec<u64>, Vec<engine.Score>) {
+    let nids = Vec.new<u64>()
+    let scores = Vec.new<engine.Score>()
+    match s.review_state {
+        ReviewState.Complete { summary, reviewed_path, .. } => {
+            let n = if !summary.ply_scores.is_empty() {
+                summary.ply_scores.len()
+            } else {
+                summary.ply_white_cp.len()
+            }
+            let i = 0u64
+            while i < n {
+                let sc = if i < summary.ply_scores.len() {
+                    summary.ply_scores[i]
+                } else {
+                    engine.Score.Cp { white_cp: summary.ply_white_cp[i] }
+                }
+                let nid = if i + 1u64 < reviewed_path.len() {
+                    reviewed_path[i + 1u64]
+                } else if !reviewed_path.is_empty() {
+                    reviewed_path[reviewed_path.len() - 1u64]
+                } else {
+                    0u64
+                }
+                nids.push(nid)
+                scores.push(sc)
+                i = i + 1u64
+            }
+        },
+        _ => {
+            let path = s.tree.branch_path()
+            let pi = 1u64
+            while pi < path.len() {
+                let nid = path[pi]
+                let ei = 0u64
+                while ei < s.node_eval_ids.len() {
+                    if s.node_eval_ids[ei] == nid && ei < s.node_eval_scores.len() {
+                        nids.push(nid)
+                        scores.push(s.node_eval_scores[ei])
+                        break
+                    }
+                    ei = ei + 1u64
+                }
+                pi = pi + 1u64
+            }
+        },
+    }
+    (nids, scores)
+}
+
+priv fn score_to_spark_y(sc: engine.Score, h: f32) -> f32 {
+    let pad_y: f32 = 3.0
+    let usable_h = h - pad_y * 2.0
+    match sc {
+        engine.Score.Mate { white_mate } => {
+            if white_mate > 0i32 { pad_y } else { h - pad_y }
+        },
+        engine.Score.Cp { white_cp } => {
+            let clamped = std.num.clamp(white_cp.to_i64(), -700i64, 700i64).to_i32()
+            let wc = analysis.winning_chance(engine.Score.Cp { white_cp: clamped }, chess.Side.White)
+            let frac = std.num.clamp((wc / 100.0).to_f32(), 0.0f32, 1.0f32)
+            pad_y + (1.0 - frac) * usable_h
+        },
+    }
+}
+
 /// 56dp Two-Tone Filled Advantage/Win% Area Graph (ivory above 0.0, dark below 0.0)
-/// with colored turning-point dots, vertical scrub cursor, and 16-bucket tap-to-scrub overlay.
+/// using `analysis.winning_chance` sigmoid scaling, forced-mate rail pinning,
+/// safe non-overflowing bounds, and 16-bucket tap-to-scrub overlay.
 pub fn draw_advantage_sparkline(
     mut v: ui.View<Msg>,
     pal: Palette,
-    cps: [i32],
+    site: SparklineMountSite,
+    scores: [engine.Score],
     key_moments: [analysis.KeyMoment],
     cursor_ply: u64,
     spark_w: f32,
 ) {
+    let sk = site.key()
     let h: f32 = 56.0
-    let w: f32 = if spark_w > 120.0 { spark_w } else { 220.0 }
+    let w: f32 = std.num.max(spark_w, 64.0f32)
     let base_col = ui.Color.from_rgb(pal.ink_muted, 0.35)
     let w_fill = ui.Color.from_rgb(pal.chart_white_rgb, 0.85)
     let b_fill = ui.Color.from_rgb(pal.chart_black_rgb, 0.85)
     let line_col = ui.Color.from_rgb(pal.accent, 0.95)
     let cur_col = ui.Color.from_rgb(pal.ink_primary, 0.88)
-    let n = cps.len()
+    let mate_col = ui.Color.from_rgb(0xF59E0Bu32, 0.95)
+    let n = scores.len()
+    // Use `.Rounded` (never `.Squircle`) with `clip_children: true` to satisfy Blood 0.0.26 SquircleClip lint.
     let graph_bg = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(pal.surface_elevated, 0.90)),
         border_w: 1.0,
         border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-        corners: ui.CornerShape.Squircle,
+        corners: ui.CornerShape.Rounded,
         radius: 8.0,
+        clip_children: true,
     })
-    v.stack("adv_spark_wrap", ui.Box { w: .Fixed(w), h: .Fixed(h), style: graph_bg }) { mut v =>
-        v.canvas_static("adv_spark", ui.Size { w, h }) { mut c =>
+    v.stack("sp_wrap_${sk}", ui.Box { w: .Fixed(w), h: .Fixed(h), style: graph_bg }) { mut v =>
+        v.canvas_static("sp_canvas_${sk}", ui.Size { w, h }) { mut c =>
             let mid_y = h * 0.5
             c.line(
-                ui.canvas.Pt { x: 0.0, y: mid_y },
-                ui.canvas.Pt { x: w, y: mid_y },
+                ui.canvas.Pt { x: 1.0, y: mid_y },
+                ui.canvas.Pt { x: w - 1.0, y: mid_y },
                 ui.canvas.StrokeStyle { width: 1.0, ink: base_col },
             )
             if n >= 2u64 {
-                // Two-tone filled area via <= 72 vertical bars (stays well under 256-stroke budget)
-                let bars = std.num.min(n, 72u64)
-                let bar_w = (w / bars.to_f32()) + 0.6
+                // Two-tone filled area via <= 64 vertical bars, strictly inset by half bar_w so strokes never clip
+                let bars = std.num.min(n, 64u64)
+                let raw_bw = (w - 4.0) / bars.to_f32()
+                let bar_w = std.num.clamp(raw_bw, 1.5f32, std.num.max(1.5f32, (w - 4.0) * 0.45))
+                let pad_x = (bar_w * 0.5) + 1.5
+                let usable_w = std.num.max(2.0f32, w - pad_x * 2.0)
                 let bi = 0u64
                 while bi < bars {
                     let src_idx = (bi * (n - 1u64)) / (bars - 1u64)
-                    let cp = cps[src_idx]
-                    let bx = (bi.to_f32() / (bars - 1u64).to_f32()) * w
-                    let dy = (cp.to_f32() / 800.0) * (h * 0.44)
-                    let fy = mid_y - dy
-                    if dy > 0.5 || dy < -0.5 {
+                    let sc = scores[src_idx]
+                    let bx = pad_x + (bi.to_f32() / (bars - 1u64).to_f32()) * usable_w
+                    let fy = score_to_spark_y(sc, h)
+                    let is_w_adv = match sc {
+                        engine.Score.Cp { white_cp } => white_cp >= 0i32,
+                        engine.Score.Mate { white_mate } => white_mate > 0i32,
+                    }
+                    if fy < mid_y - 0.5 || fy > mid_y + 0.5 {
                         c.line(
                             ui.canvas.Pt { x: bx, y: mid_y },
                             ui.canvas.Pt { x: bx, y: fy },
-                            ui.canvas.StrokeStyle { width: bar_w, ink: if cp >= 0i32 { w_fill } else { b_fill } },
+                            ui.canvas.StrokeStyle { width: bar_w, ink: if is_w_adv { w_fill } else { b_fill } },
                         )
                     }
                     bi = bi + 1u64
                 }
-                // Crisp contour line on top (<= 64 segments)
-                let step: u64 = if n > 64u64 { n / 64u64 } else { 1u64 }
-                let prev_x: f32 = 0.0
-                let prev_y: f32 = mid_y - (cps[0u64].to_f32() / 800.0) * (h * 0.44)
-                let i = step
-                while i < n {
-                    let fx = (i.to_f32() / (n - 1u64).to_f32()) * w
-                    let fy = mid_y - (cps[i].to_f32() / 800.0) * (h * 0.44)
+                // Crisp contour line on top (<= 64 segments), always terminating at sample `n - 1`
+                let segs = std.num.min(n - 1u64, 64u64)
+                let c_pad_x: f32 = 2.0
+                let c_w = std.num.max(2.0f32, w - c_pad_x * 2.0)
+                let prev_x: f32 = c_pad_x
+                let prev_y: f32 = score_to_spark_y(scores[0u64], h)
+                let si = 1u64
+                while si <= segs {
+                    let idx = (si * (n - 1u64)) / segs
+                    let fx = c_pad_x + (idx.to_f32() / (n - 1u64).to_f32()) * c_w
+                    let fy = score_to_spark_y(scores[idx], h)
+                    let is_mate = scores[idx] is engine.Score.Mate { .. }
                     c.line(
                         ui.canvas.Pt { x: prev_x, y: prev_y },
                         ui.canvas.Pt { x: fx, y: fy },
-                        ui.canvas.StrokeStyle { width: 1.8, ink: line_col },
+                        ui.canvas.StrokeStyle { width: 1.8, ink: if is_mate { mate_col } else { line_col } },
                     )
                     prev_x = fx
                     prev_y = fy
-                    i = i + step
+                    si = si + 1u64
                 }
                 // Colored turning-point dots (up to 12)
                 let kmi = 0u64
@@ -1082,8 +1198,8 @@ pub fn draw_advantage_sparkline(
                     let km = key_moments[kmi]
                     let ply_i = if km.ply > 0u32 { km.ply.to_u64() - 1u64 } else { 0u64 }
                     if ply_i < n {
-                        let kx = (ply_i.to_f32() / (n - 1u64).to_f32()) * w
-                        let ky = mid_y - (cps[ply_i].to_f32() / 800.0) * (h * 0.44)
+                        let kx = std.num.clamp(c_pad_x + (ply_i.to_f32() / (n - 1u64).to_f32()) * c_w, 4.0f32, w - 4.0f32)
+                        let ky = score_to_spark_y(scores[ply_i], h)
                         let km_col = ui.Color.from_rgb(km.color_rgb, 1.0)
                         c.line(
                             ui.canvas.Pt { x: kx - 2.0, y: ky },
@@ -1095,7 +1211,7 @@ pub fn draw_advantage_sparkline(
                 }
                 // Vertical scrub cursor
                 if cursor_ply > 0u64 && cursor_ply <= n {
-                    let cx = ((cursor_ply - 1u64).to_f32() / (n - 1u64).to_f32()) * w
+                    let cx = std.num.clamp(c_pad_x + ((cursor_ply - 1u64).to_f32() / (n - 1u64).to_f32()) * c_w, 2.0f32, w - 2.0f32)
                     c.line(
                         ui.canvas.Pt { x: cx, y: 2.0 },
                         ui.canvas.Pt { x: cx, y: h - 2.0 },
@@ -1104,10 +1220,10 @@ pub fn draw_advantage_sparkline(
                 }
             }
         }
-        // Tap-to-scrub overlay: 16 interactive hit buckets jumping directly to that ply
+        // Tap-to-scrub overlay: up to 16 interactive hit buckets jumping directly to that ply
         if n >= 2u64 {
             let buckets: u64 = std.num.min(n, 16u64)
-            v.row("spark_scrub", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 0.0 }) { mut v =>
+            v.row("sp_scrub_${sk}", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 0.0 }) { mut v =>
                 let bi = 0u64
                 while bi < buckets {
                     v.col_at("sb", bi, ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -1217,21 +1333,34 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 ui_kit.metric_tile_sub(mut v, kit.base, "kpi_w", ui_kit.MetricTileSpec { label: "White", subtitle: "", value: w_kpi })
                 ui_kit.metric_tile_sub(mut v, kit.base, "kpi_b", ui_kit.MetricTileSpec { label: "Black", subtitle: "", value: b_kpi })
             }
-            if rev.ply_white_cp.len() >= 2u64 {
-                let cur_ply = s.tree.branch_path().len() - 1u64
-                // Live scrub readout above the 56dp two-tone area graph
+            let (ord_nids, ord_scores) = sparkline_ordered_series(s)
+            if ord_scores.len() >= 2u64 {
+                let cur_ply = 0u64
+                let oi = 0u64
+                while oi < ord_nids.len() {
+                    if ord_nids[oi] == s.tree.cursor {
+                        cur_ply = oi + 1u64
+                        break
+                    }
+                    oi = oi + 1u64
+                }
+                // Live scrub readout above the 56dp two-tone area graph (preserves #N / -#N forced mates)
                 let cur_san = s.tree.nodes[s.tree.cursor].san
-                let scrub_lbl = if cur_ply > 0u64 && cur_ply <= rev.ply_white_cp.len() {
-                    let cp_val = rev.ply_white_cp[cur_ply - 1u64]
-                    let ev_s = format_eval_label(engine.Score.Cp { white_cp: cp_val })
+                let scrub_lbl = if cur_ply > 0u64 && cur_ply <= ord_scores.len() {
+                    let ev_s = format_eval_label(ord_scores[cur_ply - 1u64])
                     let mv_no = (cur_ply + 1u64) / 2u64
                     let dots = if (cur_ply % 2u64) == 1u64 { "." } else { "..." }
                     "${mv_no}${dots}${cur_san} · ${ev_s}"
                 } else {
                     "Tap graph to jump to any move"
                 }
+                let sp_site = if s.input_modality == InputModality.PointerDesktop {
+                    SparklineMountSite.DesktopReportDock
+                } else {
+                    SparklineMountSite.PortraitReport
+                }
                 v.text("rp_scrub_lbl", scrub_lbl, kit.text_side_muted)
-                draw_advantage_sparkline(mut v, pal, rev.ply_white_cp.view_of(), rev.key_moments.view_of(), cur_ply, inner_w)
+                draw_advantage_sparkline(mut v, pal, sp_site, ord_scores.view_of(), rev.key_moments.view_of(), cur_ply, inner_w)
             }
             // Tappable Turning Points cards (top 4 swings)
             if !rev.key_moments.is_empty() {

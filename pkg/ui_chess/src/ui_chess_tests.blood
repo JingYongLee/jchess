@@ -2861,3 +2861,41 @@ test "phase4_left_drawer_ref_db_repertoire_srs_and_broadcasts" {
     assert saw_open
     assert check_invariants(app).is_empty()
 }
+
+test "slice1_report_mate_scores_single_mount_and_scrub_guard" {
+    let app = BoardApp.new()
+    app.layout_mode = LayoutMode.Desktop
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. f3 e5 2. g4 Qh4# *")
+    app.record_node_eval(1u64, engine.Score.Cp { white_cp: -120i32 }, "e7e5")
+    app.record_node_eval(2u64, engine.Score.Cp { white_cp: -140i32 }, "g2g4")
+    app.record_node_eval(3u64, engine.Score.Mate { white_mate: -1i32 }, "d8h4")
+    app.record_node_eval(4u64, engine.Score.Mate { white_mate: -1i32 }, "")
+    app.run_game_review()
+
+    // 1. Typed Mate score preserved in GameReviewSummary.ply_scores (never flattened to -800cp)
+    let (ord_nids, ord_scores) = sparkline_ordered_series(app)
+    assert ord_nids.len() == 4u64
+    assert ord_scores.len() == 4u64
+    assert ord_scores[2u64] == engine.Score.Mate { white_mate: -1i32 }
+    assert format_eval_label(ord_scores[2u64]) == "-M1"
+
+    // 2. Single-mount dispatcher: Report tab -> DesktopReportDock; Analysis tab -> DesktopMovesPinned
+    app.desktop_top_tab = 2u8
+    assert active_sparkline_site(app, true) == .Some(SparklineMountSite.DesktopReportDock)
+    app.desktop_top_tab = 0u8
+    assert active_sparkline_site(app, true) == .Some(SparklineMountSite.DesktopMovesPinned)
+    assert active_sparkline_site(app, false) == .Some(SparklineMountSite.PortraitReport)
+
+    // 3. Msg.ScrubSparkline guards against total_buckets == 0 or bucket >= total_buckets
+    let orig = app.tree.cursor
+    app.update(Msg.ScrubSparkline { bucket: 0u64, total_buckets: 0u64 })
+    assert app.tree.cursor == orig
+    app.update(Msg.ScrubSparkline { bucket: 4u64, total_buckets: 4u64 })
+    assert app.tree.cursor == orig
+    app.update(Msg.ScrubSparkline { bucket: 0u64, total_buckets: 4u64 })
+    assert app.tree.cursor == 0u64
+    app.update(Msg.ScrubSparkline { bucket: 3u64, total_buckets: 4u64 })
+    assert app.tree.cursor == ord_nids[3u64]
+    assert check_invariants(app).is_empty()
+}

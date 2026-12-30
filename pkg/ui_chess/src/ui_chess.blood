@@ -5470,8 +5470,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if total_buckets > 0u64 {
-                let target_nid: Option<u64> = if s.review_state is ReviewState.Complete { reviewed_path, .. } && reviewed_path.len() >= 2u64 {
+            if total_buckets == 0u64 || bucket >= total_buckets {
+                return
+            }
+            let target_nid: Option<u64> = match s.review_state {
+                ReviewState.Complete { reviewed_path, .. } if reviewed_path.len() >= 2u64 => {
                     let max_idx = reviewed_path.len() - 1u64
                     let target_idx = if total_buckets <= 1u64 {
                         max_idx
@@ -5479,27 +5482,39 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         std.num.min((bucket * max_idx) / (total_buckets - 1u64), max_idx)
                     }
                     .Some(reviewed_path[target_idx])
-                } else {
-                    let path = s.tree.branch_path()
-                    if path.len() >= 2u64 {
-                        let max_idx = path.len() - 1u64
+                },
+                _ => {
+                    let (ord_nids, _) = sparkline_ordered_series(s)
+                    if ord_nids.len() >= 2u64 {
+                        let max_idx = ord_nids.len() - 1u64
                         let target_idx = if total_buckets <= 1u64 {
                             max_idx
                         } else {
                             std.num.min((bucket * max_idx) / (total_buckets - 1u64), max_idx)
                         }
-                        .Some(path[target_idx])
+                        .Some(ord_nids[target_idx])
                     } else {
-                        .None
+                        let path = s.tree.branch_path()
+                        if path.len() >= 2u64 {
+                            let max_idx = path.len() - 1u64
+                            let target_idx = if total_buckets <= 1u64 {
+                                max_idx
+                            } else {
+                                std.num.min((bucket * max_idx) / (total_buckets - 1u64), max_idx)
+                            }
+                            .Some(path[target_idx])
+                        } else {
+                            .None
+                        }
                     }
-                }
-                if target_nid is .Some(nid) && nid != s.tree.cursor {
-                    let _ = s.tree.go_to(nid)
-                    s.interaction = BoardInteraction.Idle
-                    s.close_all_sheets()
-                    s.active_tab = PanelTab.Report
-                    s.on_position_changed()
-                }
+                },
+            }
+            if target_nid is .Some(nid) && nid != s.tree.cursor {
+                let _ = s.tree.go_to(nid)
+                s.interaction = BoardInteraction.Idle
+                s.close_all_sheets()
+                s.active_tab = PanelTab.Report
+                s.on_position_changed()
             }
         },
         Msg.ToggleSound => {
@@ -7081,7 +7096,7 @@ priv fn draw_desktop_split_workbench(
                         draw_masters_content(mut v, kit, pal, s)
                     }
                 } else if top_tab == 2u8 {
-                    let rpt_w = std.num.max(360.0f32, s.viewport_w * 0.34)
+                    let rpt_w = std.num.max(260.0f32, s.desk_inspector_w - 29.0)
                     v.col("rpt_scroll", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                         draw_report_content(mut v, kit, pal, s, rpt_w)
                     }
@@ -7185,47 +7200,26 @@ priv fn draw_desktop_split_workbench(
                     }
                 }
 
-                // Pinned inline eval sparkline above moves_scroll (StandardDesktop/WideDesktop only)
-                if !hide_top_for_play {
-                    let has_spark = (s.review_state is ReviewState.Complete { .. }) || s.node_eval_ids.len() >= 2u64
-                    if has_spark {
-                        let sp_w = std.num.clamp(s.desk_inspector_w - 28.0, 300.0f32, 520.0f32)
-                        match s.review_state {
-                            ReviewState.Complete { summary, reviewed_path, .. } => {
-                                if summary.ply_white_cp.len() >= 2u64 {
-                                    let sp_cur = 0u64
-                                    let pi = 0u64
-                                    while pi < reviewed_path.len() {
-                                        if reviewed_path[pi] == s.tree.cursor {
-                                            sp_cur = pi
-                                            break
-                                        }
-                                        pi = pi + 1u64
-                                    }
-                                    draw_advantage_sparkline(mut v, pal, summary.ply_white_cp.view_of(), summary.key_moments.view_of(), sp_cur, sp_w)
-                                }
-                            },
-                            _ => {
-                                let sp_cps = Vec.new<i32>()
-                                let sp_kms = Vec.new<analysis.KeyMoment>()
-                                let sp_cur = 0u64
-                                let ei = 0u64
-                                while ei < s.node_eval_scores.len() {
-                                    let cp: i32 = match s.node_eval_scores[ei] {
-                                        engine.Score.Cp { white_cp } => std.num.clamp(white_cp, -800i32, 800i32),
-                                        engine.Score.Mate { white_mate } => if white_mate > 0i32 { 800i32 } else { -800i32 },
-                                    }
-                                    sp_cps.push(cp)
-                                    if s.node_eval_ids[ei] == s.tree.cursor {
-                                        sp_cur = ei + 1u64
-                                    }
-                                    ei = ei + 1u64
-                                }
-                                if sp_cps.len() >= 2u64 {
-                                    draw_advantage_sparkline(mut v, pal, sp_cps.view_of(), sp_kms.view_of(), sp_cur, sp_w)
-                                }
-                            },
+                // Single-mount pinned inline eval sparkline above moves_scroll (omitted when Report tab already mounts DesktopReportDock)
+                if active_sparkline_site(s, true) == .Some(SparklineMountSite.DesktopMovesPinned) {
+                    let (ord_nids, ord_scores) = sparkline_ordered_series(s)
+                    if ord_scores.len() >= 2u64 {
+                        // Account for 1dp left sep + 20dp desk_moves_pad + 24dp desk_card pad + 1dp border
+                        let sp_w = std.num.max(240.0f32, s.desk_inspector_w - 46.0)
+                        let sp_cur = 0u64
+                        let oi = 0u64
+                        while oi < ord_nids.len() {
+                            if ord_nids[oi] == s.tree.cursor {
+                                sp_cur = oi + 1u64
+                                break
+                            }
+                            oi = oi + 1u64
                         }
+                        let sp_kms = match s.review_state {
+                            ReviewState.Complete { summary, .. } => summary.key_moments.view_of(),
+                            _ => Vec.new<analysis.KeyMoment>().view_of(),
+                        }
+                        draw_advantage_sparkline(mut v, pal, SparklineMountSite.DesktopMovesPinned, ord_scores.view_of(), sp_kms, sp_cur, sp_w)
                     }
                 }
 
@@ -7241,14 +7235,6 @@ priv fn draw_desktop_split_workbench(
                 } else {
                     v.scroll("moves_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                         draw_desktop_move_table(mut v, kit, s)
-                    }
-                }
-
-                if s.desktop_top_tab != 2u8 && s.review_state is ReviewState.Complete { summary, .. } {
-                    if summary.ply_white_cp.len() >= 2u64 {
-                        let sp_w = std.num.max(280.0f32, s.viewport_w * 0.30)
-                        let cur_ply = s.tree.branch_path().len() - 1u64
-                        draw_advantage_sparkline(mut v, pal, summary.ply_white_cp.view_of(), summary.key_moments.view_of(), cur_ply, sp_w)
                     }
                 }
             }
