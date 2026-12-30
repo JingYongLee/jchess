@@ -1,0 +1,189 @@
+namespace ui_chess
+
+// --- Formal Foldable Continuity & Hinge-Safety Proofs via pkg/verify ---
+
+/// Discrete foldable geometry presets explored by the model checker.
+/// 0=Cover(344x882), 1=Phone(412x915), 2=Unfolded(756x904),
+/// 3=Book(712x840, vert 32dp hinge), 4=Tabletop(712x840, horiz 32dp hinge),
+/// 5=Expanded(1024x768)
+@derive(Copy, Eq, Hash, Show)
+pub struct FoldSmState {
+    pub geom: u8
+    pub play_active: bool
+    pub board_on_right: bool
+    pub sheet_open: bool
+    /// 0=Idle, 1=Selected, 2=Dragging, 3=Promoting
+    pub interaction: u8
+    pub revision: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FoldSmAction {
+    ToCover
+    ToPhone
+    ToUnfolded
+    ToBook
+    ToTabletop
+    ToExpanded
+    TogglePlay
+    ToggleBoardSide
+    ToggleSheet
+    SelectPiece
+    StartDrag
+    OpenPromo
+    ClearInteraction
+}
+
+priv fn fold_sm_snapshot(geom: u8, rev: u8) -> FoldWindowSnapshot {
+    let r = rev.to_u64() + 1u64
+    let ts = r * 500_000_000u64
+    match geom {
+        0u8 => FoldWindowSnapshot.from_viewport(r, 344.0, 882.0, 36.0, 0.0, 20.0, 0.0, 0.0, ts),
+        1u8 => FoldWindowSnapshot.from_viewport(r, 412.0, 915.0, 40.0, 0.0, 20.0, 0.0, 0.0, ts),
+        2u8 => FoldWindowSnapshot.from_viewport(r, 756.0, 904.0, 32.0, 0.0, 20.0, 0.0, 0.0, ts),
+        3u8 => FoldWindowSnapshot {
+            revision: r,
+            width_dp: 712.0,
+            height_dp: 840.0,
+            safe_insets: ui.Insets { left: 0.0, top: 28.0, right: 0.0, bottom: 20.0 },
+            ime_bottom_dp: 0.0,
+            posture: FoldPosture.Book,
+            hinge_axis: HingeAxis.Vertical,
+            hinge_occlusion: HingeOcclusion.Separating,
+            hinge_rect: ui.Rect { x: 340.0, y: 0.0, w: 32.0, h: 840.0 },
+            timestamp_ns: ts,
+        },
+        4u8 => FoldWindowSnapshot {
+            revision: r,
+            width_dp: 712.0,
+            height_dp: 840.0,
+            safe_insets: ui.Insets { left: 0.0, top: 28.0, right: 0.0, bottom: 20.0 },
+            ime_bottom_dp: 0.0,
+            posture: FoldPosture.Tabletop,
+            hinge_axis: HingeAxis.Horizontal,
+            hinge_occlusion: HingeOcclusion.Separating,
+            hinge_rect: ui.Rect { x: 0.0, y: 404.0, w: 712.0, h: 32.0 },
+            timestamp_ns: ts,
+        },
+        _ => FoldWindowSnapshot.from_viewport(r, 1024.0, 768.0, 24.0, 0.0, 20.0, 0.0, 0.0, ts),
+    }
+}
+
+@derive(Copy)
+pub struct FoldContinuityModel {}
+
+impl verify.Model<FoldSmState, FoldSmAction> for FoldContinuityModel {
+    fn init(_m: FoldContinuityModel, mut out: Vec<FoldSmState>) {
+        out.push(FoldSmState {
+            geom: 1u8,
+            play_active: false,
+            board_on_right: false,
+            sheet_open: false,
+            interaction: 0u8,
+            revision: 0u8,
+        })
+    }
+
+    fn actions(_m: FoldContinuityModel, s: FoldSmState, mut out: Vec<FoldSmAction>) {
+        if s.geom != 0u8 { out.push(FoldSmAction.ToCover) }
+        if s.geom != 1u8 { out.push(FoldSmAction.ToPhone) }
+        if s.geom != 2u8 { out.push(FoldSmAction.ToUnfolded) }
+        if s.geom != 3u8 { out.push(FoldSmAction.ToBook) }
+        if s.geom != 4u8 { out.push(FoldSmAction.ToTabletop) }
+        if s.geom != 5u8 { out.push(FoldSmAction.ToExpanded) }
+        out.push(FoldSmAction.TogglePlay)
+        out.push(FoldSmAction.ToggleBoardSide)
+        out.push(FoldSmAction.ToggleSheet)
+        if s.interaction == 0u8 {
+            out.push(FoldSmAction.SelectPiece)
+            out.push(FoldSmAction.StartDrag)
+            out.push(FoldSmAction.OpenPromo)
+        } else {
+            out.push(FoldSmAction.ClearInteraction)
+        }
+    }
+
+    fn step(_m: FoldContinuityModel, s: FoldSmState, a: FoldSmAction) -> Option<FoldSmState> {
+        let next = s
+        match a {
+            FoldSmAction.ToCover | FoldSmAction.ToPhone | FoldSmAction.ToUnfolded
+            | FoldSmAction.ToBook | FoldSmAction.ToTabletop | FoldSmAction.ToExpanded => {
+                next.geom = match a {
+                    FoldSmAction.ToCover => 0u8,
+                    FoldSmAction.ToPhone => 1u8,
+                    FoldSmAction.ToUnfolded => 2u8,
+                    FoldSmAction.ToBook => 3u8,
+                    FoldSmAction.ToTabletop => 4u8,
+                    _ => 5u8,
+                }
+                // Continuity contract: Dragging downgrades to Selected; Selected/Promoting/Sheet preserved.
+                if next.interaction == 2u8 {
+                    next.interaction = 1u8
+                }
+                next.revision = if s.revision < 3u8 { s.revision + 1u8 } else { 3u8 }
+            },
+            FoldSmAction.TogglePlay => {
+                next.play_active = !s.play_active
+            },
+            FoldSmAction.ToggleBoardSide => {
+                next.board_on_right = !s.board_on_right
+            },
+            FoldSmAction.ToggleSheet => {
+                next.sheet_open = !s.sheet_open
+            },
+            FoldSmAction.SelectPiece => {
+                next.interaction = 1u8
+            },
+            FoldSmAction.StartDrag => {
+                next.interaction = 2u8
+            },
+            FoldSmAction.OpenPromo => {
+                next.interaction = 3u8
+            },
+            FoldSmAction.ClearInteraction => {
+                next.interaction = 0u8
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: FoldContinuityModel, s: FoldSmState, mut broken: Vec<verify.FailureId>) {
+        let snap = fold_sm_snapshot(s.geom, s.revision)
+        let prefs = LayoutPrefs {
+            play_active: s.play_active,
+            play_zoom: 1.0,
+            analysis_zoom: 0.88,
+            board_on_right: s.board_on_right,
+        }
+        let plan = compute_layout_plan(snap, prefs, .None, 0u64)
+        let budget = compute_desktop_layout_budget(
+            snap.width_dp,
+            snap.height_dp,
+            LayoutMode.Portrait,
+            InputModality.TouchMobile,
+            false,
+        )
+        if budget.desktop_chrome {
+            broken.push(verify.FailureId.invariant("fold_sm", verify.FailureKind.Custom("touch_layout_has_desktop_chrome")))
+        }
+        if rect_crosses_hinge(plan.board_pane, plan.keepout_rect) {
+            broken.push(verify.FailureId.invariant("fold_sm", verify.FailureKind.Custom("board_crosses_hinge")))
+        }
+        if rect_crosses_hinge(plan.surface_host, plan.keepout_rect) {
+            broken.push(verify.FailureId.invariant("fold_sm", verify.FailureKind.Custom("surface_crosses_hinge")))
+        }
+        if rects_overlap(plan.board_pane, plan.deck_pane) {
+            broken.push(verify.FailureId.invariant("fold_sm", verify.FailureKind.Custom("board_deck_overlap")))
+        }
+        if plan.square_dp < 24.0 || plan.allow_board_drag != (plan.square_dp >= 44.0) {
+            broken.push(verify.FailureId.invariant("fold_sm", verify.FailureKind.Custom("drag_policy_mismatch")))
+        }
+    }
+}
+
+test "verify_fold_continuity_and_hinge_safety_model" {
+    let sp = verify.spec<FoldContinuityModel, FoldSmState, FoldSmAction>(FoldContinuityModel {})
+    let res = sp.explore(verify.ExploreOptions {})
+    assert res.is_exhausted()
+    assert res.states_len() >= 100u64
+}

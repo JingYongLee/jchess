@@ -36,6 +36,26 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     let t0 = std.sys.Clock.now()
 
+    if mode == "fold" {
+        let strict_gpu = env_or("JCHESS_HARNESS_STRICT_GPU", "") == "1"
+        let (checked, packed_gpu, lint_fails, first_err) = provide { ui.WindowHost } {
+            render_fold_gpu(out_dir, scale, strict_gpu)?
+        }
+        let gpu_ok = packed_gpu / 100u64
+        let gpu_total = packed_gpu % 100u64
+        let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        std.sys.Stdio.write_out("ui_harness: fold matrix checked ${checked} states (${gpu_ok}/${gpu_total} GPU PNGs, ${lint_fails} lint fails) in ${dt_ms} ms -> ${out_dir}/grid_fold.png\n")?
+        if lint_fails > 0u64 {
+            std.sys.Stdio.eprintln("FAIL: fold matrix had ${lint_fails} lint failure(s): ${first_err}")
+            return 1u8
+        }
+        if strict_gpu && gpu_ok != gpu_total {
+            std.sys.Stdio.eprintln("FAIL: strict GPU fold matrix expected ${gpu_total} PNGs, got ${gpu_ok}")
+            return 1u8
+        }
+        return 0u8
+    }
+
     if mode == "components" {
         let strict_gpu = env_or("JCHESS_HARNESS_STRICT_GPU", "") == "1"
         let (total, gpu_ok, lint_fail_total) = provide { ui.WindowHost } {

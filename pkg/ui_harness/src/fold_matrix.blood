@@ -1,0 +1,360 @@
+namespace ui_harness
+
+/// Specification for a single foldable L1 matrix state (FakeShell lint + optional GPU capture).
+pub struct FoldCaseSpec {
+    pub id: str
+    pub label: str
+    pub snap: ui_chess.FoldWindowSnapshot
+    pub ui_theme: ui.tokens.Theme
+    pub play_active: bool = false
+    pub board_on_right: bool = false
+    pub open_sheet: Option<ui_chess.SheetKind> = .None
+    pub open_confirm: bool = false
+    pub gpu_capture: bool = false
+}
+
+priv fn make_fold_snap(
+    rev: u64,
+    w: f32,
+    h: f32,
+    top: f32,
+    bot: f32,
+    ime: f32,
+    posture: ui_chess.FoldPosture,
+    axis: ui_chess.HingeAxis,
+    occ: ui_chess.HingeOcclusion,
+    hinge: ui.Rect,
+) -> ui_chess.FoldWindowSnapshot {
+    ui_chess.FoldWindowSnapshot {
+        revision: rev,
+        width_dp: w,
+        height_dp: h,
+        safe_insets: ui.Insets { left: 0.0, top, right: 0.0, bottom: bot },
+        ime_bottom_dp: ime,
+        posture,
+        hinge_axis: axis,
+        hinge_occlusion: occ,
+        hinge_rect: hinge,
+        timestamp_ns: rev * 500_000_000u64,
+    }
+}
+
+/// Builds the 6 canonical GPU foldable captures + 18 adversarial FakeShell hinge/IME/overlay cases.
+pub fn build_fold_matrix() -> Vec<FoldCaseSpec> {
+    let cases = Vec.new<FoldCaseSpec>()
+    let zero_r = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let book_hinge = ui.Rect { x: 340.0, y: 0.0, w: 32.0, h: 840.0 }
+    let table_hinge = ui.Rect { x: 0.0, y: 404.0, w: 712.0, h: 32.0 }
+
+    // --- 6 Canonical GPU Foldable Captures ---
+    cases.push(FoldCaseSpec {
+        id: "fold_cover_344x882",
+        label: "Cover Display (344x882)",
+        snap: make_fold_snap(1u64, 344.0, 882.0, 36.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        gpu_capture: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "fold_unfolded_play_756x904",
+        label: "Unfolded Play (756x904)",
+        snap: make_fold_snap(2u64, 756.0, 904.0, 32.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        play_active: true,
+        gpu_capture: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "fold_unfolded_review_756x904",
+        label: "Unfolded Analysis + Wing Rails (756x904)",
+        snap: make_fold_snap(3u64, 756.0, 904.0, 32.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        gpu_capture: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "fold_book_712x840",
+        label: "Book Posture (712x840, 32dp Vertical Hinge)",
+        snap: make_fold_snap(4u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Book, ui_chess.HingeAxis.Vertical, ui_chess.HingeOcclusion.Separating, book_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        gpu_capture: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "fold_tabletop_712x840",
+        label: "Tabletop Flex (712x840, 32dp Horizontal Hinge)",
+        snap: make_fold_snap(5u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Tabletop, ui_chess.HingeAxis.Horizontal, ui_chess.HingeOcclusion.Separating, table_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        gpu_capture: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "fold_expanded_1024x768",
+        label: "Expanded Touch Tablet (1024x768)",
+        snap: make_fold_snap(6u64, 1024.0, 768.0, 24.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        gpu_capture: true,
+    })
+
+    // --- 18 Adversarial FakeShell Hinge / IME / Overlay / Handedness Cases ---
+    cases.push(FoldCaseSpec {
+        id: "adv_cover_narrow_300x760",
+        label: "Adversarial Cover 300x760",
+        snap: make_fold_snap(7u64, 300.0, 760.0, 32.0, 16.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_cover_sheet_ime",
+        label: "Cover Sheet + IME 280dp",
+        snap: make_fold_snap(8u64, 344.0, 882.0, 36.0, 20.0, 280.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        open_sheet: .Some(ui_chess.SheetKind.ChessComImport),
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_book_sheet_settings",
+        label: "Book Posture + Settings SideSheet",
+        snap: make_fold_snap(9u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Book, ui_chess.HingeAxis.Vertical, ui_chess.HingeOcclusion.Separating, book_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        open_sheet: .Some(ui_chess.SheetKind.Settings),
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_book_board_right",
+        label: "Book Posture + Board on Right",
+        snap: make_fold_snap(10u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Book, ui_chess.HingeAxis.Vertical, ui_chess.HingeOcclusion.Separating, book_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        board_on_right: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_book_confirm_dialog",
+        label: "Book Posture + Confirm Dialog",
+        snap: make_fold_snap(11u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Book, ui_chess.HingeAxis.Vertical, ui_chess.HingeOcclusion.Separating, book_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        open_confirm: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_tabletop_sheet_menu",
+        label: "Tabletop + Menu BottomSheet",
+        snap: make_fold_snap(12u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Tabletop, ui_chess.HingeAxis.Horizontal, ui_chess.HingeOcclusion.Separating, table_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        open_sheet: .Some(ui_chess.SheetKind.CommandMenu),
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_tabletop_confirm",
+        label: "Tabletop + Confirm Dialog",
+        snap: make_fold_snap(13u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Tabletop, ui_chess.HingeAxis.Horizontal, ui_chess.HingeOcclusion.Separating, table_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        open_confirm: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_tabletop_light",
+        label: "Tabletop Light Theme",
+        snap: make_fold_snap(14u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Tabletop, ui_chess.HingeAxis.Horizontal, ui_chess.HingeOcclusion.Separating, table_hinge),
+        ui_theme: ui.tokens.Theme.Light,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_tabletop_play",
+        label: "Tabletop Active Play",
+        snap: make_fold_snap(15u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Tabletop, ui_chess.HingeAxis.Horizontal, ui_chess.HingeOcclusion.Separating, table_hinge),
+        ui_theme: ui.tokens.Theme.Dark,
+        play_active: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_unfolded_light",
+        label: "Unfolded 756x904 Light",
+        snap: make_fold_snap(16u64, 756.0, 904.0, 32.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Light,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_unfolded_ime",
+        label: "Unfolded + IME 300dp",
+        snap: make_fold_snap(17u64, 756.0, 904.0, 32.0, 20.0, 300.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        open_sheet: .Some(ui_chess.SheetKind.ChessComImport),
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_square_840x840",
+        label: "Near-Square 840x840 Trap Guard",
+        snap: make_fold_snap(18u64, 840.0, 840.0, 24.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_expanded_board_right",
+        label: "Expanded 1024x768 Board Right",
+        snap: make_fold_snap(19u64, 1024.0, 768.0, 24.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+        board_on_right: true,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_expanded_1280x800_touch",
+        label: "Large Touch Tablet 1280x800 (Firewall)",
+        snap: make_fold_snap(20u64, 1280.0, 800.0, 24.0, 20.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_phone_landscape_844x390",
+        label: "Short Phone Landscape 844x390",
+        snap: make_fold_snap(21u64, 844.0, 390.0, 0.0, 16.0, 0.0, ui_chess.FoldPosture.Flat, ui_chess.HingeAxis.None, ui_chess.HingeOcclusion.None, zero_r),
+        ui_theme: ui.tokens.Theme.Dark,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_book_wide_hinge_48dp",
+        label: "Book Wide 48dp Hinge",
+        snap: make_fold_snap(22u64, 760.0, 860.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Book, ui_chess.HingeAxis.Vertical, ui_chess.HingeOcclusion.Separating, ui.Rect { x: 356.0, y: 0.0, w: 48.0, h: 860.0 }),
+        ui_theme: ui.tokens.Theme.Dark,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_tabletop_wide_hinge_48dp",
+        label: "Tabletop Wide 48dp Hinge",
+        snap: make_fold_snap(23u64, 760.0, 860.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Tabletop, ui_chess.HingeAxis.Horizontal, ui_chess.HingeOcclusion.Separating, ui.Rect { x: 0.0, y: 406.0, w: 760.0, h: 48.0 }),
+        ui_theme: ui.tokens.Theme.Dark,
+    })
+    cases.push(FoldCaseSpec {
+        id: "adv_book_play_sheet",
+        label: "Book + PlaySetup SideSheet",
+        snap: make_fold_snap(24u64, 712.0, 840.0, 28.0, 20.0, 0.0, ui_chess.FoldPosture.Book, ui_chess.HingeAxis.Vertical, ui_chess.HingeOcclusion.Separating, book_hinge),
+        ui_theme: ui.tokens.Theme.Light,
+        open_sheet: .Some(ui_chess.SheetKind.PlaySetup),
+    })
+    cases
+}
+
+/// Builds a seeded `BoardApp` configured for a foldable `FoldCaseSpec`.
+pub fn build_fold_app(spec: FoldCaseSpec) -> ui_chess.BoardApp {
+    let app = ui_chess.BoardApp.new()
+    app.input_modality = ui_chess.InputModality.TouchMobile
+    app.layout_mode = ui_chess.LayoutMode.Portrait
+    app.surface_mode = match spec.ui_theme {
+        ui.tokens.Theme.Light => ui_chess.SurfaceMode.Light,
+        ui.tokens.Theme.Dark => ui_chess.SurfaceMode.Dark,
+    }
+    app.board_theme = match spec.ui_theme {
+        ui.tokens.Theme.Light => ui_chess.BoardTheme.BloodLight,
+        ui.tokens.Theme.Dark => ui_chess.BoardTheme.Green,
+    }
+    let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
+    app.update(ui_chess.Msg.StepEnd)
+    let pvs = Vec.new<engine.PvLine>()
+    pvs.push(engine.PvLine {
+        rank: 1u32,
+        depth: 22u32,
+        score: engine.Score.Cp { white_cp: 38i32 },
+        nodes: 4_820_000u64,
+        nps: 1_920_000u64,
+        pv_uci: ["c1e3", "e7e5", "d4b3", "c8e6", "f2f3"],
+        wdl: .Some(engine.Wdl { win: 280u16, draw: 610u16, loss: 110u16 }),
+    })
+    app.live_analysis.has_eval = true
+    app.live_analysis.pvs = move pvs
+    app.live_analysis.best_uci = .Some("c1e3")
+    app.live_analysis.white_win_pct = 55.2
+    if spec.play_active {
+        app.play.mode = ui_chess.AppMode.Playing
+        app.play.opponent = ui_chess.PlayOpponent.Stockfish
+        app.play.human_side = chess.Side.White
+        app.play.result = ui_chess.GameResult.Ongoing
+        app.play.tc = ui_chess.TimeControl { base_ms: 300_000i64, bonus_ms: 2_000i64, bonus_mode: ui_chess.BonusMode.Fischer }
+        app.play.clock.white_ms = 248_000i64
+        app.play.clock.black_ms = 262_000i64
+    }
+    app.board_on_right = spec.board_on_right
+    let _ = ui_chess.host_apply_fold_window(mut app, spec.snap.clone())
+    if spec.open_sheet is .Some(sk) {
+        app.update(ui_chess.Msg.OpenSheet { kind: sk })
+    }
+    if spec.open_confirm {
+        app.confirm_dialog = ui_chess.ConfirmDialogState.Pending { action: ui_chess.ConfirmAction.NewLine }
+    }
+    app
+}
+
+/// Runs the pure-Blood FakeShell foldable lint sweep over all 24 cases. Returns total hard failures.
+pub fn run_fold_fakeshell_sweep() -> (u64, u64, str) {
+    let cases = build_fold_matrix()
+    let hard_fails = 0u64
+    let first_err = ""
+    let i = 0u64
+    while i < cases.len() {
+        let c = cases[i]
+        let app = build_fold_app(c)
+        let scene = ui.Scene.open<ui_chess.Msg>(2048u64, c.snap.width_dp, c.snap.height_dp)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+        scene.invalidate()
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+        let rep = lint_fold_scene(c.id, app, scene, c.ui_theme)
+        if rep.hard_fails > 0u64 {
+            hard_fails = hard_fails + rep.hard_fails
+            if first_err.is_empty() {
+                first_err = "${c.id}: ${rep.detail}"
+            }
+        }
+        i = i + 1u64
+    }
+    (cases.len(), hard_fails, first_err)
+}
+
+/// Renders the 6 canonical foldable GPU states (`JCHESS_HARNESS_MODE=fold`), runs the full
+/// 24-case FakeShell lint sweep, writes `<out_dir>/<id>.png`, `<out_dir>/grid_fold.png`,
+/// and `<out_dir>/manifest.jsonl`.
+pub fn render_fold_gpu(
+    out_dir: str,
+    scale: ui.BackingScale,
+    strict_gpu: bool,
+) -> (u64, u64, u64, str) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, svg.Error, image.Error } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let (checked, lint_fails, first_err) = run_fold_fakeshell_sweep()
+    let cases = build_fold_matrix()
+    let tiles = Vec.new<CapturedTile>()
+    let mf = ""
+    let gpu_ok = 0u64
+    let gpu_total = 0u64
+
+    let i = 0u64
+    while i < cases.len() {
+        let c = cases[i]
+        if c.gpu_capture {
+            gpu_total = gpu_total + 1u64
+            let vw = c.snap.width_dp
+            let vh = c.snap.height_dp
+            let win = ui.Window.open(vw, vh, "jchess-fold", c.ui_theme, ui.SurfaceMode.Headless { scale })
+            if win.is_open() {
+                let fonts_bound = bind_harness_user_fonts(mut win)
+                let app = build_fold_app(c)
+                app.desktop_fonts_bound = fonts_bound
+                app.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
+                app.upload_piece_atlas_from_dir(mut win, "assets", 96u64)?
+
+                let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+                scene.prefer(.Instant)
+                let k1 = scene.step_host_with(app, mut win, ui_chess.draw)
+                let _ = win.present_offscreen(mut scene, k1, false)
+                scene.invalidate()
+                let k2 = scene.step_host_with(app, mut win, ui_chess.draw)
+                let _ = win.present_offscreen(mut scene, k2, false)
+
+                let shot_ok = win.screenshot("${out_dir}/${c.id}.png")
+                let px_size = win.pixel_size()
+                let byte_len = px_size.w.to_u64() * px_size.h.to_u64() * 4u64
+                let px_buf = Vec.filled<u8>(byte_len, 0u8)
+                let read_ok = false
+                if byte_len > 0u64 && win.read_pixels(mut px_buf) == byte_len {
+                    read_ok = true
+                    tiles.push(CapturedTile {
+                        id: c.id.clone(),
+                        w: px_size.w.to_u64(),
+                        h: px_size.h.to_u64(),
+                        bgra: move px_buf,
+                    })
+                }
+                let ok_now = shot_ok && read_ok && app.piece_atlas.has_all_pieces() && (!strict_gpu || fonts_bound)
+                if ok_now {
+                    gpu_ok = gpu_ok + 1u64
+                }
+                let line = "{\"id\":\"${json_escape(c.id)}\",\"label\":\"${json_escape(c.label)}\",\"png\":\"${json_escape(c.id)}.png\",\"width_dp\":${vw.to_i64()},\"height_dp\":${vh.to_i64()},\"quads\":${win.core.fb.quads.len()},\"nodes\":${scene.node_count()},\"gpu_rendered\":${if ok_now { "true" } else { "false" }}}\n"
+                mf = "${mf}${line}"
+                win.close()
+            }
+        }
+        i = i + 1u64
+    }
+
+    write_tile_grid(tiles.view_of(), 3u64, 420u64, 480u64, "${out_dir}/grid_fold.png")?
+    let _ = std.sys.Fs.write("${out_dir}/manifest.jsonl", std.bytes.of_str(mf))?
+    (checked, gpu_ok * 100u64 + gpu_total, lint_fails, first_err)
+}

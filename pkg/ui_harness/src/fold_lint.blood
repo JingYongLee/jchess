@@ -1,0 +1,77 @@
+namespace ui_harness
+
+/// Scene-level foldable layout lint findings beyond `ui.lint_layout`.
+pub struct FoldLintReport {
+    pub id: str
+    pub hard_fails: u64
+    pub detail: str
+}
+
+/// Validates a stepped foldable `ui.Scene<ui_chess.Msg>` against `app.layout_plan`:
+/// 1. `ui.lint_layout` zero hard failures (`ZeroSizeInteractive`, `DuplicateSiblingKey`,
+///    `SiblingOverlap`, `CanvasOverflow`, `TextBelow6pt`).
+/// 2. `ui_chess.check_invariants(app)` zero violations.
+/// 3. Rendered `board`, `sheet_panel`, `promo_card`, and `confirm_card` rects never cross `keepout_rect`.
+pub fn lint_fold_scene(
+    id: str,
+    app: ui_chess.BoardApp,
+    scene: ui.Scene<ui_chess.Msg>,
+    theme: ui.tokens.Theme,
+) -> FoldLintReport {
+    let hard_fails = 0u64
+    let detail = ""
+
+    let invs = ui_chess.check_invariants(app)
+    if !invs.is_empty() {
+        hard_fails = hard_fails + invs.len()
+        detail = "${detail}invariants=${invs[0u64].code}:${invs[0u64].detail}; "
+    }
+
+    let cfg = ui.LayoutLintConfig {
+        theme,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+    }
+    let findings = ui.lint_layout(scene, cfg)
+    let i = 0u64
+    while i < findings.len() {
+        let rule = findings[i].rule
+        if rule == ui.LayoutRule.ZeroSizeInteractive
+            || rule == ui.LayoutRule.DuplicateSiblingKey
+            || rule == ui.LayoutRule.SiblingOverlap
+            || rule == ui.LayoutRule.CanvasOverflow
+            || rule == ui.LayoutRule.TextBelow6pt
+        {
+            hard_fails = hard_fails + 1u64
+            let slug = ui.LayoutRule.slug(rule)
+            detail = "${detail}layout[${slug}]=${findings[i].detail}; "
+        }
+        i = i + 1u64
+    }
+
+    let keepout = app.layout_plan.keepout_rect
+    if !ui_chess.rect_is_empty(keepout) {
+        let vp = ui.Id.root().child("viewport")
+        let check_ids = Vec.new<ui.Id>()
+        // Landscape / Book board path
+        check_ids.push(vp.child("desk_shell").child("root_land").child("board_col").child("board_row").child("board_stack").child("board"))
+        // Portrait / Tabletop board path
+        check_ids.push(vp.child("root").child("board_row").child("board_stack").child("board"))
+        // Overlay panels
+        check_ids.push(vp.child("sheet_scrim").child("sheet_track").child("sheet_panel"))
+        check_ids.push(vp.child("promo_scrim").child("promo_card"))
+        check_ids.push(vp.child("confirm_scrim").child("confirm_card"))
+        let ci = 0u64
+        while ci < check_ids.len() {
+            if scene.rect_of(check_ids[ci]) is .Some(r) {
+                if ui_chess.rect_crosses_hinge(r, keepout) {
+                    hard_fails = hard_fails + 1u64
+                    detail = "${detail}node_crosses_hinge(${r.x},${r.y},${r.w},${r.h}); "
+                }
+            }
+            ci = ci + 1u64
+        }
+    }
+
+    FoldLintReport { id: id.clone(), hard_fails, detail }
+}

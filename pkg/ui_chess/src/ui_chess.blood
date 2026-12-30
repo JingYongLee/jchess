@@ -434,7 +434,7 @@ pub struct BoardApp {
     pub portrait_board_scale: f32 = 1.0
     pub landscape_board_scale: f32 = 1.0
     pub play_board_zoom: f32 = 1.0
-    pub analysis_board_zoom: f32 = 0.88
+    pub analysis_board_zoom: f32 = 1.0
     pub board_on_right: bool = false
     pub fold_window: FoldWindowSnapshot = FoldWindowSnapshot.default_phone()
     pub layout_plan: LayoutPlan = compute_layout_plan(FoldWindowSnapshot.default_phone(), LayoutPrefs {}, .None, 0u64)
@@ -5344,7 +5344,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.ResizeBoardDrag { ev } => {
             let drag_budget = compute_desktop_layout_budget(s.viewport_w, s.viewport_h, s.layout_mode, s.input_modality, s.desktop_sidebar_open)
-            let is_land = !drag_budget.use_halfscreen_workbench && drag_budget.size_class != WindowSizeClass.StackedNarrow
+            let is_touch_mobile = s.input_modality == InputModality.TouchMobile
+            let is_land = if is_touch_mobile {
+                s.layout_plan.state == TouchLayoutState.ExpandedSplit
+            } else {
+                !drag_budget.use_halfscreen_workbench && drag_budget.size_class != WindowSizeClass.StackedNarrow
+            }
             if ev.kind == ui.DragKind.Start {
                 s.resizing_board = true
                 if drag_budget.use_halfscreen_workbench {
@@ -5352,6 +5357,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 } else if drag_budget.show_rail {
                     s.desk_inspector_drag_start_w = s.desk_inspector_w
                     s.resize_start_scale = s.landscape_board_scale
+                } else if is_touch_mobile {
+                    s.resize_start_scale = if s.play.is_active() { s.play_board_zoom } else { s.analysis_board_zoom }
                 } else {
                     s.resize_start_scale = if is_land { s.landscape_board_scale } else { s.portrait_board_scale }
                 }
@@ -5361,6 +5368,31 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     let max_h = std.num.min(s.viewport_h * 0.44, 360.0f32)
                     let next_h = s.desk_inspector_drag_start_h - (ev.y - ev.start_y)
                     s.desk_inspector_h = std.num.clamp(next_h, 176.0f32, std.num.max(176.0f32, max_h))
+                } else if is_touch_mobile {
+                    let span = if is_land {
+                        std.num.max(240.0f32, s.viewport_h - 140.0)
+                    } else {
+                        std.num.max(240.0f32, s.viewport_w - 36.0)
+                    }
+                    let delta = if is_land { (ev.x - ev.start_x) / span } else { (ev.y - ev.start_y) / span }
+                    let next = std.num.clamp(s.resize_start_scale + delta, 0.55f32, 1.0f32)
+                    if s.play.is_active() {
+                        s.play_board_zoom = next
+                    } else {
+                        s.analysis_board_zoom = next
+                    }
+                    if is_land {
+                        s.landscape_board_scale = next
+                    } else {
+                        s.portrait_board_scale = next
+                    }
+                    let prefs = LayoutPrefs {
+                        play_active: s.play.is_active(),
+                        play_zoom: s.play_board_zoom,
+                        analysis_zoom: s.analysis_board_zoom,
+                        board_on_right: s.board_on_right,
+                    }
+                    s.layout_plan = compute_layout_plan(s.fold_window, prefs, .Some(s.layout_plan.state), s.fold_last_transition_ns)
                 } else if is_land {
                     let max_b = if s.viewport_h > 380.0 { s.viewport_h - 140.0 } else { 240.0 }
                     let delta = (ev.x - ev.start_x) / max_b
@@ -7037,6 +7069,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.interaction is BoardInteraction.Promoting { .. } {
                 return
             }
+            if s.input_modality == InputModality.TouchMobile && !s.layout_plan.allow_board_drag {
+                s.interaction = BoardInteraction.Idle
+                return
+            }
             let caps = play_capabilities(s)
             if !caps.can_move_board {
                 s.interaction = BoardInteraction.Idle
@@ -7163,6 +7199,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if s.interaction is BoardInteraction.Promoting { .. } {
+                return
+            }
+            if s.input_modality == InputModality.TouchMobile && !s.layout_plan.allow_board_drag {
+                s.interaction = BoardInteraction.Idle
                 return
             }
             let caps = play_capabilities(s)
@@ -8292,12 +8332,77 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         bg: .Some(ui.Color.from_rgb(0xE11D48u32, 0.28)),
     })
     let budget = compute_desktop_layout_budget(vp_w, vp_h, s.layout_mode, s.input_modality, s.desktop_sidebar_open)
-    let is_landscape = !budget.use_halfscreen_workbench && budget.size_class != WindowSizeClass.StackedNarrow
-    let is_compact = !budget.desktop_chrome && (vp_w < 340.0 || (!is_landscape && vp_h < 640.0))
-    let pad_l: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_left + if is_compact { 8.0 } else { 12.0 } }
-    let pad_r: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_right + if is_compact { 8.0 } else { 12.0 } }
-    let pad_t: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_top + 6.0 }
-    let pad_b: f32 = if budget.desktop_chrome { 0.0 } else { s.inset_bottom + 10.0 }
+    let fold_prefs = LayoutPrefs {
+        play_active: s.play.is_active(),
+        play_zoom: s.play_board_zoom,
+        analysis_zoom: s.analysis_board_zoom,
+        board_on_right: s.board_on_right,
+    }
+    let fold_plan: LayoutPlan = if !budget.desktop_chrome {
+        let snap_matches_vp = s.fold_window.revision > 0u64
+            && std.f32.abs(s.fold_window.width_dp - vp_w) <= 2.0
+            && std.f32.abs(s.fold_window.height_dp - vp_h) <= 2.0
+        if snap_matches_vp {
+            compute_layout_plan(s.fold_window, fold_prefs, .Some(s.layout_plan.state), s.fold_last_transition_ns)
+        } else {
+            let live_snap = FoldWindowSnapshot.from_viewport(
+                s.fold_window.revision,
+                vp_w,
+                vp_h,
+                s.inset_top,
+                s.inset_right,
+                s.inset_bottom,
+                s.inset_left,
+                s.inset_ime_bottom,
+                s.last_tick_ns,
+            )
+            compute_layout_plan(live_snap, fold_prefs, .None, 0u64)
+        }
+    } else {
+        s.layout_plan.clone()
+    }
+    let is_fold_tabletop = !budget.desktop_chrome && fold_plan.state == TouchLayoutState.TabletopFlex
+    let is_fold_book = !budget.desktop_chrome && fold_plan.state == TouchLayoutState.ExpandedSplit && fold_plan.split_is_book
+    let is_fold_unfolded = !budget.desktop_chrome && fold_plan.state == TouchLayoutState.UnfoldedStacked
+    let is_fold_cover = !budget.desktop_chrome && fold_plan.state == TouchLayoutState.CoverNarrow
+    let is_landscape = if budget.desktop_chrome {
+        !budget.use_halfscreen_workbench && budget.size_class != WindowSizeClass.StackedNarrow
+    } else {
+        fold_plan.state == TouchLayoutState.ExpandedSplit
+    }
+    let is_compact = !budget.desktop_chrome && (is_fold_cover || vp_w < 340.0 || (!is_landscape && vp_h < 640.0))
+    let pad_l: f32 = if budget.desktop_chrome {
+        0.0
+    } else if is_fold_tabletop || is_fold_book {
+        fold_plan.safe_rect.x
+    } else if is_fold_cover {
+        s.inset_left + 6.0
+    } else {
+        s.inset_left + if is_compact { 8.0 } else { 10.0 }
+    }
+    let pad_r: f32 = if budget.desktop_chrome {
+        0.0
+    } else if is_fold_tabletop || is_fold_book {
+        std.num.max(0.0f32, vp_w - (fold_plan.safe_rect.x + fold_plan.safe_rect.w))
+    } else if is_fold_cover {
+        s.inset_right + 6.0
+    } else {
+        s.inset_right + if is_compact { 8.0 } else { 10.0 }
+    }
+    let pad_t: f32 = if budget.desktop_chrome {
+        0.0
+    } else if is_fold_tabletop || is_fold_book {
+        fold_plan.safe_rect.y
+    } else {
+        s.inset_top + 6.0
+    }
+    let pad_b: f32 = if budget.desktop_chrome {
+        0.0
+    } else if is_fold_tabletop || is_fold_book {
+        std.num.max(0.0f32, vp_h - (fold_plan.safe_rect.y + fold_plan.safe_rect.h))
+    } else {
+        s.inset_bottom + 10.0
+    }
     let root_pad = ui.Insets { top: pad_t, right: pad_r, bottom: pad_b, left: pad_l }
 
     // Dynamic resizable board sizing with hard width/height budgets & guaranteed workspace floor
@@ -8348,7 +8453,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     } else {
         s.portrait_board_scale
     }
-    let raw_sq: f32 = max_sq * scale
+    let raw_sq: f32 = if is_fold_tabletop || is_fold_book || is_fold_unfolded || is_fold_cover {
+        std.num.min(fold_plan.square_dp, max_sq)
+    } else {
+        max_sq * scale
+    }
     let min_sq_i: i64 = if is_compact { 20i64 } else { 28i64 }
     let sq_px: f32 = std.num.clamp(raw_sq.to_i64(), min_sq_i, budget.max_sq_clamp).to_f32()
     let board_px: f32 = sq_px * 8.0
@@ -8573,16 +8682,35 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
             }
             // LANDSCAPE / DESKTOP: Flush 52dp Pure-SVG Rail + Optional Drawer + Board Column + Flat Integrated Inspector
-            v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: if budget.show_rail { 0.0 } else { 10.0 } }) { mut v =>
+            let land_gap: f32 = if budget.show_rail || is_fold_book { 0.0 } else { 10.0 }
+            v.row("root_land", ui.Box { w: .Fill, h: .Fill, gap: land_gap }) { mut v =>
                 if budget.show_rail {
                     draw_desktop_icon_rail(mut v, kit, s, vp_w >= 1280.0)
                 }
                 if budget.show_drawer {
                     draw_desktop_left_sidebar(mut v, kit, s)
                 }
+                let maia_strip = match s.maia2 {
+                    Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
+                    _ => "",
+                }
+                let touch_board_right = !budget.desktop_chrome && s.board_on_right
+                if touch_board_right {
+                    v.col("right_panel", ui.Box { w: if is_fold_book { .Fixed(fold_plan.deck_pane.w) } else { .Fill }, h: .Fill, gap: 6.0 }) { mut v =>
+                        draw_header_bar(mut v, kit, s, pos)
+                        draw_floating_dock(mut v, kit, s)
+                        draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                    }
+                    if is_fold_book {
+                        v.rect("hinge_keepout", ui.Box { w: .Fixed(fold_plan.keepout_rect.w), h: .Fill })
+                    } else {
+                        draw_board_resize_handle(mut v, kit, s, true)
+                    }
+                }
                 // Center: Slim Top Side Row + Board + Eval Bar + Slim Bottom Side Row
                 let bcol_pad = if budget.show_rail { ui.Insets { top: 10.0, right: 0.0, bottom: 10.0, left: 16.0 } } else { ui.Insets.all(0.0) }
-                v.col("board_col", ui.Box { w: .Hug, h: .Fill, gap: 6.0, justify: .Center, pad: bcol_pad }) { mut v =>
+                let bcol_align: ui.Align = if is_fold_book { .Center } else { .Start }
+                v.col("board_col", ui.Box { w: if is_fold_book { .Fixed(fold_plan.board_pane.w) } else { .Hug }, h: .Fill, gap: 6.0, align: bcol_align, justify: .Center, pad: bcol_pad }) { mut v =>
                     if s.broadcast.is_active() {
                         draw_desktop_broadcast_active_strip(mut v, kit, s)
                     }
@@ -8621,7 +8749,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     v.row("board_row", ui.Box { w: .Hug, h: .Fixed(board_px), gap: eval_gap }) { mut v =>
                     v.stack("board_stack", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px) }) { mut v =>
                         v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                            if s.input_modality != InputModality.PointerDesktop {
+                            if s.input_modality != InputModality.PointerDesktop && fold_plan.allow_board_drag {
                                 v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
                             }
                             let row_i = 0u64
@@ -8651,12 +8779,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
                                                 }
                                             }
-                                            if col_i == 0u64 {
+                                            if sq_px >= 30.0 && col_i == 0u64 {
                                                 v.row("rk_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
                                                     v.text("rk_t", rank_chars[rank.to_u64()], coord_st)
                                                 }
                                             }
-                                            if row_i == 7u64 {
+                                            if sq_px >= 30.0 && row_i == 7u64 {
                                                 v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
                                                     v.text("fl_t", file_chars[file.to_u64()], coord_st)
                                                 }
@@ -8891,57 +9019,66 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
 
-                if budget.show_rail {
-                    v.col("board_resize_handle", ui.Box { w: .Fixed(10.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        v.on_drag { ev => .Some(Msg.ResizeBoardDrag { ev }) }
-                        if s.resizing_board {
-                            v.rect("br_pill", ui.Box { w: .Fixed(2.0), h: .Fill, style: kit.desk_accent_bar })
-                        } else {
-                            v.rect("br_line", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
+                if !touch_board_right {
+                    if budget.show_rail {
+                        v.col("board_resize_handle", ui.Box { w: .Fixed(10.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_drag { ev => .Some(Msg.ResizeBoardDrag { ev }) }
+                            if s.resizing_board {
+                                v.rect("br_pill", ui.Box { w: .Fixed(2.0), h: .Fill, style: kit.desk_accent_bar })
+                            } else {
+                                v.rect("br_line", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
+                            }
                         }
+                        v.on_input(|move ev| -> ui.Reply<Msg> {
+                            match ev.kind {
+                                ui.InputKind.Key { key: ui.KeyIn.Left } => ui.Reply.Send(Msg.StepInspectorWidth { delta: if ev.mods.shift { 40.0 } else { 8.0 } }),
+                                ui.InputKind.Key { key: ui.KeyIn.Right } => ui.Reply.Send(Msg.StepInspectorWidth { delta: if ev.mods.shift { -40.0 } else { -8.0 } }),
+                                ui.InputKind.Key { key: ui.KeyIn.Home } => ui.Reply.Send(Msg.StepInspectorWidth { delta: 400.0 }),
+                                ui.InputKind.Key { key: ui.KeyIn.End } => ui.Reply.Send(Msg.StepInspectorWidth { delta: -400.0 }),
+                                _ => ui.Reply.Pass,
+                            }
+                        })
+                    } else if is_fold_book {
+                        v.rect("hinge_keepout", ui.Box { w: .Fixed(fold_plan.keepout_rect.w), h: .Fill })
+                    } else {
+                        draw_board_resize_handle(mut v, kit, s, true)
                     }
-                    v.on_input(|move ev| -> ui.Reply<Msg> {
-                        match ev.kind {
-                            ui.InputKind.Key { key: ui.KeyIn.Left } => ui.Reply.Send(Msg.StepInspectorWidth { delta: if ev.mods.shift { 40.0 } else { 8.0 } }),
-                            ui.InputKind.Key { key: ui.KeyIn.Right } => ui.Reply.Send(Msg.StepInspectorWidth { delta: if ev.mods.shift { -40.0 } else { -8.0 } }),
-                            ui.InputKind.Key { key: ui.KeyIn.Home } => ui.Reply.Send(Msg.StepInspectorWidth { delta: 400.0 }),
-                            ui.InputKind.Key { key: ui.KeyIn.End } => ui.Reply.Send(Msg.StepInspectorWidth { delta: -400.0 }),
-                            _ => ui.Reply.Pass,
-                        }
-                    })
-                } else {
-                    draw_board_resize_handle(mut v, kit, s, true)
-                }
 
-                // Right column: Integrated Flat Desktop Inspector OR compact Landscape 2-tab workspace
-                let maia_strip = match s.maia2 {
-                    Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
-                    _ => "",
-                }
-                if budget.use_split_workbench {
-                    draw_desktop_split_workbench(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
-                } else if budget.use_compact_inspector {
-                    draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
-                } else {
-                    v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                        draw_header_bar(mut v, kit, s, pos)
-                        draw_floating_dock(mut v, kit, s)
-                        draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                    // Right column: Integrated Flat Desktop Inspector OR compact Landscape 2-tab workspace
+                    if budget.use_split_workbench {
+                        draw_desktop_split_workbench(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                    } else if budget.use_compact_inspector {
+                        draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
+                    } else {
+                        v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                            draw_header_bar(mut v, kit, s, pos)
+                            draw_floating_dock(mut v, kit, s)
+                            draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                        }
                     }
                 }
             }
             }
         } else {
-            // PORTRAIT (TouchMobile) OR HALF-SCREEN STACKED WORKBENCH (PointerDesktop 640..1100 tall / <640)
+            // PORTRAIT (TouchMobile) OR TABLETOP FLEX OR HALF-SCREEN STACKED WORKBENCH (PointerDesktop)
             let p_pad = if budget.use_halfscreen_workbench { ui.Insets.all(0.0) } else { root_pad }
-            let p_gap: f32 = if budget.use_halfscreen_workbench { 0.0 } else { 6.0 }
+            let p_gap: f32 = if budget.use_halfscreen_workbench || is_fold_tabletop { 0.0 } else { 6.0 }
+            let show_wing_rails = is_fold_unfolded
+                && fold_plan.show_wing_rails
+                && !s.play.is_active()
+                && (vp_w - pad_l - pad_r - board_px - eval_w - eval_gap >= 120.0)
             v.col("root", ui.Box { w: .Fill, h: .Fill, gap: p_gap, pad: p_pad }) { mut v =>
                 if budget.use_halfscreen_workbench {
                     if !s.game_tabs.is_empty() {
                         draw_desktop_topbar_compact(mut v, kit, s)
                     }
-                } else {
+                } else if !is_fold_tabletop {
                     draw_header_bar(mut v, kit, s, pos)
+                    if is_fold_cover && fold_plan.degraded_cover_glance {
+                        v.row("cover_glance", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, justify: .Center, style: kit.group_card }) { mut v =>
+                            v.text("cg_t", "Tap squares to move · Unfold for full view", kit.text_side_muted)
+                        }
+                    }
                 }
 
                 // 2. Slim Top Side Row (aligned to centered board column in half-screen desktop)
@@ -8981,10 +9118,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 }
 
                 // 3. Full-Width 8x8 Chessboard + Straight Vector Arrow Overlay (LEFT) + Slim 8dp Vertical Eval Bar (RIGHT)
-                v.row("board_row", ui.Box { w: .Fill, h: .Fixed(board_px), gap: eval_gap, justify: .Center }) { mut v =>
+                v.row("board_row", ui.Box { w: .Fill, h: .Fixed(board_px), gap: eval_gap, justify: .Center, align: .End }) { mut v =>
+                    if show_wing_rails {
+                        v.col("wing_left", ui.Box { w: .Fixed(56.0), h: .Fixed(board_px), gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                            draw_icon_btn(mut v, kit, s.icon_atlas, "wing_start", IconId.First, 48.0, 48.0, 20.0, kit.btn_default, "First move", "First", true, Msg.StepStart)
+                            draw_icon_btn(mut v, kit, s.icon_atlas, "wing_back", IconId.Prev, 48.0, 48.0, 20.0, kit.btn_default, "Previous move", "Back", true, Msg.StepBack)
+                        }
+                    }
                     v.stack("board_stack", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px) }) { mut v =>
                         v.col("board", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                            if s.input_modality != InputModality.PointerDesktop {
+                            if s.input_modality != InputModality.PointerDesktop && fold_plan.allow_board_drag {
                                 v.on_drag { ev => .Some(Msg.BoardDrag { ev }) }
                             }
                             let row_i = 0u64
@@ -9014,12 +9157,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
                                                 }
                                             }
-                                            if col_i == 0u64 {
+                                            if sq_px >= 30.0 && col_i == 0u64 {
                                                 v.row("rk_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
                                                     v.text("rk_t", rank_chars[rank.to_u64()], coord_st)
                                                 }
                                             }
-                                            if row_i == 7u64 {
+                                            if sq_px >= 30.0 && row_i == 7u64 {
                                                 v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
                                                     v.text("fl_t", file_chars[file.to_u64()], coord_st)
                                                 }
@@ -9220,6 +9363,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                     }
                     }
+                    if show_wing_rails {
+                        v.col("wing_right", ui.Box { w: .Fixed(56.0), h: .Fixed(board_px), gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                            draw_icon_btn(mut v, kit, s.icon_atlas, "wing_fwd", IconId.Next, 48.0, 48.0, 20.0, kit.btn_default, "Next move", "Next", true, Msg.StepForward)
+                            draw_icon_btn(mut v, kit, s.icon_atlas, "wing_end", IconId.Last, 48.0, 48.0, 20.0, kit.btn_default, "Last move", "Last", true, Msg.StepEnd)
+                        }
+                    }
                 }
 
                 // 4. Slim Bottom Side Row (aligned to centered board column in half-screen desktop)
@@ -9257,8 +9406,25 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     // Half-Screen Pointer Desktop: 8dp hairline splitter + compact inspector filling remaining height
                     draw_halfscreen_splitter(mut v, kit, s)
                     draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
+                } else if is_fold_tabletop {
+                    // Tabletop Flex: fill remaining top pane height above the hinge, then explicit hinge keepout spacer, then bottom deck pane
+                    let top_used_h = (side_row_h * 2.0) + board_px
+                    let top_pad_rem = std.num.max(0.0f32, fold_plan.board_pane.h - top_used_h)
+                    if top_pad_rem > 0.5 {
+                        v.rect("tabletop_top_pad", ui.Box { w: .Fill, h: .Fixed(top_pad_rem) })
+                    }
+                    v.rect("hinge_keepout", ui.Box { w: .Fill, h: .Fixed(fold_plan.keepout_rect.h) })
+                    v.col("deck_pane", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                        draw_header_bar(mut v, kit, s, pos)
+                        draw_floating_dock(mut v, kit, s)
+                        let maia_strip_t = match s.maia2 {
+                            Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
+                            _ => "",
+                        }
+                        draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip_t)
+                    }
                 } else {
-                    // TouchMobile Portrait: Draggable Board Resize Pill + Floating Capsule Dock + 2-Tab Workspace
+                    // TouchMobile Portrait / UnfoldedStacked: Draggable Board Resize Pill + Floating Capsule Dock + 2-Tab Workspace
                     draw_board_resize_handle(mut v, kit, s, false)
                     draw_floating_dock(mut v, kit, s)
                     let maia_strip_p = match s.maia2 {
@@ -9287,7 +9453,18 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 shadow_alpha: 0.28,
                 pad: ui.Insets.all(14.0),
             })
-            v.col("promo_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_style }) { mut v =>
+            let has_fold_keepout = !budget.desktop_chrome && !rect_is_empty(fold_plan.keepout_rect)
+            let promo_pad = if has_fold_keepout {
+                ui.Insets {
+                    top: fold_plan.surface_host.y,
+                    right: std.num.max(0.0f32, vp_w - (fold_plan.surface_host.x + fold_plan.surface_host.w)),
+                    bottom: std.num.max(0.0f32, vp_h - (fold_plan.surface_host.y + fold_plan.surface_host.h)),
+                    left: fold_plan.surface_host.x,
+                }
+            } else {
+                ui.Insets.all(0.0)
+            }
+            v.col("promo_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: promo_pad, style: scrim_style }) { mut v =>
                 v.on_click(Msg.CancelPromotion)
                 v.key(.Escape, ui.Mods {}, Msg.CancelPromotion)
                 v.col("promo_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: picker_style }) { mut v =>
@@ -9377,6 +9554,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     ui.Insets { top: 10.0, right: 16.0 + s.inset_right, bottom: 16.0 + s.inset_bottom, left: 16.0 + s.inset_left }
                 },
             })
+            let has_fold_keepout = !is_desktop_modal && !rect_is_empty(fold_plan.keepout_rect)
             let scrim_align = if tier == ui_kit.SurfaceTier.Popover { ui.Align.End } else { ui.Align.Center }
             let scrim_just = if tier == ui_kit.SurfaceTier.Popover || tier == ui_kit.SurfaceTier.Palette {
                 ui.Justify.Start
@@ -9389,10 +9567,18 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 ui.Insets { top: spec.top_offset_y, right: 8.0, bottom: 8.0, left: 8.0 }
             } else if tier == ui_kit.SurfaceTier.Palette {
                 ui.Insets { top: spec.top_offset_y, right: 16.0, bottom: 16.0, left: 16.0 }
+            } else if has_fold_keepout {
+                ui.Insets {
+                    top: fold_plan.surface_host.y,
+                    right: std.num.max(0.0f32, vp_w - (fold_plan.surface_host.x + fold_plan.surface_host.w)),
+                    bottom: std.num.max(0.0f32, vp_h - (fold_plan.surface_host.y + fold_plan.surface_host.h)),
+                    left: fold_plan.surface_host.x,
+                }
             } else {
                 ui.Insets.all(0.0)
             }
-            let track_h: f32 = if is_desktop_modal { vp_h } else { vp_h + drag_dy }
+            let track_base_h: f32 = if has_fold_keepout { fold_plan.surface_host.h } else { vp_h }
+            let track_h: f32 = if is_desktop_modal { vp_h } else { track_base_h + drag_dy }
             v.col("sheet_scrim", ui.Box { w: .Fill, h: .Fill, align: scrim_align, justify: scrim_just, pad: scrim_pad, style: scrim_style }) { mut v =>
                 v.key(.Escape, ui.Mods {}, Msg.SheetBack)
                 v.key(.Left, ui.Mods { opt: true }, Msg.SheetBack)
@@ -9421,10 +9607,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 if !is_desktop_modal {
                     ui_kit.sheet_scrim_dismiss(mut v, Msg.CloseSheet)
                 }
-                let max_sheet_h: f32 = if !is_desktop_modal && s.inset_ime_bottom > 0.0 {
-                    std.num.max(spec.max_h, vp_h - s.inset_top - 12.0)
+                let base_max_sheet_h: f32 = if !is_desktop_modal && s.inset_ime_bottom > 0.0 {
+                    std.num.min(spec.max_h, std.num.max(200.0f32, vp_h - s.inset_top - s.inset_ime_bottom - 12.0))
                 } else {
                     spec.max_h
+                }
+                let max_sheet_h: f32 = if has_fold_keepout {
+                    std.num.min(base_max_sheet_h, std.num.max(180.0f32, fold_plan.surface_host.h - 8.0))
+                } else {
+                    base_max_sheet_h
                 }
                 let panel_max_w: f32 = if tier == ui_kit.SurfaceTier.Compact {
                     let cw: f32 = match kind {
@@ -9433,12 +9624,15 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         _ => spec.max_w,
                     }
                     std.num.min(cw, vp_w - 32.0)
+                } else if has_fold_keepout {
+                    std.num.min(spec.max_w, std.num.max(240.0f32, fold_plan.surface_host.w - 8.0))
                 } else {
                     spec.max_w
                 }
                 let pinned_top_h: f32 = if kind == SheetKind.ChessComImport { 104.0 } else { 0.0 }
                 let footer_reserve: f32 = if kind == SheetKind.PlaySetup { 60.0 } else { 0.0 }
-                let scroll_max_h: f32 = std.num.max(96.0f32, max_sheet_h - 86.0 - pinned_top_h - s.inset_bottom - footer_reserve)
+                let hdr_reserve: f32 = if is_desktop_modal { 86.0 } else { 112.0 }
+                let scroll_max_h: f32 = std.num.max(96.0f32, max_sheet_h - hdr_reserve - pinned_top_h - s.inset_bottom - footer_reserve)
                 let sh_title = match kind {
                     SheetKind.Appearance => "Appearance",
                     SheetKind.Variations => "Lines",
@@ -9689,7 +9883,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                     v.col("set_acc_privacy", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.all(12.0), style: kit.desk_group_flat }) { mut v =>
                                         v.text("set_acc_privacy_t", "Privacy & sessions", kit.desk_eyebrow)
-                                        v.text("set_acc_privacy_b", "Passwords never pass through JChess. Lichess authenticates in your browser; Chess.com only stores a public username for archive imports.", kit.desk_pane_sub)
+                                        v.text("set_acc_privacy_b1", "Passwords never pass through JChess. Lichess signs in via your browser.", kit.desk_pane_sub)
+                                        v.text("set_acc_privacy_b2", "Chess.com stores only a public username for read-only archive imports.", kit.desk_pane_sub)
                                     }
                                 } else if s.settings_category == 1u8 {
                                     draw_desktop_appearance_pane(mut v, kit, pal, s)
@@ -11093,6 +11288,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 ConfirmAction.LeavePlayMode => s.play.result == GameResult.Ongoing,
                 _ => false,
             }
+            let confirm_pad = if !budget.desktop_chrome && !rect_is_empty(fold_plan.keepout_rect) {
+                ui.Insets {
+                    top: fold_plan.surface_host.y + 12.0,
+                    right: std.num.max(0.0f32, vp_w - (fold_plan.surface_host.x + fold_plan.surface_host.w)) + 12.0,
+                    bottom: std.num.max(0.0f32, vp_h - (fold_plan.surface_host.y + fold_plan.surface_host.h)) + 12.0,
+                    left: fold_plan.surface_host.x + 12.0,
+                }
+            } else {
+                ui.Insets.xy(24.0, 24.0)
+            }
             if action == ConfirmAction.NewLine {
                 let c_scrim = v.style(ui.Style {
                     bg: .Some(ui.Color.from_rgb(0x000000u32, 0.56)),
@@ -11109,7 +11314,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     shadow_alpha: 0.30,
                     pad: ui.Insets.all(18.0),
                 })
-                v.col("confirm_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 24.0), style: c_scrim }) { mut v =>
+                v.col("confirm_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: confirm_pad, style: c_scrim }) { mut v =>
                     v.on_click(Msg.ConfirmDismiss)
                     v.key(.Escape, ui.Mods {}, Msg.ConfirmDismiss)
                     v.col("confirm_card", ui.Box { w: .Fill, h: .Hug, max_w: 340.0, gap: 12.0, style: c_card }) { mut v =>
@@ -11122,7 +11327,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 }
             } else {
-                ui_kit.confirm_dialog(
+                ui_kit.confirm_dialog_padded(
                     mut v,
                     kit.base,
                     pal.to_ui_tokens(),
@@ -11130,6 +11335,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     dlg_body,
                     dlg_verb,
                     if is_destr { ui_kit.ButtonKind.Destructive } else { ui_kit.ButtonKind.Primary },
+                    confirm_pad,
                     Msg.ConfirmDismiss,
                     Msg.ConfirmDismiss,
                     Msg.ConfirmDismiss,

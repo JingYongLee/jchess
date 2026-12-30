@@ -118,19 +118,38 @@ pub fn GridCanvas.blit_bgra_scaled(
     while dy < dst_h {
         let out_y = dst_y + dy
         if out_y >= c.h { break }
-        let sy = (dy * src_h) / dst_h
+        let sy0 = (dy * src_h) / dst_h
+        let sy1 = std.num.min(src_h, std.num.max(sy0 + 1u64, ((dy + 1u64) * src_h) / dst_h))
         let dx = 0u64
         while dx < dst_w {
             let out_x = dst_x + dx
             if out_x >= c.w { break }
-            let sx = (dx * src_w) / dst_w
-            let s_idx = (sy * src_w + sx) * 4u64
+            let sx0 = (dx * src_w) / dst_w
+            let sx1 = std.num.min(src_w, std.num.max(sx0 + 1u64, ((dx + 1u64) * src_w) / dst_w))
+            let sum_r = 0u64
+            let sum_g = 0u64
+            let sum_b = 0u64
+            let cnt = 0u64
+            let y = sy0
+            while y < sy1 {
+                let x = sx0
+                while x < sx1 {
+                    let s_idx = (y * src_w + x) * 4u64
+                    if s_idx + 3u64 < src_bgra.len {
+                        sum_b = sum_b + src_bgra[s_idx].to_u64()
+                        sum_g = sum_g + src_bgra[s_idx + 1u64].to_u64()
+                        sum_r = sum_r + src_bgra[s_idx + 2u64].to_u64()
+                        cnt = cnt + 1u64
+                    }
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
             let d_idx = (out_y * c.w + out_x) * 4u64
-            if s_idx + 3u64 < src_bgra.len && d_idx + 3u64 < c.pixels.len() {
-                // BGRA -> RGBA
-                c.pixels[d_idx] = src_bgra[s_idx + 2u64]
-                c.pixels[d_idx + 1u64] = src_bgra[s_idx + 1u64]
-                c.pixels[d_idx + 2u64] = src_bgra[s_idx]
+            if cnt > 0u64 && d_idx + 3u64 < c.pixels.len() {
+                c.pixels[d_idx] = (sum_r / cnt).to_u8()
+                c.pixels[d_idx + 1u64] = (sum_g / cnt).to_u8()
+                c.pixels[d_idx + 2u64] = (sum_b / cnt).to_u8()
                 c.pixels[d_idx + 3u64] = 255u8
             }
             dx = dx + 1u64
@@ -149,7 +168,7 @@ pub fn GridCanvas.write_png(move c: GridCanvas, path: str) needs { std.sys.Fs } 
     std.sys.Fs.write(path, png_bytes)?
 }
 
-priv struct CapturedTile {
+pub struct CapturedTile {
     pub id: str
     pub w: u64
     pub h: u64
@@ -331,7 +350,7 @@ priv fn render_viewport_bucket(
     }
 }
 
-priv fn write_tile_grid(
+pub fn write_tile_grid(
     tiles: [CapturedTile],
     cols: u64,
     cell_w: u64,
@@ -418,11 +437,11 @@ pub fn render_all_gpu(
     reports
 }
 
-priv fn json_escape(s: str) -> str {
+pub fn json_escape(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
 }
 
-priv fn bind_harness_user_fonts(mut win: ui.Window) -> bool needs { ui.WindowHost } {
+pub fn bind_harness_user_fonts(mut win: ui.Window) -> bool needs { ui.WindowHost } {
     let ok0 = win.font(ui.FACE_USER, "assets/fonts/outfit_regular.ttf", 0u8)
     let ok1 = win.font(ui.FACE_USER + 1u8, "assets/fonts/outfit_medium.ttf", 1u8)
     let ok2 = win.font(ui.FACE_USER + 2u8, "assets/fonts/outfit_semibold.ttf", 2u8)

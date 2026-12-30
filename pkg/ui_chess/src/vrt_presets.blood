@@ -36,12 +36,37 @@ pub fn apply_vrt_preset(mut app: BoardApp, is_release_build: bool, preset_id: st
         return false
     }
 
-    // Reset to a clean, deterministic mid-game Sicilian Najdorf position.
+    // Reset to a clean, deterministic mid-game Sicilian Najdorf position (ply 10).
     app.sheet = SheetState.Closed
     app.play = PlaySession.idle()
     app.board_theme = BoardTheme.Green
     app.surface_mode = SurfaceMode.Dark
     let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
+    app.update(Msg.StepEnd)
+    // Seed deterministic engine analysis lines so VRT captures are rich and non-flaky.
+    let pvs = Vec.new<engine.PvLine>()
+    pvs.push(engine.PvLine {
+        rank: 1u32,
+        depth: 22u32,
+        score: engine.Score.Cp { white_cp: 38i32 },
+        nodes: 4_820_000u64,
+        nps: 1_920_000u64,
+        pv_uci: ["c1e3", "e7e5", "d4b3", "c8e6", "f2f3"],
+        wdl: .Some(engine.Wdl { win: 280u16, draw: 610u16, loss: 110u16 }),
+    })
+    pvs.push(engine.PvLine {
+        rank: 2u32,
+        depth: 22u32,
+        score: engine.Score.Cp { white_cp: 24i32 },
+        nodes: 4_820_000u64,
+        nps: 1_920_000u64,
+        pv_uci: ["f1e2", "e7e5", "d4b3", "f8e7", "e1g1"],
+        wdl: .Some(engine.Wdl { win: 240u16, draw: 635u16, loss: 125u16 }),
+    })
+    app.live_analysis.has_eval = true
+    app.live_analysis.pvs = move pvs
+    app.live_analysis.best_uci = .Some("c1e3")
+    app.live_analysis.white_win_pct = 55.2
 
     if id == "analysis_light" {
         app.surface_mode = SurfaceMode.Light
