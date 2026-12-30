@@ -75,8 +75,8 @@ class JchessGoldenVrtTest {
                     parseGen(line) >= minGen
             }
             if (hit != null) {
-                // Allow SwiftShader Vulkan swapchain presentation to flush to SurfaceFlinger before screencap
-                Thread.sleep(750L)
+                // Allow SwiftShader software Vulkan (~2-2.6s/frame on CI) + SurfaceFlinger to latch the buffer
+                Thread.sleep(3_000L)
                 return parseGen(hit)
             }
             Thread.sleep(250L)
