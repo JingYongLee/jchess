@@ -252,10 +252,19 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
         }.resume()
     }
 
-    func fetchExplorer(endpoint: String, fen: String, extraQuery: [URLQueryItem] = [], onResult: @escaping (String) -> Void) {
+    private func isOfflineError(_ err: Error?) -> Bool {
+        guard let ns = err as NSError?, ns.domain == NSURLErrorDomain else { return false }
+        return ns.code == NSURLErrorNotConnectedToInternet
+            || ns.code == NSURLErrorCannotFindHost
+            || ns.code == NSURLErrorNetworkConnectionLost
+            || ns.code == NSURLErrorDataNotAllowed
+    }
+
+    func fetchExplorer(endpoint: String, fen: String, gen: String = "0", extraQuery: [URLQueryItem] = [], onResult: @escaping (String) -> Void) {
+        let genPrefix = "MASTERS|GEN|\(gen)|"
         let key = "ex|\(endpoint)|\(extraQuery.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))|\(fen)"
         if let cached = lruGet(key) {
-            onResult("MASTERS|\(cached)")
+            onResult("\(genPrefix)\(cached)")
             return
         }
         var comps = URLComponents(string: "https://explorer.lichess.org/\(endpoint)")!
@@ -263,28 +272,33 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
         items.append(contentsOf: extraQuery)
         comps.queryItems = items
         guard let url = comps.url else {
-            onResult("MASTERS|MASTERS_ERR")
+            onResult("\(genPrefix)MASTERS_ERR")
             return
         }
         var req = URLRequest(url: url)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let tok = loadToken() { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
-        session.dataTask(with: req) { [weak self] data, resp, _ in
+        session.dataTask(with: req) { [weak self] data, resp, err in
             guard let http = resp as? HTTPURLResponse else {
-                onResult("MASTERS|MASTERS_ERR")
+                let code = (self?.isOfflineError(err) == true) ? "MASTERS_OFFLINE" : "MASTERS_ERR"
+                onResult("\(genPrefix)\(code)")
                 return
             }
             if http.statusCode == 429 {
-                onResult("MASTERS|MASTERS_429")
+                onResult("\(genPrefix)MASTERS_429")
                 return
             }
-            if http.statusCode == 401 || http.statusCode == 403 {
-                onResult("MASTERS|MASTERS_401")
+            if http.statusCode == 401 {
+                onResult("\(genPrefix)MASTERS_401")
+                return
+            }
+            if http.statusCode == 403 {
+                onResult("\(genPrefix)MASTERS_403")
                 return
             }
             guard (200...299).contains(http.statusCode), let data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                onResult("MASTERS|MASTERS_ERR")
+                onResult("\(genPrefix)MASTERS_ERR")
                 return
             }
             var lines: [String] = ["MASTERS_OK"]
@@ -320,7 +334,100 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
             }
             let payload = lines.joined(separator: "\n") + "\n"
             self?.lruPut(key, payload)
-            onResult("MASTERS|\(payload)")
+            onResult("\(genPrefix)\(payload)")
+        }.resume()
+    }
+
+    func fetchPlayerExplorer(username: String, color: String, fen: String, gen: String = "0", onResult: @escaping (String) -> Void) {
+        let genPrefix = "MASTERS|GEN|\(gen)|"
+        let safeColor = (color == "black") ? "black" : "white"
+        let key = "player|\(username.lowercased())|\(safeColor)|\(fen)"
+        if let cached = lruGet(key) {
+            onResult("\(genPrefix)\(cached)")
+            return
+        }
+        var comps = URLComponents(string: "https://explorer.lichess.org/player")!
+        comps.queryItems = [
+            URLQueryItem(name: "player", value: username),
+            URLQueryItem(name: "color", value: safeColor),
+            URLQueryItem(name: "fen", value: fen),
+            URLQueryItem(name: "recentGames", value: "4"),
+        ]
+        guard let url = comps.url else {
+            onResult("\(genPrefix)MASTERS_ERR")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
+        if let tok = loadToken() { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        session.dataTask(with: req) { [weak self] data, resp, err in
+            guard let http = resp as? HTTPURLResponse else {
+                let code = (self?.isOfflineError(err) == true) ? "MASTERS_OFFLINE" : "MASTERS_ERR"
+                onResult("\(genPrefix)\(code)")
+                return
+            }
+            if http.statusCode == 429 {
+                onResult("\(genPrefix)MASTERS_429")
+                return
+            }
+            if http.statusCode == 401 {
+                onResult("\(genPrefix)MASTERS_401")
+                return
+            }
+            if http.statusCode == 403 {
+                onResult("\(genPrefix)MASTERS_403")
+                return
+            }
+            guard (200...299).contains(http.statusCode), let data,
+                  let body = String(data: data, encoding: .utf8) else {
+                onResult("\(genPrefix)MASTERS_ERR")
+                return
+            }
+            var lastJsonLine = ""
+            for rawLine in body.split(separator: "\n") {
+                let t = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.hasPrefix("{") {
+                    lastJsonLine = t
+                }
+            }
+            var lines: [String] = ["USER_GAMES_OK"]
+            if !lastJsonLine.isEmpty,
+               let lineData = lastJsonLine.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                if let moves = obj["moves"] as? [[String: Any]] {
+                    for m in moves.prefix(5) {
+                        let w = m["white"] as? Int ?? 0
+                        let d = m["draws"] as? Int ?? 0
+                        let b = m["black"] as? Int ?? 0
+                        let tot = max(1, w + d + b)
+                        let wp = (w * 100) / tot
+                        let dp = (d * 100) / tot
+                        let bp = max(0, 100 - wp - dp)
+                        let san = m["san"] as? String ?? ""
+                        let uci = m["uci"] as? String ?? ""
+                        lines.append("\(san)|\(uci)|\(tot)|\(wp)/\(dp)/\(bp)%|\(wp)|\(dp)|\(bp)")
+                    }
+                }
+                if let recentGames = obj["recentGames"] as? [[String: Any]] {
+                    for g in recentGames.prefix(4) {
+                        let gid = g["id"] as? String ?? ""
+                        if gid.isEmpty { continue }
+                        let wName = (g["white"] as? [String: Any])?["name"] as? String ?? "White"
+                        let bName = (g["black"] as? [String: Any])?["name"] as? String ?? "Black"
+                        let yr = (g["year"] as? Int).map(String.init) ?? ""
+                        let res: String
+                        switch g["winner"] as? String {
+                        case "white": res = "1-0"
+                        case "black": res = "0-1"
+                        default: res = "1/2"
+                        }
+                        lines.append("G|\(gid)|\(wName)|\(bName)|\(yr)|\(res)")
+                    }
+                }
+            }
+            let payload = lines.joined(separator: "\n") + "\n"
+            self?.lruPut(key, payload)
+            onResult("\(genPrefix)\(payload)")
         }.resume()
     }
 

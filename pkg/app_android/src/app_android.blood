@@ -826,22 +826,25 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.TablebaseQuery { fen } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("TABLEBASE:${fen}").view_of())
             },
-            ui_chess.HostEffect.MastersQuery { fen } => {
+            ui_chess.HostEffect.MastersQuery { fen, gen } => {
                 s.last_masters_fen = "0|${fen}"
-                let _ = Bridge.clip_push_req(std.bytes.of_str("MASTERS:${fen}").view_of())
+                let _ = Bridge.clip_push_req(std.bytes.of_str("MASTERS|${gen}|${fen}").view_of())
             },
-            ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
+            ui_chess.HostEffect.ExplorerLichessQuery { fen, gen } => {
                 s.last_masters_fen = "1|${fen}"
-                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPLORER_LICHESS:${fen}").view_of())
+                let _ = Bridge.clip_push_req(std.bytes.of_str("EXPLORER_LICHESS|${gen}|${fen}").view_of())
             },
-            ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
+            ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen, gen } => {
                 s.last_masters_fen = "2|${color}|${username}|${fen}"
-                let _ = Bridge.clip_push_req(std.bytes.of_str("PLAYER_EXPLORER|${username}|${color}|${fen}").view_of())
+                let _ = Bridge.clip_push_req(std.bytes.of_str("PLAYER_EXPLORER|${gen}|${username}|${color}|${fen}").view_of())
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
                 s.last_cloud_eval_fen = fen.clone()
                 s.last_cloud_eval_gen = s.app.analysis_inbox.focus_gen
                 let _ = Bridge.clip_push_req(std.bytes.of_str("CLOUD_EVAL:${fen}").view_of())
+            },
+            ui_chess.HostEffect.RefreshConnectivity => {
+                let _ = Bridge.clip_push_req(std.bytes.of_str("REFRESH_NET").view_of())
             },
             ui_chess.HostEffect.LoadMasterGame { id } => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("LOAD_MASTER_GAME:${id}").view_of())
@@ -942,29 +945,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             ui_chess.HostEffect.FetchBroadcastBoardPgn { .. } => {},
         }
     }
-    // Auto-fetch Lichess Explorer (Masters / Lichess / My Games) when connected and viewing Explorer tab
-    if !s.app.is_analysis_suppressed() && s.app.masters_opt_in && s.app.active_tab == ui_chess.PanelTab.Masters && s.app.lichess_auth is ui_chess.LichessAuthState.Connected { username } {
-        let cur_fen = s.app.current_position().to_fen()
-        let col_s = if s.app.my_games_as_white { "white" } else { "black" }
-        let m_key = if s.app.explorer_source == 2u8 {
-            "2|${col_s}|${username}|${cur_fen}"
-        } else {
-            "${s.app.explorer_source}|${cur_fen}"
-        }
-        if m_key != s.last_masters_fen {
-            s.last_masters_fen = m_key
-            s.app.masters_fetch = ui_chess.MastersFetchState.Loading { fen: cur_fen.clone() }
-            let m_req = if s.app.explorer_source == 1u8 {
-                "EXPLORER_LICHESS:${cur_fen}"
-            } else if s.app.explorer_source == 2u8 {
-                "PLAYER_EXPLORER|${username}|${col_s}|${cur_fen}"
-            } else {
-                "MASTERS:${cur_fen}"
-            }
-            let _ = Bridge.clip_push_req(std.bytes.of_str(m_req).view_of())
-            s.dirty = true
-        }
-    }
+    // Explorer auto-fetch is now centralized in BoardApp.admit_explorer_fetch(...).
     if s.app.maia2.is_ready() {
         let pos = s.app.current_position()
         let allow_maia_query = !s.app.is_analysis_suppressed()
@@ -989,8 +970,8 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             }
         }
     }
-    // Opt-in Lichess Cloud Eval auto-query on position change (Analysis mode)
-    if s.app.cloud_eval_enabled && !s.app.is_analysis_suppressed() {
+    // Opt-in Lichess Cloud Eval auto-query on position change (Analysis mode, gated while offline)
+    if s.app.cloud_eval_enabled && !s.app.is_analysis_suppressed() && s.app.net_status != ui_chess.NetStatus.Offline {
         let cf = s.app.current_position().to_fen()
         if cf != s.last_cloud_eval_fen {
             s.last_cloud_eval_fen = cf.clone()
@@ -1077,7 +1058,7 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
                 if clip_text.starts_with("LICHESS_AUTH|") {
                     s.last_masters_fen = ""
                 }
-            } else if clip_text.starts_with("MASTERS_") || clip_text.starts_with("USER_GAMES_") {
+            } else if clip_text.starts_with("GEN|") || clip_text.starts_with("MASTERS_") || clip_text.starts_with("USER_GAMES_") {
                 if !s.app.is_analysis_suppressed() {
                     s.app.apply_masters_payload(clip_text)
                 }

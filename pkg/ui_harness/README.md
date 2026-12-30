@@ -2,7 +2,7 @@
 
 Deterministic, zero-window UI state testing, same-scene component specimen exporting, and visual contact-sheet generation for `jchess` using pure Blood `pkg/ui` APIs (`ui.Scene`, `ui.FakeShell`, `ui.OutlineText`, `ui.Window.headless`, and `ui.SurfaceMode.Headless`).
 
-Covers **143 curated screen states** across **9 viewport presets**, plus **9 curated component stories** (shared from `pkg/ui_stories`) rendered across Dark/Light × Touch/Pointer + 5-Theme strip.
+Covers **147 curated screen states** across **9 viewport presets**, plus **9 curated component stories** (shared from `pkg/ui_stories`) rendered across Dark/Light × Touch/Pointer + 5-Theme strip.
 
 ## Quick Start
 
@@ -21,7 +21,7 @@ JCHESS_HARNESS_OUT=vrt-out/components JCHESS_HARNESS_MODE=components blood run p
 uv run python scripts/gen_design_site.py --components vrt-out/components --out vrt-out/review
 ```
 
-### 3. Render all 143 UI states into tiled contact-sheet grids (+ individual PNGs)
+### 3. Render all 147 UI states into tiled contact-sheet grids (+ individual PNGs)
 ```bash
 JCHESS_HARNESS_OUT=vrt-out/harness JCHESS_HARNESS_MODE=all blood run pkg/ui_harness/
 ```
@@ -30,9 +30,9 @@ JCHESS_HARNESS_OUT=vrt-out/harness JCHESS_HARNESS_MODE=all blood run pkg/ui_harn
 | Variable | Default | Options / Description |
 | --- | --- | --- |
 | `JCHESS_HARNESS_OUT` | `vrt-out/harness` | Output directory for grids, PNGs, and `manifest.jsonl` |
-| `JCHESS_HARNESS_MODE` | `all` | `all` (grids + PNGs), `grid` (grids only), `gpu` (strict GPU), `components` (same-scene component PNGs + `manifest.jsonl`), `fold` (24-state foldable GPU matrix), `motion` (3 genuinely animated 5-frame GPU filmstrips), `lint` (`ui.lint_layout` across all 143 states), `fakeshell` (no-GPU dry run) |
+| `JCHESS_HARNESS_MODE` | `all` | `all` (grids + PNGs), `grid` (grids only), `gpu` (strict GPU), `components` (same-scene component PNGs + `manifest.jsonl`), `fold` (24-state foldable GPU matrix), `motion` (3 genuinely animated 5-frame GPU filmstrips), `lint` (`ui.lint_layout` across all 147 states), `fakeshell` (no-GPU dry run) |
 | `JCHESS_HARNESS_STRICT_GPU` | `""` | Set `1` to fail if offscreen GPU renderer is unavailable |
 | `JCHESS_HARNESS_FILTER` | `""` | Substring filter on state `id` or `group` (fails if 0 states match) |
 | `JCHESS_HARNESS_SCALE` | `1x` | `1x` (`BackingScale.Scale1x`) or `2x` (`BackingScale.Retina2x`) |
 
-See [`docs/UI_STATES_CATALOG.md`](../../docs/UI_STATES_CATALOG.md) for the complete 143-state catalog and [`docs/QA_FLOWS_INVENTORY.md`](../../docs/QA_FLOWS_INVENTORY.md) for repeatable E2E QA flows.
+See [`docs/UI_STATES_CATALOG.md`](../../docs/UI_STATES_CATALOG.md) for the complete 147-state catalog and [`docs/QA_FLOWS_INVENTORY.md`](../../docs/QA_FLOWS_INVENTORY.md) for repeatable E2E QA flows.

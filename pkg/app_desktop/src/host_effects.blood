@@ -231,6 +231,7 @@ priv struct DesktopBleBridge {
 pub struct DesktopAsyncJobs {
     priv explorer: Option<AsyncHelperJob> = .None
     priv explorer_fen: str = ""
+    priv explorer_gen: u64 = 0u64
     priv cloud_eval: Option<AsyncHelperJob> = .None
     priv cloud_eval_gen: u64 = 0u64
     priv cloud_eval_fen: str = ""
@@ -281,9 +282,9 @@ priv fn spawn_async_slot(
     args: [str],
     now_ns: u64,
     timeout_ns: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     abort_slot(mut slot)
-    let .Some(helper) = resolve_helper_path(assets_dir) else { return }
+    let .Some(helper) = resolve_helper_path(assets_dir) else { return false }
     let cmd = std.sys.command("python3")
     cmd.args.push(helper)
     for a in args {
@@ -315,8 +316,9 @@ priv fn spawn_async_slot(
                 }),
             )
             consume_job_opt(move prev)
+            true
         },
-        .None => {},
+        .None => false,
     }
 }
 
@@ -413,12 +415,17 @@ priv fn poll_async_slot(
     cloud_gen: u64,
     cloud_fen: str,
     expect_fen: str,
+    explorer_gen: u64,
 ) -> bool needs { std.sys.Process } {
     let cur = std.mem.replace(mut slot, .None)
     let .Some(job) = move cur else { return false }
     if now_ns > job.deadline_ns {
         let AsyncHelperJob { kind, child, .. } = move job
         child.abort()
+        if kind == AsyncJobKind.Masters {
+            app.apply_explorer_response(explorer_gen, "MASTERS_ERR", now_ns)
+            return true
+        }
         return apply_async_job_failure(mut app, kind, "Request timed out")
     }
     let eof = false
@@ -471,7 +478,7 @@ priv fn poll_async_slot(
             {
                 return false
             }
-            app.apply_masters_payload(payload)
+            app.apply_explorer_response(explorer_gen, payload, now_ns)
             true
         },
         AsyncJobKind.CloudEval => {
@@ -754,13 +761,13 @@ pub fn DesktopAsyncJobs.poll(
     now_ns: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let changed = false
-    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.explorer_fen) { changed = true }
-    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "", jobs.cloud_eval_gen, jobs.cloud_eval_fen, "") { changed = true }
-    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.tablebase_fen) { changed = true }
-    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
-    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
-    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
-    if poll_async_slot(mut jobs.broadcast_list, mut app, now_ns, "", 0u32, "", 0u64, "", "") { changed = true }
+    if poll_async_slot(mut jobs.explorer, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.explorer_fen, jobs.explorer_gen) { changed = true }
+    if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "", jobs.cloud_eval_gen, jobs.cloud_eval_fen, "", 0u64) { changed = true }
+    if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.tablebase_fen, 0u64) { changed = true }
+    if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
+    if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
+    if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
+    if poll_async_slot(mut jobs.broadcast_list, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
     if poll_raw_slot(mut jobs.broadcast_round, now_ns) is .Some(payload) {
         if std.mem.replace(mut jobs.broadcast_round_req, .None) is .Some(req) {
             if app.apply_broadcast_round_meta(req, payload, now_ns) {
@@ -773,9 +780,9 @@ pub fn DesktopAsyncJobs.poll(
         if std.mem.replace(mut jobs.broadcast_live_req, .None) is .Some(req) {
             let trimmed = payload.trim()
             if trimmed == "BC_ERR|429" {
-                jobs.broadcast_live_backoff_ns = std.num.min(jobs.broadcast_live_backoff_ns * 2u64, 30_000_000_000u64)
+                jobs.broadcast_live_backoff_ns = std.num.min(jobs.broadcast_live_backoff_ns * 2u64, 60_000_000_000u64)
                 jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
-                app.broadcast.status_note = "Lichess rate limit — retrying shortly"
+                app.broadcast.status_note = "Lichess rate limit reached. Try again in a minute."
                 changed = true
             } else if trimmed == "BC_ERR|BOARD_NOT_FOUND" || trimmed.starts_with("BC_ERR|") || trimmed.is_empty() {
                 app.broadcast.streaming = false
@@ -825,7 +832,7 @@ pub fn DesktopAsyncJobs.poll(
             jobs.broadcast_live_req = .Some(req)
             jobs.broadcast_live_is_poll = !is_initial_retry
             jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
-            spawn_async_slot(
+            let _ = spawn_async_slot(
                 mut jobs.broadcast_live,
                 assets_dir,
                 AsyncJobKind.BroadcastLive,
@@ -836,7 +843,7 @@ pub fn DesktopAsyncJobs.poll(
         }
     }
     if poll_ble_bridge(mut jobs, mut app) { changed = true }
-    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "", "") {
+    if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "", "", 0u64) {
         if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
             maia2_cache_store(mut jobs, jobs.maia2_inflight_key.clone(), app.last_maia2_raw)
         }
@@ -864,7 +871,7 @@ pub fn DesktopAsyncJobs.poll(
                     jobs.maia2_inflight_fen = fen
                     jobs.maia2_inflight_elo = es.to_u32()
                     jobs.maia2_inflight_legal = legal_csv
-                    spawn_async_slot(
+                    let _ = spawn_async_slot(
                         mut jobs.maia2,
                         assets_dir,
                         AsyncJobKind.Maia2,
@@ -936,38 +943,59 @@ pub fn drain_desktop_host_effects(
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
                 jobs.tablebase_fen = fen.clone()
-                spawn_async_slot(mut jobs.tablebase, assets_dir, AsyncJobKind.Tablebase, ["tablebase", fen], now_ns, 15_000_000_000u64)
+                if !spawn_async_slot(mut jobs.tablebase, assets_dir, AsyncJobKind.Tablebase, ["tablebase", fen], now_ns, 15_000_000_000u64) {
+                    if apply_async_job_failure(mut app, AsyncJobKind.Tablebase, "Desktop helper unavailable") { changed = true }
+                }
             },
-            ui_chess.HostEffect.MastersQuery { fen } => {
+            ui_chess.HostEffect.MastersQuery { fen, gen } => {
                 jobs.explorer_fen = fen.clone()
-                spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["masters", fen], now_ns, 15_000_000_000u64)
+                jobs.explorer_gen = gen
+                if !spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["masters", fen], now_ns, 15_000_000_000u64) {
+                    app.apply_explorer_response(gen, "MASTERS_ERR", now_ns)
+                    changed = true
+                }
             },
-            ui_chess.HostEffect.ExplorerLichessQuery { fen } => {
+            ui_chess.HostEffect.ExplorerLichessQuery { fen, gen } => {
                 jobs.explorer_fen = fen.clone()
-                spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["lichess", fen], now_ns, 15_000_000_000u64)
+                jobs.explorer_gen = gen
+                if !spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["lichess", fen], now_ns, 15_000_000_000u64) {
+                    app.apply_explorer_response(gen, "MASTERS_ERR", now_ns)
+                    changed = true
+                }
             },
-            ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
+            ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen, gen } => {
                 jobs.explorer_fen = fen.clone()
-                spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["player", username, color, fen], now_ns, 20_000_000_000u64)
+                jobs.explorer_gen = gen
+                if !spawn_async_slot(mut jobs.explorer, assets_dir, AsyncJobKind.Masters, ["player", username, color, fen], now_ns, 20_000_000_000u64) {
+                    app.apply_explorer_response(gen, "MASTERS_ERR", now_ns)
+                    changed = true
+                }
             },
             ui_chess.HostEffect.CloudEvalQuery { fen } => {
                 if !app.is_analysis_suppressed() {
                     jobs.cloud_eval_gen = app.analysis_inbox.focus_gen
                     jobs.cloud_eval_fen = fen.clone()
-                    spawn_async_slot(mut jobs.cloud_eval, assets_dir, AsyncJobKind.CloudEval, ["cloud_eval", fen], now_ns, 10_000_000_000u64)
+                    let _ = spawn_async_slot(mut jobs.cloud_eval, assets_dir, AsyncJobKind.CloudEval, ["cloud_eval", fen], now_ns, 10_000_000_000u64)
                 }
             },
+            ui_chess.HostEffect.RefreshConnectivity => {},
             ui_chess.HostEffect.LoadMasterGame { id } => {
-                spawn_async_slot(mut jobs.load_game, assets_dir, AsyncJobKind.LoadGame, ["load_game", id], now_ns, 15_000_000_000u64)
+                let _ = spawn_async_slot(mut jobs.load_game, assets_dir, AsyncJobKind.LoadGame, ["load_game", id], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.FetchChessComArchives { username } => {
-                spawn_async_slot(mut jobs.chesscom, assets_dir, AsyncJobKind.ChessCom, ["chesscom_archives", username], now_ns, 20_000_000_000u64)
+                if !spawn_async_slot(mut jobs.chesscom, assets_dir, AsyncJobKind.ChessCom, ["chesscom_archives", username], now_ns, 20_000_000_000u64) {
+                    if apply_async_job_failure(mut app, AsyncJobKind.ChessCom, "Desktop helper unavailable") { changed = true }
+                }
             },
             ui_chess.HostEffect.FetchChessComMonthGames { username, year_month } => {
-                spawn_async_slot(mut jobs.chesscom, assets_dir, AsyncJobKind.ChessCom, ["chesscom_games", username, year_month], now_ns, 20_000_000_000u64)
+                if !spawn_async_slot(mut jobs.chesscom, assets_dir, AsyncJobKind.ChessCom, ["chesscom_games", username, year_month], now_ns, 20_000_000_000u64) {
+                    if apply_async_job_failure(mut app, AsyncJobKind.ChessCom, "Desktop helper unavailable") { changed = true }
+                }
             },
             ui_chess.HostEffect.LichessAuth => {
-                spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["oauth"], now_ns, 95_000_000_000u64)
+                if !spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["oauth"], now_ns, 95_000_000_000u64) {
+                    if apply_async_job_failure(mut app, AsyncJobKind.OAuth, "Desktop helper unavailable") { changed = true }
+                }
             },
             ui_chess.HostEffect.LichessDisconnect => {
                 let res = run_helper_sync(assets_dir, ["disconnect"])
@@ -1098,7 +1126,9 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.FetchBroadcasts => {
-                spawn_async_slot(mut jobs.broadcast_list, assets_dir, AsyncJobKind.BroadcastList, ["broadcast_list"], now_ns, 15_000_000_000u64)
+                if !spawn_async_slot(mut jobs.broadcast_list, assets_dir, AsyncJobKind.BroadcastList, ["broadcast_list"], now_ns, 15_000_000_000u64) {
+                    if apply_async_job_failure(mut app, AsyncJobKind.BroadcastList, "Desktop helper unavailable") { changed = true }
+                }
             },
             ui_chess.HostEffect.LoadBroadcastRound { id } => {
                 abort_slot(mut jobs.load_game)
@@ -1107,18 +1137,22 @@ pub fn drain_desktop_host_effects(
                 jobs.broadcast_live_is_poll = false
                 jobs.broadcast_live_backoff_ns = 3_000_000_000u64
                 jobs.broadcast_live_next_poll_ns = now_ns + 3_000_000_000u64
-                spawn_async_slot(mut jobs.broadcast_live, assets_dir, AsyncJobKind.BroadcastLive, ["broadcast_round_pgn", id], now_ns, 15_000_000_000u64)
+                let _ = spawn_async_slot(mut jobs.broadcast_live, assets_dir, AsyncJobKind.BroadcastLive, ["broadcast_round_pgn", id], now_ns, 15_000_000_000u64)
             },
             ui_chess.HostEffect.FetchBroadcastRoundMeta { tour_slug, round_slug, round_id, req } => {
                 jobs.broadcast_round_req = .Some(req)
-                spawn_async_slot(
+                if !spawn_async_slot(
                     mut jobs.broadcast_round,
                     assets_dir,
                     AsyncJobKind.BroadcastRound,
                     ["broadcast_round_meta", tour_slug, round_slug, round_id],
                     now_ns,
                     15_000_000_000u64,
-                )
+                ) {
+                    app.broadcast.loading_round = false
+                    app.broadcast.status_note = "Desktop helper unavailable"
+                    changed = true
+                }
             },
             ui_chess.HostEffect.FetchBroadcastBoardPgn { round_id, board_id, is_live_poll, req } => {
                 // Invalidate any in-flight ordinary game load so it cannot stomp the broadcast board
@@ -1127,14 +1161,21 @@ pub fn drain_desktop_host_effects(
                 jobs.broadcast_live_is_poll = is_live_poll
                 jobs.broadcast_live_backoff_ns = 3_000_000_000u64
                 jobs.broadcast_live_next_poll_ns = now_ns + 3_000_000_000u64
-                spawn_async_slot(
+                if !spawn_async_slot(
                     mut jobs.broadcast_live,
                     assets_dir,
                     AsyncJobKind.BroadcastLive,
                     ["broadcast_round_pgn", round_id, board_id],
                     now_ns,
                     15_000_000_000u64,
-                )
+                ) {
+                    app.broadcast.streaming = false
+                    app.broadcast.status_note = "Desktop helper unavailable"
+                    if !is_live_poll {
+                        app.broadcast.session = ui_chess.BroadcastSession.Detached
+                    }
+                    changed = true
+                }
             },
         }
     }
@@ -1184,7 +1225,7 @@ pub fn init_desktop_lichess_auth(
     assets_dir: str,
     now_ns: u64,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["auth_status"], now_ns, 10_000_000_000u64)
+    let _ = spawn_async_slot(mut jobs.oauth, assets_dir, AsyncJobKind.OAuth, ["auth_status"], now_ns, 10_000_000_000u64)
     let _ = app.apply_download_status("maia2", read_download_status_direct("maia2"))
     let _ = app.apply_download_status("lc0", read_download_status_direct("lc0"))
 }

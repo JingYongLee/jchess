@@ -530,7 +530,7 @@ test "chess960_new_game_move_context_tablebase_and_export_effects" {
     assert app.host_effects.len() == 1u64
     app.apply_tablebase_payload("TB_OK|win|14|Kf6:e5f6:win:13")
     match app.tablebase {
-        TablebaseState.Ready { category, dtz, moves } => {
+        TablebaseState.Ready { category, dtz, moves, .. } => {
             assert category == "win"
             assert dtz == 14i32
             assert moves.len() == 1u64
@@ -711,6 +711,7 @@ test "masters_top_games_parse_and_load_effect" {
 
     // Explorer 3-way switcher + Position-filtered Player Explorer (As White | As Black) + Cloud eval hit
     app.apply_masters_payload("LICHESS_AUTH|alice")
+    app.update(Msg.SelectPanelTab { tab: PanelTab.Masters })
     app.host_effects.clear()
     app.update(Msg.SelectExplorerSource { src: 2u8 })
     assert app.explorer_source == 2u8
@@ -3065,4 +3066,133 @@ test "modality_firewall_contradictory_input_and_sidebar_fallback_sheets" {
     assert vrt.tree.branch_path().len() == 11u64
     assert vrt.live_analysis.has_eval
     assert vrt.live_analysis.pvs.len() == 2u64
+}
+
+test "explorer_admission_correlation_offline_cooldown_and_metered_downloads" {
+    let app = BoardApp.new()
+    app.last_tick_ns = 1_000_000_000u64
+
+    // 1. Hidden tab blocks auto-admission
+    app.apply_explorer_response(0u64, "LICHESS_AUTH|Magnus", app.last_tick_ns)
+    assert app.drain_host_effects().is_empty()
+
+    // 2. Switching to Masters tab admits exactly one fetch with gen == 1
+    app.update(Msg.SelectPanelTab { tab: PanelTab.Masters })
+    let effs1 = app.drain_host_effects()
+    assert effs1.len() == 1u64
+    let g1 = app.explorer_req_gen
+    assert g1 == 1u64
+
+    // Duplicate auto-admit while in-flight is a no-op
+    assert !app.admit_explorer_fetch(false, app.last_tick_ns)
+    assert app.drain_host_effects().is_empty()
+
+    // 3. Stale gen response is dropped
+    app.apply_explorer_response(999u64, "MASTERS_OK\ne4|e2e4|1000|40/30/30%|40|30|30\n", app.last_tick_ns)
+    assert app.masters_moves.is_empty()
+
+    // Matching gen publishes and caches (including genuine empty result!)
+    app.apply_explorer_response(g1, "MASTERS_OK\n", app.last_tick_ns)
+    assert app.has_matching_explorer_cache()
+    assert app.masters_moves.is_empty()
+
+    // Cached empty result is retained across offline transition & failed refresh
+    assert app.apply_net_status(NetStatus.Offline, app.last_tick_ns)
+    assert app.has_matching_explorer_cache()
+
+    // 4. Reconnect Offline -> Metered does not re-fetch when cache matches,
+    //    but switching source (no cache) triggers fetch after reconnect
+    app.update(Msg.SelectExplorerSource { src: 1u8 })
+    assert app.drain_host_effects().is_empty() // still offline
+    assert app.apply_net_status(NetStatus.Metered, app.last_tick_ns)
+    let effs2 = app.drain_host_effects()
+    assert effs2.len() == 1u64
+    let g2 = app.explorer_req_gen
+
+    // Offline mid-request transitions Loading -> Failed(Offline) (never stuck spinner)
+    assert app.apply_net_status(NetStatus.Offline, app.last_tick_ns)
+    assert app.masters_fetch is MastersFetchState.Failed { kind: ExplorerErrorKind.Offline, .. }
+
+    // Manual Retry while offline emits RefreshConnectivity + one explicit query
+    app.update(Msg.RequestMastersQuery)
+    let effs_retry = app.drain_host_effects()
+    assert effs_retry.len() == 2u64
+    let g3 = app.explorer_req_gen
+    assert g3 > g2
+
+    // Metered <-> Online does NOT re-dispatch
+    assert app.apply_net_status(NetStatus.Online, app.last_tick_ns)
+    assert app.apply_net_status(NetStatus.Metered, app.last_tick_ns)
+    assert app.drain_host_effects().is_empty()
+
+    // 5. 429 enforces 60s cooldown; Retry blocked during cooldown, allowed after
+    app.apply_explorer_response(g3, "MASTERS_429", 10_000_000_000u64)
+    assert app.masters_fetch is MastersFetchState.Failed { kind: ExplorerErrorKind.RateLimited429, .. }
+    assert app.is_explorer_in_cooldown(20_000_000_000u64)
+    app.last_tick_ns = 20_000_000_000u64
+    app.update(Msg.RequestMastersQuery)
+    assert app.drain_host_effects().is_empty()
+    app.last_tick_ns = 75_000_000_000u64
+    assert !app.is_explorer_in_cooldown(app.last_tick_ns)
+    app.update(Msg.RequestMastersQuery)
+    let g4 = app.explorer_req_gen
+    let _ = app.drain_host_effects()
+
+    // 6. 403 preserves auth; 401 signs out and preserves explorer_auth_expired
+    app.apply_explorer_response(g4, "MASTERS_403", app.last_tick_ns)
+    assert app.lichess_auth is LichessAuthState.Connected { .. }
+    assert app.masters_fetch is MastersFetchState.Failed { kind: ExplorerErrorKind.Forbidden403, .. }
+    app.update(Msg.RequestMastersQuery)
+    let g5 = app.explorer_req_gen
+    let _ = app.drain_host_effects()
+    app.apply_explorer_response(g5, "MASTERS_401", app.last_tick_ns)
+    assert app.lichess_auth is LichessAuthState.SignedOut
+    assert app.explorer_auth_expired
+    assert app.masters_fetch is MastersFetchState.Failed { kind: ExplorerErrorKind.AuthExpired401, .. }
+
+    // 7. Metered download requires confirmation; cancel does nothing; confirm dispatches;
+    //    going offline before confirm blocks download on revalidation
+    app.net_status = NetStatus.Metered
+    app.update(Msg.RequestMaia2Download)
+    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.DownloadOnMetered { kind: 0u8 } }
+    assert app.drain_host_effects().is_empty()
+    app.update(Msg.ConfirmDismiss)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert !app.maia2_dl.is_active()
+
+    app.update(Msg.RequestMaia2Download)
+    app.net_status = NetStatus.Offline
+    app.update(Msg.ConfirmProceed)
+    assert app.drain_host_effects().is_empty()
+    assert app.maia2_dl is ui_kit.DownloadPhase.Failed { .. }
+
+    app.maia2_dl = ui_kit.DownloadPhase.NotInstalled
+    app.net_status = NetStatus.Metered
+    app.update(Msg.RequestMaia2Download)
+    app.update(Msg.ConfirmProceed)
+    let dl_effs = app.drain_host_effects()
+    assert dl_effs.len() == 1u64
+    assert app.maia2_dl.is_active()
+
+    // 8. Tablebase separates Unsupported (>7 pieces) vs Offline vs Ready preservation
+    app.net_status = NetStatus.Online
+    app.update(Msg.RequestTablebaseQuery)
+    assert app.tablebase is TablebaseState.Failed { kind: TablebaseErrorKind.Unsupported }
+    assert app.drain_host_effects().is_empty()
+
+    assert app.import_fen("8/8/8/4K3/8/8/4P3/4k3 w - - 0 1")
+    app.net_status = NetStatus.Offline
+    app.update(Msg.RequestTablebaseQuery)
+    assert app.tablebase is TablebaseState.Failed { kind: TablebaseErrorKind.Offline }
+    let _ = app.drain_host_effects()
+    // Reconnect while Tablebase sheet is open auto-recovers
+    assert app.apply_net_status(NetStatus.Online, app.last_tick_ns)
+    assert app.tablebase is TablebaseState.Loading { .. }
+    let _ = app.drain_host_effects()
+    app.apply_tablebase_payload("TB_OK|win|14|Kf6:e5f6:win:13")
+    assert app.tablebase is TablebaseState.Ready { .. }
+    // Re-opening Tablebase on the same FEN preserves Ready data without re-querying
+    app.update(Msg.RequestTablebaseQuery)
+    assert app.tablebase is TablebaseState.Ready { .. }
+    assert app.drain_host_effects().is_empty()
 }

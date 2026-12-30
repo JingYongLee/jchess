@@ -56,18 +56,14 @@ priv fn apply_inbound_message(mut s: IosSession, raw: str) -> bool {
         return s.app.import_pgn(body)
     }
     if trimmed.starts_with("LICHESS_AUTH|") {
-        let user = trimmed[13u64..trimmed.len()].trim().clone()
-        if !user.is_empty() {
-            s.app.lichess_auth = ui_chess.LichessAuthState.Connected { username: user }
-            return true
-        }
-        return false
+        s.app.apply_masters_payload(trimmed)
+        return true
     }
     if trimmed.starts_with("NET_STATUS|") {
         return s.app.apply_net_status_payload(trimmed)
     }
     if trimmed == "LICHESS_SIGNED_OUT" {
-        s.app.lichess_auth = ui_chess.LichessAuthState.SignedOut
+        s.app.apply_masters_payload(trimmed)
         return true
     }
     if trimmed.starts_with("MASTERS|") {
@@ -203,15 +199,16 @@ priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
                     let fl = if flipped { "1" } else { "0" }
                     push_outbound_effect(mut s, "EXPORT_GIF|${fens_csv}|${theme_id}|${piece_theme}|${fl}")
                 },
-                ui_chess.HostEffect.MastersQuery { fen } => push_outbound_effect(mut s, "MASTERS|${fen}"),
-                ui_chess.HostEffect.ExplorerLichessQuery { fen } => push_outbound_effect(mut s, "EXPLORER_LICHESS|${fen}"),
-                ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
-                    push_outbound_effect(mut s, "USER_GAMES|${username}|${color}|${fen}")
+                ui_chess.HostEffect.MastersQuery { fen, gen } => push_outbound_effect(mut s, "MASTERS|${gen}|${fen}"),
+                ui_chess.HostEffect.ExplorerLichessQuery { fen, gen } => push_outbound_effect(mut s, "EXPLORER_LICHESS|${gen}|${fen}"),
+                ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen, gen } => {
+                    push_outbound_effect(mut s, "USER_GAMES|${gen}|${username}|${color}|${fen}")
                 },
                 ui_chess.HostEffect.CloudEvalQuery { fen } => {
                     let gen = s.app.analysis_inbox.focus_gen
                     push_outbound_effect(mut s, "CLOUD_EVAL|${gen}|${fen}")
                 },
+                ui_chess.HostEffect.RefreshConnectivity => push_outbound_effect(mut s, "REFRESH_NET"),
                 ui_chess.HostEffect.TablebaseQuery { fen } => push_outbound_effect(mut s, "TABLEBASE|${fen}"),
                 ui_chess.HostEffect.LoadMasterGame { id } => push_outbound_effect(mut s, "LOAD_MASTER_GAME|${id}"),
                 ui_chess.HostEffect.FetchChessComArchives { username } => push_outbound_effect(mut s, "CHESSCOM_ARCHIVES|${username}"),
@@ -285,6 +282,7 @@ pub fn jchess_ios_local_engine_count(sideload_flag: u8) -> u64 {
 @export("jchess_ios_open")
 pub fn jchess_ios_open(snapshot: [u8]) -> u64 {
     let app = ui_chess.BoardApp.restore_snapshot(snapshot)
+    app.host_supports_lc0_download = false
     let surface = ui.ios.Surface.new<ui_chess.Msg>(1024u64, .Dark)
     std.hot.box_new<IosSession>(IosSession { surface, app })
 }

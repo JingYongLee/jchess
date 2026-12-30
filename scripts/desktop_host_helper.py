@@ -96,6 +96,12 @@ def http_get(
             return int(resp.status), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return int(e.code), e.read().decode("utf-8", errors="replace")
+    except TimeoutError:
+        return -2, ""
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            return -2, ""
+        return -1, ""
     except Exception:
         return 0, ""
 
@@ -153,8 +159,12 @@ def cmd_explorer(endpoint: str, fen: str) -> str:
     )
     if code == 429:
         return "MASTERS_429"
-    if code in (401, 403):
+    if code == 401:
         return "MASTERS_401"
+    if code == 403:
+        return "MASTERS_403"
+    if code == -1:
+        return "MASTERS_OFFLINE"
     if not (200 <= code < 300):
         return "MASTERS_ERR"
     data = json.loads(body)
@@ -184,8 +194,12 @@ def cmd_player_explorer(username: str, color: str, fen: str) -> str:
     )
     if code == 429:
         return "MASTERS_429"
-    if code in (401, 403):
+    if code == 401:
         return "MASTERS_401"
+    if code == 403:
+        return "MASTERS_403"
+    if code == -1:
+        return "MASTERS_OFFLINE"
     if not (200 <= code < 300):
         return "MASTERS_ERR"
     last_json = ""
@@ -223,6 +237,8 @@ def cmd_cloud_eval(fen: str) -> str:
 def cmd_tablebase(fen: str) -> str:
     enc = urllib.parse.quote(fen, safe="")
     code, body = http_get(f"https://tablebase.lichess.org/standard?fen={enc}&dtc=never")
+    if code == -1:
+        return "TB_ERR_OFFLINE"
     if code != 200:
         return "TB_ERR"
     data = json.loads(body)

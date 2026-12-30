@@ -74,6 +74,10 @@ class MainActivity : ComponentActivity() {
     private var activePkce: LichessOAuthHelper.PkceSession? = null
     private var pendingIconKey: String? = null
     private var lastPushedNetStatus: String = ""
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private val lc0DownloadCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lc0DownloadConn: java.net.HttpURLConnection? = null
+    @Volatile private var maia2DownloadFuture: java.util.concurrent.Future<*>? = null
     @Volatile private var lichessToken: String? = null
     private val mastersCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
@@ -388,16 +392,31 @@ class MainActivity : ComponentActivity() {
             val pkce = LichessOAuthHelper.createPkceSession()
             activePkce = pkce
             LichessOAuthHelper.launchBrowserAuth(this, pkce)
+        } else if (req == "REFRESH_NET") {
+            pushNetworkStatus(force = true)
+        } else if (req.startsWith("MASTERS|")) {
+            val parts = req.split("|", limit = 3)
+            if (parts.size >= 3) {
+                fetchExplorerAsync("masters", parts[2], parts[1].toLongOrNull() ?: 0L)
+            }
         } else if (req.startsWith("MASTERS:")) {
             val fen = req.removePrefix("MASTERS:")
-            fetchExplorerAsync("masters", fen)
+            fetchExplorerAsync("masters", fen, 0L)
+        } else if (req.startsWith("EXPLORER_LICHESS|")) {
+            val parts = req.split("|", limit = 3)
+            if (parts.size >= 3) {
+                fetchExplorerAsync("lichess", parts[2], parts[1].toLongOrNull() ?: 0L)
+            }
         } else if (req.startsWith("EXPLORER_LICHESS:")) {
             val fen = req.removePrefix("EXPLORER_LICHESS:")
-            fetchExplorerAsync("lichess", fen)
+            fetchExplorerAsync("lichess", fen, 0L)
         } else if (req.startsWith("PLAYER_EXPLORER|")) {
-            val parts = req.split("|", limit = 4)
-            if (parts.size >= 4) {
-                fetchPlayerExplorerAsync(parts[1].trim(), parts[2].trim(), parts[3].trim())
+            val parts = req.split("|", limit = 5)
+            if (parts.size >= 5) {
+                val gen = parts[1].toLongOrNull() ?: 0L
+                fetchPlayerExplorerAsync(parts[2].trim(), parts[3].trim(), parts[4].trim(), gen)
+            } else if (parts.size >= 4) {
+                fetchPlayerExplorerAsync(parts[1].trim(), parts[2].trim(), parts[3].trim(), 0L)
             }
         } else if (req.startsWith("CLOUD_EVAL:")) {
             val fen = req.removePrefix("CLOUD_EVAL:")
@@ -438,8 +457,13 @@ class MainActivity : ComponentActivity() {
         } else if (req.startsWith("CANCEL_DL:")) {
             val id = req.removePrefix("CANCEL_DL:")
             if (id == "maia2") {
-                EngineProcessHost.nativeFeedClipText("MAIA2_ERR|cancelled".toByteArray(StandardCharsets.UTF_8))
+                maia2DownloadFuture?.cancel(true)
+                maia2DownloadFuture = null
+                EngineProcessHost.nativeFeedClipText("MAIA2_ERR|Download cancelled".toByteArray(StandardCharsets.UTF_8))
             } else if (id == "lc0") {
+                lc0DownloadCancelled.set(true)
+                try { lc0DownloadConn?.disconnect() } catch (_: Exception) {}
+                lc0DownloadConn = null
                 EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         } else if (req.startsWith("MAIA2_PRED|")) {
@@ -578,16 +602,21 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadMaia2Async() {
         val wm = maia2WeightManager ?: return
-        Toast.makeText(this, "Downloading Maia-2 ONNX (~42 MB)...", Toast.LENGTH_SHORT).show()
-        maia2Executor.execute {
+        Toast.makeText(this, "Downloading Maia-2 ONNX (~89 MB)...", Toast.LENGTH_SHORT).show()
+        maia2DownloadFuture = maia2Executor.submit {
             val res = wm.downloadAndVerify()
+            maia2DownloadFuture = null
+            if (Thread.currentThread().isInterrupted) {
+                return@submit
+            }
             if (res.isSuccess) {
                 EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Maia-2 ONNX ready", Toast.LENGTH_SHORT).show()
                 }
             } else {
-                EngineProcessHost.nativeFeedClipText("MAIA2_ERR".toByteArray(StandardCharsets.UTF_8))
+                val errMsg = res.exceptionOrNull()?.message?.take(80) ?: "Weight download failed"
+                EngineProcessHost.nativeFeedClipText("MAIA2_ERR|$errMsg".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Maia-2 download failed", Toast.LENGTH_SHORT).show()
                 }
@@ -669,25 +698,31 @@ class MainActivity : ComponentActivity() {
             return
         }
         Toast.makeText(this, "Downloading Lc0 network (~35 MB)...", Toast.LENGTH_SHORT).show()
+        lc0DownloadCancelled.set(false)
         maia2Executor.execute {
             val tmp = File(dir, "lc0_net.tmp")
             try {
                 val conn = java.net.URL(
                     "https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz"
                 ).openConnection() as java.net.HttpURLConnection
+                lc0DownloadConn = conn
                 conn.connectTimeout = 20_000
                 conn.readTimeout = 60_000
                 val md = java.security.MessageDigest.getInstance("SHA-256")
                 conn.inputStream.use { input ->
                     tmp.outputStream().use { output ->
                         val buf = ByteArray(16_384)
-                        while (true) {
+                        while (!lc0DownloadCancelled.get()) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             md.update(buf, 0, n)
                             output.write(buf, 0, n)
                         }
                     }
+                }
+                if (lc0DownloadCancelled.get()) {
+                    tmp.delete()
+                    return@execute
                 }
                 val digest = md.digest().joinToString("") { "%02x".format(it) }
                 if (digest == "bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406") {
@@ -710,6 +745,7 @@ class MainActivity : ComponentActivity() {
                 EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread { Toast.makeText(this, "Lc0 network download failed", Toast.LENGTH_SHORT).show() }
             } finally {
+                lc0DownloadConn = null
                 if (tmp.exists()) tmp.delete()
             }
         }
@@ -723,6 +759,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        registerNetworkMonitor()
+        pushNetworkStatus(force = true)
+    }
+
     override fun onResume() {
         super.onResume()
         // Reconcile abandoned OAuth browser flows when user returns without a callback URI
@@ -730,10 +772,41 @@ class MainActivity : ComponentActivity() {
             activePkce = null
             EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
         }
-        pushNetworkStatus()
+        pushNetworkStatus(force = false)
     }
 
-    private fun pushNetworkStatus() {
+    private fun registerNetworkMonitor() {
+        if (networkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                pushNetworkStatus(force = false)
+            }
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
+                pushNetworkStatus(force = false)
+            }
+            override fun onLost(network: android.net.Network) {
+                pushNetworkStatus(force = false)
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+            // Fall back to onResume snapshot if permission/API unavailable
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
+    }
+
+    private fun pushNetworkStatus(force: Boolean = false) {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
         val net = cm?.activeNetwork
         val caps = if (net != null) cm.getNetworkCapabilities(net) else null
@@ -745,7 +818,7 @@ class MainActivity : ComponentActivity() {
             !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) -> "metered"
             else -> "online"
         }
-        if (status != lastPushedNetStatus) {
+        if (force || status != lastPushedNetStatus) {
             lastPushedNetStatus = status
             EngineProcessHost.nativeFeedClipText("NET_STATUS|$status".toByteArray(StandardCharsets.UTF_8))
         }
@@ -753,6 +826,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        unregisterNetworkMonitor()
         applyPendingLauncherIconIfNeeded()
     }
 
@@ -894,7 +968,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun fetchPlayerExplorerAsync(username: String, color: String, fen: String) {
+    private fun fetchPlayerExplorerAsync(username: String, color: String, fen: String, gen: Long = 0L) {
+        val tagPrefix = "FEN_TAG|$fen\nGEN|$gen|"
         if (username.isEmpty() || username.equals("Connected", ignoreCase = true)) {
             val tok = lichessToken
             if (!tok.isNullOrEmpty()) {
@@ -904,13 +979,13 @@ class MainActivity : ComponentActivity() {
                         getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
                             .edit().putString("username", realUser).apply()
                         EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
-                        fetchPlayerExplorerAsync(realUser, color, fen)
+                        fetchPlayerExplorerAsync(realUser, color, fen, gen)
                     } else {
-                        EngineProcessHost.nativeFeedClipText("USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
+                        EngineProcessHost.nativeFeedClipText("${tagPrefix}USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
                     }
                 }
             } else {
-                EngineProcessHost.nativeFeedClipText("USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("${tagPrefix}USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
             }
             return
         }
@@ -918,7 +993,7 @@ class MainActivity : ComponentActivity() {
         val cacheKey = "player|${username.lowercase()}|$safeColor|$fen"
         val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
         if (cached != null) {
-            EngineProcessHost.nativeFeedClipText(cached.toByteArray(StandardCharsets.UTF_8))
+            EngineProcessHost.nativeFeedClipText("$tagPrefix$cached".toByteArray(StandardCharsets.UTF_8))
             return
         }
         maia2Executor.execute {
@@ -936,9 +1011,11 @@ class MainActivity : ComponentActivity() {
                 }
                 val code = conn.responseCode
                 if (code == 429) {
-                    EngineProcessHost.nativeFeedClipText("MASTERS_429".toByteArray(StandardCharsets.UTF_8))
-                } else if (code == 401 || code == 403) {
-                    EngineProcessHost.nativeFeedClipText("MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                } else if (code == 401) {
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                } else if (code == 403) {
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_403".toByteArray(StandardCharsets.UTF_8))
                 } else if (code in 200..299) {
                     // Player Explorer streams NDJSON; the last non-empty JSON line is the final aggregated response.
                     var lastLine = ""
@@ -998,13 +1075,15 @@ class MainActivity : ComponentActivity() {
                     }
                     val payload = sb.toString()
                     synchronized(mastersCache) { mastersCache[cacheKey] = payload }
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\n$payload".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("$tagPrefix$payload".toByteArray(StandardCharsets.UTF_8))
                 } else {
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
+            } catch (_: java.net.UnknownHostException) {
+                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_OFFLINE".toByteArray(StandardCharsets.UTF_8))
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }
@@ -1042,11 +1121,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun fetchExplorerAsync(endpoint: String, fen: String) {
+    private fun fetchExplorerAsync(endpoint: String, fen: String, gen: Long = 0L) {
+        val tagPrefix = "FEN_TAG|$fen\nGEN|$gen|"
         val cacheKey = "$endpoint|$fen"
         val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
         if (cached != null) {
-            EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\n$cached".toByteArray(StandardCharsets.UTF_8))
+            EngineProcessHost.nativeFeedClipText("$tagPrefix$cached".toByteArray(StandardCharsets.UTF_8))
             return
         }
         Thread({
@@ -1062,9 +1142,11 @@ class MainActivity : ComponentActivity() {
                 }
                 val code = conn.responseCode
                 if (code == 429) {
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_429".toByteArray(StandardCharsets.UTF_8))
-                } else if (code == 401 || code == 403) {
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                } else if (code == 401) {
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                } else if (code == 403) {
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_403".toByteArray(StandardCharsets.UTF_8))
                 } else if (code in 200..299) {
                     val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
                     val json = JSONObject(body)
@@ -1113,13 +1195,15 @@ class MainActivity : ComponentActivity() {
                     }
                     val payload = sb.toString()
                     synchronized(mastersCache) { mastersCache[cacheKey] = payload }
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\n$payload".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("$tagPrefix$payload".toByteArray(StandardCharsets.UTF_8))
                 } else {
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
+            } catch (_: java.net.UnknownHostException) {
+                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_OFFLINE".toByteArray(StandardCharsets.UTF_8))
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nMASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }, "jchess-masters-http").apply {
             isDaemon = true

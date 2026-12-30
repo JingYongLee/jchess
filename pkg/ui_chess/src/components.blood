@@ -1492,6 +1492,89 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
     }
 }
 
+/// Shared cause-specific Explorer status renderer for Masters / Lichess / My Games.
+priv fn draw_explorer_status(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    s: BoardApp,
+    prefix: str,
+    loading_text: str,
+) {
+    let is_touch = s.input_modality == InputModality.TouchMobile
+    let act_h: f32 = if is_touch { 44.0 } else { 34.0 }
+    let cur_key = s.current_explorer_key()
+    let in_cooldown = s.is_explorer_in_cooldown(s.last_tick_ns)
+
+    match s.masters_fetch {
+        MastersFetchState.Loading { key, .. } => {
+            if key == cur_key {
+                v.text("${prefix}_loading", loading_text, kit.text_muted)
+            } else {
+                v.text("${prefix}_idle", "Ready to load opening stats.", kit.text_muted)
+                v.row("${prefix}_ld_row", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                    v.button_styled("${prefix}_load", "Load", kit.tape_chip, Msg.RequestMastersQuery)
+                }
+            }
+        },
+        MastersFetchState.Failed { kind, .. } => {
+            match kind {
+                ExplorerErrorKind.Offline => {
+                    v.text("${prefix}_off_h", "No internet connection", kit.text_primary)
+                    v.text("${prefix}_off_s", "Reconnect to load games.", kit.text_muted)
+                    v.row("${prefix}_ret", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                        v.button_styled("${prefix}_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                    }
+                },
+                ExplorerErrorKind.AuthExpired401 => {
+                    v.text("${prefix}_401", "Lichess session expired.", kit.text_muted)
+                    if s.net_status == NetStatus.Offline {
+                        v.text("${prefix}_401_off", "Go online to sign in to Lichess.", kit.text_side_muted)
+                    } else {
+                        v.row("${prefix}_401_r", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                            v.button_styled("${prefix}_reauth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
+                        }
+                    }
+                },
+                ExplorerErrorKind.Forbidden403 => {
+                    v.text("${prefix}_403", "Lichess denied access.", kit.text_muted)
+                },
+                ExplorerErrorKind.RateLimited429 => {
+                    v.text("${prefix}_429", "Lichess rate limit reached. Try again in a minute.", kit.text_muted)
+                    v.row("${prefix}_ret", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                        if in_cooldown {
+                            v.row("${prefix}_retry", ui.Box { w: .Hug, h: .Fixed(act_h), align: .Center, justify: .Center, style: kit.base.chip_disabled }) { mut v =>
+                                v.describe(ui.DISABLED, "Retry")
+                                v.text("${prefix}_retry_t", "Retry", kit.text_side_muted)
+                            }
+                        } else {
+                            v.button_styled("${prefix}_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                        }
+                    }
+                },
+                ExplorerErrorKind.ServiceError => {
+                    v.text("${prefix}_err", "Couldn't reach Lichess right now.", kit.text_muted)
+                    v.row("${prefix}_ret", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                        v.button_styled("${prefix}_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                    }
+                },
+            }
+        },
+        MastersFetchState.Idle | MastersFetchState.Loaded { .. } => {
+            if s.net_status == NetStatus.Offline {
+                v.text("${prefix}_off_h", "No internet connection", kit.text_primary)
+                v.text("${prefix}_off_s", "Reconnect to load games.", kit.text_muted)
+                v.row("${prefix}_ret", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                    v.button_styled("${prefix}_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                }
+            } else {
+                v.row("${prefix}_ld_row", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                    v.button_styled("${prefix}_load", "Load", kit.tape_chip, Msg.RequestMastersQuery)
+                }
+            }
+        },
+    }
+}
+
 /// Shared Masters Opening Explorer tab content (droidchess-inspired single-state OAuth + auto-fetch + W/D/L bars).
 pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp) {
     let eco_lbl = if !s.opening_eco.is_empty() {
@@ -1504,9 +1587,14 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
     let bar_w_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.chart_white_rgb, 1.0)) })
     let bar_d_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.ink_muted, 0.70)) })
     let bar_b_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(pal.chart_black_rgb, 1.0)) })
+    let is_touch = s.input_modality == InputModality.TouchMobile
+    let act_h: f32 = if is_touch { 44.0 } else { 38.0 }
 
     // Bounded scrollable container prevents Explorer content from ever overflowing into the engine strip below.
     v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        // Offline ECO header is always visible above all Explorer sources (including Chess.com).
+        v.text("ms_eco", eco_lbl, kit.text_primary)
+
         // Tonal 3-way Explorer source switcher (Masters | Lichess | My Games)
         v.row("ex_src", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
             v.button_styled("ex_m", "Masters", if s.explorer_source == 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.SelectExplorerSource { src: 0u8 })
@@ -1527,8 +1615,8 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
             if s.chesscom_username.is_empty() {
                 v.col("ex_cc_setup", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.group_card }) { mut v =>
                     v.text("ex_cc_h", "Connect your Chess.com games", kit.text_primary)
-                    v.text("ex_cc_s", "Enter your public username. Read-only, no password required.", kit.text_side_muted)
-                    v.row("ex_cc_a", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center }) { mut v =>
+                    v.text("ex_cc_s", if s.net_status == NetStatus.Offline { "No internet connection. Go online to fetch Chess.com archives." } else { "Enter your public username. Read-only, no password required." }, kit.text_side_muted)
+                    v.row("ex_cc_a", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
                         v.button_styled("ex_cc_set", "Set Chess.com Username", kit.btn_active, Msg.OpenSheet { kind: SheetKind.ChessComImport })
                     }
                 }
@@ -1581,6 +1669,8 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                     v.button_styled("ex_cc_fr", res_lbl, if s.chesscom_filter_result != 0u8 { kit.tape_active } else { kit.tape_chip }, Msg.ChessComCycleFilterResult)
                     if s.chesscom_sync_active {
                         v.button_styled("ex_cc_stop", "Sync ${s.chesscom_synced_months.len()}/${s.chesscom_sync_target} · Stop", kit.tape_active, Msg.ChessComStopSync)
+                    } else if s.chesscom_sync_interrupted {
+                        v.button_styled("ex_cc_res", "Resume Sync", kit.tape_active, Msg.ChessComStartSync)
                     } else if s.chesscom_archives.len() > 1u64 && s.chesscom_synced_months.len() < std.num.min(s.chesscom_archives.len(), 24u64) {
                         let sync_n = std.num.min(s.chesscom_archives.len(), 24u64)
                         v.button_styled("ex_cc_sync", "Sync ${sync_n}m", kit.tape_chip, Msg.ChessComStartSync)
@@ -1590,7 +1680,7 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                     }
                 }
 
-                // Status & Filtered Games List
+                // Render status independently of cached rows so local filter/open/save keep working offline!
                 match s.chesscom_status {
                     ChessComLoadStatus.LoadingArchives => {
                         v.text("ex_cc_la", "Loading Chess.com archives…", kit.text_side_active)
@@ -1604,119 +1694,136 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                     },
                     ChessComLoadStatus.Error { message, .. } => {
                         v.text("ex_cc_err", message.clone(), kit.text_destructive)
-                        v.row("ex_cc_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
-                            v.button_styled("ex_cc_retry", "Retry", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                        if s.chesscom_games.is_empty() {
+                            v.row("ex_cc_ret", ui.Box { w: .Fill, h: .Fixed(act_h), align: .Center }) { mut v =>
+                                v.button_styled("ex_cc_retry", "Retry", kit.tape_chip, Msg.OpenSheet { kind: SheetKind.ChessComImport })
+                            }
                         }
                     },
                     ChessComLoadStatus.Idle | ChessComLoadStatus.Ready => {
-                        let matched_idxs = if s.chesscom_filter_position {
-                            s.chesscom_pos_games.clone()
-                        } else {
-                            let tmp_idxs = Vec.new<u64>()
-                            let gi = 0u64
-                            while gi < s.chesscom_games.len() {
-                                if chesscom_game_matches(
-                                    s.chesscom_games[gi],
-                                    s.chesscom_username,
-                                    s.chesscom_filter_color,
-                                    s.chesscom_filter_tc,
-                                    s.chesscom_filter_result,
-                                    s.chesscom_filter_opponent,
-                                ) {
-                                    tmp_idxs.push(gi)
-                                }
-                                gi = gi + 1u64
-                            }
-                            tmp_idxs
-                        }
-                        if s.chesscom_filter_position && !s.chesscom_pos_moves.is_empty() {
-                            v.text("ex_cc_pm_h", "Your moves from this position (${s.chesscom_synced_months.len()}m indexed)", kit.text_side_muted)
-                            let pmi = 0u64
-                            while pmi < s.chesscom_pos_moves.len() {
-                                let pm = s.chesscom_pos_moves[pmi]
-                                v.row_at("ex_cc_pm", pmi, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
-                                    v.on_click(Msg.ChessComPlayPosMove { index: pmi })
-                                    v.row("ccpm_s", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
-                                        v.text("ccpm_st", pm.san, kit.text_primary)
-                                    }
-                                    v.row("ccpm_c", ui.Box { w: .Fixed(44.0), h: .Hug, align: .Center }) { mut v =>
-                                        v.text("ccpm_ct", "${pm.total}", kit.text_side_muted)
-                                    }
-                                    let bar_tot: f32 = 120.0
-                                    let ww = (pm.w_pct.to_f32() / 100.0) * bar_tot
-                                    let dw = (pm.d_pct.to_f32() / 100.0) * bar_tot
-                                    let bw = std.num.max(0.0f32, bar_tot - ww - dw)
-                                    v.row("ccpm_b", ui.Box { w: .Fixed(bar_tot), h: .Fixed(8.0), gap: 0.0 }) { mut v =>
-                                        if ww > 0.5 { v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st }) }
-                                        if dw > 0.5 { v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st }) }
-                                        if bw > 0.5 { v.rect("bb", ui.Box { w: .Fixed(bw), h: .Fixed(8.0), style: bar_b_st }) }
-                                    }
-                                    v.text("ccpm_wdl", "${pm.w_pct}/${pm.d_pct}/${pm.b_pct}%", kit.text_side_muted)
-                                }
-                                pmi = pmi + 1u64
-                            }
-                        }
-                        if s.chesscom_games.is_empty() {
-                            v.text("ex_cc_emp", "No completed games in ${s.chesscom_selected_month.replace("/", "-")}.", kit.text_muted)
-                        } else if matched_idxs.is_empty() {
-                            let nom_txt = if s.chesscom_filter_position {
-                                "No synced Chess.com games reached this position."
-                            } else {
-                                "No games match these filters."
-                            }
-                            v.text("ex_cc_nom", nom_txt, kit.text_muted)
-                            v.row("ex_cc_c2", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
-                                v.button_styled("ex_cc_clr2", "Clear all filters", kit.tape_chip, Msg.ChessComClearFilters)
-                            }
-                        } else {
-                            let scope_tag = if s.chesscom_synced_months.len() > 1u64 {
-                                " across ${s.chesscom_synced_months.len()} months"
-                            } else {
-                                ""
-                            }
-                            v.text("ex_cc_cnt", "${matched_idxs.len()} of ${s.chesscom_games.len()} games${scope_tag}", kit.text_side_muted)
-                            v.col("ex_cc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                let mi = 0u64
-                                let lim = std.num.min(matched_idxs.len(), 24u64)
-                                while mi < lim {
-                                    let idx = matched_idxs[mi]
-                                    let g = s.chesscom_games[idx]
-                                    if mi > 0u64 {
-                                        draw_hairline(mut v, kit, "ex_cc_hl_${mi}")
-                                    }
-                                    let outc = chesscom_user_outcome(g, s.chesscom_username)
-                                    let out_lbl = if outc == 1u8 { "Win" } else if outc == 2u8 { "Loss" } else if outc == 3u8 { "Draw" } else { g.result.clone() }
-                                    let w_tag = if g.white_elo.is_empty() { g.white.clone() } else { "${g.white} (${g.white_elo})" }
-                                    let b_tag = if g.black_elo.is_empty() { g.black.clone() } else { "${g.black} (${g.black_elo})" }
-                                    let meta = if g.rules == "chess" {
-                                        "${out_lbl} · ${g.time_class} · ${g.end_date}"
-                                    } else {
-                                        "${g.rules} (unsupported) · ${g.end_date}"
-                                    }
-                                    v.row_at("ex_cc_r", mi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
-                                        v.col("ex_cc_i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                            v.text("ex_cc_p", "${w_tag} vs ${b_tag}", kit.text_primary)
-                                            v.text("ex_cc_m", meta, kit.text_side_muted)
-                                        }
-                                        if g.rules == "chess" && !g.pgn.is_empty() {
-                                            v.button_styled("ex_cc_op_${idx}", "Open", kit.btn_default, Msg.ChessComOpenGame { index: idx })
-                                            v.button_styled("ex_cc_sv_${idx}", if g.saved_locally { "Saved" } else { "Save" }, if g.saved_locally { kit.tape_active } else { kit.tape_chip }, Msg.ChessComSaveGame { index: idx })
-                                        }
-                                    }
-                                    mi = mi + 1u64
-                                }
-                            }
+                        if s.net_status == NetStatus.Offline && !s.chesscom_games.is_empty() {
+                            v.text("ex_cc_off_c", "Offline · Cached", kit.text_side_muted)
                         }
                     },
                 }
+
+                if !s.chesscom_games.is_empty() || s.chesscom_status is ChessComLoadStatus.Ready {
+                    let matched_idxs = if s.chesscom_filter_position {
+                        s.chesscom_pos_games.clone()
+                    } else {
+                        let tmp_idxs = Vec.new<u64>()
+                        let gi = 0u64
+                        while gi < s.chesscom_games.len() {
+                            if chesscom_game_matches(
+                                s.chesscom_games[gi],
+                                s.chesscom_username,
+                                s.chesscom_filter_color,
+                                s.chesscom_filter_tc,
+                                s.chesscom_filter_result,
+                                s.chesscom_filter_opponent,
+                            ) {
+                                tmp_idxs.push(gi)
+                            }
+                            gi = gi + 1u64
+                        }
+                        tmp_idxs
+                    }
+                    if s.chesscom_filter_position && !s.chesscom_pos_moves.is_empty() {
+                        v.text("ex_cc_pm_h", "Your moves from this position (${s.chesscom_synced_months.len()}m indexed)", kit.text_side_muted)
+                        let pmi = 0u64
+                        while pmi < s.chesscom_pos_moves.len() {
+                            let pm = s.chesscom_pos_moves[pmi]
+                            v.row_at("ex_cc_pm", pmi, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                                v.on_click(Msg.ChessComPlayPosMove { index: pmi })
+                                v.row("ccpm_s", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
+                                    v.text("ccpm_st", pm.san, kit.text_primary)
+                                }
+                                v.row("ccpm_c", ui.Box { w: .Fixed(44.0), h: .Hug, align: .Center }) { mut v =>
+                                    v.text("ccpm_ct", "${pm.total}", kit.text_side_muted)
+                                }
+                                let bar_tot: f32 = 120.0
+                                let ww = (pm.w_pct.to_f32() / 100.0) * bar_tot
+                                let dw = (pm.d_pct.to_f32() / 100.0) * bar_tot
+                                let bw = std.num.max(0.0f32, bar_tot - ww - dw)
+                                v.row("ccpm_b", ui.Box { w: .Fixed(bar_tot), h: .Fixed(8.0), gap: 0.0 }) { mut v =>
+                                    if ww > 0.5 { v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st }) }
+                                    if dw > 0.5 { v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st }) }
+                                    if bw > 0.5 { v.rect("bb", ui.Box { w: .Fixed(bw), h: .Fixed(8.0), style: bar_b_st }) }
+                                }
+                                v.text("ccpm_wdl", "${pm.w_pct}/${pm.d_pct}/${pm.b_pct}%", kit.text_side_muted)
+                            }
+                            pmi = pmi + 1u64
+                        }
+                    }
+                    if s.chesscom_games.is_empty() {
+                        v.text("ex_cc_emp", "No completed games in ${s.chesscom_selected_month.replace("/", "-")}.", kit.text_muted)
+                    } else if matched_idxs.is_empty() {
+                        let nom_txt = if s.chesscom_filter_position {
+                            "No synced Chess.com games reached this position."
+                        } else {
+                            "No games match these filters."
+                        }
+                        v.text("ex_cc_nom", nom_txt, kit.text_muted)
+                        v.row("ex_cc_c2", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                            v.button_styled("ex_cc_clr2", "Clear all filters", kit.tape_chip, Msg.ChessComClearFilters)
+                        }
+                    } else {
+                        let scope_tag = if s.chesscom_synced_months.len() > 1u64 {
+                            " across ${s.chesscom_synced_months.len()} months"
+                        } else {
+                            ""
+                        }
+                        v.text("ex_cc_cnt", "${matched_idxs.len()} of ${s.chesscom_games.len()} games${scope_tag}", kit.text_side_muted)
+                        v.col("ex_cc_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                            let mi = 0u64
+                            let lim = std.num.min(matched_idxs.len(), 24u64)
+                            while mi < lim {
+                                let idx = matched_idxs[mi]
+                                let g = s.chesscom_games[idx]
+                                if mi > 0u64 {
+                                    draw_hairline(mut v, kit, "ex_cc_hl_${mi}")
+                                }
+                                let outc = chesscom_user_outcome(g, s.chesscom_username)
+                                let out_lbl = if outc == 1u8 { "Win" } else if outc == 2u8 { "Loss" } else if outc == 3u8 { "Draw" } else { g.result.clone() }
+                                let w_tag = if g.white_elo.is_empty() { g.white.clone() } else { "${g.white} (${g.white_elo})" }
+                                let b_tag = if g.black_elo.is_empty() { g.black.clone() } else { "${g.black} (${g.black_elo})" }
+                                let meta = if g.rules == "chess" {
+                                    "${out_lbl} · ${g.time_class} · ${g.end_date}"
+                                } else {
+                                    "${g.rules} (unsupported) · ${g.end_date}"
+                                }
+                                v.row_at("ex_cc_r", mi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+                                    v.col("ex_cc_i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text("ex_cc_p", "${w_tag} vs ${b_tag}", kit.text_primary)
+                                        v.text("ex_cc_m", meta, kit.text_side_muted)
+                                    }
+                                    if g.rules == "chess" && !g.pgn.is_empty() {
+                                        v.button_styled("ex_cc_op_${idx}", "Open", kit.btn_default, Msg.ChessComOpenGame { index: idx })
+                                        v.button_styled("ex_cc_sv_${idx}", if g.saved_locally { "Saved" } else { "Save" }, if g.saved_locally { kit.tape_active } else { kit.tape_chip }, Msg.ChessComSaveGame { index: idx })
+                                    }
+                                }
+                                mi = mi + 1u64
+                            }
+                        }
+                    }
+                }
             }
         } else {
-        v.text("ms_eco", eco_lbl, kit.text_primary)
         match s.lichess_auth {
             LichessAuthState.SignedOut => {
-                v.text("ms_state", "Sign in with Lichess for Explorer & My Games.", kit.text_muted)
-                v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
-                    v.button_styled("ms_auth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
+                if s.net_status == NetStatus.Offline {
+                    v.text("ms_off_h", "No internet connection", kit.text_primary)
+                    v.text("ms_state", "Go online to sign in to Lichess.", kit.text_muted)
+                } else if s.explorer_auth_expired {
+                    v.text("ms_state", "Lichess session expired.", kit.text_muted)
+                    v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(act_h), gap: 8.0, align: .Center }) { mut v =>
+                        v.button_styled("ms_auth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
+                    }
+                } else {
+                    v.text("ms_state", "Sign in with Lichess for Explorer & My Games.", kit.text_muted)
+                    v.row("ms_act", ui.Box { w: .Fill, h: .Fixed(act_h), gap: 8.0, align: .Center }) { mut v =>
+                        v.button_styled("ms_auth", "Connect Lichess", kit.btn_active, Msg.RequestLichessAuth)
+                    }
                 }
             },
             LichessAuthState.Authorizing => {
@@ -1724,109 +1831,91 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
             },
             LichessAuthState.Connected { username } => {
                 let user_lc = username.lower()
+                let has_cache = s.has_matching_explorer_cache()
                 if s.explorer_source == 2u8 {
                     v.row("ug_col_row", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
                         v.button_styled("ug_w", "As White", if s.my_games_as_white { kit.tape_active } else { kit.tape_chip }, Msg.SetMyGamesColor { as_white: true })
                         v.button_styled("ug_b", "As Black", if !s.my_games_as_white { kit.tape_active } else { kit.tape_chip }, Msg.SetMyGamesColor { as_white: false })
                     }
-                    match s.masters_fetch {
-                        MastersFetchState.Idle | MastersFetchState.Loading { .. } => {
-                            v.text("ug_loading", "Loading your games...", kit.text_muted)
-                        },
-                        MastersFetchState.RateLimited => {
-                            v.text("ug_err", "Lichess rate limit reached — wait a moment.", kit.text_muted)
-                            v.row("ug_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
-                                v.button_styled("ug_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
-                            }
-                        },
-                        MastersFetchState.Failed => {
-                            v.text("ug_err", "Could not load your games.", kit.text_muted)
-                            v.row("ug_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
-                                v.button_styled("ug_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
-                            }
-                        },
-                        MastersFetchState.Loaded { .. } => {
-                            if s.player_moves.is_empty() && s.user_games.is_empty() {
-                                v.text("ug_empty", "No games of yours reached this position.", kit.text_muted)
-                            } else {
-                                let pmi = 0u64
-                                let max_pm = std.num.min(s.player_moves.len(), 5u64)
-                                while pmi < max_pm {
-                                    let row = s.player_moves[pmi]
-                                    let bar_total: f32 = 88.0
-                                    let ww = (row.white_pct.to_f32() / 100.0) * bar_total
-                                    let dw = (row.draw_pct.to_f32() / 100.0) * bar_total
-                                    v.row_at("pm_r", pmi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
-                                        v.on_click(Msg.PlayMastersMove { index: pmi })
-                                        v.row("pm_sn", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
-                                            v.text("pm_san", row.san, kit.text_primary)
-                                        }
-                                        v.row("pm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                            v.text("pm_cnt", row.games, kit.text_side_muted)
-                                        }
-                                        v.row("pm_bar", ui.Box { w: .Fixed(bar_total), h: .Fixed(8.0), gap: 0.0, style: kit.bar_track }) { mut v =>
-                                            if ww > 0.5 {
-                                                v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st })
-                                            }
-                                            if dw > 0.5 {
-                                                v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st })
-                                            }
-                                            v.rect("bb", ui.Box { w: .Fill, h: .Fixed(8.0), style: bar_b_st })
-                                        }
+                    if has_cache {
+                        if s.net_status == NetStatus.Offline {
+                            v.text("ug_off_c", "Offline · Cached", kit.text_side_muted)
+                        } else if s.masters_fetch is MastersFetchState.Failed { .. } {
+                            draw_explorer_status(mut v, kit, s, "ug", "Loading your games...")
+                        }
+                        if s.player_moves.is_empty() && s.user_games.is_empty() {
+                            v.text("ug_empty", "No games of yours reached this position.", kit.text_muted)
+                        } else {
+                            let pmi = 0u64
+                            let max_pm = std.num.min(s.player_moves.len(), 5u64)
+                            while pmi < max_pm {
+                                let row = s.player_moves[pmi]
+                                let bar_total: f32 = 88.0
+                                let ww = (row.white_pct.to_f32() / 100.0) * bar_total
+                                let dw = (row.draw_pct.to_f32() / 100.0) * bar_total
+                                v.row_at("pm_r", pmi, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+                                    v.on_click(Msg.PlayMastersMove { index: pmi })
+                                    v.row("pm_sn", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
+                                        v.text("pm_san", row.san, kit.text_primary)
                                     }
-                                    pmi = pmi + 1u64
-                                }
-                                if !s.user_games.is_empty() {
-                                    v.text("ug_hdr", "Your games from here", kit.text_side_muted)
-                                    v.col("ug_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                        let ui_i = 0u64
-                                        let max_ug = std.num.min(s.user_games.len(), 6u64)
-                                        while ui_i < max_ug {
-                                            let ug = s.user_games[ui_i]
-                                            if ui_i > 0u64 {
-                                                draw_hairline(mut v, kit, "ug_h_${ui_i}")
-                                            }
-                                            let w_is_me = !user_lc.is_empty() && user_lc != "connected" && ug.white.lower() == user_lc
-                                            let b_is_me = !user_lc.is_empty() && user_lc != "connected" && ug.black.lower() == user_lc
-                                            let w_disp = if w_is_me { "me" } else { ug.white }
-                                            let b_disp = if b_is_me { "me" } else { ug.black }
-                                            let det = if ug.year.is_empty() { "${ug.result} ›" } else { "${ug.year} · ${ug.result} ›" }
-                                            v.row("ug_r_${ui_i}", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
-                                                v.on_click(Msg.LoadUserGame { index: ui_i })
-                                                v.row("ug_nm", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                                                    v.text("ug_wn", w_disp, if w_is_me { kit.text_side_active } else { kit.text_primary })
-                                                    v.text("ug_vs", "vs", kit.text_side_muted)
-                                                    v.text("ug_bn", b_disp, if b_is_me { kit.text_side_active } else { kit.text_primary })
-                                                }
-                                                v.text("ug_dt", det, kit.text_side_muted)
-                                            }
-                                            ui_i = ui_i + 1u64
+                                    v.row("pm_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("pm_cnt", row.games, kit.text_side_muted)
+                                    }
+                                    v.row("pm_bar", ui.Box { w: .Fixed(bar_total), h: .Fixed(8.0), gap: 0.0, style: kit.bar_track }) { mut v =>
+                                        if ww > 0.5 {
+                                            v.rect("bw", ui.Box { w: .Fixed(ww), h: .Fixed(8.0), style: bar_w_st })
                                         }
+                                        if dw > 0.5 {
+                                            v.rect("bd", ui.Box { w: .Fixed(dw), h: .Fixed(8.0), style: bar_d_st })
+                                        }
+                                        v.rect("bb", ui.Box { w: .Fill, h: .Fixed(8.0), style: bar_b_st })
+                                    }
+                                }
+                                pmi = pmi + 1u64
+                            }
+                            if !s.user_games.is_empty() {
+                                v.text("ug_hdr", "Your games from here", kit.text_side_muted)
+                                v.col("ug_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                    let ui_i = 0u64
+                                    let max_ug = std.num.min(s.user_games.len(), 6u64)
+                                    while ui_i < max_ug {
+                                        let ug = s.user_games[ui_i]
+                                        if ui_i > 0u64 {
+                                            draw_hairline(mut v, kit, "ug_h_${ui_i}")
+                                        }
+                                        let w_is_me = !user_lc.is_empty() && user_lc != "connected" && ug.white.lower() == user_lc
+                                        let b_is_me = !user_lc.is_empty() && user_lc != "connected" && ug.black.lower() == user_lc
+                                        let w_disp = if w_is_me { "me" } else { ug.white }
+                                        let b_disp = if b_is_me { "me" } else { ug.black }
+                                        let det = if ug.year.is_empty() { "${ug.result} ›" } else { "${ug.year} · ${ug.result} ›" }
+                                        v.row("ug_r_${ui_i}", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 8.0, align: .Center }) { mut v =>
+                                            v.on_click(Msg.LoadUserGame { index: ui_i })
+                                            v.row("ug_nm", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                                v.text("ug_wn", w_disp, if w_is_me { kit.text_side_active } else { kit.text_primary })
+                                                v.text("ug_vs", "vs", kit.text_side_muted)
+                                                v.text("ug_bn", b_disp, if b_is_me { kit.text_side_active } else { kit.text_primary })
+                                            }
+                                            v.text("ug_dt", det, kit.text_side_muted)
+                                        }
+                                        ui_i = ui_i + 1u64
                                     }
                                 }
                             }
-                        },
+                        }
+                    } else {
+                        draw_explorer_status(mut v, kit, s, "ug", "Loading your games...")
                     }
                 } else {
-                match s.masters_fetch {
-                    MastersFetchState.Idle | MastersFetchState.Loading { .. } => {
-                        v.text("ms_loading", "Loading Masters games...", kit.text_muted)
-                    },
-                    MastersFetchState.RateLimited => {
-                        v.text("ms_err", "Lichess rate limit reached — wait a moment.", kit.text_muted)
-                        v.row("ms_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
-                            v.button_styled("ms_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
+                    let ld_lbl = if s.explorer_source == 1u8 { "Loading Lichess games..." } else { "Loading Masters games..." }
+                    if has_cache {
+                        if s.net_status == NetStatus.Offline {
+                            v.text("ms_off_c", "Offline · Cached", kit.text_side_muted)
+                        } else if s.masters_fetch is MastersFetchState.Failed { .. } {
+                            draw_explorer_status(mut v, kit, s, "ms", ld_lbl)
                         }
-                    },
-                    MastersFetchState.Failed => {
-                        v.text("ms_err", "Could not load Masters games.", kit.text_muted)
-                        v.row("ms_ret", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center }) { mut v =>
-                            v.button_styled("ms_retry", "Retry", kit.tape_chip, Msg.RequestMastersQuery)
-                        }
-                    },
-                    MastersFetchState.Loaded { .. } => {
                         if s.masters_moves.is_empty() {
-                            v.text("ms_nov", "No master games reached this position.", kit.text_muted)
+                            let nov_lbl = if s.explorer_source == 1u8 { "No Lichess games reached this position." } else { "No master games reached this position." }
+                            v.text("ms_nov", nov_lbl, kit.text_muted)
                         } else {
                             let mi = 0u64
                             let max_r = std.num.min(s.masters_moves.len(), 5u64)
@@ -1874,8 +1963,9 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
                                 }
                             }
                         }
-                    },
-                }
+                    } else {
+                        draw_explorer_status(mut v, kit, s, "ms", ld_lbl)
+                    }
                 }
                 v.row("ms_foot", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
                     v.rect("ms_dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: kit.eng_dot_live })

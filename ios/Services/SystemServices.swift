@@ -20,17 +20,25 @@ final class SystemServices {
             self?.inboundRing.enqueue("BLE|\(ev)")
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            let status: String
-            if path.status != .satisfied {
-                status = "offline"
-            } else if path.isExpensive || path.isConstrained {
-                status = "metered"
-            } else {
-                status = "online"
-            }
-            self?.inboundRing.enqueue("NET_STATUS|\(status)")
+            self?.emitPathStatus(path)
         }
         pathMonitor.start(queue: pathQueue)
+    }
+
+    private func emitPathStatus(_ path: NWPath) {
+        let status: String
+        switch path.status {
+        case .satisfied:
+            status = (path.isExpensive || path.isConstrained) ? "metered" : "online"
+        case .requiresConnection:
+            // On-demand VPN/cellular wake: report offline until satisfied without blocking manual Retry.
+            status = "offline"
+        case .unsatisfied:
+            status = "offline"
+        @unknown default:
+            status = "offline"
+        }
+        inboundRing.enqueue("NET_STATUS|\(status)")
     }
 
     deinit {
@@ -76,18 +84,30 @@ final class SystemServices {
             if f.count == 2 {
                 lichess.fetchCloudEval(gen: f[0], fen: f[1]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
             }
+        case "REFRESH_NET":
+            emitPathStatus(pathMonitor.currentPath)
         case "MASTERS":
-            lichess.fetchExplorer(endpoint: "masters", fen: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 2 {
+                lichess.fetchExplorer(endpoint: "masters", fen: f[1], gen: f[0]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            } else {
+                lichess.fetchExplorer(endpoint: "masters", fen: arg, gen: "0") { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            }
         case "EXPLORER_LICHESS":
-            lichess.fetchExplorer(endpoint: "lichess", fen: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 2 {
+                lichess.fetchExplorer(endpoint: "lichess", fen: f[1], gen: f[0]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            } else {
+                lichess.fetchExplorer(endpoint: "lichess", fen: arg, gen: "0") { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            }
         case "USER_GAMES":
-            let f = arg.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
-            if f.count == 3 {
-                let extra = [
-                    URLQueryItem(name: "player", value: f[0]),
-                    URLQueryItem(name: "color", value: f[1]),
-                ]
-                lichess.fetchExplorer(endpoint: "player", fen: f[2], extraQuery: extra) { [weak self] msg in
+            let f = arg.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 4 {
+                lichess.fetchPlayerExplorer(username: f[1], color: f[2], fen: f[3], gen: f[0]) { [weak self] msg in
+                    self?.inboundRing.enqueue(msg)
+                }
+            } else if f.count == 3 {
+                lichess.fetchPlayerExplorer(username: f[0], color: f[1], fen: f[2], gen: "0") { [weak self] msg in
                     self?.inboundRing.enqueue(msg)
                 }
             }

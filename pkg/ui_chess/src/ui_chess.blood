@@ -369,12 +369,28 @@ pub enum LichessAuthState {
     Connected { username: str }
 }
 
+@derive(Eq, Show)
+pub struct ExplorerKey {
+    pub fen: str
+    pub source: u8
+    pub username: str
+    pub color: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExplorerErrorKind {
+    Offline
+    AuthExpired401
+    Forbidden403
+    RateLimited429
+    ServiceError
+}
+
 pub enum MastersFetchState {
     Idle
-    Loading { fen: str }
-    Loaded { fen: str }
-    RateLimited
-    Failed
+    Loading { key: ExplorerKey, gen: u64 }
+    Loaded { key: ExplorerKey }
+    Failed { key: ExplorerKey, kind: ExplorerErrorKind }
 }
 
 pub struct MastersMoveRow {
@@ -529,6 +545,14 @@ pub struct BoardApp {
     pub masters_opt_in: bool = false
     pub lichess_auth: LichessAuthState = LichessAuthState.SignedOut
     pub masters_fetch: MastersFetchState = MastersFetchState.Idle
+    pub explorer_req_gen: u64 = 0u64
+    pub explorer_cached_key: Option<ExplorerKey> = .None
+    pub explorer_cooldown_until_ns: u64 = 0u64
+    pub explorer_auth_expired: bool = false
+    pub explorer_debounce_due_ns: u64 = 0u64
+    pub explorer_debounce_key: Option<ExplorerKey> = .None
+    pub host_supports_lc0_download: bool = true
+    pub chesscom_sync_interrupted: bool = false
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
     pub masters_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
     pub player_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
@@ -1130,6 +1154,16 @@ pub fn BoardApp.refresh_chesscom_pos_cache(mut s: BoardApp) {
 
 /// Strictly serial (ToS-compliant: 1 request at a time) Chess.com archive sync driver.
 priv fn BoardApp.dispatch_next_chesscom_sync_month(mut s: BoardApp) {
+    if s.net_status == NetStatus.Offline {
+        s.chesscom_sync_active = false
+        s.chesscom_req_active = false
+        s.chesscom_sync_interrupted = true
+        s.chesscom_status = ChessComLoadStatus.Error {
+            code: "offline",
+            message: "No internet connection. Sync paused.",
+        }
+        return
+    }
     while s.chesscom_sync_cursor < s.chesscom_sync_target && s.chesscom_sync_cursor < s.chesscom_archives.len() {
         let ym = s.chesscom_archives[s.chesscom_sync_cursor].clone()
         s.chesscom_sync_cursor = s.chesscom_sync_cursor + 1u64
@@ -1305,49 +1339,166 @@ pub fn BoardApp.apply_chesscom_payload(mut s: BoardApp, payload: str) {
     }
 }
 
-/// Advances the generational analysis inbox and clears stale live eval/PVs
-/// whenever the board position or cursor changes (CLS = 0).
-pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
-    if payload.starts_with("USER_GAMES_OK") {
-        s.player_moves.clear()
-        s.user_games.clear()
-        s.banner = StatusBanner.None
-        let first_u = true
-        for line in payload.split("\n") {
-            if first_u {
-                first_u = false
-                continue
-            }
-            if line.is_empty() {
-                continue
-            }
-            let parts = line.split("|")
-            if parts.len() >= 6u64 && parts[0u64] == "G" {
-                s.user_games.push(MastersGameRow {
-                    id: parts[1u64].clone(),
-                    white: parts[2u64].clone(),
-                    black: parts[3u64].clone(),
-                    year: parts[4u64].clone(),
-                    result: parts[5u64].clone(),
-                })
-            } else if parts.len() >= 4u64 {
-                let wp = if parts.len() >= 7u64 { std.num.parse_u32(parts[4u64]) ?? 34u32 } else { 34u32 }
-                let dp = if parts.len() >= 7u64 { std.num.parse_u32(parts[5u64]) ?? 33u32 } else { 33u32 }
-                let bp = if parts.len() >= 7u64 { std.num.parse_u32(parts[6u64]) ?? 33u32 } else { 33u32 }
-                s.player_moves.push(MastersMoveRow {
-                    san: parts[0u64].clone(),
-                    uci: parts[1u64].clone(),
-                    games: parts[2u64].clone(),
-                    wdb: parts[3u64].clone(),
-                    white_pct: wp,
-                    draw_pct: dp,
-                    black_pct: bp,
-                })
-            }
+pub const EXPLORER_COOLDOWN_NS: u64 = 60_000_000_000u64
+pub const EXPLORER_DEBOUNCE_NS: u64 = 200_000_000u64
+
+pub fn BoardApp.current_explorer_key(s: BoardApp) -> ExplorerKey {
+    let fen = s.current_position().to_fen()
+    if s.explorer_source == 2u8 {
+        let uname = match s.lichess_auth {
+            LichessAuthState.Connected { username } => username.clone(),
+            _ => "",
         }
-        s.masters_fetch = MastersFetchState.Loaded { fen: s.current_position().to_fen() }
+        let col_s = if s.my_games_as_white { "white" } else { "black" }
+        ExplorerKey { fen, source: 2u8, username: uname, color: col_s }
+    } else {
+        ExplorerKey { fen, source: s.explorer_source, username: "", color: "" }
+    }
+}
+
+pub fn BoardApp.has_matching_explorer_cache(s: BoardApp) -> bool {
+    match s.explorer_cached_key {
+        .Some(k) => k == s.current_explorer_key(),
+        .None => false,
+    }
+}
+
+pub fn BoardApp.is_explorer_in_cooldown(s: BoardApp, now_ns: u64) -> bool {
+    s.explorer_cooldown_until_ns > 0u64 && now_ns < s.explorer_cooldown_until_ns
+}
+
+pub fn BoardApp.is_explorer_visible(s: BoardApp) -> bool {
+    s.active_tab == PanelTab.Masters
+        || (s.input_modality == InputModality.PointerDesktop && s.desktop_top_tab == 1u8)
+}
+
+pub fn BoardApp.clear_account_explorer_data(mut s: BoardApp) {
+    s.player_moves.clear()
+    s.user_games.clear()
+    if s.explorer_cached_key is .Some(k) && k.source == 2u8 {
+        s.explorer_cached_key = .None
+    }
+}
+
+pub fn BoardApp.can_auto_admit_explorer(s: BoardApp, now_ns: u64) -> bool {
+    if s.is_analysis_suppressed() {
+        return false
+    }
+    if !s.is_explorer_visible() {
+        return false
+    }
+    if !(s.sheet is SheetState.Closed) {
+        return false
+    }
+    if s.explorer_source == 2u8 && s.my_games_platform == 1u8 {
+        return false
+    }
+    if !s.masters_opt_in {
+        return false
+    }
+    if !(s.lichess_auth is LichessAuthState.Connected { .. }) {
+        return false
+    }
+    if s.net_status == NetStatus.Offline {
+        return false
+    }
+    if s.is_explorer_in_cooldown(now_ns) {
+        return false
+    }
+    true
+}
+
+/// Unified Explorer request admission path shared by tab activation, position change,
+/// source/color/platform switch, auth completion, manual Retry, and reconnect.
+pub fn BoardApp.admit_explorer_fetch(mut s: BoardApp, force: bool, now_ns: u64) -> bool {
+    if s.is_analysis_suppressed() {
+        return false
+    }
+    if s.explorer_source == 2u8 && s.my_games_platform == 1u8 {
+        return false
+    }
+    if s.is_explorer_in_cooldown(now_ns) {
+        return false
+    }
+    let cur_key = s.current_explorer_key()
+    if force {
+        if !(s.lichess_auth is LichessAuthState.Connected { .. }) {
+            return false
+        }
+        s.masters_opt_in = true
+        if s.net_status == NetStatus.Offline {
+            s.push_effect(HostEffect.RefreshConnectivity)
+        }
+    } else {
+        if !s.can_auto_admit_explorer(now_ns) {
+            return false
+        }
+        if s.has_matching_explorer_cache() {
+            return false
+        }
+        if s.masters_fetch is MastersFetchState.Loading { key, .. } && key == cur_key {
+            return false
+        }
+    }
+    s.explorer_debounce_key = .None
+    s.explorer_debounce_due_ns = 0u64
+    let next_gen = s.explorer_req_gen + 1u64
+    s.explorer_req_gen = next_gen
+    s.masters_fetch = MastersFetchState.Loading { key: cur_key.clone(), gen: next_gen }
+    if cur_key.source == 1u8 {
+        s.push_effect(HostEffect.ExplorerLichessQuery { fen: cur_key.fen, gen: next_gen })
+    } else if cur_key.source == 2u8 {
+        s.push_effect(HostEffect.UserRecentGamesQuery {
+            username: cur_key.username,
+            color: cur_key.color,
+            fen: cur_key.fen,
+            gen: next_gen,
+        })
+    } else {
+        s.push_effect(HostEffect.MastersQuery { fen: cur_key.fen, gen: next_gen })
+    }
+    true
+}
+
+pub fn BoardApp.schedule_or_admit_explorer(mut s: BoardApp, debounced: bool, now_ns: u64) {
+    if !s.can_auto_admit_explorer(now_ns) {
+        s.explorer_debounce_key = .None
+        s.explorer_debounce_due_ns = 0u64
         return
     }
+    let cur_key = s.current_explorer_key()
+    if s.has_matching_explorer_cache() {
+        s.explorer_debounce_key = .None
+        s.explorer_debounce_due_ns = 0u64
+        return
+    }
+    if debounced {
+        s.explorer_debounce_key = .Some(cur_key)
+        s.explorer_debounce_due_ns = now_ns + EXPLORER_DEBOUNCE_NS
+    } else {
+        let _ = s.admit_explorer_fetch(false, now_ns)
+    }
+}
+
+pub fn BoardApp.tick_explorer_debounce(mut s: BoardApp, now_ns: u64) -> bool {
+    s.last_tick_ns = now_ns
+    let pending_opt: Option<ExplorerKey> = match s.explorer_debounce_key {
+        .Some(k) => if now_ns >= s.explorer_debounce_due_ns { .Some(k.clone()) } else { .None },
+        .None => .None,
+    }
+    if pending_opt is .Some(pending_k) {
+        s.explorer_debounce_key = .None
+        s.explorer_debounce_due_ns = 0u64
+        if pending_k == s.current_explorer_key() {
+            return s.admit_explorer_fetch(false, now_ns)
+        }
+    }
+    false
+}
+
+/// Applies an Explorer, Cloud Eval, or Lichess Auth response with optional generation correlation.
+/// When `req_gen > 0`, stale responses whose generation or `ExplorerKey` no longer match are dropped.
+pub fn BoardApp.apply_explorer_response(mut s: BoardApp, req_gen: u64, payload: str, now_ns: u64) {
     if payload.starts_with("CLOUD_EVAL_OK|") {
         if s.is_analysis_suppressed() {
             return
@@ -1396,42 +1547,130 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
         return
     }
     if payload.starts_with("LICHESS_AUTH|") {
-        let user = payload.replace("LICHESS_AUTH|", "")
+        let user = payload.replace("LICHESS_AUTH|", "").trim()
         let name = if user.is_empty() { "Connected" } else { user }
+        let prev_user = match s.lichess_auth {
+            LichessAuthState.Connected { username } => username.clone(),
+            _ => "",
+        }
+        if prev_user != name {
+            s.clear_account_explorer_data()
+        }
         s.lichess_auth = LichessAuthState.Connected { username: name }
         s.masters_opt_in = true
+        s.explorer_auth_expired = false
         s.masters_fetch = MastersFetchState.Idle
         if s.banner == StatusBanner.MastersSignedOut {
             s.banner = StatusBanner.None
         }
+        let _ = s.admit_explorer_fetch(false, now_ns)
         return
     }
     if payload == "LICHESS_SIGNED_OUT" {
         s.lichess_auth = LichessAuthState.SignedOut
         s.masters_opt_in = false
+        s.explorer_auth_expired = false
         s.masters_fetch = MastersFetchState.Idle
+        s.explorer_cached_key = .None
         s.masters_moves.clear()
         s.masters_games.clear()
         s.player_moves.clear()
         s.user_games.clear()
         return
     }
+
+    let cur_key = s.current_explorer_key()
+    if req_gen > 0u64 {
+        let matches_inflight = match s.masters_fetch {
+            MastersFetchState.Loading { key, gen } => gen == req_gen && key == cur_key,
+            _ => false,
+        }
+        if !matches_inflight {
+            return
+        }
+    }
+
     if payload.starts_with("MASTERS_429") {
         if s.is_analysis_suppressed() {
             return
         }
-        s.masters_fetch = MastersFetchState.RateLimited
+        s.explorer_cooldown_until_ns = now_ns + EXPLORER_COOLDOWN_NS
+        s.masters_fetch = MastersFetchState.Failed { key: cur_key, kind: ExplorerErrorKind.RateLimited429 }
         s.banner = StatusBanner.MastersRateLimited
         return
     }
     if payload.starts_with("MASTERS_401") {
         s.lichess_auth = LichessAuthState.SignedOut
-        s.masters_fetch = MastersFetchState.Failed
+        s.explorer_auth_expired = true
+        s.clear_account_explorer_data()
+        s.masters_fetch = MastersFetchState.Failed { key: cur_key, kind: ExplorerErrorKind.AuthExpired401 }
         s.banner = StatusBanner.MastersSignedOut
         return
     }
+    if payload.starts_with("MASTERS_403") {
+        s.masters_fetch = MastersFetchState.Failed { key: cur_key, kind: ExplorerErrorKind.Forbidden403 }
+        return
+    }
+    if payload.starts_with("MASTERS_OFFLINE") {
+        s.masters_fetch = MastersFetchState.Failed { key: cur_key, kind: ExplorerErrorKind.Offline }
+        return
+    }
     if payload.starts_with("MASTERS_ERR") {
-        s.masters_fetch = MastersFetchState.Failed
+        let err_kind = if s.net_status == NetStatus.Offline {
+            ExplorerErrorKind.Offline
+        } else {
+            ExplorerErrorKind.ServiceError
+        }
+        s.masters_fetch = MastersFetchState.Failed { key: cur_key, kind: err_kind }
+        return
+    }
+
+    if payload.starts_with("USER_GAMES_OK") {
+        if s.explorer_source != 2u8 && req_gen > 0u64 {
+            return
+        }
+        s.player_moves.clear()
+        s.user_games.clear()
+        s.banner = StatusBanner.None
+        let first_u = true
+        for line in payload.split("\n") {
+            if first_u {
+                first_u = false
+                continue
+            }
+            if line.is_empty() {
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() >= 6u64 && parts[0u64] == "G" {
+                s.user_games.push(MastersGameRow {
+                    id: parts[1u64].clone(),
+                    white: parts[2u64].clone(),
+                    black: parts[3u64].clone(),
+                    year: parts[4u64].clone(),
+                    result: parts[5u64].clone(),
+                })
+            } else if parts.len() >= 4u64 {
+                let wp = if parts.len() >= 7u64 { std.num.parse_u32(parts[4u64]) ?? 34u32 } else { 34u32 }
+                let dp = if parts.len() >= 7u64 { std.num.parse_u32(parts[5u64]) ?? 33u32 } else { 33u32 }
+                let bp = if parts.len() >= 7u64 { std.num.parse_u32(parts[6u64]) ?? 33u32 } else { 33u32 }
+                s.player_moves.push(MastersMoveRow {
+                    san: parts[0u64].clone(),
+                    uci: parts[1u64].clone(),
+                    games: parts[2u64].clone(),
+                    wdb: parts[3u64].clone(),
+                    white_pct: wp,
+                    draw_pct: dp,
+                    black_pct: bp,
+                })
+            }
+        }
+        s.explorer_cached_key = .Some(cur_key.clone())
+        s.masters_fetch = MastersFetchState.Loaded { key: cur_key }
+        return
+    }
+
+    if !payload.starts_with("MASTERS_OK") {
         return
     }
     s.masters_moves.clear()
@@ -1470,7 +1709,23 @@ pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
             })
         }
     }
-    s.masters_fetch = MastersFetchState.Loaded { fen: s.current_position().to_fen() }
+    s.explorer_cached_key = .Some(cur_key.clone())
+    s.masters_fetch = MastersFetchState.Loaded { key: cur_key }
+}
+
+/// Parses optional `GEN|<req_gen>|` prefix and dispatches to `apply_explorer_response`.
+pub fn BoardApp.apply_masters_payload(mut s: BoardApp, payload: str) {
+    if payload.starts_with("GEN|") {
+        let rest = payload[4u64..payload.len()].clone()
+        let bar_idx = try { rest.find("|")? } catch { std.NotFound => 0u64 }
+        if bar_idx > 0u64 {
+            let gen = std.num.parse_u64(rest[0u64..bar_idx].clone()) ?? 0u64
+            let body = rest[bar_idx + 1u64..rest.len()].clone()
+            s.apply_explorer_response(gen, body, s.last_tick_ns)
+            return
+        }
+    }
+    s.apply_explorer_response(0u64, payload, s.last_tick_ns)
 }
 
 pub fn BoardApp.clear_hover_pv(mut s: BoardApp) {
@@ -1660,6 +1915,8 @@ pub fn BoardApp.clear_analysis_for_play(mut s: BoardApp) {
     s.static_eval_summary = ""
     s.tablebase = TablebaseState.Idle
     s.masters_moves.clear()
+    s.explorer_cached_key = .None
+    s.explorer_debounce_key = .None
     s.masters_fetch = MastersFetchState.Idle
     s.review_state = ReviewState.Idle
     s.retry_drill = RetryDrillState.Idle
@@ -1747,7 +2004,14 @@ priv fn on_cursor_navigated(mut s: BoardApp) {
     s.practicality_badges.clear()
     s.human_trap_uci = .None
     s.static_eval_summary = ""
-    s.tablebase = TablebaseState.Idle
+    let cur_fen = s.current_position().to_fen()
+    let keep_tb = match s.tablebase {
+        TablebaseState.Ready { fen, .. } => fen == cur_fen,
+        _ => false,
+    }
+    if !keep_tb {
+        s.tablebase = TablebaseState.Idle
+    }
     if !s.broadcast.is_active() {
         s.cursor_dirty = true
     } else {
@@ -1755,6 +2019,7 @@ priv fn on_cursor_navigated(mut s: BoardApp) {
     }
     s.refresh_opening()
     s.refresh_chesscom_pos_cache()
+    s.schedule_or_admit_explorer(s.input_modality == InputModality.PointerDesktop, s.last_tick_ns)
 }
 
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
@@ -1844,6 +2109,76 @@ pub enum NetStatus {
     Metered
 }
 
+pub fn is_tablebase_position_supported(pos: chess.Position) -> bool {
+    if pos.castling.white_king_side.is_some()
+        || pos.castling.white_queen_side.is_some()
+        || pos.castling.black_king_side.is_some()
+        || pos.castling.black_queen_side.is_some()
+    {
+        return false
+    }
+    let count = 0u64
+    let i = 0u64
+    while i < 64u64 {
+        if pos.board[i].is_some() {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count <= 7u64
+}
+
+pub fn BoardApp.apply_net_status(mut s: BoardApp, next: NetStatus, now_ns: u64) -> bool {
+    let prev = s.net_status
+    if prev == next {
+        return false
+    }
+    s.net_status = next
+    if next == NetStatus.Offline {
+        let loading_key: Option<ExplorerKey> = match s.masters_fetch {
+            MastersFetchState.Loading { key, .. } => .Some(key.clone()),
+            _ => .None,
+        }
+        if loading_key is .Some(k) {
+            s.masters_fetch = MastersFetchState.Failed { key: k, kind: ExplorerErrorKind.Offline }
+        }
+        if s.tablebase is TablebaseState.Loading { .. } {
+            s.tablebase = TablebaseState.Failed { kind: TablebaseErrorKind.Offline }
+        }
+        if s.chesscom_sync_active {
+            s.chesscom_sync_active = false
+            s.chesscom_req_active = false
+            s.chesscom_sync_interrupted = true
+            s.chesscom_status = ChessComLoadStatus.Error {
+                code: "offline",
+                message: "No internet connection. Sync paused.",
+            }
+        } else if s.chesscom_status is ChessComLoadStatus.LoadingArchives | ChessComLoadStatus.LoadingMonth { .. } {
+            s.chesscom_req_active = false
+            s.chesscom_status = ChessComLoadStatus.Error {
+                code: "offline",
+                message: "No internet connection.",
+            }
+        }
+    } else if prev == NetStatus.Offline {
+        // Reconnect: Offline -> Online or Offline -> Metered (never Metered <-> Online)
+        let _ = s.admit_explorer_fetch(false, now_ns)
+        if s.sheet == (SheetState.Open { kind: SheetKind.Tablebase }) && !s.is_analysis_suppressed() {
+            let pos = s.current_position()
+            let cur_fen = pos.to_fen()
+            let already_ready = match s.tablebase {
+                TablebaseState.Ready { fen, .. } => fen == cur_fen,
+                _ => false,
+            }
+            if !already_ready && is_tablebase_position_supported(pos) {
+                s.tablebase = TablebaseState.Loading { fen: cur_fen.clone() }
+                s.push_effect(HostEffect.TablebaseQuery { fen: cur_fen })
+            }
+        }
+    }
+    true
+}
+
 pub fn BoardApp.apply_net_status_payload(mut s: BoardApp, raw: str) -> bool {
     let trimmed = raw.trim()
     let next = if trimmed == "NET_STATUS|offline" {
@@ -1855,16 +2190,28 @@ pub fn BoardApp.apply_net_status_payload(mut s: BoardApp, raw: str) -> bool {
     } else {
         return false
     }
-    if s.net_status == next {
-        return false
-    }
-    s.net_status = next
-    true
+    s.apply_net_status(next, s.last_tick_ns)
 }
 
 pub fn BoardApp.apply_tablebase_payload(mut s: BoardApp, payload: str) {
+    if payload == "TB_ERR_OFFLINE" {
+        s.tablebase = TablebaseState.Failed { kind: TablebaseErrorKind.Offline }
+        return
+    }
+    if payload == "TB_ERR_UNSUPPORTED" {
+        s.tablebase = TablebaseState.Failed { kind: TablebaseErrorKind.Unsupported }
+        return
+    }
     if payload == "TB_ERR" {
-        s.tablebase = TablebaseState.Failed
+        let pos = s.current_position()
+        let kind = if !is_tablebase_position_supported(pos) {
+            TablebaseErrorKind.Unsupported
+        } else if s.net_status == NetStatus.Offline {
+            TablebaseErrorKind.Offline
+        } else {
+            TablebaseErrorKind.ServiceError
+        }
+        s.tablebase = TablebaseState.Failed { kind }
         return
     }
     if !payload.starts_with("TB_OK|") {
@@ -1872,7 +2219,7 @@ pub fn BoardApp.apply_tablebase_payload(mut s: BoardApp, payload: str) {
     }
     let parts = payload.split("|")
     if parts.len() < 4u64 {
-        s.tablebase = TablebaseState.Failed
+        s.tablebase = TablebaseState.Failed { kind: TablebaseErrorKind.ServiceError }
         return
     }
     let cat = parts[1u64].clone()
@@ -1892,13 +2239,14 @@ pub fn BoardApp.apply_tablebase_payload(mut s: BoardApp, payload: str) {
             })
         }
     }
-    s.tablebase = TablebaseState.Ready { category: cat, dtz, moves }
+    s.tablebase = TablebaseState.Ready { fen: s.current_position().to_fen(), category: cat, dtz, moves }
 }
 
-/// Applies status or inference results pushed from Android's on-device Maia-2 ONNX Runtime.
+/// Applies status or inference results pushed from Android/iOS on-device Maia-2 ONNX Runtime.
 /// Payload formats:
 /// - `MAIA2_READY`
-/// - `MAIA2_ERR`
+/// - `MAIA2_ERR` or `MAIA2_ERR|<reason>`
+/// - `MAIA2_PROGRESS|<pct>`
 /// - `MAIA2_OK|<elo>|<win_pct_int>|<uci1>:<pct1>,<uci2>:<pct2>,...`
 pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
     if payload == "MAIA2_READY" {
@@ -1911,9 +2259,23 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
         }
         return
     }
-    if payload == "MAIA2_ERR" {
-        s.maia2 = Maia2State.Failed { reason: "Weight download failed" }
-        s.maia2_dl = ui_kit.DownloadPhase.Failed { reason: "Weight download failed", tick_ms: 0u32 }
+    if payload.starts_with("MAIA2_PROGRESS|") {
+        let pct_str = payload[15u64..payload.len()].trim()
+        let pct = std.num.clamp((std.num.parse_u32(pct_str) ?? 0u32).to_i64(), 0i64, 100i64).to_u64()
+        let done_b = (pct * 89_000_000u64) / 100u64
+        s.maia2 = Maia2State.Downloading
+        s.maia2_dl = ui_kit.DownloadPhase.Downloading { downloaded_bytes: done_b, total_bytes: 89_000_000u64, speed_bps: 0u32, tick_ms: 0u32 }
+        return
+    }
+    if payload == "MAIA2_ERR" || payload.starts_with("MAIA2_ERR|") {
+        let raw_reason = if payload.starts_with("MAIA2_ERR|") {
+            payload[10u64..payload.len()].trim()
+        } else {
+            ""
+        }
+        let reason = if raw_reason.is_empty() { "Weight download failed" } else { raw_reason }
+        s.maia2 = Maia2State.Failed { reason: reason.clone() }
+        s.maia2_dl = ui_kit.DownloadPhase.Failed { reason, tick_ms: 0u32 }
         s.banner = StatusBanner.WeightMissing
         return
     }
@@ -3221,7 +3583,15 @@ pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool 
     let trimmed = payload.trim()
     s.broadcast.loading_list = false
     if trimmed == "BC_ERR|429" {
-        s.broadcast.status_note = "Lichess rate limit — retrying shortly"
+        s.broadcast.status_note = "Lichess rate limit reached. Try again in a minute."
+        return true
+    }
+    if trimmed == "BC_ERR|OFFLINE" {
+        s.broadcast.status_note = "Connection interrupted — showing cached tournaments."
+        return true
+    }
+    if trimmed.starts_with("BC_ERR|") {
+        s.broadcast.status_note = "Couldn't reach Lichess broadcasts right now."
         return true
     }
     if trimmed.starts_with("BC_LIST_V2|") {
@@ -3328,7 +3698,15 @@ pub fn BoardApp.apply_broadcast_round_meta(
     s.broadcast.loading_round = false
     let trimmed = payload.trim()
     if trimmed == "BC_ERR|429" {
-        s.broadcast.status_note = "Lichess rate limit — retrying shortly"
+        s.broadcast.status_note = "Lichess rate limit reached. Try again in a minute."
+        return true
+    }
+    if trimmed == "BC_ERR|OFFLINE" {
+        s.broadcast.status_note = "Connection interrupted — showing cached round."
+        return true
+    }
+    if trimmed.starts_with("BC_ERR|") {
+        s.broadcast.status_note = "Couldn't reach Lichess broadcasts right now."
         return true
     }
     if !trimmed.starts_with("BC_ROUND_OK|") {
@@ -4602,7 +4980,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             s.active_tab = tab
             match tab {
-                PanelTab.Masters => { s.desktop_top_tab = 1u8 },
+                PanelTab.Masters => {
+                    s.desktop_top_tab = 1u8
+                    let _ = s.admit_explorer_fetch(false, s.last_tick_ns)
+                },
                 PanelTab.Report => { s.desktop_top_tab = 2u8 },
                 _ => {},
             }
@@ -5067,6 +5448,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.desktop_top_tab = tab
             if tab == 1u8 {
                 s.active_tab = PanelTab.Masters
+                let _ = s.admit_explorer_fetch(false, s.last_tick_ns)
             } else if tab == 2u8 {
                 s.active_tab = PanelTab.Report
             } else {
@@ -5275,9 +5657,26 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.is_analysis_suppressed() {
                 return
             }
-            let fen = s.current_position().to_fen()
-            s.tablebase = TablebaseState.Loading { fen: fen.clone() }
+            let pos = s.current_position()
+            let fen = pos.to_fen()
+            let already_ready = match s.tablebase {
+                TablebaseState.Ready { fen: rf, .. } => rf == fen,
+                _ => false,
+            }
             s.open_sheet_root(SheetKind.Tablebase)
+            if already_ready {
+                return
+            }
+            if !is_tablebase_position_supported(pos) {
+                s.tablebase = TablebaseState.Failed { kind: TablebaseErrorKind.Unsupported }
+                return
+            }
+            if s.net_status == NetStatus.Offline {
+                s.tablebase = TablebaseState.Failed { kind: TablebaseErrorKind.Offline }
+                s.push_effect(HostEffect.RefreshConnectivity)
+                return
+            }
+            s.tablebase = TablebaseState.Loading { fen: fen.clone() }
             s.push_effect(HostEffect.TablebaseQuery { fen })
         },
         Msg.PlayTablebaseMove { index } => {
@@ -5392,8 +5791,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     ConfirmAction.DisconnectLichess => {
                         s.lichess_auth = LichessAuthState.SignedOut
                         s.masters_opt_in = false
+                        s.explorer_auth_expired = false
                         s.masters_fetch = MastersFetchState.Idle
+                        s.explorer_cached_key = .None
                         s.masters_moves.clear()
+                        s.masters_games.clear()
+                        s.clear_account_explorer_data()
                         s.push_effect(HostEffect.LichessDisconnect)
                     },
                     ConfirmAction.DeleteVariation { node_id } => {
@@ -5434,6 +5837,27 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         }
                         s.push_effect(HostEffect.ClearActiveMatch)
                         s.start_play_game_from_draft()
+                    },
+                    ConfirmAction.DownloadOnMetered { kind } => {
+                        if s.net_status == NetStatus.Offline {
+                            if kind == 0u8 {
+                                s.maia2_dl = ui_kit.DownloadPhase.Failed { reason: "No internet connection.", tick_ms: 0u32 }
+                            } else {
+                                s.lc0_dl = ui_kit.DownloadPhase.Failed { reason: "No internet connection.", tick_ms: 0u32 }
+                            }
+                        } else if kind == 0u8 {
+                            if !s.maia2.is_ready() && !s.maia2_dl.is_active() {
+                                s.maia2 = Maia2State.Downloading
+                                s.maia2_dl = ui_kit.DownloadPhase.Connecting { tick_ms: 0u32 }
+                                s.push_effect(HostEffect.Maia2Download)
+                            }
+                        } else if kind == 1u8 && s.host_supports_lc0_download {
+                            if s.lc0_weight_path.is_empty() && !s.lc0_dl.is_active() {
+                                s.lc0_downloading = true
+                                s.lc0_dl = ui_kit.DownloadPhase.Connecting { tick_ms: 0u32 }
+                                s.push_effect(HostEffect.Lc0WeightDownload)
+                            }
+                        }
                     },
                 }
             }
@@ -5859,25 +6283,19 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.RequestMastersQuery => {
-            if s.is_analysis_suppressed() {
-                return
-            }
-            let fen = s.current_position().to_fen()
-            s.masters_opt_in = true
-            s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
-            if s.explorer_source == 1u8 {
-                s.push_effect(HostEffect.ExplorerLichessQuery { fen })
-            } else if s.explorer_source == 2u8 {
-                if s.lichess_auth is LichessAuthState.Connected { username } {
-                    let col_s = if s.my_games_as_white { "white" } else { "black" }
-                    s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone(), color: col_s, fen })
-                }
-            } else {
-                s.push_effect(HostEffect.MastersQuery { fen })
-            }
+            let _ = s.admit_explorer_fetch(true, s.last_tick_ns)
         },
         Msg.RequestLichessAuth => {
+            if s.net_status == NetStatus.Offline {
+                s.masters_fetch = MastersFetchState.Failed {
+                    key: s.current_explorer_key(),
+                    kind: ExplorerErrorKind.Offline,
+                }
+                s.push_effect(HostEffect.RefreshConnectivity)
+                return
+            }
             s.masters_opt_in = true
+            s.explorer_auth_expired = false
             s.lichess_auth = LichessAuthState.Authorizing
             s.push_effect(HostEffect.LichessAuth)
         },
@@ -5913,6 +6331,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     code: "404",
                     message: "Enter a public Chess.com username.",
                 }
+            } else if s.net_status == NetStatus.Offline {
+                s.chesscom_status = ChessComLoadStatus.Error {
+                    code: "offline",
+                    message: "No internet connection.",
+                }
+                s.push_effect(HostEffect.RefreshConnectivity)
             } else {
                 s.chesscom_req_gen = s.chesscom_req_gen + 1u64
                 s.chesscom_req_active = true
@@ -5926,10 +6350,19 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.SetMyGamesPlatform { platform } => {
             s.my_games_platform = if platform == 1u8 { 1u8 } else { 0u8 }
             if s.my_games_platform == 1u8 && !s.chesscom_username.is_empty() && s.chesscom_archives.is_empty() && !s.chesscom_req_active {
-                s.chesscom_req_gen = s.chesscom_req_gen + 1u64
-                s.chesscom_req_active = true
-                s.chesscom_status = ChessComLoadStatus.LoadingArchives
-                s.push_effect(HostEffect.FetchChessComArchives { username: s.chesscom_username.clone() })
+                if s.net_status == NetStatus.Offline {
+                    s.chesscom_status = ChessComLoadStatus.Error {
+                        code: "offline",
+                        message: "No internet connection.",
+                    }
+                } else {
+                    s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+                    s.chesscom_req_active = true
+                    s.chesscom_status = ChessComLoadStatus.LoadingArchives
+                    s.push_effect(HostEffect.FetchChessComArchives { username: s.chesscom_username.clone() })
+                }
+            } else if s.my_games_platform == 0u8 {
+                let _ = s.admit_explorer_fetch(false, s.last_tick_ns)
             }
         },
         Msg.OpenChessComExplorer => {
@@ -5966,14 +6399,21 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let clamped = std.num.clamp(next_i_s, 0i64, max_i).to_u64()
                 let ym = s.chesscom_archives[clamped].clone()
                 if ym != s.chesscom_selected_month && !s.chesscom_username.is_empty() {
-                    s.chesscom_selected_month = ym.clone()
-                    s.chesscom_req_gen = s.chesscom_req_gen + 1u64
-                    s.chesscom_req_active = true
-                    s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: ym.clone() }
-                    s.push_effect(HostEffect.FetchChessComMonthGames {
-                        username: s.chesscom_username.clone(),
-                        year_month: ym,
-                    })
+                    if s.net_status == NetStatus.Offline {
+                        s.chesscom_status = ChessComLoadStatus.Error {
+                            code: "offline",
+                            message: "No internet connection.",
+                        }
+                    } else {
+                        s.chesscom_selected_month = ym.clone()
+                        s.chesscom_req_gen = s.chesscom_req_gen + 1u64
+                        s.chesscom_req_active = true
+                        s.chesscom_status = ChessComLoadStatus.LoadingMonth { year_month: ym.clone() }
+                        s.push_effect(HostEffect.FetchChessComMonthGames {
+                            username: s.chesscom_username.clone(),
+                            year_month: ym,
+                        })
+                    }
                 }
             }
         },
@@ -5995,14 +6435,24 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.ChessComStartSync => {
             if !s.chesscom_username.is_empty() && !s.chesscom_archives.is_empty() && !s.chesscom_sync_active {
-                s.chesscom_sync_active = true
-                s.chesscom_sync_cursor = 0u64
-                s.chesscom_sync_target = std.num.min(s.chesscom_archives.len(), 24u64)
-                s.dispatch_next_chesscom_sync_month()
+                if s.net_status == NetStatus.Offline {
+                    s.chesscom_sync_interrupted = true
+                    s.chesscom_status = ChessComLoadStatus.Error {
+                        code: "offline",
+                        message: "No internet connection. Reconnect to sync.",
+                    }
+                } else {
+                    s.chesscom_sync_interrupted = false
+                    s.chesscom_sync_active = true
+                    s.chesscom_sync_cursor = 0u64
+                    s.chesscom_sync_target = std.num.min(s.chesscom_archives.len(), 24u64)
+                    s.dispatch_next_chesscom_sync_month()
+                }
             }
         },
         Msg.ChessComStopSync => {
             s.chesscom_sync_active = false
+            s.chesscom_sync_interrupted = false
             s.chesscom_req_active = false
             s.chesscom_status = ChessComLoadStatus.Ready
         },
@@ -6114,6 +6564,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
+            if s.net_status == NetStatus.Offline {
+                s.masters_fetch = MastersFetchState.Failed {
+                    key: s.current_explorer_key(),
+                    kind: ExplorerErrorKind.Offline,
+                }
+                return
+            }
             if index < s.user_games.len() {
                 let gid = s.user_games[index].id.clone()
                 if !gid.is_empty() {
@@ -6123,42 +6580,31 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.SelectExplorerSource { src } => {
             s.explorer_source = src
-            let fen = s.current_position().to_fen()
-            if src == 0u8 {
-                s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
-                s.push_effect(HostEffect.MastersQuery { fen })
-            } else if src == 1u8 {
-                s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
-                s.push_effect(HostEffect.ExplorerLichessQuery { fen })
-            } else if src == 2u8 {
-                if s.lichess_auth is LichessAuthState.Connected { username } {
-                    let col_s = if s.my_games_as_white { "white" } else { "black" }
-                    s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
-                    s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone(), color: col_s, fen })
-                }
-            }
+            let _ = s.admit_explorer_fetch(false, s.last_tick_ns)
         },
         Msg.SetMyGamesColor { as_white } => {
             s.my_games_as_white = as_white
-            if s.lichess_auth is LichessAuthState.Connected { username } {
-                let fen = s.current_position().to_fen()
-                let col_s = if as_white { "white" } else { "black" }
-                s.masters_fetch = MastersFetchState.Loading { fen: fen.clone() }
-                s.push_effect(HostEffect.UserRecentGamesQuery { username: username.clone(), color: col_s, fen })
-            }
+            let _ = s.admit_explorer_fetch(false, s.last_tick_ns)
         },
         Msg.ToggleCloudEval => {
             s.cloud_eval_enabled = !s.cloud_eval_enabled
             s.storage_dirty = true
             if !s.cloud_eval_enabled {
                 s.cloud_eval_active = false
-            } else {
+            } else if s.net_status != NetStatus.Offline {
                 s.push_effect(HostEffect.CloudEvalQuery { fen: s.current_position().to_fen() })
             }
             s.storage_dirty = true
         },
         Msg.LoadMastersGame { index } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
+                return
+            }
+            if s.net_status == NetStatus.Offline {
+                s.masters_fetch = MastersFetchState.Failed {
+                    key: s.current_explorer_key(),
+                    kind: ExplorerErrorKind.Offline,
+                }
                 return
             }
             if index < s.masters_games.len() {
@@ -6189,6 +6635,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.RequestMaia2Download => {
             if !s.maia2.is_ready() && !s.maia2_dl.is_active() {
+                if s.net_status == NetStatus.Offline {
+                    s.maia2_dl = ui_kit.DownloadPhase.Failed { reason: "No internet connection.", tick_ms: 0u32 }
+                    return
+                }
+                if s.net_status == NetStatus.Metered {
+                    s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DownloadOnMetered { kind: 0u8 } }
+                    return
+                }
                 s.maia2 = Maia2State.Downloading
                 s.maia2_dl = ui_kit.DownloadPhase.Connecting { tick_ms: 0u32 }
                 s.push_effect(HostEffect.Maia2Download)
@@ -6486,7 +6940,18 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.push_effect(HostEffect.RequestStaticEval)
         },
         Msg.RequestLc0WeightDownload => {
+            if !s.host_supports_lc0_download {
+                return
+            }
             if s.lc0_weight_path.is_empty() && !s.lc0_dl.is_active() {
+                if s.net_status == NetStatus.Offline {
+                    s.lc0_dl = ui_kit.DownloadPhase.Failed { reason: "No internet connection.", tick_ms: 0u32 }
+                    return
+                }
+                if s.net_status == NetStatus.Metered {
+                    s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DownloadOnMetered { kind: 1u8 } }
+                    return
+                }
                 s.lc0_downloading = true
                 s.lc0_dl = ui_kit.DownloadPhase.Connecting { tick_ms: 0u32 }
                 s.push_effect(HostEffect.Lc0WeightDownload)
@@ -9984,9 +10449,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                                                     v.col("li_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                                         v.text("li_acc_l", "Lichess", kit.text_primary)
-                                                        v.text("li_acc_s", "Sign in for Masters & My Games.", kit.text_side_muted)
+                                                        v.text("li_acc_s", if s.net_status == NetStatus.Offline { "Go online to sign in to Lichess." } else { "Sign in for Masters & My Games." }, kit.text_side_muted)
                                                     }
-                                                    v.button_styled("li_conn", "Connect", kit.btn_active, Msg.RequestLichessAuth)
+                                                    if s.net_status != NetStatus.Offline {
+                                                        v.button_styled("li_conn", "Connect", kit.btn_active, Msg.RequestLichessAuth)
+                                                    }
                                                 }
                                             },
                                             LichessAuthState.Authorizing => {
@@ -10223,7 +10690,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         if caps.rating_conditioned_wdl {
                                             ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~89 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
                                         }
-                                        if caps.verbose_move_stats && caps.weights_file {
+                                        if caps.verbose_move_stats && caps.weights_file && s.host_supports_lc0_download {
                                             ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
                                         }
                                         v.text("eng_opts_lbl", "Search & engine options", kit.desk_eyebrow)
@@ -10315,7 +10782,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 if caps.rating_conditioned_wdl {
                                     ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~89 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
                                 }
-                                if caps.verbose_move_stats && caps.weights_file {
+                                if caps.verbose_move_stats && caps.weights_file && s.host_supports_lc0_download {
                                     ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
                                 }
                                 v.text("eng_cfg_lbl", "Search & engine options", kit.text_side_muted)
@@ -10500,9 +10967,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         v.row("li_acc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                                             v.col("li_acc_t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                                                 v.text("li_acc_l", "Lichess", kit.text_primary)
-                                                v.text("li_acc_s", "Sign in for Masters & My Games.", kit.text_side_muted)
+                                                v.text("li_acc_s", if s.net_status == NetStatus.Offline { "Go online to sign in to Lichess." } else { "Sign in for Masters & My Games." }, kit.text_side_muted)
                                             }
-                                            v.button_styled("li_conn", "Connect", kit.btn_active, Msg.RequestLichessAuth)
+                                            if s.net_status != NetStatus.Offline {
+                                                v.button_styled("li_conn", "Connect", kit.btn_active, Msg.RequestLichessAuth)
+                                            }
                                         }
                                     },
                                     LichessAuthState.Authorizing => {
@@ -11210,11 +11679,23 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         v.text("tb_ld", "Querying Lichess Syzygy tablebase…", kit.text_muted)
                                     }
                                 },
-                                TablebaseState.Failed => {
-                                    v.text("tb_err", "Tablebase unavailable offline or >7 pieces.", kit.text_muted)
-                                    v.button_styled("tb_ret", "Retry", kit.btn_default, Msg.RequestTablebaseQuery)
+                                TablebaseState.Failed { kind } => {
+                                    match kind {
+                                        TablebaseErrorKind.Unsupported => {
+                                            v.text("tb_err", "Tablebase supports positions with 7 or fewer pieces and no castling rights.", kit.text_muted)
+                                        },
+                                        TablebaseErrorKind.Offline => {
+                                            v.text("tb_err_h", "No internet connection", kit.text_primary)
+                                            v.text("tb_err", "Reconnect to query the Lichess Syzygy tablebase.", kit.text_muted)
+                                            v.button_styled("tb_ret", "Retry", kit.btn_default, Msg.RequestTablebaseQuery)
+                                        },
+                                        TablebaseErrorKind.ServiceError => {
+                                            v.text("tb_err", "Couldn't reach the Lichess tablebase right now.", kit.text_muted)
+                                            v.button_styled("tb_ret", "Retry", kit.btn_default, Msg.RequestTablebaseQuery)
+                                        },
+                                    }
                                 },
-                                TablebaseState.Ready { category, dtz, moves } => {
+                                TablebaseState.Ready { category, dtz, moves, .. } => {
                                     let cat_lbl = tablebase_category_label(category)
                                     v.text("tb_sum", "${stm_lbl}: ${cat_lbl}  (DTZ ${dtz})", kit.text_side_active)
                                     v.col("tb_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
@@ -11431,6 +11912,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                 },
                 ConfirmAction.StartNewPlayGame => ("Start a new game?", "Your current ongoing game will be ended and replaced.", "Start New"),
+                ConfirmAction.DownloadOnMetered { kind } => {
+                    if kind == 0u8 {
+                        ("Download on metered network?", "Maia-2 Rapid ONNX (~89 MB) will use cellular or metered data.", "Download")
+                    } else {
+                        ("Download on metered network?", "Lc0 Network t1-256x10 (~35 MB) will use cellular or metered data.", "Download")
+                    }
+                },
             }
             let is_destr = match action {
                 ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } | ConfirmAction.OpenChessComGame { .. } | ConfirmAction.StartNewPlayGame => true,

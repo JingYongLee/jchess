@@ -103,6 +103,9 @@ pub struct UiStateSpec {
     pub break_long_names: bool = false
     pub break_deep_plies: u32 = 0u32
     pub break_saved_games_override: Option<u32> = .None
+    pub net_status: ui_chess.NetStatus = ui_chess.NetStatus.Online
+    pub explorer_error: Option<ui_chess.ExplorerErrorKind> = .None
+    pub confirm_action: Option<ui_chess.ConfirmAction> = .None
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -531,6 +534,27 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
         app.hover_pv_preview_pos = next_opt
         app.hover_pv_preview_san = "4... Nf6"
     }
+    if spec.net_status != ui_chess.NetStatus.Online {
+        app.net_status = spec.net_status
+    }
+    if spec.explorer_error is .Some(ek) {
+        if ek != ui_chess.ExplorerErrorKind.AuthExpired401 {
+            app.lichess_auth = ui_chess.LichessAuthState.Connected { username: "Grandmaster" }
+            app.masters_opt_in = true
+        } else {
+            app.lichess_auth = ui_chess.LichessAuthState.SignedOut
+            app.explorer_auth_expired = true
+        }
+        let cur_k = app.current_explorer_key()
+        if ek == ui_chess.ExplorerErrorKind.RateLimited429 {
+            app.last_tick_ns = 10_000_000_000u64
+            app.explorer_cooldown_until_ns = 70_000_000_000u64
+        }
+        app.masters_fetch = ui_chess.MastersFetchState.Failed { key: cur_k, kind: ek }
+    }
+    if spec.confirm_action is .Some(ca) {
+        app.confirm_dialog = ui_chess.ConfirmDialogState.Pending { action: ca }
+    }
     if spec.engine_fault_active {
         app.engine_host_note = "Stockfish 19 restarting (UnexpectedEof)"
         app.engine_recovering = true
@@ -723,6 +747,7 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         board_theme: ui_chess.BoardTheme.Walnut,
         position: PositionPreset.SicilianLive,
         tab: ui_chess.PanelTab.Masters,
+        net_status: ui_chess.NetStatus.Offline,
     })
     out.push(UiStateSpec {
         id: "07_portrait_report_tab",
@@ -2053,6 +2078,50 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.Green,
         desktop_sidebar_open: true,
+    })
+    out.push(UiStateSpec {
+        id: "144_portrait_explorer_offline_cached",
+        label: "Explorer Offline with Cached Masters Moves",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        masters_opt_in: true,
+        explorer_loaded: true,
+        net_status: ui_chess.NetStatus.Offline,
+    })
+    out.push(UiStateSpec {
+        id: "145_portrait_explorer_429_cooldown",
+        label: "Explorer 429 Rate Limit Cooldown",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Masters,
+        masters_opt_in: true,
+        explorer_error: .Some(ui_chess.ExplorerErrorKind.RateLimited429),
+    })
+    out.push(UiStateSpec {
+        id: "146_portrait_small_explorer_offline",
+        label: "Compact 320x568 Explorer Offline Signed Out",
+        group: "portrait",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Walnut,
+        tab: ui_chess.PanelTab.Masters,
+        net_status: ui_chess.NetStatus.Offline,
+    })
+    out.push(UiStateSpec {
+        id: "147_portrait_metered_download_confirm",
+        label: "Metered Network Weight Download Confirmation",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        net_status: ui_chess.NetStatus.Metered,
+        confirm_action: .Some(ui_chess.ConfirmAction.DownloadOnMetered { kind: 0u8 }),
     })
 
     out
