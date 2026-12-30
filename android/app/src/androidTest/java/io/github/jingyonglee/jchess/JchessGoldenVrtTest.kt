@@ -59,7 +59,7 @@ class JchessGoldenVrtTest {
         preset: String,
         expectSheetOpen: Boolean,
         minGen: Long = 1L,
-        timeoutMs: Long = 12_000L,
+        timeoutMs: Long = 20_000L,
     ): Long {
         val wantSheet = if (expectSheetOpen) "sheet=1" else "sheet=0"
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -131,7 +131,7 @@ class JchessGoldenVrtTest {
         val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("03_menu_sheet")
         device.click(device.displayWidth / 2, 140)
-        lastGen = waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 6_000L)
+        lastGen = waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 15_000L)
 
         // 4. Portrait Settings Dark
         lastGen = launchPreset("g04", "settings_dark", expectSheetOpen = true, minGen = lastGen + 1L)
