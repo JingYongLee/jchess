@@ -705,17 +705,23 @@ def main(argv: list[str]) -> int:
 
     cat = generate_site(args.components, args.baseline, args.out, args.screens, args.screens_baseline, platform_dirs)
     comp_diff = cat["diff"]
+    screens_diff = cat.get("screens_diff", {"changed": [], "minor_drift": []})
     blank_pngs = cat["blank_pngs"]
     print(
         f"OK: generated design review site at {args.out} "
         f"({cat['components_count']} component specimens, {cat['screens_count']} screens, "
-        f"changed={len(comp_diff['changed'])}, minor_drift={len(comp_diff['minor_drift'])}, blank={len(blank_pngs)})"
+        f"comp_changed={len(comp_diff['changed'])}, screen_changed={len(screens_diff['changed'])}, "
+        f"minor_drift={len(comp_diff['minor_drift'])}, blank={len(blank_pngs)})"
     )
     if blank_pngs:
         print(f"FAIL: blank/solid PNG(s) detected: {blank_pngs[:8]}", file=sys.stderr)
         return 1
-    if args.fail_on_diff and not args.approved and comp_diff["changed"]:
-        print(f"FAIL: perceptual visual diff detected {len(comp_diff['changed'])} changed specimen(s): {comp_diff['changed'][:10]} (add 'vrt-approved' label if intentional)", file=sys.stderr)
+    if args.fail_on_diff and not args.approved and (comp_diff["changed"] or screens_diff["changed"]):
+        print(
+            f"FAIL: perceptual visual diff detected {len(comp_diff['changed'])} changed component(s) and "
+            f"{len(screens_diff['changed'])} changed screen(s) (add 'vrt-approved' label if intentional)",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

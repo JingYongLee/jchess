@@ -46,34 +46,41 @@ class JchessGoldenVrtTest {
         }
     }
 
+    private fun parseGen(line: String): Long {
+        val m = Regex("""\|gen=(\d+)""").find(line) ?: return -1L
+        return m.groupValues[1].toLongOrNull() ?: -1L
+    }
+
     private fun waitForVrtFrame(
         launchId: String,
         preset: String,
         expectSheetOpen: Boolean,
+        minGen: Long = 1L,
         timeoutMs: Long = 12_000L,
-    ) {
+    ): Long {
         val wantSheet = if (expectSheetOpen) "sheet=1" else "sheet=0"
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastLog = ""
         while (System.currentTimeMillis() < deadline) {
-            lastLog = device.executeShellCommand("logcat -d -s JChess")
-            val matched = lastLog.lineSequence().any { line ->
+            lastLog = device.executeShellCommand("logcat -d -s jchess_inv")
+            val hit = lastLog.lineSequence().lastOrNull { line ->
                 line.contains("JCHESS_VRT_FRAME|") &&
                     line.contains("launch=$launchId|") &&
                     line.contains("preset=$preset|") &&
                     line.contains("|atlas=1|") &&
-                    line.contains("|$wantSheet|")
+                    line.contains("|$wantSheet|") &&
+                    parseGen(line) >= minGen
             }
-            if (matched) {
+            if (hit != null) {
                 // Allow one extra vsync for Vulkan swapchain presentation before screencap
                 Thread.sleep(350L)
-                return
+                return parseGen(hit)
             }
             Thread.sleep(250L)
         }
         error(
-            "Timed out waiting for JCHESS_VRT_FRAME(launch=$launchId, preset=$preset, atlas=1, $wantSheet). " +
-                "Recent JChess logcat:\n${lastLog.takeLast(1600)}",
+            "Timed out waiting for JCHESS_VRT_FRAME(launch=$launchId, preset=$preset, atlas=1, $wantSheet, gen>=$minGen). " +
+                "Recent jchess_inv logcat:\n${lastLog.takeLast(1600)}",
         )
     }
 
@@ -81,7 +88,7 @@ class JchessGoldenVrtTest {
         launchId: String,
         preset: String,
         expectSheetOpen: Boolean,
-    ) {
+    ): Long {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)
             ?: error("Launch intent not found for $pkg")
@@ -91,7 +98,7 @@ class JchessGoldenVrtTest {
         intent.putExtra("vrt_state", preset)
         intent.putExtra("vrt_launch_id", launchId)
         ctx.startActivity(intent)
-        waitForVrtFrame(launchId, preset, expectSheetOpen)
+        return waitForVrtFrame(launchId, preset, expectSheetOpen)
     }
 
     private fun capture(name: String) {
@@ -108,11 +115,11 @@ class JchessGoldenVrtTest {
         launchPreset("g02", "analysis_light", expectSheetOpen = false)
         capture("02_analysis_light")
 
-        // 3. Portrait Menu Sheet + Back-key dismiss verification
-        launchPreset("g03", "menu_sheet", expectSheetOpen = true)
+        // 3. Portrait Menu Sheet + Back-key dismiss verification (requires fresh gen > g3)
+        val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true)
         capture("03_menu_sheet")
         device.pressBack()
-        waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, timeoutMs = 6_000L)
+        waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 6_000L)
 
         // 4. Portrait Settings Dark
         launchPreset("g04", "settings_dark", expectSheetOpen = true)
@@ -127,15 +134,14 @@ class JchessGoldenVrtTest {
         capture("06_engines_sheet")
 
         // 7. Landscape Analysis (real Android cutout + nav-bar insets)
-        launchPreset("g07", "landscape_analysis", expectSheetOpen = false)
+        val g7 = launchPreset("g07", "landscape_analysis", expectSheetOpen = false)
         device.setOrientationLeft()
-        Thread.sleep(1_500L)
-        waitForVrtFrame("g07", "landscape_analysis", expectSheetOpen = false, timeoutMs = 8_000L)
+        waitForVrtFrame("g07", "landscape_analysis", expectSheetOpen = false, minGen = g7 + 1L, timeoutMs = 8_000L)
         capture("07_landscape_analysis")
         device.setOrientationNatural()
 
-        val logcat = device.executeShellCommand("logcat -d")
+        val logcat = device.executeShellCommand("logcat -d -s jchess_inv")
         assertFalse("Detected INVARIANT_VIOLATION in logcat", logcat.contains("INVARIANT_VIOLATION"))
-        assertTrue("Expected at least 7 JCHESS_VRT_FRAME acknowledgements", logcat.contains("JCHESS_VRT_FRAME|"))
+        assertTrue("Expected JCHESS_VRT_FRAME acknowledgements in jchess_inv", logcat.contains("JCHESS_VRT_FRAME|"))
     }
 }

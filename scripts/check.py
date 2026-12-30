@@ -115,7 +115,10 @@ def run_blood_tests(profile: str) -> None:
     print("=== Blood tests ===", flush=True)
     pure_pkgs, vm_ui_pkgs = discover_packages()
     is_nixos_local = Path("/nix/store").is_dir() and not os.environ.get("CI")
-    if profile == "pre-commit" or is_nixos_local:
+    if profile == "ci":
+        run(["blood", "test"])
+    elif profile == "pre-commit" or is_nixos_local:
+        print("PARTIAL COVERAGE: native_ui tests skipped locally (run with --profile ci or on Ubuntu CI)", flush=True)
         run(["blood", "test", *pure_pkgs])
         run(["blood", "test", "--engine", "vm", *vm_ui_pkgs, "--skip-tag", "native_ui"])
     else:

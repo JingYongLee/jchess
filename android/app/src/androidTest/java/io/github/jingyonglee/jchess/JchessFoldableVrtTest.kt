@@ -52,21 +52,42 @@ class JchessFoldableVrtTest {
         device.executeShellCommand("wm dismiss-keyguard")
     }
 
-    private fun waitForAtlasReady(timeoutMs: Long = 12_000L) {
+    private fun parseGen(line: String): Long {
+        val m = Regex("""\|gen=(\d+)""").find(line) ?: return -1L
+        return m.groupValues[1].toLongOrNull() ?: -1L
+    }
+
+    private fun waitForPostureFrame(
+        wantPosture: String,
+        minGen: Long = 1L,
+        timeoutMs: Long = 12_000L,
+    ): Long {
         val deadline = System.currentTimeMillis() + timeoutMs
+        var lastLog = ""
         while (System.currentTimeMillis() < deadline) {
-            val log = device.executeShellCommand("logcat -d -s JChess")
-            if (log.contains("JCHESS_VRT_FRAME|launch=fold01|") && log.contains("|atlas=1|")) {
-                Thread.sleep(400L)
-                return
+            lastLog = device.executeShellCommand("logcat -d -s jchess_inv")
+            val hit = lastLog.lineSequence().lastOrNull { line ->
+                line.contains("JCHESS_VRT_FRAME|") &&
+                    line.contains("launch=fold01|") &&
+                    line.contains("|posture=$wantPosture|") &&
+                    line.contains("|atlas=1|") &&
+                    parseGen(line) >= minGen
+            }
+            if (hit != null) {
+                Thread.sleep(350L)
+                return parseGen(hit)
             }
             Thread.sleep(250L)
         }
+        error(
+            "Timed out waiting for foldable JCHESS_VRT_FRAME(posture=$wantPosture, atlas=1, gen>=$minGen). " +
+                "Recent jchess_inv logcat:\n${lastLog.takeLast(1600)}",
+        )
     }
 
     @Test
     fun captureFoldablePosturesViaWindowLayoutPublisher() {
-        waitForAtlasReady()
+        val gFlat = waitForPostureFrame("Flat", minGen = 1L)
         device.executeShellCommand("screencap -p $remoteDir/01_fold_flat.png")
 
         activityRule.scenario.onActivity { activity ->
@@ -78,7 +99,7 @@ class JchessFoldableVrtTest {
             )
             publisherRule.overrideWindowLayoutInfo(TestWindowLayoutInfo(listOf(tabletopFeature)))
         }
-        Thread.sleep(900L)
+        val gTabletop = waitForPostureFrame("Tabletop", minGen = gFlat + 1L)
         device.executeShellCommand("screencap -p $remoteDir/02_fold_tabletop.png")
 
         activityRule.scenario.onActivity { activity ->
@@ -90,14 +111,14 @@ class JchessFoldableVrtTest {
             )
             publisherRule.overrideWindowLayoutInfo(TestWindowLayoutInfo(listOf(bookFeature)))
         }
-        Thread.sleep(900L)
+        val gBook = waitForPostureFrame("Book", minGen = gTabletop + 1L)
         device.executeShellCommand("screencap -p $remoteDir/03_fold_book.png")
 
-        // Return to Flat
+        // Return to Flat and assert fresh frame
         publisherRule.overrideWindowLayoutInfo(TestWindowLayoutInfo(emptyList()))
-        Thread.sleep(700L)
+        waitForPostureFrame("Flat", minGen = gBook + 1L)
 
-        val logcat = device.executeShellCommand("logcat -d")
+        val logcat = device.executeShellCommand("logcat -d -s jchess_inv")
         assertFalse("Detected INVARIANT_VIOLATION in foldable test", logcat.contains("INVARIANT_VIOLATION"))
     }
 }

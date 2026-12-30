@@ -118,14 +118,15 @@ def check_apk_16k_alignment(require_apk: bool = False) -> None:
             print("SKIP: no built APKs found for full-.so 16 KiB check")
         return
     checked = 0
-    saw_libjchess = False
     for apk in apks:
+        is_test_apk = "androidtest" in apk.name.lower()
+        apk_has_libjchess = False
         with zipfile.ZipFile(apk) as zf, tempfile.TemporaryDirectory() as td:
             for name in sorted(zf.namelist()):
                 if not name.endswith(".so"):
                     continue
                 if name.endswith("/libjchess.so"):
-                    saw_libjchess = True
+                    apk_has_libjchess = True
                 out = Path(td) / Path(name).name
                 out.write_bytes(zf.read(name))
                 try:
@@ -133,9 +134,9 @@ def check_apk_16k_alignment(require_apk: bool = False) -> None:
                 except RuntimeError as exc:
                     fail(f"{apk.name} -> {name} failed 16 KiB ELF alignment: {exc}")
                 checked += 1
-    if require_apk and not saw_libjchess:
-        fail("--require-apk set but libjchess.so was not packaged in any built APK")
-        return
+        if require_apk and not is_test_apk and not apk_has_libjchess:
+            fail(f"--require-apk set but libjchess.so was not packaged in {apk.name}")
+            return
     print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment")
 
 
