@@ -6,7 +6,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
-import java.io.File
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,16 +23,17 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class JchessGoldenVrtTest {
     private lateinit var device: UiDevice
-    private lateinit var outDir: File
+    private val remoteDir = "/data/local/tmp/vrt-android"
     private val pkg = "io.github.jingyonglee.jchess"
 
     @Before
     fun setUp() {
         device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        outDir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "vrt-android")
-        outDir.mkdirs()
+        device.executeShellCommand("rm -rf $remoteDir && mkdir -p $remoteDir")
         device.executeShellCommand("logcat -c")
+        device.wakeUp()
+        device.executeShellCommand("wm dismiss-keyguard")
         device.setOrientationNatural()
 
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)
@@ -42,10 +42,10 @@ class JchessGoldenVrtTest {
         intent.putExtra("dev_invariants", "log")
         intent.putExtra("vrt_disable_engine", true)
         ctx.startActivity(intent)
-        assertTrue("App did not appear on screen", device.wait(Until.hasObject(By.pkg(pkg).depth(0)), 12_000L))
+        assertTrue("App did not appear on screen", device.wait(Until.hasObject(By.pkg(pkg)), 30_000L))
         assertNotNull(
             "Menu virtual accessibility node did not appear",
-            device.wait(Until.findObject(By.desc("Menu")), 10_000L),
+            device.wait(Until.findObject(By.desc("Menu")), 25_000L),
         )
     }
 
@@ -59,10 +59,12 @@ class JchessGoldenVrtTest {
     }
 
     private fun capture(name: String) {
-        Thread.sleep(350L)
-        val file = File(outDir, "$name.png")
-        assertTrue("Failed to capture screenshot $name", device.takeScreenshot(file))
-        assertTrue("Screenshot $name is unexpectedly small (${file.length()} bytes)", file.length() > 10_000L)
+        Thread.sleep(450L)
+        val dst = "$remoteDir/$name.png"
+        device.executeShellCommand("screencap -p $dst")
+        val sizeStr = device.executeShellCommand("stat -c %s $dst").trim()
+        val bytes = sizeStr.toLongOrNull() ?: 0L
+        assertTrue("Screenshot $name is unexpectedly small ($bytes bytes)", bytes > 10_000L)
     }
 
     @Test

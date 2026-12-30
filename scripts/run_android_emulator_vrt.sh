@@ -12,7 +12,7 @@ set +e
 GRADLE_RC=$?
 set -e
 
-adb pull /sdcard/Android/data/io.github.jingyonglee.jchess/files/vrt-android/. vrt-out/android-emulator/ || true
+adb pull /data/local/tmp/vrt-android/. vrt-out/android-emulator/ || true
 adb logcat -d > vrt-out/android-emulator/logcat.txt || true
 
 if [ "$GRADLE_RC" -eq 0 ]; then
