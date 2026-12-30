@@ -1,6 +1,6 @@
 # jchess Design System (`pkg/ui_kit`, `pkg/ui_stories`, `pkg/app_storybook`)
 
-`pkg/ui_kit` is a standalone, chess-agnostic Atomic Design UI kit written in pure **Blood (`0.0.26`)**, shared identically across Android, iOS, Linux Desktop, macOS Desktop, and the native interactive Storybook (`pkg/app_storybook`).
+`pkg/ui_kit` is a standalone, chess-agnostic Atomic Design UI kit written in pure **Blood (`0.0.28`)**, shared identically across Android, iOS, Linux Desktop, macOS Desktop, and the native interactive Storybook (`pkg/app_storybook`).
 
 ## Atomic Architecture
 

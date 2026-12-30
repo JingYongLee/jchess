@@ -1,6 +1,6 @@
 # jchess
 
-A flagship cross-platform chess analysis & play application written in pure **[Blood](https://github.com/anomalyco/blood) `0.0.26`** — sharing one retained GPU UI, chess core, analysis engine pipeline, formal state-machine proofs, and Radix-style Atomic Design system across **Android**, **iOS**, **Linux Desktop** (with bundled `wgpu-native v29.0.1.1`), and **macOS Desktop**.
+A flagship cross-platform chess analysis & play application written in pure **[Blood](https://github.com/anomalyco/blood) `0.0.28`** — sharing one retained GPU UI, chess core, analysis engine pipeline, formal state-machine proofs, and Radix-style Atomic Design system across **Android**, **iOS**, **Linux Desktop** (with bundled `wgpu-native v29.0.1.1`), and **macOS Desktop**.
 
 | Target | Host Surface | Packaging / Artifact |
 |---|---|---|
@@ -91,7 +91,7 @@ pkg/
 
 ## Development, Storybook, Packaging & Verification
 
-Requires **Blood `0.0.26`** (pinned in [`workspace.blood`](workspace.blood)).
+Requires **Blood `0.0.28`** (pinned in [`workspace.blood`](workspace.blood)).
 
 ```bash
 # Enable local pre-commit & pre-push verification hooks

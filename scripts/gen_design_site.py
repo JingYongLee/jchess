@@ -558,7 +558,7 @@ def generate_site(
 
     plat_summary = ", ".join(f"{k}={len(v)}" for k, v in platform_goldens.items()) or "none"
     llms_lines = [
-        "# JChess Design System (Blood 0.0.26 / ui_kit)",
+        "# JChess Design System (Blood 0.0.28 / ui_kit)",
         f"- Chrome Themes: {', '.join(str(t['id']) for t in CHROME_THEMES)} (Dark & Porcelain Light, WCAG 2.1 AA verified)",
         "- Touch Metrics: 48dp min target / 48dp row / 48dp action height",
         "- Pointer Metrics: 36dp min target / 40dp row / 38dp action height",
