@@ -1002,7 +1002,18 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.BleCommand { cmd } => {
-                if !send_ble_bridge_line(mut jobs, assets_dir, cmd.clone()) {
+                let wire_cmd = if cmd == "PREFLIGHT" {
+                    "CHECK_PREFLIGHT"
+                } else if cmd.starts_with("HOST:") {
+                    "HOST|${cmd[5u64..cmd.len()]}"
+                } else if cmd.starts_with("CONNECT:") {
+                    "CONNECT|${cmd[8u64..cmd.len()]}"
+                } else if cmd.starts_with("J2:") || cmd.starts_with("BLE_MOVE") {
+                    "SEND|${cmd}"
+                } else {
+                    cmd.clone()
+                }
+                if !send_ble_bridge_line(mut jobs, assets_dir, wire_cmd) {
                     if cmd != "STOP" && cmd != "DISCONNECT" {
                         app.apply_ble_payload("BLE_STATUS|Desktop BLE bridge unavailable (install jchess-ble-bridge)")
                         changed = true
@@ -1010,7 +1021,7 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.BleSendMove { uci } => {
-                let _ = send_ble_bridge_line(mut jobs, assets_dir, "SEND|${uci}")
+                let _ = send_ble_bridge_line(mut jobs, assets_dir, "SEND|BLE_MOVE|${uci}")
             },
             ui_chess.HostEffect.IndexRefDbPgn { pgn } => {
                 if app.persist_index_ref_db(pgn) {

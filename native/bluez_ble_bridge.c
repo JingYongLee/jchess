@@ -723,7 +723,7 @@ static void handle_command(BridgeState *st, char *line) {
         } else if (!adapter_is_powered(st)) {
             emit_line("BLE_PREFLIGHT|Turn on Bluetooth first");
         } else {
-            emit_line("BLE_PREFLIGHT|OK");
+            emit_line("BLE_PREFLIGHT|READY");
         }
     } else if (strncmp(line, "HOST|", 5) == 0) {
         start_host(st, line + 5);

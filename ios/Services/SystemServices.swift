@@ -9,7 +9,14 @@ final class SystemServices {
     let audio = AudioHapticsService()
     let maia2 = Maia2Service()
     let engines = EngineSupervisor()
+    let ble: BleChessTransportProtocol = BleChessTransport()
     let inboundRing = InboundEventRing()
+
+    init() {
+        ble.onEvent = { [weak self] ev in
+            self?.inboundRing.enqueue("BLE|\(ev)")
+        }
+    }
 
     func dispatch(effectLine: String, assetsDir: String, presenter: UIViewController?) {
         let parts = effectLine.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
@@ -78,6 +85,10 @@ final class SystemServices {
             }
         case "ENGINE_RETRY":
             _ = engines.loadEngine(EngineSupervisor.allowedEngineIds().first ?? "patricia")
+        case "BLE_CMD":
+            ble.handleCommand(arg)
+        case "BLE_MOVE":
+            ble.sendPacket("BLE_MOVE|\(arg)")
         default:
             break
         }

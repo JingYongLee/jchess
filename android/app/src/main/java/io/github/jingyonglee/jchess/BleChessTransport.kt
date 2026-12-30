@@ -498,7 +498,7 @@ class BleChessTransport(
     fun sendPacket(payload: String) {
         val raw = payload.toByteArray(StandardCharsets.UTF_8)
         bleExecutor.execute {
-            val maxPayload = if (negotiatedMtu > 23) (negotiatedMtu - 3).coerceAtLeast(20) else 244
+            val maxPayload = if (negotiatedMtu > 23) (negotiatedMtu - 3).coerceAtLeast(20) else 20
             if (raw.size > maxPayload) {
                 onEvent("BLE_STATUS|Packet too large for BLE MTU (${raw.size} > $maxPayload)")
                 return@execute
