@@ -71,6 +71,8 @@ pub struct Session {
     pub vrt_preset_applied: str = ""
     pub vrt_frame_gen: u64 = 0u64
     pub last_logged_vrt_key: str = ""
+    pub vrt_pending_key: str = ""
+    pub vrt_settle_frames: u8 = 0u8
     pub atlas_retry_count: u8 = 0u8
     pub reader_enabled: bool = false
     pub reader_tree: Vec<u8> = Vec.new<u8>()
@@ -1252,6 +1254,8 @@ priv fn apply_external_host_config(mut s: Session, payload: str) needs { Bridge 
         if applied {
             s.vrt_preset_applied = preset.clone()
             s.last_logged_vrt_key = ""
+            s.vrt_pending_key = ""
+            s.vrt_settle_frames = 2u8
             s.dirty = true
             s.surface.inner.window.pending = s.surface.inner.window.pending.join(
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -1553,6 +1557,9 @@ pub fn blood_android_event(
                     s.dirty = true
                 }
                 sync_android_editor(mut s)
+                if s.vrt_settle_frames > 0u8 {
+                    s.dirty = true
+                }
                 if s.dirty {
                     s.surface.inner.window.pending = s.surface.inner.window.pending.join(
                         ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -1581,9 +1588,21 @@ pub fn blood_android_event(
                     }
                     let key = "${s.vrt_launch_id}|${s.vrt_capture_id}|${s.vrt_preset_applied}|${s.app.fold_window.revision}|${post_str}|${s.app.viewport_w.to_i64()}x${s.app.viewport_h.to_i64()}|${a_str}|${sh_str}"
                     if s.last_logged_vrt_key != key {
-                        s.last_logged_vrt_key = key
-                        let msg = "JCHESS_VRT_FRAME|launch=${s.vrt_launch_id}|cap=${s.vrt_capture_id}|preset=${s.vrt_preset_applied}|rev=${s.app.fold_window.revision}|posture=${post_str}|dims=${s.app.viewport_w.to_i64()}x${s.app.viewport_h.to_i64()}|atlas=${a_str}|sheet=${sh_str}|gen=${s.vrt_frame_gen}"
-                        Bridge.log_warn(std.bytes.of_str(msg).view_of())
+                        if s.vrt_pending_key != key {
+                            s.vrt_pending_key = key
+                            s.vrt_settle_frames = 2u8
+                        } else if s.vrt_settle_frames > 0u8 {
+                            s.vrt_settle_frames = s.vrt_settle_frames - 1u8
+                            if s.vrt_settle_frames == 0u8 {
+                                s.last_logged_vrt_key = key
+                                let msg = "JCHESS_VRT_FRAME|launch=${s.vrt_launch_id}|cap=${s.vrt_capture_id}|preset=${s.vrt_preset_applied}|rev=${s.app.fold_window.revision}|posture=${post_str}|dims=${s.app.viewport_w.to_i64()}x${s.app.viewport_h.to_i64()}|atlas=${a_str}|sheet=${sh_str}|gen=${s.vrt_frame_gen}"
+                                Bridge.log_warn(std.bytes.of_str(msg).view_of())
+                            }
+                        } else {
+                            s.last_logged_vrt_key = key
+                            let msg = "JCHESS_VRT_FRAME|launch=${s.vrt_launch_id}|cap=${s.vrt_capture_id}|preset=${s.vrt_preset_applied}|rev=${s.app.fold_window.revision}|posture=${post_str}|dims=${s.app.viewport_w.to_i64()}x${s.app.viewport_h.to_i64()}|atlas=${a_str}|sheet=${sh_str}|gen=${s.vrt_frame_gen}"
+                            Bridge.log_warn(std.bytes.of_str(msg).view_of())
+                        }
                     }
                 }
                 if s.reader_enabled {
@@ -1679,7 +1698,7 @@ pub fn blood_android_event(
                 scene_wants_frame: s.surface.inner.window.wants_frame_now(),
             },
         )
-        if flags.wants_frame {
+        if flags.wants_frame || s.vrt_settle_frames > 0u8 {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         if flags.wants_back {
