@@ -169,12 +169,15 @@ class MainActivity : ComponentActivity() {
             val alertExtra = intent?.getStringExtra("dev_alerts")
             val alertMode = alertExtra?.takeIf { it.isNotBlank() } ?: "off"
             Os.setenv("JCHESS_DEV_ALERTS", alertMode, true)
+            val vrtStateExtra = intent?.getStringExtra("vrt_state")?.trim().orEmpty()
+            Os.setenv("JCHESS_VRT_STATE", vrtStateExtra, true)
             vrtDisableEngine = intent?.getBooleanExtra("vrt_disable_engine", false) == true
         } else {
-            // Hard release gate: explicitly force both dev axes OFF in release builds.
+            // Hard release gate: explicitly force both dev axes and VRT presets OFF in release builds.
             Os.setenv("JCHESS_RELEASE_BUILD", "1", true)
             Os.setenv("JCHESS_DEV_INVARIANTS", "off", true)
             Os.setenv("JCHESS_DEV_ALERTS", "off", true)
+            Os.setenv("JCHESS_VRT_STATE", "", true)
         }
 
         System.loadLibrary("jchess")

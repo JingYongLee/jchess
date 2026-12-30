@@ -1,0 +1,61 @@
+namespace ui_chess
+
+/// Curated platform-divergent L2 VRT preset IDs shared across Desktop, Android, and iOS hosts.
+pub fn vrt_preset_ids() -> [str; 8] {
+    [
+        "analysis_dark",
+        "analysis_light",
+        "menu_sheet",
+        "settings_dark",
+        "play_setup",
+        "engines_sheet",
+        "ime_input",
+        "landscape_analysis",
+    ]
+}
+
+/// Applies a deterministic L2 visual-regression preset to `BoardApp`.
+/// Hard-gated by `is_release_build`: always returns `false` and mutates nothing in release builds.
+pub fn apply_vrt_preset(mut app: BoardApp, is_release_build: bool, preset_id: str) -> bool {
+    if is_release_build {
+        return false
+    }
+    let id = preset_id.trim()
+    if id.is_empty() {
+        return false
+    }
+    let known = id == "analysis_dark"
+        || id == "analysis_light"
+        || id == "menu_sheet"
+        || id == "settings_dark"
+        || id == "play_setup"
+        || id == "engines_sheet"
+        || id == "ime_input"
+        || id == "landscape_analysis"
+    if !known {
+        return false
+    }
+
+    // Reset to a clean, deterministic mid-game Sicilian Najdorf position.
+    app.sheet = SheetState.Closed
+    app.play = PlaySession.idle()
+    app.board_theme = BoardTheme.Green
+    app.surface_mode = SurfaceMode.Dark
+    let _ = app.import_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 *")
+
+    if id == "analysis_light" {
+        app.surface_mode = SurfaceMode.Light
+        app.board_theme = BoardTheme.BloodLight
+    } else if id == "menu_sheet" {
+        app.update(Msg.OpenSheet { kind: SheetKind.CommandMenu })
+    } else if id == "settings_dark" {
+        app.update(Msg.OpenSheet { kind: SheetKind.Settings })
+    } else if id == "play_setup" {
+        app.update(Msg.OpenSheet { kind: SheetKind.PlaySetup })
+    } else if id == "engines_sheet" {
+        app.update(Msg.OpenSheet { kind: SheetKind.Engines })
+    } else if id == "ime_input" {
+        app.update(Msg.OpenSheet { kind: SheetKind.ImportExport })
+    }
+    true
+}

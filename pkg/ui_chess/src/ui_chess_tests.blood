@@ -2899,3 +2899,24 @@ test "slice1_report_mate_scores_single_mount_and_scrub_guard" {
     assert app.tree.cursor == ord_nids[3u64]
     assert check_invariants(app).is_empty()
 }
+
+test "vrt presets release refusal and invariants" {
+    let app = BoardApp.new()
+    // Hard release gate: release builds must refuse all VRT presets without mutating state.
+    assert !apply_vrt_preset(mut app, true, "analysis_light")
+    assert app.surface_mode == SurfaceMode.Dark
+    assert app.sheet == SheetState.Closed
+
+    // Unknown preset returns false
+    assert !apply_vrt_preset(mut app, false, "nonexistent_preset")
+
+    // All 8 curated L2 presets succeed in debug mode with zero invariant violations
+    let ids = vrt_preset_ids()
+    let i = 0u64
+    while i < 8u64 {
+        let p = BoardApp.new()
+        assert apply_vrt_preset(mut p, false, ids[i])
+        assert check_invariants(p).is_empty()
+        i = i + 1u64
+    }
+}

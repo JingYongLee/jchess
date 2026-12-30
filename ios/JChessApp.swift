@@ -17,8 +17,17 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
         let services = SystemServices()
         var assetsPath: String = "assets"
         weak var controller: JChessSurfaceViewController?
+        private var vrtPresetApplied: Bool = false
 
         func pump(handle: UInt64) {
+            #if DEBUG
+            if !vrtPresetApplied {
+                vrtPresetApplied = true
+                if let preset = ProcessInfo.processInfo.environment["JCHESS_VRT_STATE"], !preset.isEmpty {
+                    BloodFFI.pushInbound(handle: handle, payload: "VRT_PRESET|0|\(preset)")
+                }
+            }
+            #endif
             for msg in services.inboundRing.drain() {
                 BloodFFI.pushInbound(handle: handle, payload: msg)
             }

@@ -63,7 +63,15 @@ jobs:
           JCHESS_HARNESS_OUT=vrt-out/linux-fakeshell JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
 
       - name: Build, package & smoke-test Linux Desktop native binary (wgpu-native v29)
-        run: ./scripts/package_linux_desktop.sh build/desktop --smoke-out vrt-out/linux-gpu
+        run: ./scripts/package_linux_desktop.sh build/desktop --smoke-out vrt-out/linux-desktop
+
+      - name: Upload Linux Desktop L2 Golden VRT artifact
+        if: always() && hashFiles('vrt-out/linux-desktop/*.png') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vrt-linux-desktop
+          path: vrt-out/linux-desktop/
+          retention-days: 14
 
       - name: Strict Linux GPU headless VRT (Mesa lavapipe + wgpu-native v29)
         run: |
@@ -355,6 +363,15 @@ jobs:
           JCHESS_DB_PATH="$MAC_VERIFY/smoke.db" \
           JCHESS_ENGINE_PATH="" \
           "$MAC_VERIFY/jchess-desktop" --headless-render vrt-out/macos-desktop/smoke.png --frames 3
+          for preset in analysis_dark analysis_light menu_sheet settings_dark play_setup engines_sheet; do
+            JCHESS_VRT_STATE="$preset" \
+            JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
+            JCHESS_OPENINGS_PATH="$MAC_VERIFY/assets/openings/names.tsv" \
+            JCHESS_DB_PATH="$MAC_VERIFY/vrt_${preset}.db" \
+            JCHESS_ENGINE_PATH="" \
+            "$MAC_VERIFY/jchess-desktop" --headless-render "vrt-out/macos-desktop/${preset}.png" --frames 3
+          done
+          python3 scripts/diff_ios_vrt.py vrt-out/macos-desktop --platform macos-desktop --min-screens 7
           JCHESS_E2E_SMOKE=1 \
           JCHESS_DEV_INVARIANTS=fail \
           JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
@@ -406,7 +423,7 @@ jobs:
             echo "FAIL: iOS Simulator UI test exited with status $XCODE_RC" >&2
             exit "$XCODE_RC"
           fi
-          python3 scripts/diff_ios_vrt.py vrt-out/ios-sim --min-screens 5
+          python3 scripts/diff_ios_vrt.py vrt-out/ios-sim --platform ios-sim --min-screens 5
 
       - name: Upload macOS Metal VRT & iOS Simulator smoke artifacts
         if: always() && hashFiles('vrt-out/**') != ''
@@ -498,6 +515,9 @@ jobs:
             set -e
             adb pull /sdcard/Android/data/io.github.jingyonglee.jchess/files/vrt-android/. vrt-out/android-emulator/ || true
             adb logcat -d > vrt-out/android-emulator/logcat.txt || true
+            if [ "$GRADLE_RC" -eq 0 ]; then
+              python3 scripts/diff_ios_vrt.py vrt-out/android-emulator --platform android-emulator --min-screens 6
+            fi
             exit "$GRADLE_RC"
 
       - name: Upload Android Emulator Golden VRT artifact

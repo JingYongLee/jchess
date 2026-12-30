@@ -226,6 +226,25 @@ fi
 if [ -n "$SMOKE_OUT_DIR" ]; then
   mkdir -p "$SMOKE_OUT_DIR"
   cp "$SMOKE_PNG" "$SMOKE_OUT_DIR/smoke.png"
+  echo "=== 6b. Capture 6 curated Linux Desktop L2 golden PNGs ==="
+  for preset in analysis_dark analysis_light menu_sheet settings_dark play_setup engines_sheet; do
+    (
+      cd "$WORK_DIR/other-cwd"
+      env -u LD_LIBRARY_PATH \
+      HOME="$ISOLATED_HOME" \
+      XDG_CONFIG_HOME="$ISOLATED_HOME/.config" \
+      XDG_DATA_HOME="$ISOLATED_HOME/.local/share" \
+      XDG_CACHE_HOME="$ISOLATED_HOME/.cache" \
+      VK_ICD_FILENAMES="$LVP_ICD" \
+      JCHESS_VRT_STATE="$preset" \
+      JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
+      JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
+      JCHESS_DB_PATH="$VERIFY_DIR/vrt_${preset}.db" \
+      JCHESS_ENGINE_PATH="" \
+      timeout 60s "$BIN" --headless-render "$SMOKE_OUT_DIR/${preset}.png" --frames 3
+    ) >/dev/null 2>&1
+  done
+  python3 "$REPO_ROOT/scripts/diff_ios_vrt.py" "$SMOKE_OUT_DIR" --platform linux-desktop --min-screens 7
 fi
 
 python3 - "$SMOKE_PNG" <<'PY'
