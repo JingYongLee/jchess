@@ -62,6 +62,22 @@ pub fn nag_glyph(nag: u8) -> str {
     ""
 }
 
+/// Server-provided PGN `[%eval ...]` tag value (White-perspective centipawns or forced mate).
+@derive(Copy, Eq, Hash, Show)
+pub enum PgnEval {
+    Cp { white_cp: i32 }
+    Mate { white_mate: i32 }
+}
+
+/// Outcome of reconciling an authoritative live broadcast mainline into an existing `MoveTree`.
+@derive(Copy, Eq, Show)
+pub struct ReconcileResult {
+    pub live_head_node_id: u64
+    pub root_changed: bool
+    pub line_changed: bool
+    pub cursor_moved: bool
+}
+
 pub struct MoveNode {
     pub id: u64
     pub parent: Option<u64>
@@ -73,6 +89,8 @@ pub struct MoveNode {
     pub arrows: Vec<BoardArrow> = Vec.new<BoardArrow>()
     pub highlights: Vec<SquareHighlight> = Vec.new<SquareHighlight>()
     pub clk: str = ""
+    pub eval_tag: Option<PgnEval> = .None
+    pub authoritative: bool = false
     pub children: Vec<u64>
 }
 
@@ -341,6 +359,7 @@ pub fn MoveTree.variation_root(t: MoveTree, node_id: u64) -> Option<u64> {
 }
 
 /// Promotes `node_id` by 1 level (moves it to index 0 of its parent's children).
+/// Refuses to demote an authoritative broadcast mainline node in favor of a non-authoritative variation.
 /// Returns `true` iff a swap actually occurred.
 pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
     let .Some(idx) = t.sibling_index(node_id) else { return false }
@@ -349,6 +368,9 @@ pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
     }
     let .Some(pid) = t.nodes[node_id].parent else { return false }
     let ch = t.nodes[pid].children
+    if !ch.is_empty() && t.nodes[ch[0u64]].authoritative && !t.nodes[node_id].authoritative {
+        return false
+    }
     let new_ch = Vec.with_capacity<u64>(ch.len())
     new_ch.push(node_id)
     let i = 0u64
@@ -400,9 +422,10 @@ priv fn detach_subtree(mut t: MoveTree, node_id: u64) {
     t.nodes[node_id].parent = .None
 }
 
-/// Deletes `node_id` and its subtree (refuses to delete root 0). Moves cursor to parent if cursor was inside subtree.
+/// Deletes `node_id` and its subtree (refuses to delete root 0 or authoritative broadcast nodes).
+/// Moves cursor to parent if cursor was inside subtree.
 pub fn MoveTree.delete_subtree(mut t: MoveTree, node_id: u64) -> bool {
-    if node_id == 0u64 || !t.is_attached(node_id) {
+    if node_id == 0u64 || !t.is_attached(node_id) || t.nodes[node_id].authoritative {
         return false
     }
     let .Some(pid) = t.nodes[node_id].parent else { return false }
@@ -852,6 +875,11 @@ priv fn parse_comment_into_node(raw: str, mut node: MoveNode) {
                 }
             } else if tag.starts_with("clk ") {
                 node.clk = tag[4u64..tag.len()].trim()
+            } else if tag.starts_with("eval ") {
+                let raw_eval = tag[5u64..tag.len()].trim()
+                if parse_pgn_eval_tag(raw_eval) is .Some(ev) {
+                    node.eval_tag = .Some(ev)
+                }
             }
             i = if end < len { end + 1u64 } else { len }
         } else {
@@ -1012,4 +1040,230 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
 
     tree.cursor = 0u64
     PgnGame { headers, tree, result }
+}
+
+/// Parses a Lichess/PGN `[%eval ...]` tag body (e.g. `+0.35`, `-1.25`, `#3`, `#-2`, `#+4`) into `PgnEval`.
+pub fn parse_pgn_eval_tag(raw: str) -> Option<PgnEval> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.byte(0u64) == 35u8 { // '#'
+        let rest = s[1u64..s.len()].trim()
+        if rest.is_empty() {
+            return .None
+        }
+        let neg = false
+        let digits = rest
+        if rest.byte(0u64) == 45u8 { // '-'
+            neg = true
+            digits = rest[1u64..rest.len()]
+        } else if rest.byte(0u64) == 43u8 { // '+'
+            digits = rest[1u64..rest.len()]
+        }
+        let mag = std.num.parse_u32(digits) ?? 0u32
+        if mag == 0u32 {
+            return .None
+        }
+        let signed = if neg { -(mag.to_i32()) } else { mag.to_i32() }
+        return .Some(PgnEval.Mate { white_mate: signed })
+    }
+    let neg = false
+    let body = s.clone()
+    if body.byte(0u64) == 45u8 { // '-'
+        neg = true
+        body = body[1u64..body.len()].clone()
+    } else if body.byte(0u64) == 43u8 { // '+'
+        body = body[1u64..body.len()].clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    let whole: i64 = 0i64
+    let frac: i64 = 0i64
+    let frac_digits: u64 = 0u64
+    let seen_dot = false
+    let seen_digit = false
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 46u8 && !seen_dot { // '.'
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            let d = (b - 48u8).to_i64()
+            if !seen_dot {
+                if whole < 100_000i64 {
+                    whole = whole * 10i64 + d
+                }
+            } else if frac_digits < 2u64 {
+                frac = frac * 10i64 + d
+                frac_digits = frac_digits + 1u64
+            }
+        } else {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if !seen_digit {
+        return .None
+    }
+    if frac_digits == 1u64 {
+        frac = frac * 10i64
+    }
+    let total = whole * 100i64 + frac
+    let cp = if neg { -total } else { total }
+    .Some(PgnEval.Cp { white_cp: std.num.clamp(cp, -100_000i64, 100_000i64).to_i32() })
+}
+
+/// Cursor-independent longest-common-prefix reconciliation of an authoritative broadcast mainline
+/// into `t`. Preserves spectator variations & annotations, promotes authoritative edges to `children[0]`,
+/// protects authoritative nodes from user delete/promote, handles takebacks & changed root FENs atomically,
+/// and moves `t.cursor` ONLY when `follow_live == true` (or when the root FEN changed).
+pub fn MoveTree.reconcile_authoritative_line(
+    mut t: MoveTree,
+    authoritative_tree: MoveTree,
+    follow_live: bool,
+) -> ReconcileResult {
+    // 1. Atomic root replacement if starting FEN changed (e.g. Chess960 / board correction)
+    if t.nodes[0u64].pos.to_fen() != authoritative_tree.nodes[0u64].pos.to_fen() {
+        let rebuilt = MoveTree.new(authoritative_tree.nodes[0u64].pos.duplicate())
+        rebuilt.nodes[0u64].authoritative = true
+        rebuilt.nodes[0u64].clk = authoritative_tree.nodes[0u64].clk.clone()
+        rebuilt.nodes[0u64].eval_tag = authoritative_tree.nodes[0u64].eval_tag
+        let src = 0u64
+        let dst = 0u64
+        while src < authoritative_tree.nodes.len() && !authoritative_tree.nodes[src].children.is_empty() {
+            let next_src = authoritative_tree.nodes[src].children[0u64]
+            let an = authoritative_tree.nodes[next_src]
+            let nid = rebuilt.nodes.len()
+            rebuilt.nodes.push(MoveNode {
+                id: nid,
+                parent: .Some(dst),
+                mv: an.mv,
+                san: an.san.clone(),
+                pos: an.pos.duplicate(),
+                comment: an.comment.clone(),
+                clk: an.clk.clone(),
+                eval_tag: an.eval_tag,
+                authoritative: true,
+                children: Vec.new<u64>(),
+            })
+            rebuilt.nodes[dst].children.push(nid)
+            src = next_src
+            dst = nid
+        }
+        rebuilt.cursor = dst
+        t = move rebuilt
+        return ReconcileResult {
+            live_head_node_id: dst,
+            root_changed: true,
+            line_changed: true,
+            cursor_moved: true,
+        }
+    }
+
+    // 2. Clear previous authoritative flags and walk the authoritative mainline from root 0
+    let ni = 0u64
+    while ni < t.nodes.len() {
+        t.nodes[ni].authoritative = false
+        ni = ni + 1u64
+    }
+    t.nodes[0u64].authoritative = true
+    let line_changed = false
+    let src = 0u64
+    let cur = 0u64
+    while src < authoritative_tree.nodes.len() && !authoritative_tree.nodes[src].children.is_empty() {
+        let next_src = authoritative_tree.nodes[src].children[0u64]
+        let an = authoritative_tree.nodes[next_src]
+        let matched: Option<u64> = .None
+        let matched_idx = 0u64
+        let ci = 0u64
+        let ch_len = t.nodes[cur].children.len()
+        while ci < ch_len {
+            let cid = t.nodes[cur].children[ci]
+            if t.nodes[cid].mv == an.mv {
+                matched = .Some(cid)
+                matched_idx = ci
+                break
+            }
+            ci = ci + 1u64
+        }
+        match matched {
+            .Some(cid) => {
+                // Promote authoritative edge to children[0] if it was previously a sideline
+                if matched_idx > 0u64 {
+                    let ch = t.nodes[cur].children
+                    let reordered = Vec.with_capacity<u64>(ch.len())
+                    reordered.push(cid)
+                    let ri = 0u64
+                    while ri < ch.len() {
+                        if ri != matched_idx {
+                            reordered.push(ch[ri])
+                        }
+                        ri = ri + 1u64
+                    }
+                    t.nodes[cur].children = reordered
+                    line_changed = true
+                }
+                if !an.clk.is_empty() {
+                    t.nodes[cid].clk = an.clk.clone()
+                }
+                if an.eval_tag.is_some() {
+                    t.nodes[cid].eval_tag = an.eval_tag
+                }
+                t.nodes[cid].authoritative = true
+                cur = cid
+            },
+            .None => {
+                // Insert new authoritative node at children[0], preserving spectator variations at 1..
+                let nid = t.nodes.len()
+                t.nodes.push(MoveNode {
+                    id: nid,
+                    parent: .Some(cur),
+                    mv: an.mv,
+                    san: an.san.clone(),
+                    pos: an.pos.duplicate(),
+                    comment: an.comment.clone(),
+                    clk: an.clk.clone(),
+                    eval_tag: an.eval_tag,
+                    authoritative: true,
+                    children: Vec.new<u64>(),
+                })
+                let prev_ch = t.nodes[cur].children
+                let next_ch = Vec.with_capacity<u64>(prev_ch.len() + 1u64)
+                next_ch.push(nid)
+                for old_c in prev_ch {
+                    next_ch.push(old_c)
+                }
+                t.nodes[cur].children = next_ch
+                line_changed = true
+                cur = nid
+            },
+        }
+        src = next_src
+    }
+
+    // 3. Detect takeback (former authoritative tail still hangs off `cur` as non-authoritative)
+    if !t.nodes[cur].children.is_empty() {
+        line_changed = true
+    }
+
+    let old_cursor = t.cursor
+    let cursor_moved = false
+    if follow_live || t.cursor >= t.nodes.len() {
+        if t.cursor != cur {
+            t.cursor = cur
+            cursor_moved = true
+        }
+    } else if t.cursor != old_cursor {
+        cursor_moved = true
+    }
+
+    ReconcileResult {
+        live_head_node_id: cur,
+        root_changed: false,
+        line_changed,
+        cursor_moved,
+    }
 }

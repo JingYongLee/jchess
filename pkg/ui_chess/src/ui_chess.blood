@@ -2930,7 +2930,93 @@ pub fn BoardApp.apply_broadcast_board_pgn(
     }
     s.storage_dirty = false
     s.cursor_dirty = false
+    s.cache_broadcast_evals_from_tree(req.round_id, req.board_id, rev)
     s.refresh_opening()
+    true
+}
+
+/// Populates Tier 0 server `[%eval]` cache entries from the authoritative mainline of `s.tree`.
+priv fn BoardApp.cache_broadcast_evals_from_tree(mut s: BoardApp, round_id: str, board_id: str, rev: u64) {
+    let cur = 0u64
+    let ply = 0u32
+    while cur < s.tree.nodes.len() {
+        if s.tree.nodes[cur].eval_tag is .Some(ev) {
+            let sc = match ev {
+                chess.PgnEval.Cp { white_cp } => engine.Score.Cp { white_cp },
+                chess.PgnEval.Mate { white_mate } => engine.Score.Mate { white_mate },
+            }
+            s.broadcast.put_eval(round_id, board_id, rev, ply, sc)
+        }
+        if s.tree.nodes[cur].children.is_empty() {
+            break
+        }
+        cur = s.tree.nodes[cur].children[0u64]
+        ply = ply + 1u32
+    }
+}
+
+/// Reconciles an incoming live broadcast PGN update into the active `MoveTree` without disturbing
+/// a spectator's cursor or variations when in `ExploringLive`.
+pub fn BoardApp.reconcile_broadcast_live_pgn(
+    mut s: BoardApp,
+    req: BroadcastReqId,
+    pgn: str,
+    is_ongoing: bool,
+) -> bool {
+    if !s.broadcast.accept_req(req) {
+        return false
+    }
+    if s.play.is_active() || s.retry_drill.is_active() {
+        return false
+    }
+    let parsed: Option<chess.PgnGame> = try {
+        .Some(chess.parse_pgn(pgn)?)
+    } catch {
+        chess.FenError { .. } => .None,
+        chess.NotationError { .. } => .None,
+    }
+    let .Some(game) = parsed else {
+        return false
+    }
+    let follow_live = s.broadcast.session is BroadcastSession.FollowingLive { .. }
+    let res = s.tree.reconcile_authoritative_line(game.tree, follow_live)
+    let rev = match s.broadcast.session {
+        BroadcastSession.FollowingLive { position_revision, .. } => if res.line_changed { position_revision + 1u64 } else { position_revision },
+        BroadcastSession.ExploringLive { position_revision, .. } => if res.line_changed { position_revision + 1u64 } else { position_revision },
+        BroadcastSession.ViewingFinished { position_revision, .. } => if res.line_changed { position_revision + 1u64 } else { position_revision },
+        _ => 1u64,
+    }
+    if !is_ongoing {
+        s.broadcast.session = BroadcastSession.ViewingFinished {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: res.live_head_node_id,
+            position_revision: rev,
+        }
+        s.broadcast.streaming = false
+    } else if follow_live || res.root_changed {
+        s.broadcast.session = BroadcastSession.FollowingLive {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: res.live_head_node_id,
+            position_revision: rev,
+        }
+        s.broadcast.streaming = true
+    } else {
+        s.broadcast.session = BroadcastSession.ExploringLive {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: res.live_head_node_id,
+            position_revision: rev,
+        }
+        s.broadcast.streaming = true
+    }
+    s.cache_broadcast_evals_from_tree(req.round_id, req.board_id, rev)
+    if res.cursor_moved {
+        s.refresh_opening()
+    }
+    s.storage_dirty = false
+    s.cursor_dirty = false
     true
 }
 

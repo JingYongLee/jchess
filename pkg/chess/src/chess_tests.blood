@@ -393,3 +393,68 @@ test "engine_admission_counter_limits_and_pgn_fen_guard" {
     }
     assert rejected2
 }
+
+test "slice3_pgn_eval_parsing_and_cursor_independent_reconciliation" {
+    // 1. [%eval ...] parsing alongside [%clk ...] (cp decimal & mate)
+    assert parse_pgn_eval_tag("+0.35") == .Some(PgnEval.Cp { white_cp: 35i32 })
+    assert parse_pgn_eval_tag("-1.25") == .Some(PgnEval.Cp { white_cp: -125i32 })
+    assert parse_pgn_eval_tag("2.5") == .Some(PgnEval.Cp { white_cp: 250i32 })
+    assert parse_pgn_eval_tag("#3") == .Some(PgnEval.Mate { white_mate: 3i32 })
+    assert parse_pgn_eval_tag("#-2") == .Some(PgnEval.Mate { white_mate: -2i32 })
+    assert parse_pgn_eval_tag("bogus").is_none()
+
+    let g1 = parse_pgn("1. e4 { [%eval +0.25] [%clk 1:30:00] } 1... e5 { [%eval -0.10] [%clk 1:29:45] } 2. Nf3 { [%eval #3] } *")?
+    let t = g1.tree
+    assert t.nodes[1u64].eval_tag == .Some(PgnEval.Cp { white_cp: 25i32 })
+    assert t.nodes[1u64].clk == "1:30:00"
+    assert t.nodes[2u64].eval_tag == .Some(PgnEval.Cp { white_cp: -10i32 })
+    assert t.nodes[3u64].eval_tag == .Some(PgnEval.Mate { white_mate: 3i32 })
+
+    // 2. Spectator explores ply 2 and adds a sideline 2. Bc4 + annotation
+    let _ = t.go_to(2u64)
+    let bc4_mv = parse_san_move(t.current_position(), "Bc4")?
+    let var_id = t.play_move(bc4_mv)?
+    t.nodes[var_id].comment = "Spectator idea"
+    assert t.cursor == var_id
+
+    // 3. Authoritative live update arrives (2... Nc6) while ExploringLive (follow_live = false)
+    //    Cursor MUST stay on spectator's variation `var_id`, and `var_id` + comment MUST be preserved!
+    let g2 = parse_pgn("1. e4 e5 2. Nf3 Nc6 { [%eval +0.18] } *")?
+    let r2 = t.reconcile_authoritative_line(g2.tree, false)
+    assert !r2.root_changed
+    assert r2.line_changed
+    assert !r2.cursor_moved
+    assert t.cursor == var_id
+    assert t.nodes[var_id].comment == "Spectator idea"
+    assert t.nodes[r2.live_head_node_id].san == "Nc6"
+    assert t.nodes[r2.live_head_node_id].eval_tag == .Some(PgnEval.Cp { white_cp: 18i32 })
+
+    // 4. Authoritative nodes are protected from delete_subtree and promote_variation
+    assert !t.delete_subtree(1u64)
+    assert !t.promote_variation(var_id)
+    assert t.nodes[2u64].children[0u64] == 3u64 // Nf3 remains mainline
+
+    // 5. FollowingLive (follow_live = true) advances cursor to new live head & handles same-ply correction
+    let g3 = parse_pgn("1. e4 e5 2. Nf3 Nf6 *")?
+    let r3 = t.reconcile_authoritative_line(g3.tree, true)
+    assert !r3.root_changed
+    assert r3.cursor_moved
+    assert t.cursor == r3.live_head_node_id
+    assert t.nodes[t.cursor].san == "Nf6"
+    // Authoritative edge Nf6 promoted to children[0] ahead of old Nc6
+    assert t.nodes[3u64].children[0u64] == r3.live_head_node_id
+
+    // 6. Takeback (shortened authoritative line: 1. e4 e5) moves cursor back when follow_live = true
+    let g4 = parse_pgn("1. e4 e5 *")?
+    let r4 = t.reconcile_authoritative_line(g4.tree, true)
+    assert r4.live_head_node_id == 2u64
+    assert t.cursor == 2u64
+
+    // 7. Changed root FEN performs atomic replacement
+    let g5 = parse_pgn("[FEN \"4k3/8/8/8/8/8/4P3/4K3 w - - 0 1\"]\n\n1. e4 *")?
+    let r5 = t.reconcile_authoritative_line(g5.tree, false)
+    assert r5.root_changed
+    assert r5.cursor_moved
+    assert t.cursor == r5.live_head_node_id
+    assert t.nodes[t.cursor].san == "e4"
+}

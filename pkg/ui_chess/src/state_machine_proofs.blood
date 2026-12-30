@@ -1080,13 +1080,27 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
     assert app.broadcast.stale_drops == before_drops + 1u64
     assert app.tree.nodes[1u64].san == "e4"
 
-    // Stepping back transitions FollowingLive -> ExploringLive; JumpToLive restores FollowingLive
+    // Stepping back transitions FollowingLive -> ExploringLive; incoming live update keeps cursor untouched!
     app.update(Msg.StepBack)
     assert app.broadcast.session is BroadcastSession.ExploringLive { .. }
     assert check_invariants(app).is_empty()
+    let cur_exploring = app.tree.cursor
+    let live_req = BroadcastReqId {
+        session_epoch: app.broadcast.session_epoch,
+        gen: app.broadcast.live_gen,
+        kind: BroadcastReqKind.LiveStream,
+        round_id: "rnd1",
+        board_id: "brd1",
+        seq: 1u64,
+    }
+    assert app.reconcile_broadcast_live_pgn(live_req, "1. e4 e5 2. Nf3 Nc6 3. Bb5 { [%eval +0.35] } *", true)
+    assert app.tree.cursor == cur_exploring
+    assert app.broadcast.session is BroadcastSession.ExploringLive { .. }
+    assert app.broadcast.active_live_head() == .Some(5u64)
+    assert check_invariants(app).is_empty()
     app.update(Msg.BroadcastJumpToLive)
     assert app.broadcast.session is BroadcastSession.FollowingLive { .. }
-    assert app.tree.cursor == 4u64
+    assert app.tree.cursor == 5u64
     assert check_invariants(app).is_empty()
 
     // Detaching restores the user's original durable game (`1. d4 d5 2. c4`) intact!
