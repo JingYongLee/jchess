@@ -34,6 +34,9 @@ class JchessGoldenVrtTest {
         device.executeShellCommand("logcat -c")
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
+        device.executeShellCommand("settings put secure anr_show_background 0")
+        device.executeShellCommand("settings put global hide_error_dialogs 1")
+        device.executeShellCommand("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
         device.setOrientationNatural()
     }
 

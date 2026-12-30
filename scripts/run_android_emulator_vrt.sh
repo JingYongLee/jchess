@@ -9,6 +9,11 @@ trap cleanup_wm EXIT
 
 mkdir -p vrt-out/android-emulator vrt-out/android-fold
 
+# Suppress Android emulator background ANR dialogs (e.g. Pixel Launcher under SwiftShader)
+adb shell settings put secure anr_show_background 0 || true
+adb shell settings put global hide_error_dialogs 1 || true
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
+
 set +e
 (
   cd android
