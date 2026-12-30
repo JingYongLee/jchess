@@ -31,6 +31,13 @@ final class JChessSmokeUITests: XCTestCase {
         try pngData.write(to: dir.appendingPathComponent("\(name).png"))
     }
 
+    private func squareElement(_ app: XCUIApplication, _ sq: String) -> XCUIElement {
+        let pred = NSPredicate(format: "label == %@", sq)
+        let btn = app.buttons.matching(pred).firstMatch
+        if btn.exists { return btn }
+        return app.otherElements.matching(pred).firstMatch
+    }
+
     func testLaunchRendersFirstFrameAndCapturesPNG() throws {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
@@ -39,6 +46,18 @@ final class JChessSmokeUITests: XCTestCase {
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 15.0), "Main JChess window did not appear")
         Thread.sleep(forTimeInterval: 1.0)
+
+        // Guard against legacy 320x480 compatibility letterboxing (requires UILaunchScreen in Info.plist)
+        XCTAssertGreaterThanOrEqual(
+            window.frame.height,
+            700.0,
+            "iOS window appears letterboxed in legacy compatibility mode (frame=\(window.frame))"
+        )
+        XCTAssertGreaterThanOrEqual(
+            window.frame.width,
+            370.0,
+            "iOS portrait window unexpectedly narrow (frame=\(window.frame))"
+        )
 
         // 1. Portrait launch
         try capture("01_launch_portrait")
@@ -63,12 +82,15 @@ final class JChessSmokeUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.2)
         }
 
-        // 3. Play e4 tap interaction + capture
-        let bFrame = window.frame
-        let e2 = window.coordinate(withNormalizedOffset: CGVector(dx: 0.56, dy: 0.44))
-        let e4 = window.coordinate(withNormalizedOffset: CGVector(dx: 0.56, dy: 0.34))
-        e2.tap()
-        e4.tap()
+        // 3. Play e4 via real accessible board square elements (e2 -> e4)
+        let e2Sq = squareElement(app, "e2")
+        let e4Sq = squareElement(app, "e4")
+        XCTAssertTrue(e2Sq.waitForExistence(timeout: 5.0), "Accessible board square 'e2' not found")
+        XCTAssertTrue(e4Sq.waitForExistence(timeout: 5.0), "Accessible board square 'e4' not found")
+        e2Sq.tap()
+        Thread.sleep(forTimeInterval: 0.25)
+        e4Sq.tap()
+        Thread.sleep(forTimeInterval: 0.5)
         try capture("03_after_move_portrait")
 
         // 4-5. Open Menu -> Settings via real VoiceOver accessibility elements (fail loudly if missing)
@@ -83,7 +105,7 @@ final class JChessSmokeUITests: XCTestCase {
         try capture("05_settings_sheet")
 
         // Capture final settled frame and verify window remains alive
-        XCTAssertTrue(window.exists && bFrame.width > 0 && bFrame.height > 0)
+        XCTAssertTrue(window.exists && window.frame.width > 0 && window.frame.height > 0)
         try capture("06_settled_portrait")
     }
 }

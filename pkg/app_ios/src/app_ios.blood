@@ -436,6 +436,75 @@ pub fn jchess_ios_set_insets(
     ok ?? false
 }
 
+@export("jchess_ios_set_fold_window")
+pub fn jchess_ios_set_fold_window(
+    handle: u64,
+    revision: u64,
+    width_pt: f32,
+    height_pt: f32,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    ime_bottom: f32,
+    posture_code: u8,
+    axis_code: u8,
+    occlusion_code: u8,
+    hinge_x: f32,
+    hinge_y: f32,
+    hinge_w: f32,
+    hinge_h: f32,
+    t_ns: u64,
+) -> bool {
+    if handle == 0u64 || width_pt <= 0.0 || height_pt <= 0.0 {
+        return false
+    }
+    let posture = match posture_code {
+        1u8 => ui_chess.FoldPosture.Book,
+        2u8 => ui_chess.FoldPosture.Tabletop,
+        _ => ui_chess.FoldPosture.Flat,
+    }
+    let hinge_axis = match axis_code {
+        1u8 => ui_chess.HingeAxis.Vertical,
+        2u8 => ui_chess.HingeAxis.Horizontal,
+        _ => ui_chess.HingeAxis.None,
+    }
+    let hinge_occlusion = match occlusion_code {
+        1u8 => ui_chess.HingeOcclusion.Soft,
+        2u8 => ui_chess.HingeOcclusion.Separating,
+        _ => ui_chess.HingeOcclusion.None,
+    }
+    let snap = ui_chess.FoldWindowSnapshot {
+        revision,
+        width_dp: width_pt,
+        height_dp: height_pt,
+        safe_insets: ui.Insets {
+            left: std.num.max(0.0f32, left),
+            top: std.num.max(0.0f32, top),
+            right: std.num.max(0.0f32, right),
+            bottom: std.num.max(0.0f32, bottom),
+        },
+        ime_bottom_dp: std.num.max(0.0f32, ime_bottom),
+        posture,
+        hinge_axis,
+        hinge_occlusion,
+        hinge_rect: ui.Rect {
+            x: std.num.max(0.0f32, hinge_x),
+            y: std.num.max(0.0f32, hinge_y),
+            w: std.num.max(0.0f32, hinge_w),
+            h: std.num.max(0.0f32, hinge_h),
+        },
+        timestamp_ns: t_ns,
+    }
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        if ui_chess.host_apply_fold_window(mut s.app, snap) {
+            s.dirty = true
+        }
+        true
+    }
+    ok ?? false
+}
+
 @export("jchess_ios_event")
 pub fn jchess_ios_event(
     handle: u64,
@@ -487,8 +556,7 @@ pub fn jchess_ios_event(
                         s.dirty = true
                     }
                 }
-                let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
-                    && s.app.piece_atlas.theme == s.app.piece_theme
+                let had_atlas = s.app.piece_atlas.is_complete(s.app.piece_theme, 128u64)
                 if !had_atlas {
                     let _ = try {
                         s.app.upload_piece_atlas_to_host(handle, s.assets_dir, 128u64)?

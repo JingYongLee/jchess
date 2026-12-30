@@ -28,9 +28,10 @@ enum { JcWantsFrame = 1, JcWantsKeyboard = 2, JcSnapshot = 4, JcDragging = 16 };
 @property(nonatomic) CGSize size;
 @property(nonatomic) CGFloat scale;
 @property(nonatomic) CGFloat imeBottomPt;
+@property(nonatomic) uint64_t foldRevision;
 @property(nonatomic, copy, nullable) void (^onPumpEffects)(uint64_t handle);
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
-- (void)pushInsets;
+- (void)pushFoldWindow;
 @end
 
 @interface JChessA11yElement : UIAccessibilityElement
@@ -286,6 +287,9 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
 
 - (void)suspend:(NSNotification *)n {
     (void)n;
+    if (_finger) {
+        [self point:UI_EV_BLUR at:_origin];
+    }
     _finger = nil;
     _controlDrag = NO;
     _dragging = NO;
@@ -311,56 +315,95 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
 - (void)resume:(NSNotification *)n {
     (void)n;
     _suspended = NO;
-    _size = CGSizeZero;
     [self setNeedsLayout];
+    if (_link) _link.paused = NO;
 }
 
 - (void)kbChanged:(NSNotification *)n {
     NSValue *val = n.userInfo[UIKeyboardFrameEndUserInfoKey];
     if (!val) return;
-    CGRect endRect = val.CGRectValue;
-    CGFloat screenH = self.window.bounds.size.height;
-    _imeBottomPt = MAX(0.0, screenH - endRect.origin.y);
-    [self pushInsets];
+    CGRect screenRect = val.CGRectValue;
+    CGRect localRect = [self convertRect:screenRect fromView:nil];
+    CGRect overlap = CGRectIntersection(self.bounds, localRect);
+    // Ignore floating/undocked iPad keyboards that do not span full width or dock to bottom
+    BOOL isFloating = !CGRectIsEmpty(overlap) &&
+        (overlap.size.width < self.bounds.size.width * 0.88 ||
+         CGRectGetMaxY(localRect) < self.bounds.size.height - 2.0);
+    _imeBottomPt = (CGRectIsEmpty(overlap) || isFloating) ? 0.0 : MAX(0.0, self.bounds.size.height - overlap.origin.y);
+    [self pushFoldWindow];
 }
 
 - (void)kbHidden:(NSNotification *)n {
     (void)n;
     _imeBottomPt = 0.0;
-    [self pushInsets];
+    [self pushFoldWindow];
 }
 
-- (void)pushInsets {
+- (void)pushFoldWindow {
     if (!_handle || _trapped) return;
+    CGSize sz = _size;
+    if (sz.width < 1 || sz.height < 1) {
+        sz = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
+    }
+    if (sz.width < 1 || sz.height < 1) return;
     UIEdgeInsets ins = self.safeAreaInsets;
-    (void)jchess_ios_set_insets(
-        _handle,
-        (float)ins.top,
-        (float)ins.bottom,
-        (float)ins.left,
-        (float)ins.right,
-        (float)_imeBottomPt
+    float wPt = (float)sz.width;
+    float hPt = (float)sz.height;
+    float top = (float)ins.top;
+    float bot = (float)ins.bottom;
+    float left = (float)ins.left;
+    float right = (float)ins.right;
+    float ime = (float)_imeBottomPt;
+    uint8_t posture = 0, axis = 0, occ = 0;
+    float hx = 0.0f, hy = 0.0f, hw = 0.0f, hh = 0.0f;
+
+#if DEBUG
+    NSString *fixture = NSProcessInfo.processInfo.environment[@"JCHESS_IOS_FOLD_FIXTURE"];
+    if (fixture.length > 0) {
+        if ([fixture isEqualToString:@"book"]) {
+            posture = 1; axis = 1; occ = 2;
+            hw = 24.0f; hh = hPt; hx = (wPt - hw) * 0.5f; hy = 0.0f;
+        } else if ([fixture isEqualToString:@"tabletop"]) {
+            posture = 2; axis = 2; occ = 2;
+            hw = wPt; hh = 24.0f; hx = 0.0f; hy = (hPt - hh) * 0.5f;
+        }
+    }
+#endif
+
+    _foldRevision += 1;
+    (void)jchess_ios_set_fold_window(
+        _handle, _foldRevision,
+        wPt, hPt, top, bot, left, right, ime,
+        posture, axis, occ, hx, hy, hw, hh,
+        (uint64_t)(CACurrentMediaTime() * 1e9)
     );
     uint32_t tc = blood_last_trap_code();
     if (tc != 0) {
         const char *msg = blood_last_trap_msg();
-        NSLog(@"jchess iOS FFI trap in jchess_ios_set_insets: code=%u msg=%s", tc, msg ? msg : "");
+        NSLog(@"jchess iOS FFI trap in jchess_ios_set_fold_window: code=%u msg=%s", tc, msg ? msg : "");
         _trapped = YES;
         _link.paused = YES;
+        return;
     }
+    if (_link) _link.paused = NO;
 }
 
 - (void)safeAreaInsetsDidChange {
     [super safeAreaInsetsDidChange];
-    [self pushInsets];
+    [self pushFoldWindow];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
-    CGFloat scale = self.window.screen.scale;
-    if (_suspended || _trapped || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
+    CGFloat scale = self.traitCollection.displayScale;
+    if (scale <= 0) scale = self.window.screen.scale;
+    if (scale <= 0) scale = 2.0;
+    if (_suspended || _trapped || !self.window || size.width < 1 || size.height < 1) return;
     if (_handle && _renderer && CGSizeEqualToSize(_size, size) && _scale == scale) return;
+    if (_finger) {
+        [self point:UI_EV_BLUR at:_origin];
+    }
     _finger = nil;
     _controlDrag = NO;
     _dragging = NO;
@@ -399,14 +442,14 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     }
     _size = size;
     _scale = scale;
-    [self pushInsets];
+    [self pushFoldWindow];
     [self send:JcResize mods:0 a:jcFixed(size.width) b:jcFixed(size.height) text:nil];
     [self send:JcTick mods:0 a:jcFixed(size.width) b:jcFixed(size.height) text:nil];
 }
 
 - (void)tick:(CADisplayLink *)link {
     (void)link;
-    [self send:_retry ? JcResize : JcTick mods:0 a:jcFixed(_size.width) b:jcFixed(_size.height) text:nil];
+    [self send:JcTick mods:0 a:jcFixed(_size.width) b:jcFixed(_size.height) text:nil];
 }
 
 - (NSRange)selection {
@@ -674,6 +717,18 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
         return UIInterfaceOrientationMaskAll;
     }
     return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull ctx) {
+        (void)ctx;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+        [CATransaction commit];
+    } completion:nil];
 }
 
 - (void)viewDidLoad {

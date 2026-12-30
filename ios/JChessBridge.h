@@ -36,6 +36,15 @@ uint32_t jchess_ios_event(
     const uint8_t *text, size_t text_len
 );
 bool     jchess_ios_set_insets(uint64_t handle, float top, float bottom, float left, float right, float ime_bottom);
+bool     jchess_ios_set_fold_window(
+    uint64_t handle,
+    uint64_t revision,
+    float width_pt, float height_pt,
+    float top, float bottom, float left, float right, float ime_bottom,
+    uint8_t posture_code, uint8_t axis_code, uint8_t occlusion_code,
+    float hinge_x, float hinge_y, float hinge_w, float hinge_h,
+    uint64_t t_ns
+);
 bool     jchess_ios_apply_maia2_payload(uint64_t handle, const uint8_t *payload, size_t payload_len);
 uint64_t jchess_ios_snapshot(uint64_t handle, uint8_t *out, size_t out_len);
 uint64_t jchess_ios_peek_effect_len(uint64_t handle);
