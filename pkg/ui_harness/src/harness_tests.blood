@@ -923,3 +923,63 @@ test "e2e_break_ui_137_to_143_deep_plies_and_saved_games_scroll" {
     }
     assert found_break == 7u64
 }
+
+@tag("native_ui")
+test "broadcast_pin_geometry_strip_bounds_and_hit_ownership" {
+    let catalog = build_state_catalog()
+    let target_opt: Option<UiStateSpec> = .None
+    for sp in catalog {
+        if sp.id == "148_desktop_broadcast_boards_porcelain_light" {
+            target_opt = .Some(sp.clone())
+            break
+        }
+    }
+    let .Some(spec) = target_opt else { assert false; return }
+    let (vw, vh, _) = spec.viewport.dims()
+    let app = build_app(spec)
+    let drv = E2EDriver.open(vw, vh, ui_chess.LayoutMode.Desktop, true)
+    drv.app = move app
+    let _ = drv.step()
+
+    let vp = ui.Id.root().child("viewport")
+    let land = vp.child("desk_shell").child("root_land")
+    let board_id = land.child("board_col").child("board_row").child("board_stack").child("board")
+    let strip_id = land.child("board_col").child("bc_active_strip")
+    let pin0_id = land.child("desk_left_wrap").child("desk_left").child("dl_scroll").child("bc_brd").index(0u64).child("bc_bh").child("bc_bp_0")
+
+    // 1. Pin button geometry MUST be >= 24dp tall (never crushed by 18dp row)
+    let pin_rect_opt = drv.rect_of(pin0_id)
+    assert pin_rect_opt.is_some()
+    if pin_rect_opt is .Some(pr) {
+        assert pr.h >= 24.0
+        assert pr.w >= 28.0
+    }
+
+    // 2. Active broadcast strip MUST be bounded to board width
+    let strip_opt = drv.rect_of(strip_id)
+    let board_opt = drv.rect_of(board_id)
+    assert strip_opt.is_some() && board_opt.is_some()
+    if strip_opt is .Some(sr) && board_opt is .Some(br) {
+        assert sr.w <= br.w + 1.0
+        assert sr.h >= 30.0
+    }
+
+    // 3. Clicking Pin button toggles pin WITHOUT changing selected board or emitting FetchBroadcastBoardPgn!
+    let _ = drv.app.drain_host_effects()
+    let sel_before = drv.app.broadcast.active_board_key()
+    assert drv.click_id(pin0_id)
+    assert drv.app.broadcast.pinned_board_ids.contains("gm1")
+    assert drv.app.broadcast.active_board_key() == sel_before
+    let effs_after_pin = drv.app.drain_host_effects()
+    for e in move effs_after_pin {
+        assert !(e is ui_chess.HostEffect.FetchBroadcastBoardPgn { .. })
+    }
+
+    // 4. Layout lint with ContentOverflow & ClipSlice MUST be clean on Porcelain Light broadcast
+    let findings = ui.lint_layout(drv.scene, ui.LayoutLintConfig { theme: ui.tokens.Theme.Light, check_viewport_read: false, check_text_below_6pt: true })
+    for f in findings {
+        assert f.rule != ui.LayoutRule.ZeroSizeInteractive
+        assert f.rule != ui.LayoutRule.DuplicateSiblingKey
+        assert f.rule != ui.LayoutRule.ClipSlice
+    }
+}

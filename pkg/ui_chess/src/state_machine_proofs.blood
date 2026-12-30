@@ -1082,7 +1082,7 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
     assert app.apply_broadcast_board_pgn(req1, "1. e4 e5 2. Nf3 Nc6 *", true)
     assert app.broadcast.is_browsing()
     assert app.broadcast.active_live_head() == .Some(4u64)
-    assert app.broadcast.streaming
+    assert app.broadcast.link.is_live_or_connecting()
     assert app.tree.nodes[1u64].san == "e4"
     assert app.tree.cursor == 4u64
     assert !app.storage_dirty
@@ -1145,7 +1145,7 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
     let req2 = app.enter_broadcast_board("rnd1", "brd2")
     assert app.apply_broadcast_board_pgn(req2, "1. c4 e5 *", false)
     assert app.broadcast.session is BroadcastSession.ViewingFinished { .. }
-    assert !app.broadcast.streaming
+    assert !app.broadcast.link.is_live_or_connecting()
     assert check_invariants(app).is_empty()
     app.update(Msg.BroadcastSaveAsAnalysisGame)
     assert !app.broadcast.is_active()
@@ -1457,5 +1457,168 @@ test "verify_network_admission_and_metered_download_proof" {
     bad.in_flight = true
     let broken = Vec.new<verify.FailureId>()
     NetAdmissionSmModel {}.check(bad, mut broken)
+    assert !broken.is_empty()
+}
+
+// ============================================================================
+// Model 7: Round-Scoped Persistent Broadcast Stream State Machine Proof
+// (2 rounds x 2 boards, deadlock: true, negative mutant control)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BroadcastStreamSmState {
+    pub active_round: u8        // 0=none, 1=r1, 2=r2
+    pub active_board: u8        // 0=none, 1=b1, 2=b2
+    pub session_phase: u8       // 0=Detached, 1=Loading, 2=Following, 3=Finished
+    pub link_phase: u8          // 0=Idle, 1=Connecting, 2=Live, 3=Reconnecting
+    pub has_stash: bool
+    pub orphan_stash_err: bool
+    pub stale_apply_err: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BroadcastStreamSmAction {
+    SelectBoard { round_id: u8, board_id: u8 }
+    BoardPgnOk { ongoing: bool }
+    BoardPgnFail
+    StreamEvent { round_id: u8, board_id: u8 }
+    StreamEof
+    RateLimited429
+    ReconnectTick
+    GameFinished
+    Detach
+}
+
+@derive(Copy)
+pub struct BroadcastStreamSmModel {}
+
+impl verify.Model<BroadcastStreamSmState, BroadcastStreamSmAction> for BroadcastStreamSmModel {
+    fn init(_m: BroadcastStreamSmModel, mut out: Vec<BroadcastStreamSmState>) {
+        out.push(BroadcastStreamSmState {
+            active_round: 0u8,
+            active_board: 0u8,
+            session_phase: 0u8,
+            link_phase: 0u8,
+            has_stash: false,
+            orphan_stash_err: false,
+            stale_apply_err: false,
+        })
+    }
+
+    fn actions(_m: BroadcastStreamSmModel, s: BroadcastStreamSmState, mut out: Vec<BroadcastStreamSmAction>) {
+        out.push(BroadcastStreamSmAction.SelectBoard { round_id: 1u8, board_id: 1u8 })
+        out.push(BroadcastStreamSmAction.SelectBoard { round_id: 1u8, board_id: 2u8 })
+        out.push(BroadcastStreamSmAction.SelectBoard { round_id: 2u8, board_id: 1u8 })
+        if s.session_phase == 1u8 {
+            out.push(BroadcastStreamSmAction.BoardPgnOk { ongoing: true })
+            out.push(BroadcastStreamSmAction.BoardPgnOk { ongoing: false })
+            out.push(BroadcastStreamSmAction.BoardPgnFail)
+        }
+        if s.link_phase == 1u8 || s.link_phase == 2u8 {
+            out.push(BroadcastStreamSmAction.StreamEvent { round_id: s.active_round, board_id: 1u8 })
+            out.push(BroadcastStreamSmAction.StreamEvent { round_id: s.active_round, board_id: 2u8 })
+            out.push(BroadcastStreamSmAction.StreamEof)
+            out.push(BroadcastStreamSmAction.RateLimited429)
+        }
+        if s.link_phase == 3u8 {
+            out.push(BroadcastStreamSmAction.ReconnectTick)
+        }
+        if s.session_phase == 2u8 {
+            out.push(BroadcastStreamSmAction.GameFinished)
+        }
+        if s.session_phase != 0u8 {
+            out.push(BroadcastStreamSmAction.Detach)
+        }
+    }
+
+    fn step(_m: BroadcastStreamSmModel, s: BroadcastStreamSmState, a: BroadcastStreamSmAction) -> Option<BroadcastStreamSmState> {
+        let n = s
+        match a {
+            BroadcastStreamSmAction.SelectBoard { round_id, board_id } => {
+                if n.active_round != round_id {
+                    n.link_phase = 0u8
+                }
+                n.active_round = round_id
+                n.active_board = board_id
+                n.session_phase = 1u8
+                n.has_stash = true
+            },
+            BroadcastStreamSmAction.BoardPgnOk { ongoing } => {
+                if ongoing {
+                    n.session_phase = 2u8
+                    if n.link_phase == 0u8 {
+                        n.link_phase = 1u8
+                    }
+                } else {
+                    n.session_phase = 3u8
+                }
+            },
+            BroadcastStreamSmAction.BoardPgnFail => {
+                // Always restore stash via detach_broadcast_session(true)
+                n.active_round = 0u8
+                n.active_board = 0u8
+                n.session_phase = 0u8
+                n.link_phase = 0u8
+                n.has_stash = false
+            },
+            BroadcastStreamSmAction.StreamEvent { round_id, .. } => {
+                if round_id == n.active_round && (n.link_phase == 1u8 || n.link_phase == 2u8) {
+                    n.link_phase = 2u8
+                }
+            },
+            BroadcastStreamSmAction.StreamEof => {
+                n.link_phase = 3u8
+            },
+            BroadcastStreamSmAction.RateLimited429 => {
+                n.link_phase = 3u8
+            },
+            BroadcastStreamSmAction.ReconnectTick => {
+                n.link_phase = 1u8
+            },
+            BroadcastStreamSmAction.GameFinished => {
+                // Finishing selected board keeps round link alive for other ongoing boards!
+                n.session_phase = 3u8
+            },
+            BroadcastStreamSmAction.Detach => {
+                n.active_round = 0u8
+                n.active_board = 0u8
+                n.session_phase = 0u8
+                n.link_phase = 0u8
+                n.has_stash = false
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: BroadcastStreamSmModel, s: BroadcastStreamSmState, mut broken: Vec<verify.FailureId>) {
+        if s.session_phase == 0u8 && s.has_stash {
+            broken.push(verify.FailureId.invariant("bc_stream_sm", verify.FailureKind.Custom("orphan_stash_on_detach")))
+        }
+        if s.session_phase != 0u8 && !s.has_stash {
+            broken.push(verify.FailureId.invariant("bc_stream_sm", verify.FailureKind.Custom("missing_stash_while_active")))
+        }
+        if s.session_phase == 0u8 && s.link_phase != 0u8 {
+            broken.push(verify.FailureId.invariant("bc_stream_sm", verify.FailureKind.Custom("live_link_while_detached")))
+        }
+        if s.orphan_stash_err || s.stale_apply_err {
+            broken.push(verify.FailureId.invariant("bc_stream_sm", verify.FailureKind.Custom("broken_stream_transition")))
+        }
+    }
+}
+
+test "verify_broadcast_stream_state_machine_proof_with_deadlock_and_mutant" {
+    let sp = verify.spec<BroadcastStreamSmModel, BroadcastStreamSmState, BroadcastStreamSmAction>(BroadcastStreamSmModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: true })
+    assert res.is_exhausted()
+    assert res.states_len() >= 20u64
+
+    // Negative mutant control: direct `session = Detached` without clearing stash MUST fail `orphan_stash_on_detach`
+    let init_st = Vec.new<BroadcastStreamSmState>()
+    BroadcastStreamSmModel {}.init(mut init_st)
+    let mutant = init_st[0u64]
+    mutant.session_phase = 0u8
+    mutant.has_stash = true
+    let broken = Vec.new<verify.FailureId>()
+    BroadcastStreamSmModel {}.check(mutant, mut broken)
     assert !broken.is_empty()
 }

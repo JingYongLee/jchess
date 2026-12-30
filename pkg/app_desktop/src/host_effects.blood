@@ -226,6 +226,18 @@ priv struct DesktopBleBridge {
     pub acc: str
 }
 
+/// Long-lived round-scoped streaming bridge for `GET /api/stream/broadcast/round/{round_id}.pgn`.
+/// Bound to immutable `(session_epoch, stream_gen, round_id)` with monotonic `next_seq`.
+priv struct DesktopBroadcastStream {
+    pub child: std.sys.IoChild
+    pub buf: std.bytes.Bytes
+    pub acc: str
+    pub session_epoch: u64
+    pub stream_gen: u64
+    pub round_id: str
+    pub next_seq: u64
+}
+
 /// Bounded non-blocking worker pool (one slot per network/OAuth lane) backed by `std.sys.spawn_io`.
 /// Keeps the Desktop UI render thread responsive while network/OAuth requests run.
 pub struct DesktopAsyncJobs {
@@ -247,7 +259,8 @@ pub struct DesktopAsyncJobs {
     priv broadcast_live_req: Option<ui_chess.BroadcastReqId> = .None
     priv broadcast_live_is_poll: bool = false
     priv broadcast_live_next_poll_ns: u64 = 0u64
-    priv broadcast_live_backoff_ns: u64 = 3_000_000_000u64
+    priv broadcast_live_backoff_ns: u64 = 60_000_000_000u64
+    priv broadcast_stream: Option<DesktopBroadcastStream> = .None
     priv ble_bridge: Option<DesktopBleBridge> = .None
     priv maia2: Option<AsyncHelperJob> = .None
     priv maia2_pending_fen: str = ""
@@ -648,6 +661,260 @@ priv fn send_ble_bridge_line(
     }
 }
 
+priv fn consume_bc_stream_opt(move opt: Option<DesktopBroadcastStream>) needs { std.sys.Process } {
+    match move opt {
+        .Some(DesktopBroadcastStream { child, .. }) => child.abort(),
+        .None => {},
+    }
+}
+
+priv fn abort_broadcast_stream(mut jobs: DesktopAsyncJobs) needs { std.sys.Process } {
+    let old = std.mem.replace(mut jobs.broadcast_stream, .None)
+    consume_bc_stream_opt(move old)
+}
+
+priv fn decode_b64_pgn_strict(b64: str) -> Option<str> {
+    let decoded_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(bytes) = decoded_opt else { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn spawn_broadcast_stream(
+    mut jobs: DesktopAsyncJobs,
+    assets_dir: str,
+    session_epoch: u64,
+    stream_gen: u64,
+    round_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    abort_broadcast_stream(mut jobs)
+    let .Some(helper) = resolve_helper_path(assets_dir) else { return false }
+    let cmd = std.sys.command("python3")
+    cmd.args.push(helper)
+    cmd.args.push("broadcast_round_stream")
+    cmd.args.push(round_id.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => {
+            let prev = std.mem.replace(
+                mut jobs.broadcast_stream,
+                .Some(DesktopBroadcastStream {
+                    child: move child,
+                    buf: std.bytes.Bytes.new(),
+                    acc: "",
+                    session_epoch,
+                    stream_gen,
+                    round_id: round_id.clone(),
+                    next_seq: 1u64,
+                }),
+            )
+            consume_bc_stream_opt(move prev)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn poll_broadcast_stream(
+    mut jobs: DesktopAsyncJobs,
+    mut app: ui_chess.BoardApp,
+    assets_dir: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let changed = false
+    // 1. Reconcile stream lifecycle against `app.broadcast.link` & `stream_round_id`
+    let want_round = app.broadcast.stream_round_id.clone()
+    let should_hold_stream = !want_round.is_empty() && app.broadcast.link.is_live_or_connecting()
+    let need_respawn = match app.broadcast.link {
+        ui_chess.BroadcastLinkState.Reconnecting { next_due_ns, .. } => {
+            !want_round.is_empty() && now_ns >= next_due_ns
+        },
+        _ => false,
+    }
+    if need_respawn {
+        app.broadcast.link = ui_chess.BroadcastLinkState.Connecting
+        let _ = app.broadcast.next_req(ui_chess.BroadcastReqKind.LiveStream, want_round, "")
+        if !spawn_broadcast_stream(mut jobs, assets_dir, app.broadcast.session_epoch, app.broadcast.live_gen, want_round) {
+            let err_req = ui_chess.BroadcastReqId {
+                session_epoch: app.broadcast.session_epoch,
+                gen: app.broadcast.live_gen,
+                kind: ui_chess.BroadcastReqKind.LiveStream,
+                round_id: want_round.clone(),
+                board_id: "",
+                seq: 0u64,
+            }
+            let _ = app.apply_broadcast_stream_error(err_req, "NET", 0u64, now_ns)
+            changed = true
+        }
+    } else if !should_hold_stream {
+        if jobs.broadcast_stream.is_some() {
+            abort_broadcast_stream(mut jobs)
+        }
+        return changed
+    } else {
+        let cur_matches = match jobs.broadcast_stream {
+            .Some(st) => st.session_epoch == app.broadcast.session_epoch
+                && st.stream_gen == app.broadcast.live_gen
+                && st.round_id == want_round,
+            .None => false,
+        }
+        if !cur_matches {
+            if !spawn_broadcast_stream(mut jobs, assets_dir, app.broadcast.session_epoch, app.broadcast.live_gen, want_round) {
+                let err_req = ui_chess.BroadcastReqId {
+                    session_epoch: app.broadcast.session_epoch,
+                    gen: app.broadcast.live_gen,
+                    kind: ui_chess.BroadcastReqKind.LiveStream,
+                    round_id: want_round.clone(),
+                    board_id: "",
+                    seq: 0u64,
+                }
+                let _ = app.apply_broadcast_stream_error(err_req, "NET", 0u64, now_ns)
+                return true
+            }
+        }
+    }
+
+    // 2. Non-blocking stdout drain with bounded per-frame budget (up to 8 frames per tick)
+    let cur = std.mem.replace(mut jobs.broadcast_stream, .None)
+    let .Some(st) = move cur else { return changed }
+    let eof = false
+    let reads = 0u32
+    while reads < 8u32 {
+        st.buf.clear()
+        let n_opt: Option<u64> = try {
+            .Some(st.child.read_stdout_within(mut st.buf, 0u64)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut { .None } else { .Some(0u64) }
+            }
+        }
+        match n_opt {
+            .None => { break },
+            .Some(0u64) => {
+                eof = true
+                break
+            },
+            .Some(_) => {
+                let chunk = std.text.from_utf8_lossy(st.buf.view_of())
+                st.acc = "${st.acc}${chunk}"
+                if st.acc.len() > 2_097_152u64 {
+                    let cut_i = try { st.acc.find("\n")? } catch { std.NotFound => st.acc.len() }
+                    st.acc = if cut_i + 1u64 < st.acc.len() { st.acc[cut_i + 1u64..st.acc.len()].clone() } else { "" }
+                }
+            },
+        }
+        reads = reads + 1u32
+    }
+
+    let frames_done = 0u32
+    let stream_closed_by_frame = false
+    while frames_done < 8u32 {
+        let nl_opt: Option<u64> = try { .Some(st.acc.find("\n")?) } catch { std.NotFound => .None }
+        let .Some(nl) = nl_opt else { break }
+        let line = st.acc[0u64..nl].trim().clone()
+        st.acc = if nl + 1u64 < st.acc.len() { st.acc[nl + 1u64..st.acc.len()].clone() } else { "" }
+        if line.is_empty() {
+            continue
+        }
+        frames_done = frames_done + 1u32
+        if line.starts_with("BC_STREAM_GAME|") {
+            let rest = line[15u64..line.len()].clone()
+            let bar_opt: Option<u64> = try { .Some(rest.find("|")?) } catch { std.NotFound => .None }
+            if bar_opt is .Some(bar) {
+                let bid = rest[0u64..bar].trim().clone()
+                let b64 = rest[bar + 1u64..rest.len()].trim().clone()
+                if decode_b64_pgn_strict(b64) is .Some(pgn) {
+                    let seq = st.next_seq
+                    st.next_seq = st.next_seq + 1u64
+                    let req = ui_chess.BroadcastReqId {
+                        session_epoch: st.session_epoch,
+                        gen: st.stream_gen,
+                        kind: ui_chess.BroadcastReqKind.LiveStream,
+                        round_id: st.round_id.clone(),
+                        board_id: bid,
+                        seq,
+                    }
+                    if app.apply_broadcast_stream_game(req, pgn, now_ns) {
+                        changed = true
+                    }
+                }
+            }
+        } else if line.starts_with("BC_STREAM_ERR|") {
+            let parts = line.split("|")
+            let code = if parts.len() >= 2u64 { parts[1u64].trim().clone() } else { "NET" }
+            let retry_s = if parts.len() >= 3u64 { std.num.parse_u64(parts[2u64].trim()) ?? 0u64 } else { 0u64 }
+            let req = ui_chess.BroadcastReqId {
+                session_epoch: st.session_epoch,
+                gen: st.stream_gen,
+                kind: ui_chess.BroadcastReqKind.LiveStream,
+                round_id: st.round_id.clone(),
+                board_id: "",
+                seq: st.next_seq,
+            }
+            if app.apply_broadcast_stream_error(req, code, retry_s, now_ns) {
+                changed = true
+            }
+            stream_closed_by_frame = true
+            break
+        } else if line == "BC_STREAM_EOF" {
+            let req = ui_chess.BroadcastReqId {
+                session_epoch: st.session_epoch,
+                gen: st.stream_gen,
+                kind: ui_chess.BroadcastReqKind.LiveStream,
+                round_id: st.round_id.clone(),
+                board_id: "",
+                seq: st.next_seq,
+            }
+            if app.apply_broadcast_stream_eof(req, now_ns) {
+                changed = true
+            }
+            stream_closed_by_frame = true
+            break
+        }
+    }
+
+    if eof || stream_closed_by_frame {
+        let DesktopBroadcastStream { child, session_epoch, stream_gen, round_id, next_seq, .. } = move st
+        child.abort()
+        if !stream_closed_by_frame {
+            let req = ui_chess.BroadcastReqId {
+                session_epoch,
+                gen: stream_gen,
+                kind: ui_chess.BroadcastReqKind.LiveStream,
+                round_id,
+                board_id: "",
+                seq: next_seq,
+            }
+            if app.apply_broadcast_stream_eof(req, now_ns) {
+                changed = true
+            }
+        }
+    } else {
+        let prev = std.mem.replace(mut jobs.broadcast_stream, .Some(move st))
+        consume_bc_stream_opt(move prev)
+    }
+    changed
+}
+
 priv fn poll_ble_bridge(mut jobs: DesktopAsyncJobs, mut app: ui_chess.BoardApp) -> bool needs { std.sys.Process } {
     let cur = std.mem.replace(mut jobs.ble_bridge, .None)
     let .Some(br) = move cur else { return false }
@@ -779,20 +1046,22 @@ pub fn DesktopAsyncJobs.poll(
         let is_poll = jobs.broadcast_live_is_poll
         if std.mem.replace(mut jobs.broadcast_live_req, .None) is .Some(req) {
             let trimmed = payload.trim()
-            if trimmed == "BC_ERR|429" {
-                jobs.broadcast_live_backoff_ns = std.num.min(jobs.broadcast_live_backoff_ns * 2u64, 60_000_000_000u64)
+            if trimmed == "BC_ERR|429" || trimmed.starts_with("BC_ERR|429|") {
+                let parts = trimmed.split("|")
+                let retry_s = if parts.len() >= 3u64 { std.num.parse_u64(parts[2u64].trim()) ?? 60u64 } else { 60u64 }
+                let delay_s = if retry_s >= 60u64 { retry_s } else { 60u64 }
+                jobs.broadcast_live_backoff_ns = delay_s * 1_000_000_000u64
                 jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
                 app.broadcast.status_note = "Lichess rate limit reached. Try again in a minute."
                 changed = true
             } else if trimmed == "BC_ERR|BOARD_NOT_FOUND" || trimmed.starts_with("BC_ERR|") || trimmed.is_empty() {
-                app.broadcast.streaming = false
                 app.broadcast.status_note = if trimmed == "BC_ERR|BOARD_NOT_FOUND" {
                     "Selected broadcast board not found in round PGN"
                 } else {
                     "Unable to load broadcast board (offline or server error)"
                 }
                 if !is_poll {
-                    app.broadcast.session = ui_chess.BroadcastSession.Detached
+                    app.detach_broadcast_session(true)
                 }
                 changed = true
             } else {
@@ -803,34 +1072,31 @@ pub fn DesktopAsyncJobs.poll(
                     app.apply_broadcast_board_pgn(req, trimmed, ongoing)
                 }
                 if ok {
-                    jobs.broadcast_live_backoff_ns = 3_000_000_000u64
+                    jobs.broadcast_live_backoff_ns = 60_000_000_000u64
                     jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
                     changed = true
                 }
             }
         }
     }
-    // Bounded single-flight live refresh polling while spectating OR retrying initial board load after 429
-    let need_live_or_retry = app.broadcast.streaming
-        || (app.broadcast.session is ui_chess.BroadcastSession.LoadingBoard { .. })
-    if need_live_or_retry && jobs.broadcast_live.is_none() && now_ns >= jobs.broadcast_live_next_poll_ns {
-        let board_key_opt: Option<(str, str)> = match app.broadcast.session {
-            ui_chess.BroadcastSession.LoadingBoard { round_id, board_id } => .Some((round_id.clone(), board_id.clone())),
-            _ => app.broadcast.active_board_key(),
-        }
-        if board_key_opt is .Some((rid, bid)) {
-            let is_initial_retry = app.broadcast.session is ui_chess.BroadcastSession.LoadingBoard { .. }
-            let next_seq = if is_initial_retry { 0u64 } else { app.broadcast.last_live_seq + 1u64 }
+    // Retry initial board load after 429 cooldown (ongoing live updates use persistent `DesktopBroadcastStream`)
+    if (app.broadcast.session is ui_chess.BroadcastSession.LoadingBoard { .. })
+        && jobs.broadcast_live.is_none()
+        && now_ns >= jobs.broadcast_live_next_poll_ns
+    {
+        if app.broadcast.session is ui_chess.BroadcastSession.LoadingBoard { round_id, board_id } {
+            let rid = round_id.clone()
+            let bid = board_id.clone()
             let req = ui_chess.BroadcastReqId {
                 session_epoch: app.broadcast.session_epoch,
-                gen: if is_initial_retry { app.broadcast.board_gen } else { app.broadcast.live_gen },
-                kind: if is_initial_retry { ui_chess.BroadcastReqKind.BoardPgn } else { ui_chess.BroadcastReqKind.LiveStream },
+                gen: app.broadcast.board_gen,
+                kind: ui_chess.BroadcastReqKind.BoardPgn,
                 round_id: rid.clone(),
                 board_id: bid.clone(),
-                seq: next_seq,
+                seq: 0u64,
             }
             jobs.broadcast_live_req = .Some(req)
-            jobs.broadcast_live_is_poll = !is_initial_retry
+            jobs.broadcast_live_is_poll = false
             jobs.broadcast_live_next_poll_ns = now_ns + jobs.broadcast_live_backoff_ns
             let _ = spawn_async_slot(
                 mut jobs.broadcast_live,
@@ -842,6 +1108,7 @@ pub fn DesktopAsyncJobs.poll(
             )
         }
     }
+    if poll_broadcast_stream(mut jobs, mut app, assets_dir, now_ns) { changed = true }
     if poll_ble_bridge(mut jobs, mut app) { changed = true }
     if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "", "", 0u64) {
         if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
@@ -887,7 +1154,7 @@ pub fn DesktopAsyncJobs.poll(
 }
 
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, ble_bridge, maia2, .. } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, .. } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
@@ -897,6 +1164,7 @@ pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Pr
     consume_job_opt(move broadcast_list)
     consume_job_opt(move broadcast_round)
     consume_job_opt(move broadcast_live)
+    consume_bc_stream_opt(move broadcast_stream)
     consume_ble_bridge_opt(move ble_bridge)
     consume_job_opt(move maia2)
 }
@@ -1169,10 +1437,9 @@ pub fn drain_desktop_host_effects(
                     now_ns,
                     15_000_000_000u64,
                 ) {
-                    app.broadcast.streaming = false
                     app.broadcast.status_note = "Desktop helper unavailable"
                     if !is_live_poll {
-                        app.broadcast.session = ui_chess.BroadcastSession.Detached
+                        app.detach_broadcast_session(true)
                     }
                     changed = true
                 }

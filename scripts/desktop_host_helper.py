@@ -8,6 +8,7 @@ verified weight downloads without third-party Python dependencies.
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import http.server
 import json
@@ -282,13 +283,220 @@ def _safe_slug(raw: str) -> str:
     return "".join(ch for ch in raw if ch.isalnum() or ch in "-_")
 
 
-def _bc_http_get(url: str, accept: str) -> tuple[int, str]:
+def _lichess_base_url() -> str:
+    return os.environ.get("JCHESS_LICHESS_BASE_URL", "https://lichess.org").rstrip("/")
+
+
+def _parse_retry_after(raw: str | None, floor_s: int = 60) -> int:
+    if not raw:
+        return floor_s
+    try:
+        v = int(float(raw.strip()))
+        return max(floor_s, v)
+    except Exception:
+        return floor_s
+
+
+def _bc_http_get_with_retry(url: str, accept: str, timeout: float = 12.0) -> tuple[int, str, int]:
     tok = load_auth().get("access_token", "").strip()
+    tokens: list[str | None] = [tok, None] if tok else [None]
+    last_code = 0
+    last_body = ""
+    last_retry = 0
+    for use_tok in tokens:
+        headers = {"Accept": accept, "User-Agent": USER_AGENT}
+        if use_tok:
+            headers["Authorization"] = f"Bearer {use_tok}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(resp.status), resp.read().decode("utf-8", errors="replace"), 0
+        except urllib.error.HTTPError as e:
+            code = int(e.code)
+            body = e.read().decode("utf-8", errors="replace")
+            retry_s = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None, 60) if code == 429 else 0
+            last_code, last_body, last_retry = code, body, retry_s
+            if use_tok and code in (401, 403):
+                continue
+            return code, body, retry_s
+        except TimeoutError:
+            return -2, "", 0
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, TimeoutError):
+                return -2, "", 0
+            return -1, "", 0
+        except Exception:
+            return 0, "", 0
+    return last_code, last_body, last_retry
+
+
+def _bc_http_get(url: str, accept: str) -> tuple[int, str]:
+    code, body, _ = _bc_http_get_with_retry(url, accept)
+    return code, body
+
+
+def _b64_utf8(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _is_complete_pgn_game(block: str) -> bool:
+    """Returns True only if `block` has PGN headers, a blank-line separator, and a terminated movetext/result."""
+    norm = block.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not norm or not norm.startswith("["):
+        return False
+    if "\n\n" not in norm:
+        return False
+    hdr_part, move_part = norm.split("\n\n", 1)
+    if "[" not in hdr_part or "]" not in hdr_part:
+        return False
+    mt = move_part.strip()
+    if not mt:
+        return False
+    return mt.endswith("*") or mt.endswith("1-0") or mt.endswith("0-1") or mt.endswith("1/2-1/2") or mt.endswith("½-½")
+
+
+class BroadcastPgnStreamFramer:
+    """Incremental chunk-boundary-independent PGN framer for Lichess broadcast streams.
+
+    Handles `\n\n\n` game separators, `\n\n` header/movetext boundaries, CRLF normalization,
+    whitespace keepalives (every 60s on Lichess), fragmented UTF-8 sequences, multiple games
+    per read, and rejects truncated EOF fragments.
+    """
+
+    def __init__(self) -> None:
+        self._dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._buf = ""
+
+    def feed_bytes(self, chunk: bytes) -> list[str]:
+        if not chunk:
+            return []
+        text = self._dec.decode(chunk, final=False)
+        if not text:
+            return []
+        self._buf += text.replace("\r\n", "\n").replace("\r", "\n")
+        return self._drain_complete()
+
+    def finish(self) -> list[str]:
+        tail = self._dec.decode(b"", final=True)
+        if tail:
+            self._buf += tail.replace("\r\n", "\n").replace("\r", "\n")
+        out = self._drain_complete()
+        rem = self._buf.strip()
+        self._buf = ""
+        if rem and _is_complete_pgn_game(rem):
+            out.append(rem)
+        return out
+
+    def _drain_complete(self) -> list[str]:
+        out: list[str] = []
+        while True:
+            # Strip leading whitespace keepalives when not mid-game
+            stripped = self._buf.lstrip(" \t\n")
+            if len(stripped) != len(self._buf) and not self._buf.startswith("["):
+                self._buf = stripped
+            if not self._buf:
+                break
+            sep_idx = self._buf.find("\n\n\n")
+            if sep_idx != -1:
+                cand = self._buf[:sep_idx].strip()
+                self._buf = self._buf[sep_idx + 3 :]
+                if cand and _is_complete_pgn_game(cand):
+                    out.append(cand)
+                continue
+            # Also detect a new game starting after `\n\n[` (handles 2-newline game boundaries)
+            hdr_boundary = self._buf.find("\n\n[")
+            if hdr_boundary != -1:
+                # Only treat as next-game boundary if the preceding text already contains movetext
+                prefix = self._buf[:hdr_boundary]
+                if "\n\n" in prefix:
+                    cand = prefix.strip()
+                    self._buf = self._buf[hdr_boundary + 2 :]
+                    if cand and _is_complete_pgn_game(cand):
+                        out.append(cand)
+                    continue
+            # Emit immediately if the current single game already ends with a result + double newline
+            if self._buf.endswith("\n\n") and _is_complete_pgn_game(self._buf):
+                cand = self._buf.strip()
+                self._buf = ""
+                out.append(cand)
+                continue
+            break
+        return out
+
+
+def cmd_broadcast_round_stream(round_id: str) -> int:
+    """Long-lived streaming worker for `GET /api/stream/broadcast/round/{round_id}.pgn`.
+
+    Uses a >60s read timeout (75s default) because Lichess sends whitespace keepalives every 60s.
+    Emits ASCII line-delimited frames immediately:
+      - `BC_STREAM_GAME|<board_id>|<b64_pgn>`
+      - `BC_STREAM_ERR|<code>|<retry_after>`
+      - `BC_STREAM_EOF`
+    """
+    safe_id = _safe_slug(round_id)
+    if not safe_id:
+        sys.stdout.write("BC_STREAM_ERR|400|0\n")
+        sys.stdout.flush()
+        return 0
+    try:
+        timeout_s = float(os.environ.get("JCHESS_BC_STREAM_TIMEOUT_S", "75.0"))
+    except Exception:
+        timeout_s = 75.0
+    if timeout_s <= 0.0:
+        timeout_s = 75.0
+    url = f"{_lichess_base_url()}/api/stream/broadcast/round/{safe_id}.pgn"
+    tok = load_auth().get("access_token", "").strip()
+    headers = {"Accept": "application/x-chess-pgn", "User-Agent": USER_AGENT}
     if tok:
-        code, body = http_get(url, accept=accept, token=tok)
-        if code not in (401, 403):
-            return code, body
-    return http_get(url, accept=accept, token=None)
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout_s)
+    except urllib.error.HTTPError as e:
+        code = int(e.code)
+        retry_s = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None, 60) if code == 429 else 0
+        sys.stdout.write(f"BC_STREAM_ERR|{code}|{retry_s}\n")
+        sys.stdout.flush()
+        return 0
+    except TimeoutError:
+        sys.stdout.write("BC_STREAM_ERR|TIMEOUT|0\n")
+        sys.stdout.flush()
+        return 0
+    except urllib.error.URLError as e:
+        code_s = "TIMEOUT" if isinstance(e.reason, TimeoutError) else "OFFLINE"
+        sys.stdout.write(f"BC_STREAM_ERR|{code_s}|0\n")
+        sys.stdout.flush()
+        return 0
+    except Exception:
+        sys.stdout.write("BC_STREAM_ERR|NET|0\n")
+        sys.stdout.flush()
+        return 0
+
+    framer = BroadcastPgnStreamFramer()
+    try:
+        with resp:
+            while True:
+                read_fn = getattr(resp, "read1", None)
+                chunk = read_fn(4096) if callable(read_fn) else resp.read(4096)
+                if not chunk:
+                    break
+                for game_pgn in framer.feed_bytes(chunk):
+                    bid = _extract_board_id_from_pgn(game_pgn)
+                    sys.stdout.write(f"BC_STREAM_GAME|{bid}|{_b64_utf8(game_pgn)}\n")
+                    sys.stdout.flush()
+            for game_pgn in framer.finish():
+                bid = _extract_board_id_from_pgn(game_pgn)
+                sys.stdout.write(f"BC_STREAM_GAME|{bid}|{_b64_utf8(game_pgn)}\n")
+                sys.stdout.flush()
+        sys.stdout.write("BC_STREAM_EOF\n")
+        sys.stdout.flush()
+    except TimeoutError:
+        sys.stdout.write("BC_STREAM_ERR|TIMEOUT|0\n")
+        sys.stdout.flush()
+    except Exception:
+        sys.stdout.write("BC_STREAM_ERR|NET|0\n")
+        sys.stdout.flush()
+    return 0
 
 
 def _split_pgn_games(raw_pgn: str) -> list[str]:
@@ -331,14 +539,16 @@ def _extract_board_id_from_pgn(game_pgn: str) -> str:
 
 
 def cmd_broadcast_list() -> str:
-    code, body = _bc_http_get(
-        "https://lichess.org/api/broadcast?nb=24",
+    code, body, retry_s = _bc_http_get_with_retry(
+        f"{_lichess_base_url()}/api/broadcast?nb=24",
         accept="application/x-ndjson",
     )
     if code == 429:
-        return "BC_ERR|429"
+        return f"BC_ERR|429|{retry_s}"
+    if code == -1:
+        return "BC_ERR|OFFLINE"
     if code != 200 or not body.strip():
-        return ""
+        return "BC_ERR|NET"
     rows: list[str] = []
     for raw_line in body.splitlines():
         line = raw_line.strip()
@@ -356,18 +566,24 @@ def cmd_broadcast_list() -> str:
             continue
         tour_id = _safe_slug(str(tour.get("id", "")))
         tour_slug = _safe_slug(str(tour.get("slug", ""))) or tour_id
-        tour_name = _clean_bc_field(str(tour.get("name", "")))
+        tour_name = str(tour.get("name", "")).strip()
         tier = int(tour.get("tier", 0) or 0)
+        default_round_id = _safe_slug(str(obj.get("defaultRoundId", "")))
         picked = rounds[0]
         for r in rounds:
-            if isinstance(r, dict) and r.get("ongoing"):
+            if isinstance(r, dict) and default_round_id and _safe_slug(str(r.get("id", ""))) == default_round_id:
                 picked = r
                 break
+        if not (isinstance(picked, dict) and picked.get("ongoing")):
+            for r in rounds:
+                if isinstance(r, dict) and r.get("ongoing"):
+                    picked = r
+                    break
         if not isinstance(picked, dict):
             continue
         rid = _safe_slug(str(picked.get("id", "")))
         rslug = _safe_slug(str(picked.get("slug", ""))) or rid
-        rname = _clean_bc_field(str(picked.get("name", "")))
+        rname = str(picked.get("name", "")).strip()
         starts_at = int(picked.get("startsAt", 0) or 0)
         finished_at = int(picked.get("finishedAt", 0) or 0)
         if picked.get("ongoing"):
@@ -376,13 +592,28 @@ def cmd_broadcast_list() -> str:
             status = "finished"
         else:
             status = "upcoming"
+        if not default_round_id:
+            default_round_id = rid
+        round_entries: list[str] = []
+        for r in rounds:
+            if not isinstance(r, dict):
+                continue
+            r_id = _safe_slug(str(r.get("id", "")))
+            if not r_id:
+                continue
+            r_slug = _safe_slug(str(r.get("slug", ""))) or r_id
+            r_name_b64 = _b64_utf8(str(r.get("name", "")).strip())
+            r_on = "1" if r.get("ongoing") else "0"
+            r_fin = "1" if (r.get("finished") or int(r.get("finishedAt", 0) or 0) > 0) else "0"
+            r_st = int(r.get("startsAt", 0) or 0)
+            round_entries.append(f"{r_id},{r_slug},{r_name_b64},{r_on},{r_fin},{r_st}")
         if rid and tour_name:
             rows.append(
-                f"{tour_id}~{tour_slug}~{tour_name}~{rid}~{rslug}~{rname}~{status}~{starts_at}~{finished_at}~{tier}"
+                f"{tour_id}~{tour_slug}~{_b64_utf8(tour_name)}~{rid}~{rslug}~{_b64_utf8(rname)}~{status}~{starts_at}~{finished_at}~{tier}~{default_round_id}~{';'.join(round_entries)}"
             )
         if len(rows) >= 24:
             break
-    return f"BC_LIST_V2|{'|'.join(rows)}" if rows else ""
+    return f"BC_LIST_V3|{'|'.join(rows)}" if rows else ""
 
 
 def cmd_broadcast_round_meta(tour_slug: str, round_slug: str, round_id: str) -> str:
@@ -391,35 +622,52 @@ def cmd_broadcast_round_meta(tour_slug: str, round_slug: str, round_id: str) -> 
     safe_id = _safe_slug(round_id)
     if not safe_id:
         return ""
-    code, body = _bc_http_get(
-        f"https://lichess.org/api/broadcast/{safe_tour}/{safe_round}/{safe_id}",
+    code, body, retry_s = _bc_http_get_with_retry(
+        f"{_lichess_base_url()}/api/broadcast/{safe_tour}/{safe_round}/{safe_id}",
         accept="application/json",
     )
     if code == 429:
-        return "BC_ERR|429"
+        return f"BC_ERR|429|{retry_s}"
+    if code == -1:
+        return "BC_ERR|OFFLINE"
     if code != 200 or not body.strip():
-        return ""
+        return "BC_ERR|NET"
     try:
         obj = json.loads(body)
     except Exception:
-        return ""
+        return "BC_ERR|NET"
     if not isinstance(obj, dict):
-        return ""
+        return "BC_ERR|NET"
 
     round_rows: list[str] = []
+    seen_round_ids: set[str] = set()
     raw_rounds = obj.get("rounds")
     if isinstance(raw_rounds, list):
         for r in raw_rounds:
             if not isinstance(r, dict):
                 continue
             rid = _safe_slug(str(r.get("id", "")))
+            if not rid or rid in seen_round_ids:
+                continue
+            seen_round_ids.add(rid)
             rslug = _safe_slug(str(r.get("slug", ""))) or rid
             rname = _clean_bc_field(str(r.get("name", "")))
             ongoing = "1" if r.get("ongoing") else "0"
             finished = "1" if (r.get("finished") or int(r.get("finishedAt", 0) or 0) > 0) else "0"
             starts_at = int(r.get("startsAt", 0) or 0)
-            if rid:
-                round_rows.append(f"R~{rid}~{rslug}~{rname}~{ongoing}~{finished}~{starts_at}")
+            round_rows.append(f"R~{rid}~{rslug}~{rname}~{ongoing}~{finished}~{starts_at}")
+    # Lichess `/api/broadcast/{tour}/{round}/{id}` returns singular `obj["round"]` (not `rounds`)
+    single_round = obj.get("round")
+    if isinstance(single_round, dict):
+        rid = _safe_slug(str(single_round.get("id", "")))
+        if rid and rid not in seen_round_ids:
+            seen_round_ids.add(rid)
+            rslug = _safe_slug(str(single_round.get("slug", ""))) or rid
+            rname = _clean_bc_field(str(single_round.get("name", "")))
+            ongoing = "1" if single_round.get("ongoing") else "0"
+            finished = "1" if (single_round.get("finished") or int(single_round.get("finishedAt", 0) or 0) > 0) else "0"
+            starts_at = int(single_round.get("startsAt", 0) or 0)
+            round_rows.append(f"R~{rid}~{rslug}~{rname}~{ongoing}~{finished}~{starts_at}")
 
     board_rows: list[str] = []
     raw_games = obj.get("games")
@@ -455,14 +703,16 @@ def cmd_broadcast_round_pgn(round_id: str, board_id: str = "") -> str:
     safe_board = _safe_slug(board_id)
     if not safe_id:
         return ""
-    code, body = _bc_http_get(
-        f"https://lichess.org/api/broadcast/round/{safe_id}.pgn",
+    code, body, retry_s = _bc_http_get_with_retry(
+        f"{_lichess_base_url()}/api/broadcast/round/{safe_id}.pgn",
         accept="application/x-chess-pgn",
     )
     if code == 429:
-        return "BC_ERR|429"
+        return f"BC_ERR|429|{retry_s}"
+    if code == -1:
+        return "BC_ERR|OFFLINE"
     if code != 200 or not body.strip():
-        return ""
+        return "BC_ERR|NET"
     games = _split_pgn_games(body)
     if not games:
         return body.strip()
@@ -1064,6 +1314,8 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(cmd_broadcast_round_meta(argv[2], argv[3], argv[4]))
     elif cmd == "broadcast_round_pgn" and len(argv) >= 3:
         sys.stdout.write(cmd_broadcast_round_pgn(argv[2], argv[3] if len(argv) >= 4 else ""))
+    elif cmd == "broadcast_round_stream" and len(argv) >= 3:
+        return cmd_broadcast_round_stream(argv[2])
     elif cmd == "chesscom_archives" and len(argv) >= 3:
         sys.stdout.write(cmd_chesscom_archives(argv[2]))
     elif cmd == "chesscom_games" and len(argv) >= 4:

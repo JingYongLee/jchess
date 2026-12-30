@@ -71,6 +71,76 @@ pub struct BroadcastReqId {
     pub seq: u64
 }
 
+/// Round-scoped persistent streaming link state (decoupled from selected-board `BroadcastSession`).
+@derive(Eq, Show)
+pub enum BroadcastLinkState {
+    Idle
+    Connecting
+    Live { event_seq: u64 }
+    Reconnecting { attempt: u32, next_due_ns: u64, reason: str }
+    Stopped { reason: str }
+}
+
+pub fn BroadcastLinkState.is_live_or_connecting(l: BroadcastLinkState) -> bool {
+    l is BroadcastLinkState.Connecting | BroadcastLinkState.Live { .. }
+}
+
+/// Active-board player & clock metadata stored independently of `BroadcastState.boards`
+/// so browsing other rounds or tournaments never wipes the active board's player headers.
+pub struct BroadcastActiveMeta {
+    pub round_id: str
+    pub board_id: str
+    pub white_name: str
+    pub white_title: str = ""
+    pub white_elo: u32 = 0u32
+    pub white_clock_cs: i64 = -1i64
+    pub black_name: str
+    pub black_title: str = ""
+    pub black_elo: u32 = 0u32
+    pub black_clock_cs: i64 = -1i64
+    pub status: str = "*"
+    pub white_to_move: bool = true
+    pub think_time_s: i64 = 0i64
+    pub anchored_at_ns: u64 = 0u64
+}
+
+pub fn BroadcastActiveMeta.from_row(round_id: str, row: BroadcastBoardRow) -> BroadcastActiveMeta {
+    BroadcastActiveMeta {
+        round_id: round_id.clone(),
+        board_id: row.board_id.clone(),
+        white_name: row.white_name.clone(),
+        white_title: row.white_title.clone(),
+        white_elo: row.white_elo,
+        white_clock_cs: row.white_clock_cs,
+        black_name: row.black_name.clone(),
+        black_title: row.black_title.clone(),
+        black_elo: row.black_elo,
+        black_clock_cs: row.black_clock_cs,
+        status: row.status.clone(),
+        white_to_move: row.white_to_move,
+        think_time_s: row.think_time_s,
+        anchored_at_ns: row.anchored_at_ns,
+    }
+}
+
+pub fn BroadcastActiveMeta.display_clock_cs(m: BroadcastActiveMeta, for_white: bool, now_ns: u64) -> i64 {
+    let base_cs = if for_white { m.white_clock_cs } else { m.black_clock_cs }
+    if base_cs < 0i64 {
+        return -1i64
+    }
+    if m.status != "*" || m.white_to_move != for_white {
+        return base_cs
+    }
+    let think_cs = if m.think_time_s > 0i64 { m.think_time_s * 100i64 } else { 0i64 }
+    let elapsed_cs: i64 = if m.anchored_at_ns > 0u64 && now_ns > m.anchored_at_ns {
+        ((now_ns - m.anchored_at_ns) / 10_000_000u64).to_i64()
+    } else {
+        0i64
+    }
+    let rem = base_cs - think_cs - elapsed_cs
+    if rem < 0i64 { 0i64 } else { rem }
+}
+
 /// Tournament summary row for Level 1 (Tournaments list).
 pub struct BroadcastTournamentRow {
     pub tour_id: str
@@ -83,6 +153,8 @@ pub struct BroadcastTournamentRow {
     pub starts_at_ms: i64 = 0i64
     pub finished_at_ms: i64 = 0i64
     pub tier: u8 = 0u8
+    pub default_round_id: str = ""
+    pub rounds: Vec<BroadcastRoundTab> = Vec.new<BroadcastRoundTab>()
 }
 
 /// Round tab entry for Level 2 (Round selector within a tournament).
@@ -149,7 +221,11 @@ pub struct BroadcastState {
     pub live_gen: u64 = 0u64
     pub last_live_seq: u64 = 0u64
     pub stale_drops: u64 = 0u64
-    pub streaming: bool = false
+    pub link: BroadcastLinkState = BroadcastLinkState.Idle
+    pub stream_round_id: str = ""
+    pub active_meta: Option<BroadcastActiveMeta> = .None
+    pub round_page_offset: u64 = 0u64
+    pub last_clock_display_sec: i64 = -1i64
     pub loading_list: bool = false
     pub loading_round: bool = false
     pub search_query: str = ""
@@ -235,7 +311,16 @@ pub fn BroadcastState.accept_req(mut b: BroadcastState, req: BroadcastReqId) -> 
     }
     let gen_ok = match req.kind {
         BroadcastReqKind.List => req.gen == b.list_gen,
-        BroadcastReqKind.RoundMeta => req.gen == b.round_gen,
+        BroadcastReqKind.RoundMeta => {
+            if req.gen != b.round_gen {
+                false
+            } else {
+                match b.nav {
+                    BroadcastNav.RoundBoards { round_id, .. } => round_id == req.round_id,
+                    _ => false,
+                }
+            }
+        },
         BroadcastReqKind.BoardPgn => {
             if req.gen != b.board_gen {
                 false
@@ -247,15 +332,11 @@ pub fn BroadcastState.accept_req(mut b: BroadcastState, req: BroadcastReqId) -> 
             }
         },
         BroadcastReqKind.LiveStream => {
-            if req.gen != b.live_gen || !b.streaming || req.seq <= b.last_live_seq {
-                false
-            } else {
-                match b.session {
-                    BroadcastSession.FollowingLive { round_id, board_id, .. } => round_id == req.round_id && board_id == req.board_id,
-                    BroadcastSession.ExploringLive { round_id, board_id, .. } => round_id == req.round_id && board_id == req.board_id,
-                    _ => false,
-                }
-            }
+            req.gen == b.live_gen
+                && b.link.is_live_or_connecting()
+                && !b.stream_round_id.is_empty()
+                && req.round_id == b.stream_round_id
+                && req.seq > b.last_live_seq
         },
     }
     if !gen_ok {

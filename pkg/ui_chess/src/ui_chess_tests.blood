@@ -3196,3 +3196,89 @@ test "explorer_admission_correlation_offline_cooldown_and_metered_downloads" {
     assert app.tablebase is TablebaseState.Ready { .. }
     assert app.drain_host_effects().is_empty()
 }
+
+test "broadcast_real_pgn_golden_clock_attribution_and_reconciliation" {
+    // 1. Pre-start empty ` *` game + custom-FEN mid-game board + `[%eval]` + `[%clk]` + `1... c5` black ellipses
+    let app = BoardApp.new()
+    app.layout_mode = LayoutMode.Desktop
+    app.input_modality = InputModality.PointerDesktop
+    app.last_tick_ns = 10_000_000_000u64
+
+    // BC_LIST_V3 with base64 tournament name containing `|` and `~`, plus 2 rounds & defaultRoundId
+    let v3 = "BC_LIST_V3|t1~tata~VGF0YSB8IFN0ZWVsIH4gMjAyNg==~r9~round-9~Um91bmQgOQ==~live~100~0~5~r9~r8,round-8,Um91bmQgOA==,0,1,100;r9,round-9,Um91bmQgOQ==,1,0,200"
+    assert app.apply_broadcasts_payload(v3)
+    assert app.broadcast.tournaments.len() == 1u64
+    assert app.broadcast.tournaments[0u64].name == "Tata | Steel ~ 2026"
+    assert app.broadcast.tournaments[0u64].rounds.len() == 2u64
+
+    app.update(Msg.BroadcastSelectTournament { index: 0u64 })
+    assert app.broadcast.rounds.len() == 2u64
+    assert app.broadcast.rounds[0u64].id == "r8"
+    assert app.broadcast.rounds[1u64].id == "r9"
+
+    // Stale RoundMeta after Back MUST be rejected!
+    let stale_meta_req = app.broadcast.next_req(BroadcastReqKind.RoundMeta, "r9", "")
+    app.update(Msg.BroadcastBackToTournaments)
+    assert app.broadcast.rounds.is_empty()
+    assert !app.apply_broadcast_round_meta(stale_meta_req, "BC_ROUND_OK|R~r9~round-9~Round 9~1~0~200\n", 10_000_000_000u64)
+
+    // Re-enter tournament and load initial pre-start ` *` game
+    app.update(Msg.BroadcastSelectTournament { index: 0u64 })
+    let breq = app.enter_broadcast_board("r9", "brd1abcd")
+    let empty_pgn = "[White \"Carlsen, M\"]\n[Black \"Gukesh, D\"]\n[WhiteTitle \"GM\"]\n[WhiteElo \"2830\"]\n[Result \"*\"]\n\n*"
+    assert app.apply_broadcast_board_pgn(breq, empty_pgn, true)
+    assert app.tree.nodes[0u64].authoritative
+    assert app.broadcast.active_meta.is_some()
+
+    // Stream live move append with `[%eval]` and `[%clk]` + `1... c5` black ellipses
+    let sreq1 = BroadcastReqId {
+        session_epoch: app.broadcast.session_epoch,
+        gen: app.broadcast.live_gen,
+        kind: BroadcastReqKind.LiveStream,
+        round_id: "r9",
+        board_id: "brd1abcd",
+        seq: 1u64,
+    }
+    let live_pgn1 = "[White \"Carlsen, M\"]\n[Black \"Gukesh, D\"]\n[Result \"*\"]\n\n1. e4 { [%eval 0.25] [%clk 1:30:00] } 1... c5 { [%eval 0.30] [%clk 1:29:45] } *"
+    assert app.apply_broadcast_stream_game(sreq1, live_pgn1, 15_000_000_000u64)
+    assert app.tree.nodes.len() == 3u64
+    assert app.tree.cursor == 2u64
+    assert app.tree.nodes[1u64].authoritative && app.tree.nodes[2u64].authoritative
+    // Verify clock attribution by actual mover: White=1:30:00 (540000cs), Black=1:29:45 (538500cs)
+    if app.broadcast.active_meta is .Some(am) {
+        assert am.white_clock_cs == 540_000i64
+        assert am.black_clock_cs == 538_500i64
+        assert am.white_to_move
+    } else {
+        assert false
+    }
+
+    // 1 Hz tick in advance_play_time triggers dirty repaint when broadcast clock second changes
+    assert app.advance_play_time(16_000_000_000u64, 1000i64)
+
+    // Spectator sideline at live head MUST NOT cause identical replay to report line_changed == true!
+    let mv_nf3 = chess.parse_uci_move(app.current_position(), "g1f3")?
+    let _ = app.tree.play_move(mv_nf3)?
+    // Step back to live head (node 2) and replay identical authoritative PGN
+    let _ = app.tree.go_to(2u64)
+    let pg_same = chess.parse_pgn(live_pgn1)?
+    let rec = app.tree.reconcile_authoritative_line(pg_same.tree, true)
+    assert !rec.line_changed
+
+    // Stream game finish (`½-½` normalized to `1/2-1/2`)
+    let sreq2 = BroadcastReqId {
+        session_epoch: app.broadcast.session_epoch,
+        gen: app.broadcast.live_gen,
+        kind: BroadcastReqKind.LiveStream,
+        round_id: "r9",
+        board_id: "brd1abcd",
+        seq: 2u64,
+    }
+    let fin_pgn = "[White \"Carlsen, M\"]\n[Black \"Gukesh, D\"]\n[Result \"½-½\"]\n\n1. e4 { [%clk 1:30:00] } 1... c5 { [%clk 1:29:45] } ½-½"
+    assert app.apply_broadcast_stream_game(sreq2, fin_pgn, 20_000_000_000u64)
+    assert app.broadcast.session is BroadcastSession.ViewingFinished { .. }
+    // Save as Analysis Game clears authoritative flags and preserves `1/2-1/2` result
+    assert app.save_broadcast_as_analysis_game()
+    assert !app.tree.nodes[0u64].authoritative
+    assert !app.tree.nodes[1u64].authoritative
+}

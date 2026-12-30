@@ -920,7 +920,7 @@ priv fn is_space(b: u8) -> bool {
 }
 
 priv fn is_result_token(tok: str) -> bool {
-    tok == "1-0" || tok == "0-1" || tok == "1/2-1/2" || tok == "*"
+    tok == "1-0" || tok == "0-1" || tok == "1/2-1/2" || tok == "½-½" || tok == "*"
 }
 
 pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
@@ -1163,7 +1163,29 @@ pub fn MoveTree.reconcile_authoritative_line(
         }
     }
 
-    // 2. Clear previous authoritative flags and walk the authoritative mainline from root 0
+    // 2. Capture previous authoritative mainline path BEFORE clearing flags
+    //    so spectator sidelines at live_head do NOT falsely set `line_changed = true`
+    //    and authoritative extensions matching an existing first child ARE detected!
+    let prev_auth_path = Vec.new<u64>()
+    let pa = 0u64
+    prev_auth_path.push(0u64)
+    while pa < t.nodes.len() {
+        let next_a: Option<u64> = .None
+        for cid in t.nodes[pa].children {
+            if t.nodes[cid].authoritative {
+                next_a = .Some(cid)
+                break
+            }
+        }
+        match next_a {
+            .Some(nid) => {
+                prev_auth_path.push(nid)
+                pa = nid
+            },
+            .None => { break },
+        }
+    }
+
     let ni = 0u64
     while ni < t.nodes.len() {
         t.nodes[ni].authoritative = false
@@ -1173,6 +1195,7 @@ pub fn MoveTree.reconcile_authoritative_line(
     let line_changed = false
     let src = 0u64
     let cur = 0u64
+    let depth = 0u64
     while src < authoritative_tree.nodes.len() && !authoritative_tree.nodes[src].children.is_empty() {
         let next_src = authoritative_tree.nodes[src].children[0u64]
         let an = authoritative_tree.nodes[next_src]
@@ -1189,8 +1212,13 @@ pub fn MoveTree.reconcile_authoritative_line(
             }
             ci = ci + 1u64
         }
+        depth = depth + 1u64
         match matched {
             .Some(cid) => {
+                let was_auth_here = depth < prev_auth_path.len() && prev_auth_path[depth] == cid
+                if !was_auth_here {
+                    line_changed = true
+                }
                 // Promote authoritative edge to children[0] if it was previously a sideline
                 if matched_idx > 0u64 {
                     let ch = t.nodes[cur].children
@@ -1205,6 +1233,9 @@ pub fn MoveTree.reconcile_authoritative_line(
                     }
                     t.nodes[cur].children = reordered
                     line_changed = true
+                }
+                if !an.comment.is_empty() {
+                    t.nodes[cid].comment = an.comment.clone()
                 }
                 if !an.clk.is_empty() {
                     t.nodes[cid].clk = an.clk.clone()
@@ -1244,8 +1275,9 @@ pub fn MoveTree.reconcile_authoritative_line(
         src = next_src
     }
 
-    // 3. Detect takeback (former authoritative tail still hangs off `cur` as non-authoritative)
-    if !t.nodes[cur].children.is_empty() {
+    // 3. Detect takeback ONLY if the previous authoritative mainline extended beyond `cur`
+    //    (spectator sidelines hanging off `cur` do NOT count as a takeback!).
+    if prev_auth_path.len() > depth + 1u64 {
         line_changed = true
     }
 

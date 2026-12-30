@@ -624,7 +624,7 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
     } else if spec.populated_left_drawer >= 3u8 {
         app.desktop_sidebar_open = true
         app.desktop_sidebar_tab = 2u8
-        let _ = app.apply_broadcasts_payload("BC_LIST_V2|t1~tata-steel~Tata Steel Masters 2026~r9~round-9~Round 9~live~1700000000000~0~5|t2~candidates~FIDE Candidates~r4~round-4~Round 4~finished~1700000000000~1700010000000~5|t3~norway~Norway Chess~r1~round-1~Round 1~upcoming~1700086400000~0~5")
+        let _ = app.apply_broadcasts_payload("BC_LIST_V3|t1~tata-steel~VGF0YSBTdGVlbCBNYXN0ZXJzIDIwMjY=~r9~round-9~Um91bmQgOQ==~live~1700000000000~0~5~r9~r8,round-8,Um91bmQgOA==,0,1,1700000000000;r9,round-9,Um91bmQgOQ==,1,0,1700086400000|t2~candidates~RklERSBDYW5kaWRhdGVz~r4~round-4~Um91bmQgNA==~finished~1700000000000~1700010000000~5~r4~r4,round-4,Um91bmQgNA==,0,1,1700000000000|t3~norway~Tm9yd2F5IENoZXNz~r1~round-1~Um91bmQgMQ==~upcoming~1700086400000~0~5~r1~r1,round-1,Um91bmQgMQ==,0,0,1700086400000")
         app.broadcast.nav = ui_chess.BroadcastNav.TournamentList
         if spec.populated_left_drawer >= 4u8 {
             app.broadcast.nav = ui_chess.BroadcastNav.RoundBoards {
@@ -638,17 +638,36 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
             let mreq = app.broadcast.next_req(ui_chess.BroadcastReqKind.RoundMeta, "r9", "")
             let _ = app.apply_broadcast_round_meta(
                 mreq,
-                "BC_ROUND_OK|R~r8~round-8~Round 8~0~1~1700000000000|R~r9~round-9~Round 9~1~0~1700086400000\nB~1~gm1~Carlsen, M~GM~2830~540000~Gukesh, D~GM~2783~520000~*~1~12|B~2~gm2~Caruana, F~GM~2805~480000~Praggnanandhaa~GM~2758~510000~*~0~5",
+                "BC_ROUND_OK|R~r8~round-8~Round 8~0~1~1700000000000|R~r9~round-9~Round 9~1~0~1700086400000\nB~1~gm1~Carlsen, Magnus~GM~2830~540000~Gukesh, Dommaraju~GM~2783~520000~*~1~12|B~2~gm2~Caruana, Fabiano~GM~2805~480000~Praggnanandhaa, R~GM~2758~510000~*~0~5",
                 10_000_000_000u64,
             )
-            app.broadcast.put_eval("r9", "gm1", 0u64, 0u32, engine.Score.Cp { white_cp: 45i32 })
+            if spec.populated_left_drawer == 7u8 {
+                // 12-round tournament to test compact round pager inside 232pt drawer
+                app.broadcast.rounds.clear()
+                let r_idx = 1u64
+                while r_idx <= 12u64 {
+                    app.broadcast.rounds.push(ui_chess.BroadcastRoundTab {
+                        id: "r${r_idx}",
+                        slug: "round-${r_idx}",
+                        name: "Round ${r_idx}",
+                        ongoing: r_idx == 9u64,
+                        finished: r_idx < 9u64,
+                        starts_at_ms: 1700000000000i64,
+                    })
+                    r_idx = r_idx + 1u64
+                }
+                app.broadcast.pinned_board_ids.push("gm1")
+            }
         }
-        if spec.populated_left_drawer == 5u8 || spec.populated_left_drawer == 6u8 {
+        if spec.populated_left_drawer == 5u8 || spec.populated_left_drawer == 6u8 || spec.populated_left_drawer == 8u8 {
             let breq = app.enter_broadcast_board("r9", "gm1")
-            let _ = app.apply_broadcast_board_pgn(breq, "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 *", true)
-            if spec.populated_left_drawer == 6u8 {
-                app.update(ui_chess.Msg.StepBack)
-                app.update(ui_chess.Msg.StepBack)
+            if spec.populated_left_drawer != 8u8 {
+                let pgn_live = "[White \"Carlsen, Magnus\"]\n[Black \"Gukesh, Dommaraju\"]\n[WhiteTitle \"GM\"]\n[BlackTitle \"GM\"]\n[WhiteElo \"2830\"]\n[BlackElo \"2783\"]\n[Result \"*\"]\n\n1. e4 { [%eval 0.25] [%clk 1:30:00] } 1... e5 { [%eval 0.20] [%clk 1:29:45] } 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 { [%eval 0.45] [%clk 1:24:10] } *"
+                let _ = app.apply_broadcast_board_pgn(breq, pgn_live, true)
+                if spec.populated_left_drawer == 6u8 {
+                    app.update(ui_chess.Msg.StepBack)
+                    app.update(ui_chess.Msg.StepBack)
+                }
             }
         }
     }
@@ -2122,6 +2141,66 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
         net_status: ui_chess.NetStatus.Metered,
         confirm_action: .Some(ui_chess.ConfirmAction.DownloadOnMetered { kind: 0u8 }),
+    })
+    out.push(UiStateSpec {
+        id: "148_desktop_broadcast_boards_porcelain_light",
+        label: "Desktop Broadcast Boards (Porcelain Light + Pin/Unpin)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.BloodLight,
+        desktop_sidebar_open: true,
+        populated_left_drawer: 5u8,
+    })
+    out.push(UiStateSpec {
+        id: "149_desktop_broadcast_active_flipped",
+        label: "Desktop Active Broadcast Flipped with Player Headers",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        flipped: true,
+        desktop_sidebar_open: true,
+        populated_left_drawer: 5u8,
+    })
+    out.push(UiStateSpec {
+        id: "150_desktop_1279_broadcast_sheet",
+        label: "Desktop 1279dp Broadcast Fallback Sheet",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopBoundary1279,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.SlateBlue,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.BroadcastBrowser },
+        populated_left_drawer: 4u8,
+    })
+    out.push(UiStateSpec {
+        id: "151_desktop_halfscreen_broadcast_active",
+        label: "Desktop Halfscreen Tiled Active Broadcast Strip",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopTiled,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 5u8,
+    })
+    out.push(UiStateSpec {
+        id: "152_desktop_broadcast_12_rounds_pager",
+        label: "Desktop Broadcast 12-Round Pager & Pinned Board",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Walnut,
+        desktop_sidebar_open: true,
+        populated_left_drawer: 7u8,
+    })
+    out.push(UiStateSpec {
+        id: "153_desktop_broadcast_loading_board_disabled_save",
+        label: "Desktop Broadcast LoadingBoard (Save Disabled)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        desktop_sidebar_open: true,
+        populated_left_drawer: 8u8,
     })
 
     out

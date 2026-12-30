@@ -247,6 +247,7 @@ pub enum Msg {
     BroadcastTogglePinBoard { board_id: str }
     BroadcastTogglePinnedOnly
     BroadcastSearchChanged { query: str }
+    BroadcastStepRoundWindow { delta: i32 }
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
@@ -3311,12 +3312,131 @@ pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
     })
 }
 
+priv fn map_get_or(m: Map<str, str>, key: str, fallback: str) -> str {
+    try {
+        m.get(key)?.clone()
+    } catch {
+        std.NotFound => fallback.clone()
+    }
+}
+
+priv fn decode_b64_utf8_opt(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .Some("")
+    }
+    let decoded_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(std.bytes.of_str(raw).view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(bytes) = decoded_opt else { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn normalize_bc_status(raw: str) -> str {
+    let t = raw.trim()
+    if t == "½-½" || t == "1/2-1/2" || t == "1/2" {
+        return "1/2-1/2"
+    }
+    if t == "1-0" || t == "0-1" || t == "*" {
+        return t
+    }
+    "*"
+}
+
+/// Parses a PGN `[%clk H:MM:SS]` or `[%clk MM:SS]` string into centiseconds (or -1 if absent/invalid).
+pub fn parse_pgn_clk_to_cs(clk_str: str) -> i64 {
+    let t = clk_str.trim()
+    if t.is_empty() {
+        return -1i64
+    }
+    let parts = t.split(":")
+    if parts.len() == 3u64 {
+        let h = std.num.parse_i64(parts[0u64].trim()) ?? -1i64
+        let m = std.num.parse_i64(parts[1u64].trim()) ?? -1i64
+        let sec_f = parts[2u64].trim().split(".")
+        let s_val = std.num.parse_i64(sec_f[0u64]) ?? -1i64
+        if h < 0i64 || m < 0i64 || s_val < 0i64 {
+            return -1i64
+        }
+        let frac_cs: i64 = if sec_f.len() >= 2u64 && !sec_f[1u64].is_empty() {
+            let f_raw = sec_f[1u64]
+            if f_raw.len() == 1u64 {
+                (std.num.parse_i64(f_raw) ?? 0i64) * 10i64
+            } else {
+                std.num.parse_i64(f_raw[0u64..2u64].clone()) ?? 0i64
+            }
+        } else {
+            0i64
+        }
+        return ((h * 3600i64 + m * 60i64 + s_val) * 100i64) + frac_cs
+    }
+    if parts.len() == 2u64 {
+        let m = std.num.parse_i64(parts[0u64].trim()) ?? -1i64
+        let sec_f = parts[1u64].trim().split(".")
+        let s_val = std.num.parse_i64(sec_f[0u64]) ?? -1i64
+        if m < 0i64 || s_val < 0i64 {
+            return -1i64
+        }
+        return (m * 60i64 + s_val) * 100i64
+    }
+    -1i64
+}
+
+/// Extracts `(white_clk_cs, black_clk_cs, latest_eval, ply, white_to_move)` from a parsed mainline
+/// by attributing each `[%clk]` to the ACTUAL mover (`node.pos.side == Black` means White just moved!).
+priv fn extract_mainline_bc_telemetry(tree: chess.MoveTree) -> (i64, i64, Option<engine.Score>, u32, bool) {
+    let w_clk: i64 = -1i64
+    let b_clk: i64 = -1i64
+    let latest_ev: Option<engine.Score> = .None
+    let cur = 0u64
+    let ply = 0u32
+    while cur < tree.nodes.len() {
+        let node = tree.nodes[cur]
+        if cur > 0u64 && !node.clk.is_empty() {
+            let cs = parse_pgn_clk_to_cs(node.clk)
+            if cs >= 0i64 {
+                // After White's move, `node.pos.side` is Black; after Black's move, `node.pos.side` is White.
+                if node.pos.side == chess.Side.Black {
+                    w_clk = cs
+                } else {
+                    b_clk = cs
+                }
+            }
+        }
+        if node.eval_tag is .Some(ev) {
+            latest_ev = .Some(match ev {
+                chess.PgnEval.Cp { white_cp } => engine.Score.Cp { white_cp },
+                chess.PgnEval.Mate { white_mate } => engine.Score.Mate { white_mate },
+            })
+        }
+        if node.children.is_empty() {
+            break
+        }
+        cur = node.children[0u64]
+        ply = ply + 1u32
+    }
+    let w_to_move = if cur < tree.nodes.len() {
+        tree.nodes[cur].pos.side == chess.Side.White
+    } else {
+        true
+    }
+    (w_clk, b_clk, latest_ev, ply, w_to_move)
+}
+
 /// Detaches the active broadcast board session, invalidating all in-flight broadcast responses
 /// and optionally restoring the user's stashed durable document.
 pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
     let was_active = s.broadcast.is_active() || s.broadcast.stashed_doc.is_some()
     s.broadcast.session = BroadcastSession.Detached
-    s.broadcast.streaming = false
+    s.broadcast.link = BroadcastLinkState.Idle
+    s.broadcast.stream_round_id = ""
+    s.broadcast.active_meta = .None
+    s.broadcast.last_clock_display_sec = -1i64
     s.broadcast.session_epoch = s.broadcast.session_epoch + 1u64
     let stash = std.mem.replace(mut s.broadcast.stashed_doc, .None)
     if restore_stash && was_active {
@@ -3357,7 +3477,15 @@ pub fn BoardApp.enter_broadcast_board(mut s: BoardApp, round_id: str, board_id: 
         }
     }
     s.stash_doc_for_broadcast()
-    s.broadcast.streaming = false
+    // Snapshot active-board player/clock metadata independently of `s.broadcast.boards`
+    let found_meta: Option<BroadcastActiveMeta> = .None
+    for brd in s.broadcast.boards {
+        if brd.board_id == board_id {
+            found_meta = .Some(BroadcastActiveMeta.from_row(round_id, brd))
+            break
+        }
+    }
+    s.broadcast.active_meta = found_meta
     s.broadcast.session = BroadcastSession.LoadingBoard {
         round_id: round_id.clone(),
         board_id: board_id.clone(),
@@ -3381,14 +3509,60 @@ pub fn BoardApp.apply_broadcast_board_pgn(
     }
     s.stash_doc_for_broadcast()
     if !s.import_pgn(pgn) {
+        s.broadcast.status_note = "Could not parse broadcast PGN"
         return false
     }
-    // Advance cursor to the end of the authoritative mainline (`live_head_node_id`).
+    // Mark initial imported mainline `authoritative = true` immediately and advance to live head.
     let cur = 0u64
+    if cur < s.tree.nodes.len() {
+        s.tree.nodes[cur].authoritative = true
+    }
     while cur < s.tree.nodes.len() && !s.tree.nodes[cur].children.is_empty() {
         cur = s.tree.nodes[cur].children[0u64]
+        s.tree.nodes[cur].authoritative = true
     }
     let _ = s.tree.go_to(cur)
+    let (w_clk, b_clk, _ev, _ply, w_to_move) = extract_mainline_bc_telemetry(s.tree)
+    let status_s = normalize_bc_status(map_get_or(s.pgn_headers, "Result", if is_ongoing { "*" } else { "1/2-1/2" }))
+    // Populate or refresh `active_meta` from board list or PGN headers
+    let prev_meta = std.mem.replace(mut s.broadcast.active_meta, .None)
+    let meta = match move prev_meta {
+        .Some(existing) => {
+            let next_m = existing
+            if w_clk >= 0i64 { next_m.white_clock_cs = w_clk }
+            if b_clk >= 0i64 { next_m.black_clock_cs = b_clk }
+            next_m.status = status_s.clone()
+            next_m.white_to_move = w_to_move
+            next_m.anchored_at_ns = s.last_tick_ns
+            next_m
+        },
+        .None => {
+            let w_n = map_get_or(s.pgn_headers, "White", "White")
+            let b_n = map_get_or(s.pgn_headers, "Black", "Black")
+            let w_t = map_get_or(s.pgn_headers, "WhiteTitle", "")
+            let b_t = map_get_or(s.pgn_headers, "BlackTitle", "")
+            let w_e = std.num.parse_u32(map_get_or(s.pgn_headers, "WhiteElo", "0")) ?? 0u32
+            let b_e = std.num.parse_u32(map_get_or(s.pgn_headers, "BlackElo", "0")) ?? 0u32
+            BroadcastActiveMeta {
+                round_id: req.round_id.clone(),
+                board_id: req.board_id.clone(),
+                white_name: w_n,
+                white_title: w_t,
+                white_elo: w_e,
+                white_clock_cs: w_clk,
+                black_name: b_n,
+                black_title: b_t,
+                black_elo: b_e,
+                black_clock_cs: b_clk,
+                status: status_s,
+                white_to_move: w_to_move,
+                think_time_s: 0i64,
+                anchored_at_ns: s.last_tick_ns,
+            }
+        },
+    }
+    s.broadcast.active_meta = .Some(meta)
+
     let rev = match s.broadcast.session {
         BroadcastSession.FollowingLive { position_revision, .. } => position_revision + 1u64,
         BroadcastSession.ExploringLive { position_revision, .. } => position_revision + 1u64,
@@ -3402,8 +3576,11 @@ pub fn BoardApp.apply_broadcast_board_pgn(
             live_head_node_id: cur,
             position_revision: rev,
         }
-        s.broadcast.streaming = true
-        let _ = s.broadcast.next_req(BroadcastReqKind.LiveStream, req.round_id, req.board_id)
+        if s.broadcast.stream_round_id != req.round_id || !s.broadcast.link.is_live_or_connecting() {
+            s.broadcast.stream_round_id = req.round_id.clone()
+            s.broadcast.link = BroadcastLinkState.Connecting
+            let _ = s.broadcast.next_req(BroadcastReqKind.LiveStream, req.round_id.clone(), "")
+        }
     } else {
         s.broadcast.session = BroadcastSession.ViewingFinished {
             round_id: req.round_id.clone(),
@@ -3411,7 +3588,6 @@ pub fn BoardApp.apply_broadcast_board_pgn(
             live_head_node_id: cur,
             position_revision: rev,
         }
-        s.broadcast.streaming = false
     }
     s.storage_dirty = false
     s.cursor_dirty = false
@@ -3420,7 +3596,8 @@ pub fn BoardApp.apply_broadcast_board_pgn(
     true
 }
 
-/// Populates Tier 0 server `[%eval]` cache entries from the authoritative mainline of `s.tree`.
+/// Populates Tier 0 server `[%eval]` cache entries strictly along the authoritative mainline of `s.tree`
+/// (never walks spectator sidelines/tails).
 priv fn BoardApp.cache_broadcast_evals_from_tree(mut s: BoardApp, round_id: str, board_id: str, rev: u64) {
     let cur = 0u64
     let ply = 0u32
@@ -3435,9 +3612,295 @@ priv fn BoardApp.cache_broadcast_evals_from_tree(mut s: BoardApp, round_id: str,
         if s.tree.nodes[cur].children.is_empty() {
             break
         }
-        cur = s.tree.nodes[cur].children[0u64]
+        let next_c = s.tree.nodes[cur].children[0u64]
+        if next_c >= s.tree.nodes.len() || !s.tree.nodes[next_c].authoritative {
+            break
+        }
+        cur = next_c
         ply = ply + 1u32
     }
+}
+
+/// Updates a round's sidebar `BroadcastBoardRow` (and `active_meta` if selected) from a parsed streamed PGN.
+priv fn BoardApp.sync_broadcast_board_row_from_game(
+    mut s: BoardApp,
+    round_id: str,
+    board_id: str,
+    game: chess.PgnGame,
+    now_ns: u64,
+) {
+    let (w_clk, b_clk, latest_ev, ply, w_to_move) = extract_mainline_bc_telemetry(game.tree)
+    let status_s = normalize_bc_status(map_get_or(game.headers, "Result", "*"))
+    let w_n = map_get_or(game.headers, "White", "White")
+    let b_n = map_get_or(game.headers, "Black", "Black")
+    let w_t = map_get_or(game.headers, "WhiteTitle", "")
+    let b_t = map_get_or(game.headers, "BlackTitle", "")
+    let w_e = std.num.parse_u32(map_get_or(game.headers, "WhiteElo", "0")) ?? 0u32
+    let b_e = std.num.parse_u32(map_get_or(game.headers, "BlackElo", "0")) ?? 0u32
+
+    let viewing_same_round = match s.broadcast.nav {
+        BroadcastNav.RoundBoards { round_id: nav_rid, .. } => nav_rid == round_id,
+        _ => false,
+    }
+    if viewing_same_round && !board_id.is_empty() {
+        let found = false
+        let bi = 0u64
+        while bi < s.broadcast.boards.len() {
+            if s.broadcast.boards[bi].board_id == board_id {
+                found = true
+                let prev_ply = s.broadcast.boards[bi].ply
+                let prev_w = s.broadcast.boards[bi].white_clock_cs
+                let prev_b = s.broadcast.boards[bi].black_clock_cs
+                let prev_st = s.broadcast.boards[bi].status.clone()
+                let changed_clk_or_ply = ply != prev_ply
+                    || (w_clk >= 0i64 && w_clk != prev_w)
+                    || (b_clk >= 0i64 && b_clk != prev_b)
+                    || status_s != prev_st
+                if !w_n.is_empty() && w_n != "?" { s.broadcast.boards[bi].white_name = w_n.clone() }
+                if !b_n.is_empty() && b_n != "?" { s.broadcast.boards[bi].black_name = b_n.clone() }
+                if !w_t.is_empty() { s.broadcast.boards[bi].white_title = w_t.clone() }
+                if !b_t.is_empty() { s.broadcast.boards[bi].black_title = b_t.clone() }
+                if w_e > 0u32 { s.broadcast.boards[bi].white_elo = w_e }
+                if b_e > 0u32 { s.broadcast.boards[bi].black_elo = b_e }
+                if w_clk >= 0i64 { s.broadcast.boards[bi].white_clock_cs = w_clk }
+                if b_clk >= 0i64 { s.broadcast.boards[bi].black_clock_cs = b_clk }
+                s.broadcast.boards[bi].status = status_s.clone()
+                s.broadcast.boards[bi].white_to_move = w_to_move
+                s.broadcast.boards[bi].ply = ply
+                if latest_ev.is_some() {
+                    s.broadcast.boards[bi].eval_score = latest_ev
+                }
+                if changed_clk_or_ply {
+                    s.broadcast.boards[bi].position_revision = s.broadcast.boards[bi].position_revision + 1u64
+                    s.broadcast.boards[bi].think_time_s = 0i64
+                    s.broadcast.boards[bi].anchored_at_ns = now_ns
+                }
+                break
+            }
+            bi = bi + 1u64
+        }
+        if !found {
+            let next_num = (s.broadcast.boards.len() + 1u64).to_u32()
+            s.broadcast.boards.push(BroadcastBoardRow {
+                board_num: next_num,
+                board_id: board_id.clone(),
+                white_name: w_n.clone(),
+                white_title: w_t.clone(),
+                white_elo: w_e,
+                white_clock_cs: w_clk,
+                black_name: b_n.clone(),
+                black_title: b_t.clone(),
+                black_elo: b_e,
+                black_clock_cs: b_clk,
+                status: status_s.clone(),
+                white_to_move: w_to_move,
+                think_time_s: 0i64,
+                anchored_at_ns: now_ns,
+                position_revision: 1u64,
+                ply,
+                eval_score: latest_ev,
+            })
+        }
+    }
+
+    // Update independent active-board display metadata if this board is currently selected
+    let is_selected = match s.broadcast.active_board_key() {
+        .Some((arid, abid)) => arid == round_id && abid == board_id,
+        .None => false,
+    }
+    if is_selected {
+        let prev_active_meta = std.mem.replace(mut s.broadcast.active_meta, .None)
+        let next_meta = match move prev_active_meta {
+            .Some(prev) => {
+                let m = prev
+                let changed = (w_clk >= 0i64 && w_clk != m.white_clock_cs)
+                    || (b_clk >= 0i64 && b_clk != m.black_clock_cs)
+                    || status_s != m.status
+                    || w_to_move != m.white_to_move
+                if !w_n.is_empty() && w_n != "?" { m.white_name = w_n }
+                if !b_n.is_empty() && b_n != "?" { m.black_name = b_n }
+                if !w_t.is_empty() { m.white_title = w_t }
+                if !b_t.is_empty() { m.black_title = b_t }
+                if w_e > 0u32 { m.white_elo = w_e }
+                if b_e > 0u32 { m.black_elo = b_e }
+                if w_clk >= 0i64 { m.white_clock_cs = w_clk }
+                if b_clk >= 0i64 { m.black_clock_cs = b_clk }
+                m.status = status_s
+                m.white_to_move = w_to_move
+                if changed {
+                    m.think_time_s = 0i64
+                    m.anchored_at_ns = now_ns
+                }
+                m
+            },
+            .None => BroadcastActiveMeta {
+                round_id: round_id.clone(),
+                board_id: board_id.clone(),
+                white_name: w_n,
+                white_title: w_t,
+                white_elo: w_e,
+                white_clock_cs: w_clk,
+                black_name: b_n,
+                black_title: b_t,
+                black_elo: b_e,
+                black_clock_cs: b_clk,
+                status: status_s,
+                white_to_move: w_to_move,
+                think_time_s: 0i64,
+                anchored_at_ns: now_ns,
+            },
+        }
+        s.broadcast.active_meta = .Some(next_meta)
+    }
+}
+
+/// Applies a round-scoped streamed game frame (`BC_STREAM_GAME`).
+/// Updates all matching/new sidebar boards in `s.broadcast.boards`, and reconciles `s.tree`
+/// ONLY when `(req.round_id, req.board_id)` matches the currently selected board.
+pub fn BoardApp.apply_broadcast_stream_game(
+    mut s: BoardApp,
+    req: BroadcastReqId,
+    pgn: str,
+    now_ns: u64,
+) -> bool {
+    if !s.broadcast.accept_req(req) {
+        return false
+    }
+    s.broadcast.link = BroadcastLinkState.Live { event_seq: req.seq }
+    s.broadcast.status_note = ""
+    let parsed: Option<chess.PgnGame> = try {
+        .Some(chess.parse_pgn(pgn)?)
+    } catch {
+        chess.FenError { .. } => .None,
+        chess.NotationError { .. } => .None,
+    }
+    let .Some(game) = parsed else {
+        s.broadcast.status_note = "Broadcast PGN parse error"
+        return true
+    }
+    let status_s = normalize_bc_status(map_get_or(game.headers, "Result", "*"))
+    let is_ongoing = status_s == "*"
+    s.sync_broadcast_board_row_from_game(req.round_id.clone(), req.board_id.clone(), game, now_ns)
+
+    let is_selected = match s.broadcast.active_board_key() {
+        .Some((arid, abid)) => arid == req.round_id && abid == req.board_id,
+        .None => false,
+    }
+    if !is_selected || s.play.is_active() || s.retry_drill.is_active() {
+        return true
+    }
+    // Re-parse lightweightly for tree move (since sync consumed `game`)
+    let parsed2: Option<chess.PgnGame> = try {
+        .Some(chess.parse_pgn(pgn)?)
+    } catch {
+        chess.FenError { .. } => .None,
+        chess.NotationError { .. } => .None,
+    }
+    let .Some(game2) = parsed2 else {
+        return true
+    }
+    s.pgn_headers = game2.headers
+    let follow_live = s.broadcast.session is BroadcastSession.FollowingLive { .. }
+    let res = s.tree.reconcile_authoritative_line(game2.tree, follow_live)
+    let rev = match s.broadcast.session {
+        BroadcastSession.FollowingLive { position_revision, .. } => if res.line_changed { position_revision + 1u64 } else { position_revision },
+        BroadcastSession.ExploringLive { position_revision, .. } => if res.line_changed { position_revision + 1u64 } else { position_revision },
+        BroadcastSession.ViewingFinished { position_revision, .. } => if res.line_changed { position_revision + 1u64 } else { position_revision },
+        _ => 1u64,
+    }
+    if !is_ongoing {
+        s.broadcast.session = BroadcastSession.ViewingFinished {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: res.live_head_node_id,
+            position_revision: rev,
+        }
+    } else if follow_live || res.root_changed {
+        s.broadcast.session = BroadcastSession.FollowingLive {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: res.live_head_node_id,
+            position_revision: rev,
+        }
+    } else {
+        s.broadcast.session = BroadcastSession.ExploringLive {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: res.live_head_node_id,
+            position_revision: rev,
+        }
+    }
+    s.cache_broadcast_evals_from_tree(req.round_id, req.board_id, rev)
+    if res.cursor_moved {
+        on_cursor_navigated(mut s)
+    }
+    s.storage_dirty = false
+    s.cursor_dirty = false
+    true
+}
+
+/// Validates and applies a stream transport error or 429 rate-limit to `BroadcastLinkState`.
+pub fn BoardApp.apply_broadcast_stream_error(
+    mut s: BoardApp,
+    req: BroadcastReqId,
+    code: str,
+    retry_after_s: u64,
+    now_ns: u64,
+) -> bool {
+    if req.session_epoch != s.broadcast.session_epoch
+        || req.gen != s.broadcast.live_gen
+        || req.round_id != s.broadcast.stream_round_id
+    {
+        s.broadcast.stale_drops = s.broadcast.stale_drops + 1u64
+        return false
+    }
+    let prev_attempt = match s.broadcast.link {
+        BroadcastLinkState.Reconnecting { attempt, .. } => attempt,
+        _ => 0u32,
+    }
+    let next_attempt = prev_attempt + 1u32
+    let delay_ns: u64 = if code == "429" {
+        let secs = if retry_after_s >= 60u64 { retry_after_s } else { 60u64 }
+        secs * 1_000_000_000u64
+    } else {
+        let exp_s: u64 = if next_attempt <= 1u32 { 3u64 } else if next_attempt == 2u32 { 6u64 } else if next_attempt == 3u32 { 15u64 } else { 30u64 }
+        exp_s * 1_000_000_000u64
+    }
+    let reason = if code == "429" {
+        "Lichess rate limit reached. Retrying in a minute."
+    } else if code == "OFFLINE" {
+        "Connection interrupted — reconnecting..."
+    } else {
+        "Stream interrupted — reconnecting..."
+    }
+    s.broadcast.link = BroadcastLinkState.Reconnecting {
+        attempt: next_attempt,
+        next_due_ns: now_ns + delay_ns,
+        reason: reason.clone(),
+    }
+    s.broadcast.status_note = reason
+    true
+}
+
+/// Validates and applies a clean stream EOF to `BroadcastLinkState` (schedules bounded reconnect).
+pub fn BoardApp.apply_broadcast_stream_eof(
+    mut s: BoardApp,
+    req: BroadcastReqId,
+    now_ns: u64,
+) -> bool {
+    if req.session_epoch != s.broadcast.session_epoch
+        || req.gen != s.broadcast.live_gen
+        || req.round_id != s.broadcast.stream_round_id
+    {
+        s.broadcast.stale_drops = s.broadcast.stale_drops + 1u64
+        return false
+    }
+    s.broadcast.link = BroadcastLinkState.Reconnecting {
+        attempt: 1u32,
+        next_due_ns: now_ns + 3_000_000_000u64,
+        reason: "Stream ended — reconnecting...",
+    }
+    true
 }
 
 /// Reconciles an incoming live broadcast PGN update into the active `MoveTree` without disturbing
@@ -3461,8 +3924,10 @@ pub fn BoardApp.reconcile_broadcast_live_pgn(
         chess.NotationError { .. } => .None,
     }
     let .Some(game) = parsed else {
+        s.broadcast.status_note = "Broadcast PGN parse error"
         return false
     }
+    s.pgn_headers = game.headers
     let follow_live = s.broadcast.session is BroadcastSession.FollowingLive { .. }
     let res = s.tree.reconcile_authoritative_line(game.tree, follow_live)
     let rev = match s.broadcast.session {
@@ -3478,7 +3943,6 @@ pub fn BoardApp.reconcile_broadcast_live_pgn(
             live_head_node_id: res.live_head_node_id,
             position_revision: rev,
         }
-        s.broadcast.streaming = false
     } else if follow_live || res.root_changed {
         s.broadcast.session = BroadcastSession.FollowingLive {
             round_id: req.round_id.clone(),
@@ -3486,7 +3950,7 @@ pub fn BoardApp.reconcile_broadcast_live_pgn(
             live_head_node_id: res.live_head_node_id,
             position_revision: rev,
         }
-        s.broadcast.streaming = true
+        s.broadcast.link = BroadcastLinkState.Live { event_seq: req.seq }
     } else {
         s.broadcast.session = BroadcastSession.ExploringLive {
             round_id: req.round_id.clone(),
@@ -3494,14 +3958,13 @@ pub fn BoardApp.reconcile_broadcast_live_pgn(
             live_head_node_id: res.live_head_node_id,
             position_revision: rev,
         }
-        s.broadcast.streaming = true
+        s.broadcast.link = BroadcastLinkState.Live { event_seq: req.seq }
     }
     s.cache_broadcast_evals_from_tree(req.round_id, req.board_id, rev)
-    // Only advance focus_gen when the visible analysis position actually changed (FollowingLive or root reset);
+    // Only run full cursor invalidation when the visible analysis position actually changed (FollowingLive or root reset);
     // incoming live moves during ExploringLive NEVER restart the explorer's Tier 1 search!
     if res.cursor_moved {
-        s.analysis_inbox.advance_focus()
-        s.refresh_opening()
+        on_cursor_navigated(mut s)
     }
     s.storage_dirty = false
     s.cursor_dirty = false
@@ -3538,10 +4001,17 @@ pub fn BoardApp.sync_broadcast_cursor_mode(mut s: BoardApp) {
 /// Explicitly clones the current transient broadcast board into a durable analysis game tab
 /// and detaches the broadcast session so the user owns the game permanently.
 pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
-    if !s.broadcast.is_active() {
+    if !s.broadcast.is_active() || s.broadcast.session is BroadcastSession.LoadingBoard { .. } {
         return false
     }
-    let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*")
+    // Clear authoritative flags so the cloned durable analysis game is fully editable
+    let ni = 0u64
+    while ni < s.tree.nodes.len() {
+        s.tree.nodes[ni].authoritative = false
+        ni = ni + 1u64
+    }
+    let res_hdr = normalize_bc_status(map_get_or(s.pgn_headers, "Result", "*"))
+    let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, res_hdr)
     let bc_cur = s.tree.cursor
     let bc_title = if s.opening_name.is_empty() { "Broadcast Game" } else { s.opening_name.clone() }
     // Ensure the user's stashed durable game is preserved in `game_tabs` if tabs are active.
@@ -3582,7 +4052,7 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
 pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool {
     let trimmed = payload.trim()
     s.broadcast.loading_list = false
-    if trimmed == "BC_ERR|429" {
+    if trimmed == "BC_ERR|429" || trimmed.starts_with("BC_ERR|429|") {
         s.broadcast.status_note = "Lichess rate limit reached. Try again in a minute."
         return true
     }
@@ -3592,6 +4062,82 @@ pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool 
     }
     if trimmed.starts_with("BC_ERR|") {
         s.broadcast.status_note = "Couldn't reach Lichess broadcasts right now."
+        return true
+    }
+    if trimmed.starts_with("BC_LIST_V3|") {
+        let body = trimmed[11u64..trimmed.len()].clone()
+        let next_tours = Vec.new<BroadcastTournamentRow>()
+        let next_legacy = Vec.new<BroadcastRoundRow>()
+        for item in body.split("|") {
+            let t = item.trim().clone()
+            if t.is_empty() { continue }
+            let f = t.split("~")
+            if f.len() >= 12u64 {
+                let tour_id = f[0u64].trim().clone()
+                let tour_slug = f[1u64].trim().clone()
+                let name = decode_b64_utf8_opt(f[2u64].trim()) ?? f[2u64].trim().clone()
+                let round_id = f[3u64].trim().clone()
+                let round_slug = f[4u64].trim().clone()
+                let round_name = decode_b64_utf8_opt(f[5u64].trim()) ?? f[5u64].trim().clone()
+                let status = f[6u64].trim().clone()
+                let starts_at_ms = std.num.parse_i64(f[7u64].trim()) ?? 0i64
+                let finished_at_ms = std.num.parse_i64(f[8u64].trim()) ?? 0i64
+                let tier = (std.num.parse_u32(f[9u64].trim()) ?? 0u32).to_u8()
+                let default_round_id = f[10u64].trim().clone()
+                let rounds_raw = f[11u64].trim().clone()
+                let r_list = Vec.new<BroadcastRoundTab>()
+                if !rounds_raw.is_empty() {
+                    for rentry in rounds_raw.split(";") {
+                        let rf = rentry.split(",")
+                        if rf.len() >= 6u64 {
+                            let r_id = rf[0u64].trim().clone()
+                            let r_slug = rf[1u64].trim().clone()
+                            let r_name = decode_b64_utf8_opt(rf[2u64].trim()) ?? ""
+                            let r_on = rf[3u64].trim() == "1"
+                            let r_fin = rf[4u64].trim() == "1"
+                            let r_st = std.num.parse_i64(rf[5u64].trim()) ?? 0i64
+                            if !r_id.is_empty() {
+                                r_list.push(BroadcastRoundTab {
+                                    id: r_id,
+                                    slug: r_slug,
+                                    name: r_name,
+                                    ongoing: r_on,
+                                    finished: r_fin,
+                                    starts_at_ms: r_st,
+                                })
+                            }
+                        }
+                    }
+                }
+                if !round_id.is_empty() && !name.is_empty() {
+                    let disp_status = if status == "live" { "Live" } else if status == "finished" { "Finished" } else { "Upcoming" }
+                    let legacy_title = if round_name.is_empty() { name.clone() } else { "${name} · ${round_name}" }
+                    next_tours.push(BroadcastTournamentRow {
+                        tour_id,
+                        tour_slug,
+                        name,
+                        round_id: round_id.clone(),
+                        round_slug,
+                        round_name: round_name.clone(),
+                        status,
+                        starts_at_ms,
+                        finished_at_ms,
+                        tier,
+                        default_round_id,
+                        rounds: r_list,
+                    })
+                    next_legacy.push(BroadcastRoundRow {
+                        id: round_id,
+                        title: legacy_title,
+                        status: disp_status,
+                        round_name,
+                    })
+                }
+            }
+        }
+        s.broadcast.tournaments = next_tours
+        s.broadcast_rounds = next_legacy
+        s.broadcast.status_note = ""
         return true
     }
     if trimmed.starts_with("BC_LIST_V2|") {
@@ -3697,7 +4243,7 @@ pub fn BoardApp.apply_broadcast_round_meta(
     }
     s.broadcast.loading_round = false
     let trimmed = payload.trim()
-    if trimmed == "BC_ERR|429" {
+    if trimmed == "BC_ERR|429" || trimmed.starts_with("BC_ERR|429|") {
         s.broadcast.status_note = "Lichess rate limit reached. Try again in a minute."
         return true
     }
@@ -3750,7 +4296,7 @@ pub fn BoardApp.apply_broadcast_round_meta(
                     black_title: f[8u64].trim().clone(),
                     black_elo: std.num.parse_u32(f[9u64].trim()) ?? 0u32,
                     black_clock_cs: std.num.parse_i64(f[10u64].trim()) ?? -1i64,
-                    status: f[11u64].trim().clone(),
+                    status: normalize_bc_status(f[11u64]),
                     white_to_move: f[12u64].trim() != "0",
                     think_time_s: std.num.parse_i64(f[13u64].trim()) ?? 0i64,
                     anchored_at_ns: now_ns,
@@ -3758,7 +4304,7 @@ pub fn BoardApp.apply_broadcast_round_meta(
             }
         }
     }
-    if !next_rounds.is_empty() {
+    if next_rounds.len() > 1u64 || s.broadcast.rounds.is_empty() {
         s.broadcast.rounds = next_rounds
     }
     s.broadcast.boards = next_boards
@@ -4277,6 +4823,18 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
     s.last_tick_ns = now_ns
     if s.dev_alerts.flush_idle_tick() {
         dirty = true
+    }
+    if s.broadcast.is_active() {
+        if s.broadcast.active_meta is .Some(am) && am.status == "*" {
+            let active_cs = am.display_clock_cs(am.white_to_move, now_ns)
+            if active_cs >= 0i64 {
+                let disp_sec = active_cs / 100i64
+                if disp_sec != s.broadcast.last_clock_display_sec {
+                    s.broadcast.last_clock_display_sec = disp_sec
+                    dirty = true
+                }
+            }
+        }
     }
     if s.play.tick_resign_at(now_ns, dt_ms) {
         dirty = true
@@ -5540,14 +6098,32 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let tr = s.broadcast.tournaments[index]
                 let tslug = tr.tour_slug.clone()
                 let rslug = tr.round_slug.clone()
-                let rid = tr.round_id.clone()
+                let rid = if !tr.default_round_id.is_empty() { tr.default_round_id.clone() } else { tr.round_id.clone() }
+                let rname = tr.round_name.clone()
+                let next_rounds = Vec.with_capacity<BroadcastRoundTab>(tr.rounds.len())
+                for rd in tr.rounds {
+                    if rd.id == rid {
+                        rslug = rd.slug.clone()
+                        rname = rd.name.clone()
+                    }
+                    next_rounds.push(BroadcastRoundTab {
+                        id: rd.id.clone(),
+                        slug: rd.slug.clone(),
+                        name: rd.name.clone(),
+                        ongoing: rd.ongoing,
+                        finished: rd.finished,
+                        starts_at_ms: rd.starts_at_ms,
+                    })
+                }
+                s.broadcast.rounds = next_rounds
+                s.broadcast.round_page_offset = 0u64
                 s.broadcast.nav = BroadcastNav.RoundBoards {
                     tour_id: tr.tour_id.clone(),
                     tour_slug: tslug.clone(),
                     tour_name: tr.name.clone(),
                     round_id: rid.clone(),
                     round_slug: rslug.clone(),
-                    round_name: tr.round_name.clone(),
+                    round_name: rname,
                 }
                 s.broadcast.loading_round = true
                 s.broadcast.boards.clear()
@@ -5590,6 +6166,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.BroadcastBackToTournaments => {
             s.broadcast.nav = BroadcastNav.TournamentList
             s.broadcast.loading_round = false
+            s.broadcast.round_gen = s.broadcast.round_gen + 1u64
+            s.broadcast.rounds.clear()
+            s.broadcast.boards.clear()
+            s.broadcast.round_page_offset = 0u64
         },
         Msg.BroadcastSelectBoard { index } => {
             if s.play.is_active() || s.retry_drill.is_active() {
@@ -5652,6 +6232,16 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.BroadcastSearchChanged { query } => {
             s.broadcast.search_query = query.clone()
+        },
+        Msg.BroadcastStepRoundWindow { delta } => {
+            let total_r = s.broadcast.rounds.len()
+            if total_r > 4u64 {
+                let max_off = (total_r - 4u64).to_i64()
+                let next = std.num.clamp(s.broadcast.round_page_offset.to_i64() + delta.to_i64(), 0i64, max_off)
+                s.broadcast.round_page_offset = next.to_u64()
+            } else {
+                s.broadcast.round_page_offset = 0u64
+            }
         },
         Msg.RequestTablebaseQuery => {
             if s.is_analysis_suppressed() {
@@ -8988,17 +9578,18 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     } else {
         0.0
     }
+    let bc_strip_h: f32 = if budget.desktop_chrome && s.broadcast.is_active() { 38.0 } else { 0.0 }
     let max_sq: f32 = if budget.use_halfscreen_workbench {
-        // Dedicated half-screen desktop formula: topbar(41) + 2*side(40) + splitter(8) + inspector + minimal 12dp breathing room
+        // Dedicated half-screen desktop formula: topbar(41) + bc_strip(38 if active) + 2*side(40) + splitter(8) + inspector + minimal 12dp breathing room
         let avail_w = vp_w - 16.0 - eval_w - eval_gap
-        let vertical_fixed = tab_bar_h + (side_row_h * 2.0) + 8.0 + half_insp_h + 12.0
+        let vertical_fixed = tab_bar_h + bc_strip_h + (side_row_h * 2.0) + 8.0 + half_insp_h + 12.0
         let avail_h = vp_h - vertical_fixed
         let cap = if avail_h < avail_w { avail_h } else { avail_w }
         cap / 8.0
     } else if is_landscape {
         let bcol_pad_v: f32 = if budget.show_rail { 20.0 } else { 0.0 }
         let legend_h: f32 = if budget.desktop_chrome && has_desktop_arrow_legend(s) { 30.0 } else { 0.0 }
-        let avail_h = vp_h - pad_t - pad_b - tab_bar_h - (side_row_h * 2.0) - bcol_pad_v - 12.0 - legend_h
+        let avail_h = vp_h - pad_t - pad_b - tab_bar_h - bc_strip_h - (side_row_h * 2.0) - bcol_pad_v - 12.0 - legend_h
         let resize_handle_w: f32 = if budget.show_rail { 10.0 } else { 24.0 }
         let max_right_for_min_board = std.num.max(budget.min_right_w, vp_w - pad_l - pad_r - budget.left_chrome_w - eval_w - eval_gap - resize_handle_w - 280.0)
         let right_reserve = if budget.show_rail {
@@ -9049,8 +9640,52 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let rank_chars: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
     let top_side = if s.flipped { chess.Side.White } else { chess.Side.Black }
     let bot_side = if s.flipped { chess.Side.Black } else { chess.Side.White }
-    let (top_left_lbl, top_cast_lbl) = side_row_labels(pos, top_side)
-    let (bot_left_lbl, bot_cast_lbl) = side_row_labels(pos, bot_side)
+    let (raw_top_lbl, top_cast_lbl) = side_row_labels(pos, top_side)
+    let (raw_bot_lbl, bot_cast_lbl) = side_row_labels(pos, bot_side)
+    let (top_left_lbl, top_bc_clk) = if s.broadcast.is_active() {
+        let for_w = top_side == chess.Side.White
+        match s.broadcast.active_meta {
+            .Some(am) => {
+                let lbl = if for_w {
+                    bc_player_label(am.white_title, am.white_name, am.white_elo)
+                } else {
+                    bc_player_label(am.black_title, am.black_name, am.black_elo)
+                }
+                let clk = format_bc_clock_cs(am.display_clock_cs(for_w, s.last_tick_ns))
+                (truncate_bc_label(if lbl.is_empty() { raw_top_lbl } else { lbl }, 34u64), clk)
+            },
+            .None => {
+                let hdr_k = if for_w { "White" } else { "Black" }
+                let raw_hdr = map_get_or(s.pgn_headers, hdr_k, "")
+                let hdr_v = if !raw_hdr.is_empty() && raw_hdr != "?" { raw_hdr } else { raw_top_lbl }
+                (truncate_bc_label(hdr_v, 34u64), "—")
+            },
+        }
+    } else {
+        (raw_top_lbl, "")
+    }
+    let (bot_left_lbl, bot_bc_clk) = if s.broadcast.is_active() {
+        let for_w = bot_side == chess.Side.White
+        match s.broadcast.active_meta {
+            .Some(am) => {
+                let lbl = if for_w {
+                    bc_player_label(am.white_title, am.white_name, am.white_elo)
+                } else {
+                    bc_player_label(am.black_title, am.black_name, am.black_elo)
+                }
+                let clk = format_bc_clock_cs(am.display_clock_cs(for_w, s.last_tick_ns))
+                (truncate_bc_label(if lbl.is_empty() { raw_bot_lbl } else { lbl }, 34u64), clk)
+            },
+            .None => {
+                let hdr_k = if for_w { "White" } else { "Black" }
+                let raw_hdr = map_get_or(s.pgn_headers, hdr_k, "")
+                let hdr_v = if !raw_hdr.is_empty() && raw_hdr != "?" { raw_hdr } else { raw_bot_lbl }
+                (truncate_bc_label(hdr_v, 34u64), "—")
+            },
+        }
+    } else {
+        (raw_bot_lbl, "")
+    }
     let top_surplus = surplus_pieces_for_side(pos, top_side)
     let bot_surplus = surplus_pieces_for_side(pos, bot_side)
     let total_pieces = count_total_pieces(pos)
@@ -9288,7 +9923,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 let bcol_align: ui.Align = if is_fold_book { .Center } else { .Start }
                 v.col("board_col", ui.Box { w: if is_fold_book { .Fixed(fold_plan.board_pane.w) } else { .Hug }, h: .Fill, gap: 6.0, align: bcol_align, justify: .Center, pad: bcol_pad }) { mut v =>
                     if s.broadcast.is_active() {
-                        draw_desktop_broadcast_active_strip(mut v, kit, s)
+                        draw_desktop_broadcast_active_strip(mut v, kit, s, board_px)
                     }
                     v.row("top_side", ui.Box { w: .Fixed(board_px), h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
                         let game_ended = s.play.is_active() && s.play.result != GameResult.Ongoing
@@ -9315,6 +9950,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 chess.Side.Black => s.play.clock.black_replenish_ms,
                             }
                             draw_clock_pill(mut v, kit, pal, "top_clk", top_ms, top_turn && s.play.result == GameResult.Ongoing, top_d, top_rep)
+                        } else if s.broadcast.is_active() && !top_bc_clk.is_empty() {
+                            v.text("top_bc_clk", top_bc_clk, kit.desk_clock_tabular)
                         } else if !budget.show_rail && !top_cast_lbl.is_empty() {
                             v.text("top_cast", top_cast_lbl, text_side_muted)
                         }
@@ -9597,6 +10234,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 chess.Side.Black => s.play.clock.black_replenish_ms,
                             }
                             draw_clock_pill(mut v, kit, pal, "bot_clk_l", bot_ms, bot_turn && s.play.result == GameResult.Ongoing, bot_d, bot_rep)
+                        } else if s.broadcast.is_active() && !bot_bc_clk.is_empty() {
+                            v.text("bot_bc_clk", bot_bc_clk, kit.desk_clock_tabular)
                         } else if !budget.show_rail && !bot_cast_lbl.is_empty() {
                             v.text("bot_cast", bot_cast_lbl, text_side_muted)
                         }
@@ -9659,6 +10298,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     if !s.game_tabs.is_empty() {
                         draw_desktop_topbar_compact(mut v, kit, s)
                     }
+                    if s.broadcast.is_active() {
+                        let hs_pad_x = std.num.max(8.0f32, (vp_w - (board_px + eval_w + eval_gap)) * 0.5)
+                        v.row("bc_strip_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 4.0, right: hs_pad_x, bottom: 2.0, left: hs_pad_x } }) { mut v =>
+                            draw_desktop_broadcast_active_strip(mut v, kit, s, board_px)
+                        }
+                    }
                 } else if !is_fold_tabletop {
                     draw_header_bar(mut v, kit, s, pos)
                     if is_fold_cover && fold_plan.degraded_cover_glance && vp_h >= 700.0 {
@@ -9699,6 +10344,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             chess.Side.Black => s.play.clock.black_replenish_ms,
                         }
                         draw_clock_pill(mut v, kit, pal, "top_clk", top_ms, top_turn && s.play.result == GameResult.Ongoing, top_d, top_rep)
+                    } else if s.broadcast.is_active() && !top_bc_clk.is_empty() {
+                        v.text("top_bc_clk", top_bc_clk, kit.desk_clock_tabular)
                     } else if !top_cast_lbl.is_empty() && !is_compact {
                         v.text("top_cast", top_cast_lbl, text_side_muted)
                     }
@@ -9995,6 +10642,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             chess.Side.Black => s.play.clock.black_replenish_ms,
                         }
                         draw_clock_pill(mut v, kit, pal, "bot_clk", bot_ms, bot_turn && s.play.result == GameResult.Ongoing, bot_d, bot_rep)
+                    } else if s.broadcast.is_active() && !bot_bc_clk.is_empty() {
+                        v.text("bot_bc_clk", bot_bc_clk, kit.desk_clock_tabular)
                     } else if !bot_cast_lbl.is_empty() && !is_compact {
                         v.text("bot_cast", bot_cast_lbl, text_side_muted)
                     }
