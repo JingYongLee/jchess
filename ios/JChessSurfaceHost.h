@@ -4,6 +4,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// CAMetalLayer-backed UIViewController hosting Blood `ui.ios.Surface` + Metal renderer (`metal_mac.m`).
 @interface JChessSurfaceViewController : UIViewController
+@property(nonatomic, copy, nullable) void (^onPumpEffects)(uint64_t handle);
 - (instancetype)initWithSnapshotURL:(NSURL *)snapshotURL
                               dbURL:(NSURL *)dbURL
                         openingsURL:(nullable NSURL *)openingsURL

@@ -13,6 +13,23 @@ struct JChessApp: App {
 }
 
 struct JChessSurfaceContainer: UIViewControllerRepresentable {
+    final class Coordinator {
+        let services = SystemServices()
+        var assetsPath: String = "assets"
+        weak var controller: JChessSurfaceViewController?
+
+        func pump(handle: UInt64) {
+            for msg in services.inboundRing.drain() {
+                BloodFFI.pushInbound(handle: handle, payload: msg)
+            }
+            for eff in BloodFFI.drainOutboundEffects(handle: handle) {
+                services.dispatch(effectLine: eff, assetsDir: assetsPath, presenter: controller)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIViewController(context: Context) -> JChessSurfaceViewController {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -22,12 +39,19 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
         let assetsURL = Bundle.main.resourceURL?.appendingPathComponent("assets")
             ?? docs.appendingPathComponent("assets")
         let openingsURL = assetsURL.appendingPathComponent("openings/names.tsv")
-        return JChessSurfaceViewController(
+        let vc = JChessSurfaceViewController(
             snapshotURL: snapshotURL,
             dbURL: dbURL,
             openingsURL: fm.fileExists(atPath: openingsURL.path) ? openingsURL : nil,
             assetsURL: assetsURL
         )
+        let coord = context.coordinator
+        coord.assetsPath = assetsURL.path
+        coord.controller = vc
+        vc.onPumpEffects = { handle in
+            coord.pump(handle: handle)
+        }
+        return vc
     }
 
     func updateUIViewController(_ uiViewController: JChessSurfaceViewController, context: Context) {}

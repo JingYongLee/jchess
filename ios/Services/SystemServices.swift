@@ -1,0 +1,110 @@
+import Foundation
+import UIKit
+
+/// System platform services: Clipboard, Share Sheet (with iPad popover anchor),
+/// alternate AppIcon synchronization, and polled `HostEffect` dispatcher.
+final class SystemServices {
+    let lichess = LichessService()
+    let chessCom = ChessComService()
+    let audio = AudioHapticsService()
+    let inboundRing = InboundEventRing()
+
+    func dispatch(effectLine: String, assetsDir: String, presenter: UIViewController?) {
+        let parts = effectLine.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        let cmd = String(parts.first ?? "")
+        let arg = parts.count > 1 ? String(parts[1]) : ""
+
+        switch cmd {
+        case "CLIP_PASTE":
+            if let text = UIPasteboard.general.string, !text.isEmpty {
+                inboundRing.enqueue("CLIP_IN|\(text)")
+            }
+        case "CLIP_COPY_FEN", "COPY_PGN":
+            UIPasteboard.general.string = arg
+        case "SHARE_PGN", "SAF_EXPORT_PGN":
+            presentShare(items: [arg], presenter: presenter)
+        case "EXPORT_PNG":
+            let f = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            if f.count >= 4 {
+                let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("jchess_board.png")
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let ok = BloodFFI.withBackgroundThread("jchess_ios_export_png_file") {
+                        self.exportPng(fen: f[0], theme: f[1], piece: f[2], flipped: f[3] == "1", assetsDir: assetsDir, outPath: outURL.path)
+                    }
+                    if ok {
+                        DispatchQueue.main.async { self.presentShare(items: [outURL], presenter: presenter) }
+                    }
+                }
+            }
+        case "SFX":
+            audio.playSfx(arg)
+        case "LICHESS_AUTH":
+            lichess.startOAuth { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "LICHESS_DISCONNECT":
+            lichess.deleteToken()
+            inboundRing.enqueue("LICHESS_SIGNED_OUT")
+        case "CLOUD_EVAL":
+            let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 2 {
+                lichess.fetchCloudEval(gen: f[0], fen: f[1]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            }
+        case "TABLEBASE":
+            lichess.fetchTablebase(fen: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "LOAD_MASTER_GAME":
+            lichess.fetchMasterGame(id: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "CHESSCOM_ARCHIVES":
+            chessCom.fetchArchives(username: arg) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "CHESSCOM_GAMES":
+            let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 2 {
+                chessCom.fetchMonthGames(username: f[0], yearMonth: f[1]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+            }
+        default:
+            break
+        }
+    }
+
+    func setAlternateIcon(forBoardTheme themeId: String) {
+        guard UIApplication.shared.supportsAlternateIcons else { return }
+        let target: String?
+        switch themeId {
+        case "blood_dark", "slate": target = "AppIconSlate"
+        case "walnut": target = "AppIconWalnut"
+        case "blood_light", "porcelain": target = "AppIconPorcelain"
+        case "ruby": target = "AppIconRuby"
+        case "indigo": target = "AppIconIndigo"
+        default: target = nil
+        }
+        if UIApplication.shared.alternateIconName != target {
+            UIApplication.shared.setAlternateIconName(target) { err in
+                if let err { NSLog("jchess iOS alternate icon error: %@", err.localizedDescription) }
+            }
+        }
+    }
+
+    private func presentShare(items: [Any], presenter: UIViewController?) {
+        guard let vc = presenter else { return }
+        let avc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let pop = avc.popoverPresentationController {
+            pop.sourceView = vc.view
+            pop.sourceRect = CGRect(x: vc.view.bounds.midX, y: vc.view.bounds.midY, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        vc.present(avc, animated: true)
+    }
+
+    private func exportPng(fen: String, theme: String, piece: String, flipped: Bool, assetsDir: String, outPath: String) -> Bool {
+        let fb = Array(fen.utf8), tb = Array(theme.utf8), pb = Array(piece.utf8), ab = Array(assetsDir.utf8), ob = Array(outPath.utf8)
+        return fb.withUnsafeBufferPointer { fp in
+            tb.withUnsafeBufferPointer { tp in
+                pb.withUnsafeBufferPointer { pp in
+                    ab.withUnsafeBufferPointer { ap in
+                        ob.withUnsafeBufferPointer { op in
+                            jchess_ios_export_png_file(fp.baseAddress, fp.count, tp.baseAddress, tp.count, pp.baseAddress, pp.count, flipped, ap.baseAddress, ap.count, op.baseAddress, op.count)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

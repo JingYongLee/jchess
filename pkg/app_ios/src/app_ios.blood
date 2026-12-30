@@ -29,6 +29,205 @@ pub struct IosSession {
     pub assets_dir: str = "assets"
     pub last_tick_ns: u64 = 0u64
     pub dirty: bool = false
+    pub outbound_effects: Vec<str> = Vec.new<str>()
+    pub inbound_queue: Vec<str> = Vec.new<str>()
+}
+
+priv fn push_outbound_effect(mut s: IosSession, line: str) {
+    if line.is_empty() {
+        return
+    }
+    if s.outbound_effects.len() >= 64u64 {
+        return
+    }
+    s.outbound_effects.push(line.clone())
+}
+
+priv fn apply_inbound_message(mut s: IosSession, raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed.starts_with("CLIP_IN|") {
+        let body = trimmed[8u64..trimmed.len()].clone()
+        if s.app.import_fen(body) {
+            return true
+        }
+        return s.app.import_pgn(body)
+    }
+    if trimmed.starts_with("LICHESS_AUTH|") {
+        let user = trimmed[13u64..trimmed.len()].trim().clone()
+        if !user.is_empty() {
+            s.app.lichess_auth = ui_chess.LichessAuthState.Connected { username: user }
+            return true
+        }
+        return false
+    }
+    if trimmed == "LICHESS_SIGNED_OUT" {
+        s.app.lichess_auth = ui_chess.LichessAuthState.SignedOut
+        return true
+    }
+    if trimmed.starts_with("MASTERS|") {
+        let body = trimmed[8u64..trimmed.len()].clone()
+        s.app.apply_masters_payload(body)
+        return true
+    }
+    if trimmed.starts_with("CLOUD_EVAL|") {
+        let rest = trimmed[11u64..trimmed.len()].clone()
+        let parts = rest.split("|")
+        if parts.len() >= 3u64 {
+            let gen = std.num.parse_u64(parts[0u64]) ?? 0u64
+            let fen = parts[1u64].clone()
+            let p_start = parts[0u64].len() + parts[1u64].len() + 2u64
+            let payload = if p_start <= rest.len() { rest[p_start..rest.len()].clone() } else { "" }
+            if !s.app.is_analysis_suppressed() && gen == s.app.analysis_inbox.focus_gen && fen == s.app.current_position().to_fen() {
+                s.app.apply_masters_payload(payload)
+                return true
+            }
+        }
+        return false
+    }
+    if trimmed.starts_with("TABLEBASE|") {
+        let rest = trimmed[10u64..trimmed.len()].clone()
+        let parts = rest.split("|")
+        if parts.len() >= 2u64 {
+            let fen = parts[0u64].clone()
+            let p_start = parts[0u64].len() + 1u64
+            let payload = if p_start <= rest.len() { rest[p_start..rest.len()].clone() } else { "" }
+            if fen == s.app.current_position().to_fen() {
+                s.app.apply_tablebase_payload(payload)
+                return true
+            }
+        }
+        return false
+    }
+    if trimmed.starts_with("LOAD_GAME|") {
+        if !s.app.play.is_active() {
+            let pgn = trimmed[10u64..trimmed.len()].clone()
+            return s.app.import_pgn(pgn)
+        }
+        return false
+    }
+    if trimmed.starts_with("CHESSCOM|") {
+        let body = trimmed[9u64..trimmed.len()].clone()
+        s.app.apply_chesscom_payload(body)
+        return true
+    }
+    if trimmed.starts_with("MAIA2|") {
+        let body = trimmed[6u64..trimmed.len()].clone()
+        s.app.apply_maia2_payload(body)
+        return true
+    }
+    if trimmed.starts_with("BLE|") {
+        let body = trimmed[4u64..trimmed.len()].clone()
+        s.app.apply_ble_payload(body)
+        return true
+    }
+    if trimmed.starts_with("STATIC_EVAL|") {
+        s.app.static_eval_summary = trimmed[12u64..trimmed.len()].clone()
+        return true
+    }
+    false
+}
+
+priv fn drain_ios_inbound(mut s: IosSession) {
+    if s.inbound_queue.is_empty() {
+        return
+    }
+    let queued = std.mem.replace(mut s.inbound_queue, Vec.new<str>())
+    for item in move queued {
+        if apply_inbound_message(mut s, item) {
+            s.dirty = true
+        }
+    }
+}
+
+priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
+    let effects = s.app.drain_host_effects()
+    if effects.is_empty() && !s.app.storage_dirty {
+        return
+    }
+    for eff in move effects {
+            match move eff {
+                ui_chess.HostEffect.SaveGameRecord { row, clear_active } => {
+                    let _ = s.app.persist_saved_game_record(row, clear_active)
+                },
+                ui_chess.HostEffect.CheckpointActiveMatch { row } => {
+                    let _ = s.app.persist_active_match(row)
+                },
+                ui_chess.HostEffect.ClearActiveMatch => {
+                    let _ = s.app.persist_clear_active_match()
+                },
+                ui_chess.HostEffect.DeleteSavedGame { id } => {
+                    let _ = s.app.persist_delete_saved_game(id)
+                },
+                ui_chess.HostEffect.IndexRefDbPgn { pgn } => {
+                    let _ = s.app.persist_index_ref_db(pgn)
+                },
+                ui_chess.HostEffect.QueryRefDb { epd } => {
+                    if s.app.refresh_ref_db(epd) { s.dirty = true }
+                },
+                ui_chess.HostEffect.SaveSrsCard { card } => {
+                    if s.app.persist_srs_card(card) { s.dirty = true }
+                },
+                ui_chess.HostEffect.UpdateSrsLevel { id, srs_level } => {
+                    if s.app.persist_srs_level(id, srs_level) { s.dirty = true }
+                },
+                ui_chess.HostEffect.RefreshSrsCards => {
+                    if s.app.refresh_srs_cards() { s.dirty = true }
+                },
+                ui_chess.HostEffect.ClipboardPaste => push_outbound_effect(mut s, "CLIP_PASTE"),
+                ui_chess.HostEffect.ClipboardCopyFen { fen } => push_outbound_effect(mut s, "CLIP_COPY_FEN|${fen}"),
+                ui_chess.HostEffect.CopyPgn { pgn } => push_outbound_effect(mut s, "COPY_PGN|${pgn}"),
+                ui_chess.HostEffect.SharePgn { pgn } => push_outbound_effect(mut s, "SHARE_PGN|${pgn}"),
+                ui_chess.HostEffect.SafImportPgn => push_outbound_effect(mut s, "SAF_IMPORT_PGN"),
+                ui_chess.HostEffect.SafExportPgn { pgn } => push_outbound_effect(mut s, "SAF_EXPORT_PGN|${pgn}"),
+                ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
+                    let fl = if flipped { "1" } else { "0" }
+                    push_outbound_effect(mut s, "EXPORT_PNG|${fen}|${theme_id}|${piece_theme}|${fl}")
+                },
+                ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
+                    let fl = if flipped { "1" } else { "0" }
+                    push_outbound_effect(mut s, "EXPORT_GIF|${fens_csv}|${theme_id}|${piece_theme}|${fl}")
+                },
+                ui_chess.HostEffect.MastersQuery { fen } => push_outbound_effect(mut s, "MASTERS|${fen}"),
+                ui_chess.HostEffect.ExplorerLichessQuery { fen } => push_outbound_effect(mut s, "EXPLORER_LICHESS|${fen}"),
+                ui_chess.HostEffect.UserRecentGamesQuery { username, color, fen } => {
+                    push_outbound_effect(mut s, "USER_GAMES|${username}|${color}|${fen}")
+                },
+                ui_chess.HostEffect.CloudEvalQuery { fen } => {
+                    let gen = s.app.analysis_inbox.focus_gen
+                    push_outbound_effect(mut s, "CLOUD_EVAL|${gen}|${fen}")
+                },
+                ui_chess.HostEffect.TablebaseQuery { fen } => push_outbound_effect(mut s, "TABLEBASE|${fen}"),
+                ui_chess.HostEffect.LoadMasterGame { id } => push_outbound_effect(mut s, "LOAD_MASTER_GAME|${id}"),
+                ui_chess.HostEffect.FetchChessComArchives { username } => push_outbound_effect(mut s, "CHESSCOM_ARCHIVES|${username}"),
+                ui_chess.HostEffect.FetchChessComMonthGames { username, year_month } => {
+                    push_outbound_effect(mut s, "CHESSCOM_GAMES|${username}|${year_month}")
+                },
+                ui_chess.HostEffect.LichessAuth => push_outbound_effect(mut s, "LICHESS_AUTH"),
+                ui_chess.HostEffect.LichessDisconnect => push_outbound_effect(mut s, "LICHESS_DISCONNECT"),
+                ui_chess.HostEffect.Maia2Download => push_outbound_effect(mut s, "MAIA2_DOWNLOAD"),
+                ui_chess.HostEffect.Maia2Infer { fen, elo_self, elo_oppo, gen } => {
+                    push_outbound_effect(mut s, "MAIA2_INFER|${gen}|${elo_self}|${elo_oppo}|${fen}")
+                },
+                ui_chess.HostEffect.Lc0WeightDownload => push_outbound_effect(mut s, "LC0_DOWNLOAD"),
+                ui_chess.HostEffect.CancelDownload { id } => push_outbound_effect(mut s, "CANCEL_DL|${id}"),
+                ui_chess.HostEffect.PlaySfx { name } => push_outbound_effect(mut s, "SFX|${name}"),
+                ui_chess.HostEffect.BleCommand { cmd } => push_outbound_effect(mut s, "BLE_CMD|${cmd}"),
+                ui_chess.HostEffect.BleSendMove { uci } => push_outbound_effect(mut s, "BLE_MOVE|${uci}"),
+                ui_chess.HostEffect.RetryEngine => push_outbound_effect(mut s, "ENGINE_RETRY"),
+                ui_chess.HostEffect.RequestStaticEval => push_outbound_effect(mut s, "STATIC_EVAL"),
+                // Broadcast UI/HTTP is Desktop-only (no-op on TouchMobile)
+                ui_chess.HostEffect.FetchBroadcasts => {},
+                ui_chess.HostEffect.LoadBroadcastRound { .. } => {},
+                ui_chess.HostEffect.FetchBroadcastRoundMeta { .. } => {},
+                ui_chess.HostEffect.FetchBroadcastBoardPgn { .. } => {},
+            }
+        }
+    if s.app.storage_dirty {
+        let _ = s.app.flush_auto_save()
+    }
 }
 
 @export("jchess_ios_abi_version")
@@ -99,6 +298,64 @@ pub fn jchess_ios_configure_paths(
     ok ?? false
 }
 
+@export("jchess_ios_peek_effect_len")
+pub fn jchess_ios_peek_effect_len(handle: u64) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box<IosSession, u64>(handle) { s =>
+        if s.outbound_effects.is_empty() {
+            0u64
+        } else {
+            s.outbound_effects[0u64].len()
+        }
+    }
+    res ?? 0u64
+}
+
+@export("jchess_ios_pop_effect")
+pub fn jchess_ios_pop_effect(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    let res = std.hot.try_with_box_mut<IosSession, u64>(handle) { mut s =>
+        if s.outbound_effects.is_empty() {
+            return 0u64
+        }
+        let needed = s.outbound_effects[0u64].len()
+        if out.len() < needed {
+            return needed
+        }
+        let item = try { s.outbound_effects.remove(0u64)? } catch { std.NotFound { .. } => return 0u64 }
+        let bs: [u8] = item
+        let i = 0u64
+        while i < needed {
+            out[i] = bs[i]
+            i = i + 1u64
+        }
+        needed
+    }
+    res ?? 0u64
+}
+
+@export("jchess_ios_push_inbound")
+pub fn jchess_ios_push_inbound(handle: u64, payload: [u8]) -> bool {
+    if handle == 0u64 || payload.is_empty() {
+        return false
+    }
+    let text = std.text.from_utf8_lossy(payload)
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        if s.inbound_queue.len() < 128u64 {
+            s.inbound_queue.push(text.clone())
+            s.dirty = true
+            true
+        } else {
+            false
+        }
+    }
+    ok ?? false
+}
+
 @export("jchess_ios_flush_lifecycle")
 pub fn jchess_ios_flush_lifecycle(handle: u64) -> bool {
     if handle == 0u64 {
@@ -161,6 +418,8 @@ pub fn jchess_ios_event(
     }
     let text_s = if !text.is_empty() { std.text.from_utf8_lossy(text) } else { "" }
     let reply = std.hot.try_with_box_mut<IosSession, u32>(handle) { mut s =>
+        // Drain inbound async service replies BEFORE clocks/routing so state stays coherent.
+        drain_ios_inbound(mut s)
         s.app.system_reduced_motion = reduce_motion
         s.app.reduced_motion = s.app.system_reduced_motion || s.app.user_reduced_motion
         let ev = ui.engine.HostEvent {
@@ -231,28 +490,8 @@ pub fn jchess_ios_event(
             if ui_chess.android_post_route_check(mut s.app, kind, prev_cursor, prev_theme, prev_piece, prev_flip, prev_sheet) {
                 s.dirty = true
             }
-            let effects = s.app.drain_host_effects()
             provide { std.sys.SystemFs } {
-                for eff in move effects {
-                    match move eff {
-                        ui_chess.HostEffect.SaveGameRecord { row, clear_active } => {
-                            let _ = s.app.persist_saved_game_record(row, clear_active)
-                        },
-                        ui_chess.HostEffect.CheckpointActiveMatch { row } => {
-                            let _ = s.app.persist_active_match(row)
-                        },
-                        ui_chess.HostEffect.ClearActiveMatch => {
-                            let _ = s.app.persist_clear_active_match()
-                        },
-                        ui_chess.HostEffect.DeleteSavedGame { id } => {
-                            let _ = s.app.persist_delete_saved_game(id)
-                        },
-                        _ => {},
-                    }
-                }
-                if s.app.storage_dirty {
-                    let _ = s.app.flush_auto_save()
-                }
+                route_ios_host_effects(mut s)
             }
         }
         let host_flags = ui_chess.compute_android_host_flags(

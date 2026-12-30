@@ -28,6 +28,7 @@ enum { JcWantsFrame = 1, JcWantsKeyboard = 2, JcSnapshot = 4, JcDragging = 16 };
 @property(nonatomic) CGSize size;
 @property(nonatomic) CGFloat scale;
 @property(nonatomic) CGFloat imeBottomPt;
+@property(nonatomic, copy, nullable) void (^onPumpEffects)(uint64_t handle);
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
 - (void)pushInsets;
 @end
@@ -511,6 +512,9 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     _editorBytes = requests >> 8;
     _wantsKeyboard = (requests & JcWantsKeyboard) != 0;
     [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
+    if (_onPumpEffects && !_trapped) {
+        _onPumpEffects(handle);
+    }
     return YES;
 }
 
@@ -673,6 +677,7 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     surface.dbURL = _dbURL;
     surface.openingsURL = _openingsURL;
     surface.assetsURL = _assetsURL;
+    surface.onPumpEffects = _onPumpEffects;
     surface.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:surface];
     [NSLayoutConstraint activateConstraints:@[
