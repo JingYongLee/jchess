@@ -63,7 +63,7 @@ jobs:
           JCHESS_HARNESS_OUT=vrt-out/linux-fakeshell JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
 
       - name: Build, package & smoke-test Linux Desktop native binary (wgpu-native v29)
-        run: ./scripts/package_linux_desktop.sh build/desktop
+        run: ./scripts/package_linux_desktop.sh build/desktop --smoke-out vrt-out/linux-gpu
 
       - name: Strict Linux GPU headless VRT (Mesa lavapipe + wgpu-native v29)
         run: |
@@ -338,6 +338,31 @@ jobs:
           IOS_TARGET=ios-arm64 ./scripts/build_ios_staticlib.sh
           JCHESS_HARNESS_OUT=vrt-out/macos JCHESS_HARNESS_SCALE=2x JCHESS_HARNESS_MODE=all JCHESS_HARNESS_STRICT_GPU=1 blood run pkg/ui_harness
 
+      - name: Build & package macOS Desktop native binary + real Metal smoke capture
+        run: |
+          set -euo pipefail
+          mkdir -p build/desktop/pkg-macos/scripts vrt-out/macos-desktop
+          blood build pkg/app_desktop/ -o build/desktop/pkg-macos/jchess-desktop
+          cp -R assets build/desktop/pkg-macos/assets
+          cp scripts/desktop_host_helper.py build/desktop/pkg-macos/scripts/
+          tar -czf build/desktop/jchess-macos-arm64.tar.gz -C build/desktop/pkg-macos .
+          (cd build/desktop && shasum -a 256 jchess-macos-arm64.tar.gz | tee jchess-macos-arm64.tar.gz.sha256)
+          MAC_VERIFY="$(mktemp -d)"
+          trap 'rm -rf "$MAC_VERIFY"' EXIT
+          tar -xzf build/desktop/jchess-macos-arm64.tar.gz -C "$MAC_VERIFY"
+          JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
+          JCHESS_OPENINGS_PATH="$MAC_VERIFY/assets/openings/names.tsv" \
+          JCHESS_DB_PATH="$MAC_VERIFY/smoke.db" \
+          JCHESS_ENGINE_PATH="" \
+          "$MAC_VERIFY/jchess-desktop" --headless-render vrt-out/macos-desktop/smoke.png --frames 3
+          JCHESS_E2E_SMOKE=1 \
+          JCHESS_DEV_INVARIANTS=fail \
+          JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
+          JCHESS_OPENINGS_PATH="$MAC_VERIFY/assets/openings/names.tsv" \
+          JCHESS_DB_PATH="$MAC_VERIFY/e2e_smoke.db" \
+          JCHESS_ENGINE_PATH="" \
+          "$MAC_VERIFY/jchess-desktop"
+
       - name: Build iOS Xcode project (device-arm64 + Simulator smoke PNG)
         run: |
           set -euo pipefail
@@ -359,20 +384,29 @@ jobs:
           fi
           echo "Using iOS Simulator UDID: ${SIM_UDID}"
           xcrun simctl boot "$SIM_UDID" || true
+          mkdir -p vrt-out/ios-sim
+          rm -rf vrt-out/ios-sim/JChessUITests.xcresult /tmp/ios_vrt
+          set +e
           xcodebuild \
             -project ios/JChess.xcodeproj \
             -scheme JChess-AppStoreMit \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -resultBundlePath vrt-out/ios-sim/JChessUITests.xcresult \
             -only-testing:JChessUITests/JChessSmokeUITests/testLaunchRendersFirstFrameAndCapturesPNG \
             test
-          mkdir -p vrt-out/ios-sim
+          XCODE_RC=$?
+          set -e
           if [ -d /tmp/ios_vrt ]; then
             cp /tmp/ios_vrt/*.png vrt-out/ios-sim/ || true
           fi
           if [ -f /tmp/ios_sim_launch_smoke.png ]; then
             cp /tmp/ios_sim_launch_smoke.png vrt-out/ios-sim/ios_sim_launch_smoke.png
           fi
-          python3 scripts/diff_ios_vrt.py vrt-out/ios-sim --min-screens 1
+          if [ "$XCODE_RC" -ne 0 ]; then
+            echo "FAIL: iOS Simulator UI test exited with status $XCODE_RC" >&2
+            exit "$XCODE_RC"
+          fi
+          python3 scripts/diff_ios_vrt.py vrt-out/ios-sim --min-screens 5
 
       - name: Upload macOS Metal VRT & iOS Simulator smoke artifacts
         if: always() && hashFiles('vrt-out/**') != ''
@@ -394,16 +428,6 @@ jobs:
             build/ios/device-arm64/libblood_metal_ios.a
           retention-days: 7
 
-      - name: Build & package macOS Desktop native binary
-        run: |
-          set -euo pipefail
-          mkdir -p build/desktop/pkg-macos/scripts
-          blood build pkg/app_desktop/ -o build/desktop/pkg-macos/jchess-desktop
-          cp -R assets build/desktop/pkg-macos/assets
-          cp scripts/desktop_host_helper.py build/desktop/pkg-macos/scripts/
-          tar -czf build/desktop/jchess-macos-arm64.tar.gz -C build/desktop/pkg-macos .
-          (cd build/desktop && shasum -a 256 jchess-macos-arm64.tar.gz | tee jchess-macos-arm64.tar.gz.sha256)
-
       - name: Upload macOS Desktop native artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -416,8 +440,8 @@ jobs:
   android-emulator-vrt:
     needs: [android-cdylib]
     if: github.ref == 'refs/heads/main' || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'run-android-vrt')
-    runs-on: macos-15
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -425,38 +449,59 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Enable KVM group permissions for x86_64 Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
       - name: Download compiled arm64-v8a libjchess.so
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: android-arm64-cdylib
-          path: build/android/arm64-v8a
+          path: build/android
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
+          cache: gradle
 
-      - name: Run 8-screen Android arm64-v8a Emulator Golden VRT
+      - name: Provision Android SDK 37.0 & Build Tools 36.0.0
+        run: |
+          set -euo pipefail
+          SDKMGR="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKMGR" --licenses >/dev/null
+          "$SDKMGR" "platforms;android-37.0" "build-tools;36.0.0" >/dev/null
+
+      - name: Run 8-screen Android Emulator Golden VRT (x86_64 KVM + libndk_translation)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           target: google_apis
-          arch: arm64-v8a
+          arch: x86_64
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
           script: |
             set -euo pipefail
-            cd android
-            ./gradlew :app:connectedDebugAndroidTest \
-              -Pandroid.testInstrumentationRunnerArguments.class=io.github.jingyonglee.jchess.JchessGoldenVrtTest \
-              --no-daemon
-            mkdir -p ../vrt-out/android-emulator
-            adb pull /sdcard/Android/data/io.github.jingyonglee.jchess/files/vrt-android/. ../vrt-out/android-emulator/
+            mkdir -p vrt-out/android-emulator
+            set +e
+            (
+              cd android
+              ./gradlew :app:connectedDebugAndroidTest \
+                -Pandroid.testInstrumentationRunnerArguments.class=io.github.jingyonglee.jchess.JchessGoldenVrtTest \
+                --no-daemon
+            )
+            GRADLE_RC=$?
+            set -e
+            adb pull /sdcard/Android/data/io.github.jingyonglee.jchess/files/vrt-android/. vrt-out/android-emulator/ || true
+            adb logcat -d > vrt-out/android-emulator/logcat.txt || true
+            exit "$GRADLE_RC"
 
       - name: Upload Android Emulator Golden VRT artifact
-        if: always() && hashFiles('vrt-out/android-emulator/*.png') != ''
+        if: always() && hashFiles('vrt-out/android-emulator/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vrt-android-emulator

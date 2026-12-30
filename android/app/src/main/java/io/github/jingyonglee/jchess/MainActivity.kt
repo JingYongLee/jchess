@@ -160,6 +160,7 @@ class MainActivity : ComponentActivity() {
         }
         val isDebuggable = BuildConfig.DEBUG &&
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        var vrtDisableEngine = false
         if (isDebuggable) {
             Os.setenv("JCHESS_RELEASE_BUILD", "0", true)
             val invExtra = intent?.getStringExtra("dev_invariants")
@@ -168,6 +169,7 @@ class MainActivity : ComponentActivity() {
             val alertExtra = intent?.getStringExtra("dev_alerts")
             val alertMode = alertExtra?.takeIf { it.isNotBlank() } ?: "off"
             Os.setenv("JCHESS_DEV_ALERTS", alertMode, true)
+            vrtDisableEngine = intent?.getBooleanExtra("vrt_disable_engine", false) == true
         } else {
             // Hard release gate: explicitly force both dev axes OFF in release builds.
             Os.setenv("JCHESS_RELEASE_BUILD", "1", true)
@@ -190,7 +192,7 @@ class MainActivity : ComponentActivity() {
             runOnUiThread { handleHostEffect(req) }
         }.also { it.start() }
 
-        if (engineMap.isNotEmpty()) {
+        if (engineMap.isNotEmpty() && !vrtDisableEngine) {
             engineHost = EngineProcessHost(
                 enginePaths = engineMap,
                 onLifecycleWake = { runOnUiThread { bloodView?.requestFrame() } },

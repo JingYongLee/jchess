@@ -48,7 +48,17 @@ def check_font_face_bindings() -> None:
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             fail(f"Missing font asset referenced by app_desktop.blood: assets/{rel_font}")
-    print(f"OK: font face bindings (Android: {len(bound_faces)} bound; Desktop: {len(desk_fonts)} FACE_USER bound)")
+
+    # Verify iOS registers all 6 bundled TTFs into ui.FACE_USER + 0..5
+    ios_src = (ROOT / "pkg/app_ios/src/app_ios.blood").read_text()
+    ios_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', ios_src)
+    if len(ios_fonts) < 6:
+        fail(f"Expected 6 ui.FACE_USER font bindings in pkg/app_ios/src/app_ios.blood, found {len(ios_fonts)}")
+    for rel_font in ios_fonts:
+        asset_path = ROOT / "assets" / rel_font
+        if not asset_path.is_file() or asset_path.stat().st_size == 0:
+            fail(f"Missing font asset referenced by app_ios.blood: assets/{rel_font}")
+    print(f"OK: font face bindings (Android: {len(bound_faces)} bound; Desktop: {len(desk_fonts)} FACE_USER; iOS: {len(ios_fonts)} FACE_USER)")
 
 
 def check_package_caps_manifests() -> None:

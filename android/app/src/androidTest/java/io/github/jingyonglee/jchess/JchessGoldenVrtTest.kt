@@ -40,6 +40,7 @@ class JchessGoldenVrtTest {
             ?: error("Launch intent not found for $pkg")
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_NEW_TASK)
         intent.putExtra("dev_invariants", "log")
+        intent.putExtra("vrt_disable_engine", true)
         ctx.startActivity(intent)
         assertTrue("App did not appear on screen", device.wait(Until.hasObject(By.pkg(pkg).depth(0)), 12_000L))
         assertNotNull(

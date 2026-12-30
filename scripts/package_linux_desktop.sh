@@ -5,9 +5,26 @@ set -euo pipefail
 # Used by both .github/workflows/ci.yml and .github/workflows/release.yml.
 #
 # Usage:
-#   ./scripts/package_linux_desktop.sh [output_dir]
+#   ./scripts/package_linux_desktop.sh [output_dir] [--smoke-out <dir>]
 
-OUT_DIR="${1:-build/desktop}"
+OUT_DIR="build/desktop"
+SMOKE_OUT_DIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --smoke-out)
+      SMOKE_OUT_DIR="${2:-}"
+      if [ -z "$SMOKE_OUT_DIR" ]; then
+        echo "FAIL: --smoke-out requires a directory argument" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    *)
+      OUT_DIR="$1"
+      shift
+      ;;
+  esac
+done
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -205,6 +222,10 @@ fi
 if [ ! -s "$SMOKE_PNG" ]; then
   echo "FAIL: smoke check did not produce rendered PNG at $SMOKE_PNG" >&2
   exit 1
+fi
+if [ -n "$SMOKE_OUT_DIR" ]; then
+  mkdir -p "$SMOKE_OUT_DIR"
+  cp "$SMOKE_PNG" "$SMOKE_OUT_DIR/smoke.png"
 fi
 
 python3 - "$SMOKE_PNG" <<'PY'

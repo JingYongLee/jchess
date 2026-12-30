@@ -669,6 +669,13 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     return self;
 }
 
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return UIInterfaceOrientationMaskAll;
+    }
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor colorWithRed:0.051 green:0.059 blue:0.075 alpha:1.0];
