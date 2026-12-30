@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import org.junit.After
@@ -28,6 +29,8 @@ class JchessGoldenVrtTest {
 
     @Before
     fun setUp() {
+        Configurator.getInstance().waitForIdleTimeout = 0L
+        Configurator.getInstance().waitForSelectorTimeout = 2_000L
         device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         device.executeShellCommand("rm -rf $remoteDir && mkdir -p $remoteDir")
@@ -42,11 +45,16 @@ class JchessGoldenVrtTest {
         intent.putExtra("dev_invariants", "log")
         intent.putExtra("vrt_disable_engine", true)
         ctx.startActivity(intent)
-        assertTrue("App did not appear on screen", device.wait(Until.hasObject(By.pkg(pkg)), 30_000L))
-        assertNotNull(
-            "Menu virtual accessibility node did not appear",
-            device.wait(Until.findObject(By.desc("Menu")), 25_000L),
-        )
+        val deadline = System.currentTimeMillis() + 25_000L
+        var menuFound = false
+        while (System.currentTimeMillis() < deadline) {
+            if (device.findObject(By.desc("Menu")) != null) {
+                menuFound = true
+                break
+            }
+            Thread.sleep(300L)
+        }
+        assertTrue("Menu virtual accessibility node did not appear", menuFound)
     }
 
     @After

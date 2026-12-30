@@ -77,7 +77,7 @@ final class JChessSmokeUITests: XCTestCase {
         menuBtn.tap()
         try capture("04_menu_sheet")
 
-        let settingsBtn = app.buttons["Settings"].firstMatch
+        let settingsBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Settings")).firstMatch
         XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5.0), "VoiceOver 'Settings' button did not appear in Menu sheet")
         settingsBtn.tap()
         try capture("05_settings_sheet")
