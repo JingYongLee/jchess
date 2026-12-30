@@ -120,13 +120,13 @@ class JchessGoldenVrtTest {
 
     @Test
     fun captureSevenScreenAndroidGoldenSuite() {
-        // 1. Portrait Dark Analysis (single cold task launch; reuse live Vulkan BloodView for 2..7)
+        // Run Dark sheets first while Dark icon atlas is already warm (avoiding a 27-SVG icon
+        // re-upload + full-screen sheet shadow blur in the same SwiftShader frame), then capture
+        // Porcelain Light (02) and Landscape (07) on non-sheet frames.
+
+        // 1. Portrait Dark Analysis (single cold task launch; reuse live Vulkan BloodView for all presets)
         var lastGen = launchPreset("g01", "analysis_dark", expectSheetOpen = false, freshTask = true, minGen = 1L)
         capture("01_analysis_dark")
-
-        // 2. Portrait Porcelain Light Analysis
-        lastGen = launchPreset("g02", "analysis_light", expectSheetOpen = false, minGen = lastGen + 1L)
-        capture("02_analysis_light")
 
         // 3. Portrait Menu Sheet + tap-scrim dismiss verification (requires fresh gen > g3)
         val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true, minGen = lastGen + 1L)
@@ -145,6 +145,10 @@ class JchessGoldenVrtTest {
         // 6. Portrait Engines Sheet
         lastGen = launchPreset("g06", "engines_sheet", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("06_engines_sheet")
+
+        // 2. Portrait Porcelain Light Analysis (non-sheet frame for Dark -> Light icon atlas upload)
+        lastGen = launchPreset("g02", "analysis_light", expectSheetOpen = false, minGen = lastGen + 1L)
+        capture("02_analysis_light")
 
         // 7. Landscape Analysis (real Android cutout + nav-bar insets)
         val g7 = launchPreset("g07", "landscape_analysis", expectSheetOpen = false, minGen = lastGen + 1L)
