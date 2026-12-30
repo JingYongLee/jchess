@@ -1,13 +1,19 @@
 namespace ui_chess
 
 /// Converts the current `BoardApp` state into a `storage.SessionSnapshot` for SQLite persistence.
+/// While a transient broadcast board session is active, serializes the stashed durable document
+/// so preference writes or auto-saves NEVER overwrite the user's saved analysis game.
 pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
+    let (doc_pgn, doc_cursor, doc_flipped) = match s.broadcast.stashed_doc {
+        .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped),
+        .None => (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), s.tree.cursor, s.flipped),
+    }
     storage.SessionSnapshot {
-        pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"),
-        cursor_node: s.tree.cursor,
+        pgn: doc_pgn,
+        cursor_node: doc_cursor,
         board_theme: s.board_theme.id(),
         piece_theme: s.piece_theme.id(),
-        flipped: s.flipped,
+        flipped: doc_flipped,
         engine_id: s.active_engine_id.clone(),
         multipv: s.multipv,
         aids_enabled: s.show_arrows,
@@ -152,7 +158,7 @@ pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
         }
         return false
     }
-    if s.cursor_dirty {
+    if s.cursor_dirty && !s.broadcast.is_active() {
         if s.storage_db_path is .Some(path) {
             if storage.try_update_session_cursor(path, s.tree.cursor) {
                 s.cursor_dirty = false

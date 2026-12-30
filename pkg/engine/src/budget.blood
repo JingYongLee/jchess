@@ -37,6 +37,8 @@ pub enum Lease {
     None
     ReviewPrimary
     PlayPrimary
+    BroadcastBrowse
+    BroadcastFocused
 }
 
 pub struct SlotRequest {
@@ -148,7 +150,22 @@ pub fn plan_desktop_budget(
             continue
         }
 
-        // Exclusive Review / Play lease pauses all non-primary slots and grants primary the full CPU pool
+        // BroadcastBrowse pauses ALL slots (zero searches while browsing tournament/round lists)
+        if lease == Lease.BroadcastBrowse {
+            out.push(SlotPlan {
+                engine_id: req.engine_id.clone(),
+                role: req.role,
+                status: SlotStatus.PausedByLease,
+                threads: 0u32,
+                hash_mb: 0u32,
+                multipv: 0u32,
+                node_cap: .None,
+                use_gpu: false,
+            })
+            continue
+        }
+
+        // Exclusive Review / Play / BroadcastFocused lease pauses all non-primary slots
         if lease != Lease.None && req.role != Role.Primary {
             out.push(SlotPlan {
                 engine_id: req.engine_id.clone(),
@@ -255,7 +272,9 @@ pub fn plan_desktop_budget(
             Class.CpuUci => {
                 active_count = active_count + 1u32
                 let target_t: u32 = if req.role == Role.Primary {
-                    if lease != Lease.None || enabled_cpu_kibs == 0u32 {
+                    if lease == Lease.BroadcastFocused {
+                        std.num.max(1u32, cpu_pool / 2u32)
+                    } else if lease != Lease.None || enabled_cpu_kibs == 0u32 {
                         cpu_pool
                     } else {
                         let denom = 2u32 + enabled_cpu_kibs
@@ -277,6 +296,8 @@ pub fn plan_desktop_budget(
                 remaining_hash = if remaining_hash > h { remaining_hash - h } else { 0u32 }
                 let mpv = if lease == Lease.ReviewPrimary {
                     1u32
+                } else if lease == Lease.BroadcastFocused {
+                    std.num.clamp(req.want_multipv, 1u32, 2u32)
                 } else if req.role == Role.Kibitzer {
                     std.num.clamp(req.want_multipv, 1u32, 2u32)
                 } else {

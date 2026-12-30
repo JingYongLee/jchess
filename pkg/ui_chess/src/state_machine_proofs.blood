@@ -1085,6 +1085,7 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
     assert app.broadcast.session is BroadcastSession.ExploringLive { .. }
     assert check_invariants(app).is_empty()
     let cur_exploring = app.tree.cursor
+    let fg_before = app.analysis_inbox.focus_gen
     let live_req = BroadcastReqId {
         session_epoch: app.broadcast.session_epoch,
         gen: app.broadcast.live_gen,
@@ -1095,6 +1096,13 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
     }
     assert app.reconcile_broadcast_live_pgn(live_req, "1. e4 e5 2. Nf3 Nc6 3. Bb5 { [%eval +0.35] } *", true)
     assert app.tree.cursor == cur_exploring
+    // Slice 5: ExploringLive live update MUST NOT bump focus_gen (no search restart!)
+    assert app.analysis_inbox.focus_gen == fg_before
+    // Slice 5: to_storage_snapshot() MUST serialize the stashed durable game (`d4`), NOT the broadcast tree (`e4`)!
+    let snap = app.to_storage_snapshot()
+    assert snap.pgn.contains("1. d4")
+    assert !snap.pgn.contains("3. Bb5")
+    assert snap.cursor_node == orig_cursor
     assert app.broadcast.session is BroadcastSession.ExploringLive { .. }
     assert app.broadcast.active_live_head() == .Some(5u64)
     assert check_invariants(app).is_empty()
