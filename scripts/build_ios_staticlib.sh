@@ -45,8 +45,8 @@ PY
 )"
 
 echo "Precompiling Blood Metal renderer from ${UI_PKG_DIR}/mac/metal_mac.m for ${CLANG_TARGET}"
-cp "${UI_PKG_DIR}/mac/ui_abi.h" "${INC_DIR}/ui_abi.h"
-cp "${UI_PKG_DIR}/mac/ui_types.h" "${INC_DIR}/ui_types.h"
+install -m 0644 "${UI_PKG_DIR}/mac/ui_abi.h" "${INC_DIR}/ui_abi.h"
+install -m 0644 "${UI_PKG_DIR}/mac/ui_types.h" "${INC_DIR}/ui_types.h"
 
 xcrun clang \
     -std=c23 \

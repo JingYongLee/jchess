@@ -7,6 +7,8 @@ final class SystemServices {
     let lichess = LichessService()
     let chessCom = ChessComService()
     let audio = AudioHapticsService()
+    let maia2 = Maia2Service()
+    let engines = EngineSupervisor()
     let inboundRing = InboundEventRing()
 
     func dispatch(effectLine: String, assetsDir: String, presenter: UIViewController?) {
@@ -59,6 +61,23 @@ final class SystemServices {
             if f.count == 2 {
                 chessCom.fetchMonthGames(username: f[0], yearMonth: f[1]) { [weak self] msg in self?.inboundRing.enqueue(msg) }
             }
+        case "MAIA2_DOWNLOAD":
+            maia2.startDownload { [weak self] msg in self?.inboundRing.enqueue(msg) }
+        case "MAIA2_INFER":
+            let f = arg.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 4 {
+                let eloSelf = UInt32(f[1]) ?? 1500
+                let eloOppo = UInt32(f[2]) ?? 1500
+                maia2.infer(gen: f[0], eloSelf: eloSelf, eloOppo: eloOppo, fen: f[3], legalCsv: "") { [weak self] msg in
+                    self?.inboundRing.enqueue(msg)
+                }
+            }
+        case "CANCEL_DL":
+            if arg == "maia2" {
+                maia2.cancelDownload()
+            }
+        case "ENGINE_RETRY":
+            _ = engines.loadEngine(EngineSupervisor.allowedEngineIds().first ?? "patricia")
         default:
             break
         }
