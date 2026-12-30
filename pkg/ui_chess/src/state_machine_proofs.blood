@@ -1193,4 +1193,38 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
         assert bc_app.broadcast.boards[0u64].display_clock_cs(true, 15_000_000_000u64) == 538300i64
     }
     assert check_invariants(bc_app).is_empty()
+
+    // Slice 6: 100-board Swiss round replay & filter/pin stress test (desktop-only)
+    let swiss = BoardApp.new()
+    swiss.layout_mode = LayoutMode.Desktop
+    swiss.input_modality = InputModality.PointerDesktop
+    swiss.broadcast.nav = BroadcastNav.RoundBoards {
+        tour_id: "swiss100",
+        tour_slug: "swiss-open",
+        tour_name: "World Open Swiss",
+        round_id: "r7",
+        round_slug: "round-7",
+        round_name: "Round 7",
+    }
+    let b_lines = ""
+    let bi = 1u32
+    while bi <= 100u32 {
+        let row_s = "B~${bi}~b${bi}~PlayerW${bi}~GM~2650~360000~PlayerB${bi}~IM~2550~350000~*~1~5"
+        b_lines = if b_lines.is_empty() { row_s } else { "${b_lines}|${row_s}" }
+        bi = bi + 1u32
+    }
+    let sreq = swiss.broadcast.next_req(BroadcastReqKind.RoundMeta, "r7", "")
+    assert swiss.apply_broadcast_round_meta(sreq, "BC_ROUND_OK|R~r7~round-7~Round 7~1~0~1700000000000\n${b_lines}", 1_000_000_000u64)
+    assert swiss.broadcast.boards.len() == 100u64
+    swiss.update(Msg.BroadcastTogglePinBoard { board_id: "b42" })
+    swiss.update(Msg.BroadcastTogglePinnedOnly)
+    assert swiss.broadcast.pinned_only
+    assert swiss.broadcast.pinned_board_ids.contains("b42")
+    swiss.update(Msg.BroadcastSearchChanged { query: "PlayerW42" })
+    assert swiss.broadcast.search_query == "PlayerW42"
+    // Compact Desktop palette command 17 opens BroadcastBrowser modal when viewport_w < 1280
+    swiss.viewport_w = 1024.0
+    execute_palette_command(mut swiss, 17u8)
+    assert swiss.sheet == SheetState.Open { kind: SheetKind.BroadcastBrowser }
+    assert check_invariants(swiss).is_empty()
 }

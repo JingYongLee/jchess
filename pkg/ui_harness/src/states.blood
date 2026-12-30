@@ -572,11 +572,36 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
         app.repertoire_cards.push(ui_chess.RepertoireCard { id: 1i64, fen: chess.Position.startpos().to_fen(), expected_uci: "e2e4", expected_san: "e4", line_name: "Sicilian Najdorf", for_white: true, srs_level: 3u32 })
         app.repertoire_cards.push(ui_chess.RepertoireCard { id: 2i64, fen: chess.Position.startpos().to_fen(), expected_uci: "d2d4", expected_san: "d4", line_name: "Queen's Gambit", for_white: true, srs_level: 1u32 })
         app.active_srs_feedback = "Drill: find the move for Sicilian Najdorf"
-    } else if spec.populated_left_drawer == 3u8 {
+    } else if spec.populated_left_drawer >= 3u8 {
         app.desktop_sidebar_open = true
         app.desktop_sidebar_tab = 2u8
-        app.broadcast_rounds.push(ui_chess.BroadcastRoundRow { id: "r1", title: "Tata Steel Masters · Round 9", status: "Live", round_name: "Round 9" })
-        app.broadcast_rounds.push(ui_chess.BroadcastRoundRow { id: "r2", title: "FIDE Candidates · Round 4", status: "Finished", round_name: "Round 4" })
+        let _ = app.apply_broadcasts_payload("BC_LIST_V2|t1~tata-steel~Tata Steel Masters 2026~r9~round-9~Round 9~live~1700000000000~0~5|t2~candidates~FIDE Candidates~r4~round-4~Round 4~finished~1700000000000~1700010000000~5|t3~norway~Norway Chess~r1~round-1~Round 1~upcoming~1700086400000~0~5")
+        app.broadcast.nav = ui_chess.BroadcastNav.TournamentList
+        if spec.populated_left_drawer >= 4u8 {
+            app.broadcast.nav = ui_chess.BroadcastNav.RoundBoards {
+                tour_id: "t1",
+                tour_slug: "tata-steel",
+                tour_name: "Tata Steel Masters 2026",
+                round_id: "r9",
+                round_slug: "round-9",
+                round_name: "Round 9",
+            }
+            let mreq = app.broadcast.next_req(ui_chess.BroadcastReqKind.RoundMeta, "r9", "")
+            let _ = app.apply_broadcast_round_meta(
+                mreq,
+                "BC_ROUND_OK|R~r8~round-8~Round 8~0~1~1700000000000|R~r9~round-9~Round 9~1~0~1700086400000\nB~1~gm1~Carlsen, M~GM~2830~540000~Gukesh, D~GM~2783~520000~*~1~12|B~2~gm2~Caruana, F~GM~2805~480000~Praggnanandhaa~GM~2758~510000~*~0~5",
+                10_000_000_000u64,
+            )
+            app.broadcast.put_eval("r9", "gm1", 0u64, 0u32, engine.Score.Cp { white_cp: 45i32 })
+        }
+        if spec.populated_left_drawer == 5u8 || spec.populated_left_drawer == 6u8 {
+            let breq = app.enter_broadcast_board("r9", "gm1")
+            let _ = app.apply_broadcast_board_pgn(breq, "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 *", true)
+            if spec.populated_left_drawer == 6u8 {
+                app.update(ui_chess.Msg.StepBack)
+                app.update(ui_chess.Msg.StepBack)
+            }
+        }
     }
     if spec.settings_category > 0u8 {
         app.settings_category = spec.settings_category
@@ -1872,6 +1897,42 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         board_theme: ui_chess.BoardTheme.Green,
         position: PositionPreset.GameReviewed,
         tab: ui_chess.PanelTab.Report,
+    })
+    out.push(UiStateSpec {
+        id: "133_desktop_broadcast_tournaments",
+        label: "Wide Desktop Live Broadcasts Level 1 (Tournaments)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 3u8,
+    })
+    out.push(UiStateSpec {
+        id: "134_desktop_broadcast_round_boards",
+        label: "Wide Desktop Live Broadcasts Level 2/3 (Round Boards)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 4u8,
+    })
+    out.push(UiStateSpec {
+        id: "135_desktop_broadcast_following_live",
+        label: "Wide Desktop Live Broadcasts Following Live Board",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 5u8,
+    })
+    out.push(UiStateSpec {
+        id: "136_desktop_broadcast_exploring_live",
+        label: "Wide Desktop Live Broadcasts Exploring Live Board",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopWide,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        populated_left_drawer: 6u8,
     })
 
     out

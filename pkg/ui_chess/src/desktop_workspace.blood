@@ -972,6 +972,187 @@ pub fn draw_desktop_arrow_legend(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, w
     }
 }
 
+/// Formats a centisecond broadcast clock into compact `MM:SS` or `H:MM:SS` (or `—` if unavailable).
+priv fn format_bc_clock_cs(cs: i64) -> str {
+    if cs < 0i64 {
+        return "-"
+    }
+    let total_s = cs / 100i64
+    let hrs = total_s / 3600i64
+    let mins = (total_s % 3600i64) / 60i64
+    let secs = total_s % 60i64
+    let m_str = if mins < 10i64 { "0${mins}" } else { "${mins}" }
+    let s_str = if secs < 10i64 { "0${secs}" } else { "${secs}" }
+    if hrs > 0i64 {
+        "${hrs}:${m_str}:${s_str}"
+    } else {
+        "${mins}:${s_str}"
+    }
+}
+
+priv fn bc_player_label(title: str, name: str, elo: u32) -> str {
+    let base = if title.is_empty() { name.clone() } else { "${title} ${name}" }
+    if elo > 0u32 { "${base} (${elo})" } else { base }
+}
+
+/// Compact non-obstructing Active Broadcast Strip mounted above the Desktop board when spectating.
+pub fn draw_desktop_broadcast_active_strip(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    v.row("bc_active_strip", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 2.0), style: kit.desk_pv_best }) { mut v =>
+        match s.broadcast.session {
+            BroadcastSession.FollowingLive { .. } => {
+                v.text("bc_st_live", "LIVE", kit.desk_eval_col)
+            },
+            BroadcastSession.ExploringLive { .. } => {
+                v.text("bc_st_exp", "Exploring", kit.text_side_muted)
+                v.button_styled("bc_jump", "Jump to Live", kit.desk_tab_active, Msg.BroadcastJumpToLive)
+            },
+            BroadcastSession.ViewingFinished { .. } => {
+                v.text("bc_st_fin", "Finished", kit.text_side_muted)
+            },
+            BroadcastSession.LoadingBoard { .. } => {
+                v.text("bc_st_ld", "Loading board...", kit.text_side_muted)
+            },
+            BroadcastSession.Detached => {},
+        }
+        v.row("bc_sp", ui.Box { w: .Fill, h: .Fixed(1.0) }) { _ => {} }
+        v.button_styled("bc_save_an", "Save as Analysis Game", kit.desk_tab_active, Msg.BroadcastSaveAsAnalysisGame)
+        v.button_styled("bc_leave", "Leave", kit.desk_tab_idle, Msg.BroadcastDetach)
+    }
+}
+
+/// Desktop-only 3-level Live Tournaments / Broadcasts browser (shared between Wide Left Drawer and Compact Desktop modal).
+pub fn draw_desktop_broadcast_browser(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
+    if !s.broadcast.status_note.is_empty() {
+        v.text("bc_note", s.broadcast.status_note, kit.text_side_muted)
+    }
+    match s.broadcast.nav {
+        BroadcastNav.RoundBoards { tour_name, round_id, .. } => {
+            // Level 2/3 header: `← Events` breadcrumb + tournament title
+            v.row("bc_crumb", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("bc_back", "Events", kit.desk_tab_idle, Msg.BroadcastBackToTournaments)
+                v.row("bc_tn_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("bc_tn", tour_name, kit.text_primary)
+                }
+            }
+            // Level 2: Round selector pills (up to 8 visible)
+            if !s.broadcast.rounds.is_empty() {
+                v.row("bc_rnds", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    let ri = 0u64
+                    let rlim = std.num.min(s.broadcast.rounds.len(), 6u64)
+                    while ri < rlim {
+                        let rd = s.broadcast.rounds[ri]
+                        let is_cur = rd.id == round_id
+                        let lbl = if rd.name.is_empty() { "R${ri + 1u64}" } else { rd.name.clone() }
+                        v.button_styled("bc_rd_${ri}", lbl, if is_cur { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.BroadcastSelectRound { index: ri })
+                        ri = ri + 1u64
+                    }
+                }
+            }
+            // Level 3 filter bar: Pinned toggle + board count
+            v.row("bc_fbar", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("bc_pin_f", if s.broadcast.pinned_only { "Pinned: On" } else { "Pinned" }, if s.broadcast.pinned_only { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.BroadcastTogglePinnedOnly)
+                v.text("bc_cnt", "${s.broadcast.boards.len()} boards", kit.text_side_muted)
+            }
+            if s.broadcast.loading_round {
+                v.text("bc_rld", "Loading round pairings...", kit.text_muted)
+            } else if s.broadcast.boards.is_empty() {
+                v.text("bc_bemp", "No boards in this round yet.", kit.text_muted)
+            } else {
+                // Bounded to 40 rendered rows for <8ms frame budget even on 100-board Swiss rounds
+                let bi = 0u64
+                let shown = 0u64
+                let active_bid = match s.broadcast.active_board_key() {
+                    .Some((_, b)) => b,
+                    .None => "",
+                }
+                while bi < s.broadcast.boards.len() && shown < 40u64 {
+                    let row = s.broadcast.boards[bi]
+                    let is_pinned = s.broadcast.pinned_board_ids.contains(row.board_id)
+                    let matches_pin = !s.broadcast.pinned_only || is_pinned
+                    let matches_q = s.broadcast.search_query.is_empty()
+                        || row.white_name.contains(s.broadcast.search_query)
+                        || row.black_name.contains(s.broadcast.search_query)
+                    if matches_pin && matches_q {
+                        let is_sel = !active_bid.is_empty() && active_bid == row.board_id
+                        let w_lbl = bc_player_label(row.white_title, row.white_name, row.white_elo)
+                        let b_lbl = bc_player_label(row.black_title, row.black_name, row.black_elo)
+                        let w_clk = format_bc_clock_cs(row.display_clock_cs(true, s.last_tick_ns))
+                        let b_clk = format_bc_clock_cs(row.display_clock_cs(false, s.last_tick_ns))
+                        let ev_txt = match s.broadcast.get_eval(round_id, row.board_id, row.position_revision, row.ply) {
+                            .Some(sc) => format_eval_label(sc),
+                            .None => match row.eval_score {
+                                .Some(sc2) => format_eval_label(sc2),
+                                .None => "",
+                            },
+                        }
+                        v.col_at("bc_brd", bi, ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(8.0, 6.0), style: if is_sel { kit.desk_pv_best } else { kit.desk_pv_alt } }) { mut v =>
+                            v.on_click(Msg.BroadcastSelectBoard { index: bi })
+                            v.row("bc_bh", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.text("bc_bn", "Board ${row.board_num}", kit.text_side_muted)
+                                if !ev_txt.is_empty() {
+                                    v.text("bc_bev", ev_txt, kit.desk_eval_col)
+                                }
+                                v.row("bc_bsp", ui.Box { w: .Fill, h: .Fixed(1.0) }) { _ => {} }
+                                v.text("bc_bst", row.status, kit.text_side_muted)
+                                v.button_styled("bc_bp_${bi}", if is_pinned { "Unpin" } else { "Pin" }, kit.desk_tab_idle, Msg.BroadcastTogglePinBoard { board_id: row.board_id.clone() })
+                            }
+                            v.row("bc_bw", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.row("bc_bwg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("bc_bwn", w_lbl, kit.text_primary)
+                                }
+                                v.text("bc_bwc", w_clk, kit.text_side_muted)
+                            }
+                            v.row("bc_bb", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 6.0, align: .Center }) { mut v =>
+                                v.row("bc_bbg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("bc_bbn", b_lbl, kit.text_muted)
+                                }
+                                v.text("bc_bbc", b_clk, kit.text_side_muted)
+                            }
+                        }
+                        shown = shown + 1u64
+                    }
+                    bi = bi + 1u64
+                }
+            }
+        },
+        _ => {
+            // Level 1: Tournaments list (`Live | Upcoming | Finished` filter pills, never auto-loads Game #1)
+            v.row("bc_flt", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
+                v.button_styled("bc_f_live", "Live", if s.broadcast.filter == BroadcastFilter.Live { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.BroadcastSetFilter { filter: BroadcastFilter.Live })
+                v.button_styled("bc_f_up", "Upcoming", if s.broadcast.filter == BroadcastFilter.Upcoming { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.BroadcastSetFilter { filter: BroadcastFilter.Upcoming })
+                v.button_styled("bc_f_fin", "Finished", if s.broadcast.filter == BroadcastFilter.Finished { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.BroadcastSetFilter { filter: BroadcastFilter.Finished })
+            }
+            if s.broadcast.loading_list {
+                v.text("bc_ld", "Loading live tournaments...", kit.text_muted)
+            } else if s.broadcast.tournaments.is_empty() {
+                v.text("bc_emp", "No live tournament broadcasts loaded.", kit.text_muted)
+            } else {
+                let want = match s.broadcast.filter {
+                    BroadcastFilter.Live => "live",
+                    BroadcastFilter.Upcoming => "upcoming",
+                    BroadcastFilter.Finished => "finished",
+                }
+                let ti = 0u64
+                let shown = 0u64
+                while ti < s.broadcast.tournaments.len() {
+                    let tr = s.broadcast.tournaments[ti]
+                    if tr.status == want {
+                        if shown > 0u64 { v.rect("bc_h_${ti}", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep }) }
+                        let sub = if tr.round_name.is_empty() { tr.status.clone() } else { tr.round_name.clone() }
+                        draw_menu_row(mut v, kit, "bc_t_${ti}", tr.name, sub, false, Msg.BroadcastSelectTournament { index: ti })
+                        shown = shown + 1u64
+                    }
+                    ti = ti + 1u64
+                }
+                if shown == 0u64 {
+                    v.text("bc_femp", "No tournaments in this category.", kit.text_muted)
+                }
+            }
+            v.button_styled("bc_ref", "Refresh Broadcasts", kit.desk_tab_idle, Msg.RefreshBroadcasts)
+        },
+    }
+}
+
 /// Renders the flat 260dp Collapsible Left Drawer (`Ctrl+B` or clicking Rail icons) on `>= 1280dp` Desktop windows.
 pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     v.row("desk_left_wrap", ui.Box { w: .Fixed(261.0), h: .Fill, gap: 0.0 }) { mut v =>
@@ -1033,18 +1214,7 @@ pub fn draw_desktop_left_sidebar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                     }
                     v.button_styled("rep_add", "+ Save current move", kit.btn_default, Msg.AddCurrentToRepertoire)
                 } else {
-                    if s.broadcast_rounds.is_empty() {
-                        v.text("bc_emp", "No live tournament broadcasts loaded.", kit.text_muted)
-                    } else {
-                        let bi = 0u64
-                        while bi < s.broadcast_rounds.len() {
-                            let br = s.broadcast_rounds[bi]
-                            if bi > 0u64 { v.rect("bc_h_${bi}", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep }) }
-                            draw_menu_row(mut v, kit, "bc_r_${bi}", br.title, br.status, false, Msg.OpenBroadcastRound { index: bi })
-                            bi = bi + 1u64
-                        }
-                    }
-                    v.button_styled("bc_ref", "Refresh Broadcasts", kit.desk_tab_idle, Msg.RefreshBroadcasts)
+                    draw_desktop_broadcast_browser(mut v, kit, s)
                 }
             }
         }

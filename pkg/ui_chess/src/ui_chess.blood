@@ -31,6 +31,7 @@ pub enum SheetKind {
     SavedGames
     ChessComImport
     CommandPalette
+    BroadcastBrowser
 }
 
 /// Stable semantic scroll-container key per `SheetKind` (never derived from dynamic titles),
@@ -58,6 +59,7 @@ pub fn SheetKind.scroll_key(kind: SheetKind) -> str {
         SheetKind.SavedGames => "sheet_scroll_saved_games",
         SheetKind.ChessComImport => "sheet_scroll_chesscom_import",
         SheetKind.CommandPalette => "sheet_scroll_command_palette",
+        SheetKind.BroadcastBrowser => "sheet_scroll_broadcast_browser",
     }
 }
 
@@ -8559,6 +8561,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 // Center: Slim Top Side Row + Board + Eval Bar + Slim Bottom Side Row
                 let bcol_pad = if budget.show_rail { ui.Insets { top: 10.0, right: 0.0, bottom: 10.0, left: 16.0 } } else { ui.Insets.all(0.0) }
                 v.col("board_col", ui.Box { w: .Hug, h: .Fill, gap: 6.0, justify: .Center, pad: bcol_pad }) { mut v =>
+                    if s.broadcast.is_active() {
+                        draw_desktop_broadcast_active_strip(mut v, kit, s)
+                    }
                     v.row("top_side", ui.Box { w: .Fixed(board_px), h: .Fixed(side_row_h), gap: 6.0, align: .Center }) { mut v =>
                         let game_ended = s.play.is_active() && s.play.result != GameResult.Ongoing
                         let top_turn = pos.side == top_side && !game_ended
@@ -9424,6 +9429,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.Settings => "Settings",
                     SheetKind.CommandMenu => "Menu",
                     SheetKind.CommandPalette => "Command Palette",
+                    SheetKind.BroadcastBrowser => "Live Broadcasts",
                     SheetKind.FullVariations => "${s.running_engine_label()} - Full Lines",
                     SheetKind.BoardEditor => "Board Editor",
                     SheetKind.PlaySetup => "Play Game",
@@ -10247,6 +10253,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_menu_row(mut v, kit, "cm_sg", "Saved Games", "${s.saved_games.len()} ›", false, Msg.PushSheet { kind: SheetKind.SavedGames })
                                 draw_hairline(mut v, kit, "cm_h3")
                                 draw_menu_row(mut v, kit, "cm_ie", "Import & Export", "›", false, Msg.PushSheet { kind: SheetKind.ImportExport })
+                                if s.input_modality == InputModality.PointerDesktop {
+                                    draw_hairline(mut v, kit, "cm_h_bc")
+                                    draw_menu_row(mut v, kit, "cm_bc", "Live Broadcasts", "›", false, Msg.PushSheet { kind: SheetKind.BroadcastBrowser })
+                                }
                                 if !rail_visible {
                                     draw_hairline(mut v, kit, "cm_h4")
                                     draw_menu_row(mut v, kit, "cm_set", "Settings", "›", false, Msg.PushSheet { kind: SheetKind.Settings })
@@ -10961,6 +10971,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         },
                         SheetKind.CommandPalette => {
                             draw_desktop_command_palette(mut v, kit, pal, s)
+                        },
+                        SheetKind.BroadcastBrowser => {
+                            if s.input_modality == InputModality.PointerDesktop {
+                                draw_desktop_broadcast_browser(mut v, kit, s)
+                            }
                         },
                     }
                     }
