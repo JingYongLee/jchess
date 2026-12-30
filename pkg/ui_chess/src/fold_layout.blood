@@ -1,0 +1,385 @@
+namespace ui_chess
+
+/// Physical device fold posture reported by Jetpack WindowManager / iOS scene metrics.
+@derive(Copy, Eq, Show)
+pub enum FoldPosture {
+    Flat
+    Book
+    Tabletop
+}
+
+/// Orientation of a hardware display fold / hinge relative to the current app window.
+@derive(Copy, Eq, Show)
+pub enum HingeAxis {
+    None
+    Vertical
+    Horizontal
+}
+
+/// Whether the display fold separates logical halves (e.g. half-opened or physical seam).
+@derive(Copy, Eq, Show)
+pub enum HingeOcclusion {
+    None
+    Soft
+    Separating
+}
+
+/// Atomic snapshot of window geometry, safe insets, IME height, and hinge posture in logical dp.
+@derive(Eq)
+pub struct FoldWindowSnapshot {
+    pub revision: u64
+    pub width_dp: f32
+    pub height_dp: f32
+    pub safe_insets: ui.Insets
+    pub ime_bottom_dp: f32
+    pub posture: FoldPosture
+    pub hinge_axis: HingeAxis
+    pub hinge_occlusion: HingeOcclusion
+    pub hinge_rect: ui.Rect
+    pub timestamp_ns: u64
+}
+
+pub fn FoldWindowSnapshot.default_phone() -> FoldWindowSnapshot {
+    FoldWindowSnapshot {
+        revision: 0u64,
+        width_dp: 412.0,
+        height_dp: 915.0,
+        safe_insets: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 20.0 },
+        ime_bottom_dp: 0.0,
+        posture: FoldPosture.Flat,
+        hinge_axis: HingeAxis.None,
+        hinge_occlusion: HingeOcclusion.None,
+        hinge_rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        timestamp_ns: 0u64,
+    }
+}
+
+pub fn FoldWindowSnapshot.from_viewport(
+    revision: u64,
+    w: f32,
+    h: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+    ime_bottom: f32,
+    timestamp_ns: u64,
+) -> FoldWindowSnapshot {
+    FoldWindowSnapshot {
+        revision,
+        width_dp: std.num.max(1.0f32, w),
+        height_dp: std.num.max(1.0f32, h),
+        safe_insets: ui.Insets {
+            left: std.num.max(0.0f32, left),
+            top: std.num.max(0.0f32, top),
+            right: std.num.max(0.0f32, right),
+            bottom: std.num.max(0.0f32, bottom),
+        },
+        ime_bottom_dp: std.num.max(0.0f32, ime_bottom),
+        posture: FoldPosture.Flat,
+        hinge_axis: HingeAxis.None,
+        hinge_occlusion: HingeOcclusion.None,
+        hinge_rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        timestamp_ns,
+    }
+}
+
+/// Touch-first mobile & foldable layout states (strictly firewalled from PointerDesktop chrome).
+@derive(Copy, Eq, Show)
+pub enum TouchLayoutState {
+    CoverNarrow
+    StandardPhone
+    UnfoldedStacked
+    TabletopFlex
+    ExpandedSplit
+}
+
+/// Hinge-safe overlay surface placement strategy derived from `LayoutPlan`.
+@derive(Copy, Eq, Show)
+pub enum SurfacePlacementKind {
+    BottomSheet
+    SideSheet
+    CenteredDialog
+    TopAnchoredPopover
+}
+
+/// Mode-scoped board sizing and split-pane preference inputs for `compute_layout_plan`.
+@derive(Copy, Eq)
+pub struct LayoutPrefs {
+    pub play_active: bool = false
+    pub play_zoom: f32 = 1.0
+    pub analysis_zoom: f32 = 0.88
+    pub board_on_right: bool = false
+}
+
+/// Complete, pure geometric layout plan derived from `FoldWindowSnapshot` + active mode zoom.
+@derive(Eq)
+pub struct LayoutPlan {
+    pub state: TouchLayoutState
+    pub safe_rect: ui.Rect
+    pub board_pane: ui.Rect
+    pub deck_pane: ui.Rect
+    pub surface_host: ui.Rect
+    pub surface_kind: SurfacePlacementKind
+    pub keepout_rect: ui.Rect
+    pub board_px: f32
+    pub square_dp: f32
+    pub allow_board_drag: bool
+    pub show_wing_rails: bool
+    pub degraded_cover_glance: bool
+    pub split_is_book: bool
+    pub revision: u64
+}
+
+pub fn rect_is_empty(r: ui.Rect) -> bool {
+    r.w <= 0.5 || r.h <= 0.5
+}
+
+pub fn rects_overlap(a: ui.Rect, b: ui.Rect) -> bool {
+    if rect_is_empty(a) || rect_is_empty(b) {
+        return false
+    }
+    a.x < (b.x + b.w - 0.5)
+        && (a.x + a.w) > (b.x + 0.5)
+        && a.y < (b.y + b.h - 0.5)
+        && (a.y + a.h) > (b.y + 0.5)
+}
+
+pub fn rect_contains(outer: ui.Rect, inner: ui.Rect) -> bool {
+    if rect_is_empty(inner) {
+        return true
+    }
+    inner.x >= outer.x - 0.5
+        && inner.y >= outer.y - 0.5
+        && (inner.x + inner.w) <= (outer.x + outer.w + 0.5)
+        && (inner.y + inner.h) <= (outer.y + outer.h + 0.5)
+}
+
+pub fn rect_crosses_hinge(r: ui.Rect, keepout: ui.Rect) -> bool {
+    rects_overlap(r, keepout)
+}
+
+priv fn safe_content_rect(snap: FoldWindowSnapshot) -> ui.Rect {
+    let w = std.num.max(1.0f32, snap.width_dp)
+    let h = std.num.max(1.0f32, snap.height_dp)
+    let l = std.num.clamp(snap.safe_insets.left, 0.0f32, w * 0.25)
+    let r = std.num.clamp(snap.safe_insets.right, 0.0f32, w * 0.25)
+    let t = std.num.clamp(snap.safe_insets.top, 0.0f32, h * 0.25)
+    let b_raw = std.num.max(snap.safe_insets.bottom, snap.ime_bottom_dp)
+    let b = std.num.clamp(b_raw, 0.0f32, h * 0.65)
+    ui.Rect {
+        x: l,
+        y: t,
+        w: std.num.max(1.0f32, w - l - r),
+        h: std.num.max(1.0f32, h - t - b),
+    }
+}
+
+/// Computes the deterministic touch-first foldable/mobile `LayoutPlan` inside the safe content rect.
+/// Enforces the Near-Square Trap Guard (Lichess #2992) and 24dp width / 120ms debounce hysteresis.
+pub fn compute_layout_plan(
+    snap: FoldWindowSnapshot,
+    prefs: LayoutPrefs,
+    prev_state: Option<TouchLayoutState>,
+    prev_change_ns: u64,
+) -> LayoutPlan {
+    let play_active = prefs.play_active
+    let play_zoom = prefs.play_zoom
+    let analysis_zoom = prefs.analysis_zoom
+    let board_on_right = prefs.board_on_right
+    let safe = safe_content_rect(snap)
+    let sw = safe.w
+    let sh = safe.h
+
+    let has_sep_horiz = snap.posture == FoldPosture.Tabletop
+        && snap.hinge_axis == HingeAxis.Horizontal
+        && snap.hinge_occlusion == HingeOcclusion.Separating
+        && snap.hinge_rect.w > 0.0
+    let has_sep_vert = snap.posture == FoldPosture.Book
+        && snap.hinge_axis == HingeAxis.Vertical
+        && snap.hinge_occlusion == HingeOcclusion.Separating
+        && snap.hinge_rect.h > 0.0
+
+    let top_h: f32 = if has_sep_horiz { std.num.max(0.0f32, snap.hinge_rect.y - safe.y) } else { 0.0 }
+    let bot_y: f32 = if has_sep_horiz { snap.hinge_rect.y + snap.hinge_rect.h } else { safe.y }
+    let bot_h: f32 = if has_sep_horiz { std.num.max(0.0f32, (safe.y + sh) - bot_y) } else { 0.0 }
+
+    let left_w: f32 = if has_sep_vert { std.num.max(0.0f32, snap.hinge_rect.x - safe.x) } else { 0.0 }
+    let right_x: f32 = if has_sep_vert { snap.hinge_rect.x + snap.hinge_rect.w } else { safe.x }
+    let right_w: f32 = if has_sep_vert { std.num.max(0.0f32, (safe.x + sw) - right_x) } else { 0.0 }
+
+    let is_tabletop = has_sep_horiz && top_h >= 180.0 && bot_h >= 180.0
+    let is_book = !is_tabletop && has_sep_vert && left_w >= 340.0 && right_w >= 340.0
+
+    let raw_state = if is_tabletop {
+        TouchLayoutState.TabletopFlex
+    } else if is_book {
+        TouchLayoutState.ExpandedSplit
+    } else if (sw - sh >= 280.0 && sh >= 480.0) || (sw >= 600.0 && sh < 480.0) {
+        TouchLayoutState.ExpandedSplit
+    } else if sw >= 600.0 {
+        TouchLayoutState.UnfoldedStacked
+    } else if sw < 360.0 {
+        TouchLayoutState.CoverNarrow
+    } else {
+        TouchLayoutState.StandardPhone
+    }
+
+    // 24dp width / 120ms debounce hysteresis for non-hinge transitions so smooth drags never jitter.
+    let state = if is_tabletop || is_book {
+        raw_state
+    } else if prev_state is .Some(ps) && ps != raw_state {
+        let within_debounce = snap.timestamp_ns > 0u64
+            && prev_change_ns > 0u64
+            && snap.timestamp_ns >= prev_change_ns
+            && (snap.timestamp_ns - prev_change_ns) < 120_000_000u64
+        let near_cover_band = (ps == TouchLayoutState.CoverNarrow && raw_state == TouchLayoutState.StandardPhone && sw < 384.0)
+            || (ps == TouchLayoutState.StandardPhone && raw_state == TouchLayoutState.CoverNarrow && sw > 336.0)
+        let near_unfold_band = (ps == TouchLayoutState.StandardPhone && raw_state == TouchLayoutState.UnfoldedStacked && sw < 624.0)
+            || (ps == TouchLayoutState.UnfoldedStacked && raw_state == TouchLayoutState.StandardPhone && sw > 576.0)
+        let near_split_band = (ps == TouchLayoutState.UnfoldedStacked && raw_state == TouchLayoutState.ExpandedSplit && (sw - sh) < 304.0 && sh >= 480.0)
+            || (ps == TouchLayoutState.ExpandedSplit && raw_state == TouchLayoutState.UnfoldedStacked && (sw - sh) > 256.0 && sh >= 480.0)
+        if within_debounce || near_cover_band || near_unfold_band || near_split_band {
+            ps
+        } else {
+            raw_state
+        }
+    } else {
+        raw_state
+    }
+
+    let keepout = if is_tabletop || is_book {
+        snap.hinge_rect
+    } else {
+        ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+
+    let active_zoom = std.num.clamp(if play_active { play_zoom } else { analysis_zoom }, 0.55f32, 1.0f32)
+
+    if state == TouchLayoutState.TabletopFlex {
+        let bp = ui.Rect { x: safe.x, y: safe.y, w: sw, h: top_h }
+        let dp = ui.Rect { x: safe.x, y: bot_y, w: sw, h: bot_h }
+        let max_b = std.num.min(bp.w - 28.0, bp.h - 40.0)
+        let sq = std.num.max(24.0f32, std.f32.floor(std.num.max(192.0f32, max_b * active_zoom) / 8.0))
+        let bpx = sq * 8.0
+        return LayoutPlan {
+            state,
+            safe_rect: safe,
+            board_pane: bp,
+            deck_pane: dp,
+            surface_host: dp,
+            surface_kind: SurfacePlacementKind.BottomSheet,
+            keepout_rect: keepout,
+            board_px: bpx,
+            square_dp: sq,
+            allow_board_drag: sq >= 44.0,
+            show_wing_rails: false,
+            degraded_cover_glance: false,
+            split_is_book: false,
+            revision: snap.revision,
+        }
+    }
+
+    if state == TouchLayoutState.ExpandedSplit {
+        let (bp, dp) = if is_book {
+            let lpane = ui.Rect { x: safe.x, y: safe.y, w: left_w, h: sh }
+            let rpane = ui.Rect { x: right_x, y: safe.y, w: right_w, h: sh }
+            if board_on_right { (rpane, lpane) } else { (lpane, rpane) }
+        } else {
+            let min_deck = if sh < 480.0 { 260.0f32 } else { 340.0f32 }
+            let max_board_pane = std.num.max(280.0f32, sw - min_deck)
+            let desired_bp = std.num.clamp(sh + 36.0, 280.0f32, max_board_pane)
+            let bw = std.num.min(desired_bp, max_board_pane)
+            let dw = std.num.max(min_deck, sw - bw)
+            if board_on_right {
+                (
+                    ui.Rect { x: safe.x + dw, y: safe.y, w: bw, h: sh },
+                    ui.Rect { x: safe.x, y: safe.y, w: dw, h: sh },
+                )
+            } else {
+                (
+                    ui.Rect { x: safe.x, y: safe.y, w: bw, h: sh },
+                    ui.Rect { x: safe.x + bw, y: safe.y, w: dw, h: sh },
+                )
+            }
+        }
+        let pad_v = if sh < 480.0 { 44.0f32 } else { 76.0f32 }
+        let max_b = std.num.min(bp.w - 32.0, bp.h - pad_v)
+        let sq = std.num.max(28.0f32, std.f32.floor(std.num.max(224.0f32, max_b * active_zoom) / 8.0))
+        let bpx = sq * 8.0
+        return LayoutPlan {
+            state,
+            safe_rect: safe,
+            board_pane: bp,
+            deck_pane: dp,
+            surface_host: dp,
+            surface_kind: SurfacePlacementKind.SideSheet,
+            keepout_rect: keepout,
+            board_px: bpx,
+            square_dp: sq,
+            allow_board_drag: sq >= 44.0,
+            show_wing_rails: false,
+            degraded_cover_glance: false,
+            split_is_book: is_book,
+            revision: snap.revision,
+        }
+    }
+
+    if state == TouchLayoutState.UnfoldedStacked {
+        // Play mode: ~75-85% height hero board + 56dp deck peek; Analysis mode: ~55-60% board + simultaneous Moves|Engine deck.
+        let min_deck_h = if play_active { 128.0f32 } else { 220.0f32 }
+        let max_bp_h = std.num.max(320.0f32, sh - min_deck_h)
+        let target_ratio = if play_active { 0.78f32 } else { 0.60f32 }
+        let bp_h = std.num.clamp(sh * target_ratio * active_zoom, 320.0f32, max_bp_h)
+        let bp = ui.Rect { x: safe.x, y: safe.y, w: sw, h: bp_h }
+        let dp = ui.Rect { x: safe.x, y: safe.y + bp_h, w: sw, h: std.num.max(min_deck_h, sh - bp_h) }
+        // Keep 28dp eval/margins; center board so crease lands cleanly on d/e midline.
+        let max_b = std.num.min(bp.w - 36.0, bp.h - 72.0)
+        let sq = std.num.max(36.0f32, std.f32.floor(std.num.max(288.0f32, max_b) / 8.0))
+        let bpx = sq * 8.0
+        return LayoutPlan {
+            state,
+            safe_rect: safe,
+            board_pane: bp,
+            deck_pane: dp,
+            surface_host: safe,
+            surface_kind: SurfacePlacementKind.BottomSheet,
+            keepout_rect: keepout,
+            board_px: bpx,
+            square_dp: sq,
+            allow_board_drag: sq >= 44.0,
+            show_wing_rails: true,
+            degraded_cover_glance: false,
+            split_is_book: false,
+            revision: snap.revision,
+        }
+    }
+
+    // CoverNarrow (<360dp) and StandardPhone (360..599dp)
+    let margin_x = if state == TouchLayoutState.CoverNarrow { 6.0f32 } else { 10.0f32 }
+    let eval_strip = 18.0f32
+    let max_b_w = sw - (margin_x * 2.0) - eval_strip
+    let max_b_h = sh * 0.56
+    let max_b = std.num.min(max_b_w, max_b_h)
+    let sq = std.num.max(24.0f32, std.f32.floor(std.num.max(192.0f32, max_b * active_zoom) / 8.0))
+    let bpx = sq * 8.0
+    let bp_h = std.num.min(sh - 120.0, bpx + 96.0)
+    let bp = ui.Rect { x: safe.x, y: safe.y, w: sw, h: std.num.max(220.0f32, bp_h) }
+    let dp = ui.Rect { x: safe.x, y: safe.y + bp.h, w: sw, h: std.num.max(100.0f32, sh - bp.h) }
+    LayoutPlan {
+        state,
+        safe_rect: safe,
+        board_pane: bp,
+        deck_pane: dp,
+        surface_host: safe,
+        surface_kind: SurfacePlacementKind.BottomSheet,
+        keepout_rect: keepout,
+        board_px: bpx,
+        square_dp: sq,
+        allow_board_drag: sq >= 44.0,
+        show_wing_rails: false,
+        degraded_cover_glance: state == TouchLayoutState.CoverNarrow && sq < 40.0,
+        split_is_book: false,
+        revision: snap.revision,
+    }
+}

@@ -2920,3 +2920,111 @@ test "vrt presets release refusal and invariants" {
         i = i + 1u64
     }
 }
+
+test "fold layout matrix and near-square trap guard" {
+    let def_prefs = LayoutPrefs {}
+    // 1. Cover narrow (344x882): CoverNarrow, drag disabled if sq < 44dp
+    let cover = FoldWindowSnapshot.from_viewport(1u64, 344.0, 882.0, 32.0, 0.0, 16.0, 0.0, 0.0, 1_000_000_000u64)
+    let p_cover = compute_layout_plan(cover, def_prefs, .None, 0u64)
+    assert p_cover.state == TouchLayoutState.CoverNarrow
+    assert !p_cover.allow_board_drag
+
+    // 2. Standard phone (412x915) & 50/50 split (360x840)
+    let phone = FoldWindowSnapshot.from_viewport(2u64, 412.0, 915.0, 40.0, 0.0, 20.0, 0.0, 0.0, 2_000_000_000u64)
+    assert compute_layout_plan(phone, def_prefs, .None, 0u64).state == TouchLayoutState.StandardPhone
+    let split50 = FoldWindowSnapshot.from_viewport(3u64, 360.0, 840.0, 24.0, 0.0, 16.0, 0.0, 0.0, 3_000_000_000u64)
+    assert compute_layout_plan(split50, def_prefs, .None, 0u64).state == TouchLayoutState.StandardPhone
+
+    // 3. Near-square flat foldables (712x840, 756x904, 832x750, 780x1040) -> UnfoldedStacked (NOT crushed side-by-side!)
+    let near_squares: [(f32, f32); 4] = [(712.0, 840.0), (756.0, 904.0), (832.0, 750.0), (780.0, 1040.0)]
+    let ni = 0u64
+    while ni < 4u64 {
+        let (nw, nh) = near_squares[ni]
+        let ns = FoldWindowSnapshot.from_viewport(10u64 + ni, nw, nh, 24.0, 0.0, 16.0, 0.0, 0.0, 4_000_000_000u64)
+        let np = compute_layout_plan(ns, LayoutPrefs { analysis_zoom: 0.68 }, .None, 0u64)
+        assert np.state == TouchLayoutState.UnfoldedStacked
+        assert np.show_wing_rails
+        assert np.board_px >= 288.0
+        ni = ni + 1u64
+    }
+
+    // 4. Book posture (712x840 with separating vertical hinge at x=352, w=8) -> ExpandedSplit, zero hinge crossing
+    let book = FoldWindowSnapshot {
+        revision: 20u64,
+        width_dp: 712.0,
+        height_dp: 840.0,
+        safe_insets: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 16.0 },
+        ime_bottom_dp: 0.0,
+        posture: FoldPosture.Book,
+        hinge_axis: HingeAxis.Vertical,
+        hinge_occlusion: HingeOcclusion.Separating,
+        hinge_rect: ui.Rect { x: 352.0, y: 0.0, w: 8.0, h: 840.0 },
+        timestamp_ns: 5_000_000_000u64,
+    }
+    let p_book = compute_layout_plan(book, def_prefs, .None, 0u64)
+    assert p_book.state == TouchLayoutState.ExpandedSplit
+    assert p_book.split_is_book
+    assert p_book.surface_kind == SurfacePlacementKind.SideSheet
+    assert !rect_crosses_hinge(p_book.board_pane, p_book.keepout_rect)
+    assert !rect_crosses_hinge(p_book.surface_host, p_book.keepout_rect)
+
+    // 5. Tabletop posture (712x840 with separating horizontal hinge at y=416, h=8) -> TabletopFlex
+    let tt = FoldWindowSnapshot {
+        revision: 21u64,
+        width_dp: 712.0,
+        height_dp: 840.0,
+        safe_insets: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 16.0 },
+        ime_bottom_dp: 0.0,
+        posture: FoldPosture.Tabletop,
+        hinge_axis: HingeAxis.Horizontal,
+        hinge_occlusion: HingeOcclusion.Separating,
+        hinge_rect: ui.Rect { x: 0.0, y: 416.0, w: 712.0, h: 8.0 },
+        timestamp_ns: 6_000_000_000u64,
+    }
+    let p_tt = compute_layout_plan(tt, LayoutPrefs { play_active: true }, .None, 0u64)
+    assert p_tt.state == TouchLayoutState.TabletopFlex
+    assert p_tt.surface_kind == SurfacePlacementKind.BottomSheet
+    assert !rect_crosses_hinge(p_tt.board_pane, p_tt.keepout_rect)
+    assert !rect_crosses_hinge(p_tt.surface_host, p_tt.keepout_rect)
+
+    // 6. Wide tablets (1024x768, 1120x840) & short phone landscape (915x412) -> ExpandedSplit
+    let wides: [(f32, f32); 3] = [(1024.0, 768.0), (1120.0, 840.0), (915.0, 412.0)]
+    let wi = 0u64
+    while wi < 3u64 {
+        let (ww, wh) = wides[wi]
+        let ws = FoldWindowSnapshot.from_viewport(30u64 + wi, ww, wh, 20.0, 0.0, 16.0, 0.0, 0.0, 7_000_000_000u64)
+        assert compute_layout_plan(ws, def_prefs, .None, 0u64).state == TouchLayoutState.ExpandedSplit
+        wi = wi + 1u64
+    }
+}
+
+test "fold continuity preserves promotion, selection, sheet stack and enforces modality firewall" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.TouchMobile
+    assert app.import_pgn("1. e4 c5 2. Nf3 d6 *")
+    let saved_cursor = app.tree.cursor
+    app.open_sheet_root(SheetKind.Settings)
+    // Simulate Promoting before fold transition
+    let sq_a7 = chess.Square { file: 0u8, rank: 6u8 }
+    let sq_a8 = chess.Square { file: 0u8, rank: 7u8 }
+    let sq_e2 = chess.Square { file: 4u8, rank: 1u8 }
+    let pp = PendingPromotion { from: sq_a7, to: sq_a8, side: chess.Side.White, is_premove: false }
+    app.interaction = BoardInteraction.Promoting { promo: pp }
+    let unfold = FoldWindowSnapshot.from_viewport(2u64, 756.0, 904.0, 24.0, 0.0, 16.0, 0.0, 0.0, 1_000_000_000u64)
+    assert host_apply_fold_window(mut app, unfold)
+    assert app.layout_plan.state == TouchLayoutState.UnfoldedStacked
+    assert app.interaction.pending_promotion() == .Some(pp)
+    assert app.tree.cursor == saved_cursor
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    assert check_invariants(app).is_empty()
+
+    // Simulate Dragging -> must downgrade to Selected(from) on geometry change
+    app.interaction = BoardInteraction.Dragging { from: sq_e2, x: 100.0, y: 120.0 }
+    let wide_touch = FoldWindowSnapshot.from_viewport(3u64, 1280.0, 800.0, 24.0, 0.0, 16.0, 0.0, 0.0, 2_000_000_000u64)
+    assert host_apply_fold_window(mut app, wide_touch)
+    assert app.interaction == BoardInteraction.Selected { sq: sq_e2 }
+    // Hard modality firewall: 1280x800 TouchMobile NEVER gets desktop_chrome!
+    let budget = compute_desktop_layout_budget(app.viewport_w, app.viewport_h, app.layout_mode, app.input_modality, app.desktop_sidebar_open)
+    assert !budget.desktop_chrome
+    assert check_invariants(app).is_empty()
+}

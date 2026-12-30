@@ -79,26 +79,100 @@ pub fn android_handle_back(mut app: BoardApp) -> bool {
     false
 }
 
+/// Atomic foldable/mobile window geometry + posture ingestion.
+/// Enforces monotonic revisioning, no-op filtering, and selective drag cancellation:
+/// downgrades only `Dragging { from, .. } -> Selected { sq: from }`, cancels `resizing_board`,
+/// and settles `sheet_dragging`, while strictly preserving `PendingPromotion`, `Selected`,
+/// `premove`, `MoveTree`, `sheet` stack, and active engine searches.
+pub fn host_apply_fold_window(mut app: BoardApp, snap: FoldWindowSnapshot) -> bool {
+    if snap.width_dp < 1.0 || snap.height_dp < 1.0 {
+        return false
+    }
+    if snap.revision > 0u64 && snap.revision < app.fold_window.revision {
+        return false
+    }
+    let unchanged = snap.width_dp == app.fold_window.width_dp
+        && snap.height_dp == app.fold_window.height_dp
+        && snap.safe_insets == app.fold_window.safe_insets
+        && snap.ime_bottom_dp == app.fold_window.ime_bottom_dp
+        && snap.posture == app.fold_window.posture
+        && snap.hinge_axis == app.fold_window.hinge_axis
+        && snap.hinge_occlusion == app.fold_window.hinge_occlusion
+        && snap.hinge_rect == app.fold_window.hinge_rect
+    if unchanged && app.layout_plan.revision == app.fold_window.revision && snap.revision == app.fold_window.revision {
+        return false
+    }
+    let prev_state = app.layout_plan.state
+    app.fold_window = snap.clone()
+    app.viewport_w = snap.width_dp
+    app.viewport_h = snap.height_dp
+    app.inset_top = snap.safe_insets.top
+    app.inset_right = snap.safe_insets.right
+    app.inset_bottom = snap.safe_insets.bottom
+    app.inset_left = snap.safe_insets.left
+    app.inset_ime_bottom = snap.ime_bottom_dp
+    let plan = compute_layout_plan(
+        snap,
+        LayoutPrefs {
+            play_active: app.play.is_active(),
+            play_zoom: app.play_board_zoom,
+            analysis_zoom: app.analysis_board_zoom,
+            board_on_right: app.board_on_right,
+        },
+        .Some(prev_state),
+        app.fold_last_transition_ns,
+    )
+    let next_state = plan.state
+    if next_state != prev_state {
+        app.fold_last_transition_ns = snap.timestamp_ns
+    }
+    app.layout_plan = move plan
+    if app.input_modality == InputModality.TouchMobile {
+        app.layout_mode = if next_state == TouchLayoutState.ExpandedSplit {
+            LayoutMode.Landscape
+        } else {
+            LayoutMode.Portrait
+        }
+    }
+    if !unchanged {
+        app.arrow_overlay_key = ""
+        // Selective drag cancellation: preserve PendingPromotion & Selected; downgrade only Dragging -> Selected.
+        if app.interaction is BoardInteraction.Dragging { from, .. } {
+            app.interaction = BoardInteraction.Selected { sq: from }
+        }
+        app.resizing_board = false
+        if app.sheet_dragging {
+            app.finish_sheet_drag()
+        }
+    }
+    true
+}
+
 /// Portable Android `EV_RESIZE` state update (16.16 fixed-point `a`, `b` dp).
-/// Updates viewport & `layout_mode` BEFORE `Scene` routes the resize so the first rotated frame
-/// never renders stale orientation, and cancels any interrupted drag cleanly.
+/// Delegates to `host_apply_fold_window` so `PendingPromotion` and `Selected` are preserved.
 pub fn android_apply_resize(mut app: BoardApp, a: i32, b: i32) -> bool {
     if a <= 0i32 || b <= 0i32 {
         return false
     }
-    app.viewport_w = a.to_f32() / 16.0
-    app.viewport_h = b.to_f32() / 16.0
-    app.layout_mode = if a > b {
-        LayoutMode.Landscape
-    } else {
-        LayoutMode.Portrait
+    let next_rev = app.fold_window.revision + 1u64
+    let snap = FoldWindowSnapshot {
+        revision: next_rev,
+        width_dp: a.to_f32() / 16.0,
+        height_dp: b.to_f32() / 16.0,
+        safe_insets: ui.Insets {
+            left: app.inset_left,
+            top: app.inset_top,
+            right: app.inset_right,
+            bottom: app.inset_bottom,
+        },
+        ime_bottom_dp: app.inset_ime_bottom,
+        posture: app.fold_window.posture,
+        hinge_axis: app.fold_window.hinge_axis,
+        hinge_occlusion: app.fold_window.hinge_occlusion,
+        hinge_rect: app.fold_window.hinge_rect,
+        timestamp_ns: app.fold_window.timestamp_ns,
     }
-    app.arrow_overlay_key = ""
-    app.interaction = BoardInteraction.Idle
-    if app.sheet_dragging {
-        app.finish_sheet_drag()
-    }
-    true
+    host_apply_fold_window(mut app, snap)
 }
 
 /// Portable Android `EV_TICK` state advancement (clock, resign disarm, VS splash, AI delay,

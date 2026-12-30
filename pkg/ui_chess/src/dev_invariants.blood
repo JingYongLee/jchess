@@ -120,6 +120,53 @@ pub fn check_invariants(s: BoardApp) -> Vec<Violation> {
             detail: "nav=Closed session!=Detached",
         })
     }
+    // Foldable & touch-modality firewall invariants
+    if s.input_modality == InputModality.TouchMobile {
+        let budget = compute_desktop_layout_budget(s.viewport_w, s.viewport_h, s.layout_mode, s.input_modality, s.desktop_sidebar_open)
+        if budget.desktop_chrome {
+            out.push(Violation {
+                code: "touch_layout_has_desktop_chrome",
+                detail: "w=${s.viewport_w} h=${s.viewport_h}",
+            })
+        }
+    }
+    let fw = s.fold_window
+    let lp = s.layout_plan
+    if !rect_is_empty(fw.hinge_rect) {
+        let win_rect = ui.Rect { x: 0.0, y: 0.0, w: fw.width_dp, h: fw.height_dp }
+        if !rect_contains(win_rect, fw.hinge_rect) {
+            out.push(Violation {
+                code: "fold_hinge_oob",
+                detail: "hinge=(${fw.hinge_rect.x},${fw.hinge_rect.y},${fw.hinge_rect.w},${fw.hinge_rect.h}) win=(${fw.width_dp},${fw.height_dp})",
+            })
+        }
+    }
+    if lp.revision > fw.revision {
+        out.push(Violation {
+            code: "fold_stale_snapshot",
+            detail: "plan_rev=${lp.revision} win_rev=${fw.revision}",
+        })
+    }
+    if (fw.posture == FoldPosture.Book && fw.hinge_axis == HingeAxis.Horizontal)
+        || (fw.posture == FoldPosture.Tabletop && fw.hinge_axis == HingeAxis.Vertical)
+    {
+        out.push(Violation {
+            code: "fold_posture_inconsistent",
+            detail: "posture/axis mismatch",
+        })
+    }
+    if rect_crosses_hinge(lp.board_pane, lp.keepout_rect) {
+        out.push(Violation {
+            code: "board_crosses_hinge",
+            detail: "board_pane overlaps keepout_rect",
+        })
+    }
+    if rect_crosses_hinge(lp.surface_host, lp.keepout_rect) {
+        out.push(Violation {
+            code: "surface_crosses_hinge",
+            detail: "surface_host overlaps keepout_rect",
+        })
+    }
     match s.broadcast.session {
         BroadcastSession.Detached => {
             if s.broadcast.streaming {
