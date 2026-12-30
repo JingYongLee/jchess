@@ -225,7 +225,8 @@ if [ ! -s "$SMOKE_PNG" ]; then
 fi
 if [ -n "$SMOKE_OUT_DIR" ]; then
   mkdir -p "$SMOKE_OUT_DIR"
-  cp "$SMOKE_PNG" "$SMOKE_OUT_DIR/smoke.png"
+  SMOKE_OUT_ABS="$(cd "$SMOKE_OUT_DIR" && pwd)"
+  cp "$SMOKE_PNG" "$SMOKE_OUT_ABS/smoke.png"
   echo "=== 6b. Capture 6 curated Linux Desktop L2 golden PNGs ==="
   for preset in analysis_dark analysis_light menu_sheet settings_dark play_setup engines_sheet; do
     (
@@ -241,10 +242,10 @@ if [ -n "$SMOKE_OUT_DIR" ]; then
       JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
       JCHESS_DB_PATH="$VERIFY_DIR/vrt_${preset}.db" \
       JCHESS_ENGINE_PATH="" \
-      timeout 60s "$BIN" --headless-render "$SMOKE_OUT_DIR/${preset}.png" --frames 3
+      timeout 60s "$BIN" --headless-render "$SMOKE_OUT_ABS/${preset}.png" --frames 3
     ) >/dev/null 2>&1
   done
-  python3 "$REPO_ROOT/scripts/diff_ios_vrt.py" "$SMOKE_OUT_DIR" --platform linux-desktop --min-screens 7
+  python3 "$REPO_ROOT/scripts/diff_ios_vrt.py" "$SMOKE_OUT_ABS" --platform linux-desktop --min-screens 7
 fi
 
 python3 - "$SMOKE_PNG" <<'PY'
