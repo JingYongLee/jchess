@@ -148,20 +148,77 @@ def encode_png_rgb(path: Path, w: int, h: int, rgb: bytes) -> None:
     path.write_bytes(out)
 
 
-def check_non_blank_png(path: Path) -> bool:
-    """Returns True if PNG decodes and contains at least 4 distinct RGB colors (not solid/blank)."""
+def inspect_app_interior(path: Path, platform: str = "generic") -> dict[str, Any]:
+    """Masks OS system bars/cutouts and checks app-interior color diversity, letterboxing, and hash."""
     dec = decode_png_rgb(path)
     if dec is None:
-        return False
+        return {
+            "ok": False,
+            "reason": "decode_failed",
+            "distinct_colors": 0,
+            "letterbox_ratio": 1.0,
+            "interior_sha256": "",
+        }
     w, h, rgb = dec
-    step = max(1, (w * h) // 4096)
+    is_mobile = any(k in platform for k in ("android", "ios"))
+    if is_mobile:
+        if h >= w:
+            y0, y1 = int(h * 0.07), int(h * 0.93)
+            x0, x1 = int(w * 0.02), int(w * 0.98)
+        else:
+            y0, y1 = int(h * 0.08), int(h * 0.92)
+            x0, x1 = int(w * 0.06), int(w * 0.94)
+    else:
+        y0, y1 = 0, h
+        x0, x1 = 0, w
+    y0, y1 = max(0, y0), max(y0 + 1, min(h, y1))
+    x0, x1 = max(0, x0), max(x0 + 1, min(w, x1))
+    iw = x1 - x0
+    ih = y1 - y0
+
+    h_sha = hashlib.sha256()
     seen: set[tuple[int, int, int]] = set()
-    for px in range(0, w * h, step):
-        off = px * 3
-        seen.add((rgb[off], rgb[off + 1], rgb[off + 2]))
-        if len(seen) >= 4:
-            return True
-    return False
+    near_black_rows = 0
+    row_stride = w * 3
+    sample_x_step = max(1, iw // 64)
+    sample_y_step = max(1, ih // 96)
+
+    for y in range(y0, y1, sample_y_step):
+        row_off = y * row_stride
+        h_sha.update(rgb[row_off + x0 * 3 : row_off + x1 * 3])
+        row_black = 0
+        row_total = 0
+        for x in range(x0, x1, sample_x_step):
+            off = row_off + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            if len(seen) < 64:
+                seen.add((r, g, b))
+            if r < 6 and g < 6 and b < 6:
+                row_black += 1
+            row_total += 1
+        if row_total > 0 and (row_black / row_total) >= 0.98:
+            near_black_rows += 1
+
+    sampled_rows = max(1, len(range(y0, y1, sample_y_step)))
+    letterbox_ratio = near_black_rows / sampled_rows
+    ok = len(seen) >= 8 and letterbox_ratio <= 0.15
+    reason = ""
+    if len(seen) < 8:
+        reason = f"uniform_app_interior(colors={len(seen)})"
+    elif letterbox_ratio > 0.15:
+        reason = f"black_letterbox(ratio={letterbox_ratio:.2f})"
+    return {
+        "ok": ok,
+        "reason": reason,
+        "distinct_colors": len(seen),
+        "letterbox_ratio": round(letterbox_ratio, 4),
+        "interior_sha256": h_sha.hexdigest(),
+    }
+
+
+def check_non_blank_png(path: Path) -> bool:
+    """Returns True if PNG decodes and has a non-uniform, non-letterboxed app interior."""
+    return bool(inspect_app_interior(path, "generic")["ok"])
 
 
 def perceptual_compare_png(head_png: Path, base_png: Path, diff_out: Path | None) -> dict[str, Any]:

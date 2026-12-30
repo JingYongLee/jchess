@@ -206,6 +206,15 @@ jobs:
           if [ -d vrt-artifacts/vrt-snapshots-macos/ios-sim ]; then
             EXTRA_ARGS+=(--platform-goldens "ios-sim=vrt-artifacts/vrt-snapshots-macos/ios-sim")
           fi
+          if [ -d vrt-artifacts/vrt-fold-linux ]; then
+            EXTRA_ARGS+=(--platform-goldens "fold-l1-gpu=vrt-artifacts/vrt-fold-linux")
+          fi
+          if [ -d vrt-artifacts/vrt-android-fold ]; then
+            EXTRA_ARGS+=(--platform-goldens "android-fold=vrt-artifacts/vrt-android-fold")
+          fi
+          if [ -d vrt-artifacts/vrt-snapshots-macos/ios-fold ]; then
+            EXTRA_ARGS+=(--platform-goldens "ios-fold=vrt-artifacts/vrt-snapshots-macos/ios-fold")
+          fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_DIR="$WORK_TMP/baseline-review"
             mkdir -p "$BASE_DIR"
@@ -411,16 +420,18 @@ jobs:
             -scheme JChess-AppStoreMit \
             -sdk iphoneos \
             -configuration Debug \
+            -derivedDataPath build/ios-dd \
             CODE_SIGNING_ALLOWED=NO \
             build
+          plutil -extract UILaunchScreen raw build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Info.plist >/dev/null
           SIM_UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 16/{print $2; exit}')"
           if [ -z "$SIM_UDID" ]; then
             SIM_UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')"
           fi
           echo "Using iOS Simulator UDID: ${SIM_UDID}"
           xcrun simctl boot "$SIM_UDID" || true
-          mkdir -p vrt-out/ios-sim
-          rm -rf vrt-out/ios-sim/JChessUITests.xcresult /tmp/ios_vrt
+          mkdir -p vrt-out/ios-sim vrt-out/ios-fold
+          rm -rf vrt-out/ios-sim/JChessUITests.xcresult /tmp/ios_vrt /tmp/ios_fold_vrt
           set +e
           xcodebuild \
             -project ios/JChess.xcodeproj \
@@ -428,11 +439,15 @@ jobs:
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             -resultBundlePath vrt-out/ios-sim/JChessUITests.xcresult \
             -only-testing:JChessUITests/JChessSmokeUITests/testLaunchRendersFirstFrameAndCapturesPNG \
+            -only-testing:JChessUITests/JChessFoldUITests/testCaptureFoldFixturesAndOrientation \
             test
           XCODE_RC=$?
           set -e
           if [ -d /tmp/ios_vrt ]; then
             cp /tmp/ios_vrt/*.png vrt-out/ios-sim/ || true
+          fi
+          if [ -d /tmp/ios_fold_vrt ]; then
+            cp /tmp/ios_fold_vrt/*.png vrt-out/ios-fold/ || true
           fi
           if [ -f /tmp/ios_sim_launch_smoke.png ]; then
             cp /tmp/ios_sim_launch_smoke.png vrt-out/ios-sim/ios_sim_launch_smoke.png
@@ -441,7 +456,8 @@ jobs:
             echo "FAIL: iOS Simulator UI test exited with status $XCODE_RC" >&2
             exit "$XCODE_RC"
           fi
-          python3 scripts/diff_ios_vrt.py vrt-out/ios-sim --platform ios-sim --min-screens 5
+          python3 scripts/diff_ios_vrt.py vrt-out/ios-sim --platform ios-sim --min-screens 6
+          python3 scripts/diff_ios_vrt.py vrt-out/ios-fold --platform ios-fold --min-screens 3
 
       - name: Upload macOS Metal VRT & iOS Simulator smoke artifacts
         if: always() && hashFiles('vrt-out/**') != ''

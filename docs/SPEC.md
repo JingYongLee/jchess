@@ -21,3 +21,10 @@ A cross-platform chess analysis and play application written in **Blood (`0.0.25
 - **Slice 5 (Done):** Patricia 5.1, Berserk 14, PlentyChess 8 adapters + 4-tier flat graphite Desktop workbench + concurrent kibitzers + bundled Linux `wgpu-native v29.0.1.1` CI/release pipeline + Play Mode & Offline Nearby BLE.
 - **Slice 6 (Done):** Unified Lichess hub (`Settings` card + OAuth PKCE + Cloud Eval + `Masters | Lichess | My Games` Explorer + Study URL import + 7-piece Tablebase).
 - **Slice 7 (In Progress):** Thin SwiftUI + MetalKit iOS host (`ios/`, App Store MIT + Sideload flavors) & release benchmarks.
+
+## Foldable Mobile Architecture (Phases F0–F4)
+
+- **Atomic Geometry Contract (`pkg/ui_chess/src/fold_layout.blood`):** `FoldWindowSnapshot` carries monotonic revision, logical viewport dimensions, safe/IME insets, `FoldPosture` (`Flat`, `Book`, `Tabletop`), `HingeAxis`, `HingeOcclusion`, and `hinge_rect`. `compute_layout_plan` enforces the Near-Square Trap Guard (Lichess #2992) and 24dp / 120ms debounce hysteresis across 5 touch states (`CoverNarrow`, `StandardPhone`, `UnfoldedStacked`, `TabletopFlex`, `ExpandedSplit`).
+- **Hard Modality Firewall:** `desktop_chrome` is gated strictly on `InputModality.PointerDesktop`; touch foldables and tablets never render desktop rails or drawers.
+- **Zero-Shim Platform Bridges:** Android delivers `FoldWindowSnapshot` (code `1`) and versioned host config (code `2`) via `BloodView.postEvent` (`ui.android.EV_EXTERNAL = 265u32`) backed by Jetpack `WindowInfoTracker` + `WindowMetricsCalculator` (`FoldWindowBridge.kt`) and process-scoped `JchessApplication` / `JchessRuntime`. iOS delivers atomic `jchess_ios_set_fold_window(...)` with `UILaunchScreen`, `UIApplicationSupportsMultipleScenes = false`, and `TARGETED_DEVICE_FAMILY = "1,2"`.
+- **Verification:** Formal `pkg/verify` continuity & hinge-safety model (`fold_proofs.blood`), 24-frame L1 GPU foldable matrix (`JCHESS_HARNESS_MODE=fold`), Android `WindowLayoutInfoPublisherRule` L2 suite (`JchessFoldableVrtTest.kt`), iOS `JChessFoldUITests.swift`, and system-bar-masked CI validation (`scripts/diff_ios_vrt.py --self-test`).
