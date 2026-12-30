@@ -416,6 +416,7 @@ pub fn render_all_gpu(
     render_viewport_bucket(specs, ViewportPreset.Landscape, out_dir, options, mut wide_tiles, mut reports)?
     render_viewport_bucket(specs, ViewportPreset.Desktop, out_dir, options, mut wide_tiles, mut reports)?
     render_viewport_bucket(specs, ViewportPreset.DesktopCompact, out_dir, options, mut wide_tiles, mut reports)?
+    render_viewport_bucket(specs, ViewportPreset.DesktopBoundary1279, out_dir, options, mut wide_tiles, mut reports)?
     render_viewport_bucket(specs, ViewportPreset.DesktopStandard, out_dir, options, mut wide_tiles, mut reports)?
     render_viewport_bucket(specs, ViewportPreset.DesktopWide, out_dir, options, mut wide_tiles, mut reports)?
 
@@ -606,4 +607,136 @@ pub fn render_components_gpu(
 
     let _ = std.sys.Fs.write("${out_dir}/manifest.jsonl", std.bytes.of_str(manifest))?
     (total, gpu_ok, lint_fail_total)
+}
+
+/// Captures 3 genuinely animated 5-frame horizontal 2x GPU filmstrips (`JCHESS_HARNESS_MODE=motion`)
+/// stepped via virtual clock `ui.Input.Tick { now_ns }` with `scene.prefer(.Full)`:
+/// 1. `motion_sheet_open_mobile`
+/// 2. `motion_sheet_dismiss_mobile`
+/// 3. `motion_submenu_enter_mobile`
+pub fn render_motion_gpu(
+    out_dir: str,
+    scale: ui.BackingScale,
+    strict_gpu: bool,
+) -> (u64, u64) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let vw: f32 = 412.0
+    let vh: f32 = 915.0
+    let win = ui.Window.open(vw, vh, "jchess-motion", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
+    let has_gpu = win.is_open()
+    let fonts_bound = if has_gpu { bind_harness_user_fonts(mut win) } else { false }
+    let px_size = if has_gpu { win.pixel_size() } else { ui.PixelSize { w: 0u32, h: 0u32 } }
+    let byte_len = px_size.byte_len()
+    let px_buf = Vec.filled<u8>(byte_len, 0u8)
+
+    let flows = [
+        ("motion_sheet_open_mobile", "Mobile Bottom Sheet Open (5-frame virtual clock)"),
+        ("motion_sheet_dismiss_mobile", "Mobile Bottom Sheet Dismiss (5-frame virtual clock)"),
+        ("motion_submenu_enter_mobile", "Mobile Submenu Transition Menu -> Settings (5-frame)"),
+    ]
+    let step_times_ms: [u64; 5] = [0u64, 40u64, 90u64, 160u64, 320u64]
+    let total = 0u64
+    let gpu_ok = 0u64
+    let mf = ""
+
+    let fi = 0u64
+    while fi < flows.len() {
+        let (flow_id, flow_label) = flows[fi]
+        let app = ui_chess.BoardApp.new()
+        app.viewport_w = vw
+        app.viewport_h = vh
+        app.layout_mode = ui_chess.LayoutMode.Portrait
+        app.input_modality = ui_chess.InputModality.TouchMobile
+        app.user_reduced_motion = false
+        app.reduced_motion = false
+        app.desktop_fonts_bound = fonts_bound
+        if has_gpu {
+            let _ = try {
+                app.upload_piece_atlas_to_host(win.host_handle(), "assets", 128u64)?
+                app.upload_icon_atlas_to_host(win.host_handle(), 48u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+            }
+        }
+        let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+        scene.prefer(.Full)
+        let now_ns = 1_000_000_000u64
+
+        // Prime initial steady state before triggering the animated transition
+        if fi == 1u64 || fi == 2u64 {
+            app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.CommandMenu })
+        }
+        if has_gpu {
+            let _ = scene.step_host_with(app, mut win, ui_chess.draw)
+            let p_i = 0u64
+            while p_i < 24u64 {
+                now_ns = now_ns + 20_000_000u64
+                scene.input_with(mut app, ui.Input.Tick { now_ns }, ui_chess.draw, e2e_on)
+                let _ = scene.step_host_with(app, mut win, ui_chess.draw)
+                p_i = p_i + 1u64
+            }
+        } else {
+            let sh = ui.FakeShell {}
+            let _ = scene.step_with(app, mut sh, ui.OutlineText {}, ui_chess.draw)
+        }
+
+        // Trigger the genuinely animated transition
+        if fi == 0u64 {
+            app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.CommandMenu })
+        } else if fi == 1u64 {
+            app.update(ui_chess.Msg.CloseSheet)
+        } else {
+            app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.Settings })
+        }
+        scene.invalidate()
+
+        let tiles = Vec.new<CapturedTile>()
+        let base_ns = now_ns
+        let ti = 0u64
+        while ti < 5u64 {
+            let target_ns = base_ns + step_times_ms[ti] * 1_000_000u64
+            scene.input_with(mut app, ui.Input.Tick { now_ns: target_ns }, ui_chess.draw, e2e_on)
+            if has_gpu {
+                let _ = scene.step_host_with(app, mut win, ui_chess.draw)
+                let n_read = win.read_pixels(mut px_buf)
+                if n_read >= byte_len && byte_len > 0u64 {
+                    let tile_bgra = Vec.filled<u8>(byte_len, 255u8)
+                    let pi = 0u64
+                    while pi < byte_len {
+                        tile_bgra[pi] = px_buf[pi]
+                        pi = pi + 1u64
+                    }
+                    tiles.push(CapturedTile {
+                        id: "${flow_id}_f${ti}",
+                        w: px_size.w.to_u64(),
+                        h: px_size.h.to_u64(),
+                        bgra: move tile_bgra,
+                    })
+                }
+            } else if !strict_gpu {
+                let sh = ui.FakeShell {}
+                let _ = scene.step_with(app, mut sh, ui.OutlineText {}, ui_chess.draw)
+            }
+            ti = ti + 1u64
+        }
+
+        let strip_png = "${flow_id}.png"
+        let strip_ok = false
+        if tiles.len() == 5u64 {
+            write_tile_grid(tiles.view_of(), 5u64, 240u64, 533u64, "${out_dir}/${strip_png}")?
+            strip_ok = true
+            gpu_ok = gpu_ok + 1u64
+        }
+        let line = "{\"id\":\"${flow_id}\",\"label\":\"${json_escape(flow_label)}\",\"png\":\"${strip_png}\",\"frames\":5,\"gpu_rendered\":${if strip_ok { "true" } else { "false" }}}\n"
+        mf = "${mf}${line}"
+        total = total + 1u64
+        fi = fi + 1u64
+    }
+
+    if has_gpu {
+        win.close()
+    }
+    let _ = std.sys.Fs.write("${out_dir}/manifest.jsonl", std.bytes.of_str(mf))?
+    (total, gpu_ok)
 }

@@ -465,12 +465,24 @@ def generate_site(
     screens = discover_screen_states()
 
     comp_diff = compute_diff(rows, base_rows, diff_dir)
-    screen_diff = compute_diff(screen_rows, screen_base_rows, diff_dir) if screen_rows else None
+    empty_diff: dict[str, Any] = {
+        "total": 0,
+        "unchanged": 0,
+        "minor_drift": [],
+        "changed": [],
+        "added": [],
+        "removed": [],
+        "details": {},
+    }
+    screen_diff = compute_diff(screen_rows, screen_base_rows, diff_dir) if screen_rows else empty_diff
 
     blank_pngs: list[str] = []
+    missing_pngs: list[str] = []
     for r in rows + screen_rows:
         p = Path(str(r.get("_png_path", "")))
-        if p.is_file() and not check_non_blank_png(p):
+        if not p.is_file():
+            missing_pngs.append(str(r.get("id", p.name)))
+        elif not check_non_blank_png(p):
             blank_pngs.append(str(r["id"]))
 
     has_pngs = False
@@ -487,11 +499,10 @@ def generate_site(
     if screens_dir is not None and screens_dir.is_dir():
         dst_scr = out_dir / "screens"
         dst_scr.mkdir(parents=True, exist_ok=True)
-        for grid_name in ("grid_portrait.png", "grid_wide.png"):
-            gp = screens_dir / grid_name
-            if gp.is_file():
-                shutil.copy2(gp, dst_scr / grid_name)
-                screen_grids.append(grid_name)
+        for p in sorted(screens_dir.glob("*.png")):
+            shutil.copy2(p, dst_scr / p.name)
+            if p.name in ("grid_portrait.png", "grid_wide.png"):
+                screen_grids.append(p.name)
         if (screens_dir / "manifest.jsonl").is_file():
             shutil.copy2(screens_dir / "manifest.jsonl", dst_scr / "manifest.jsonl")
 
@@ -537,6 +548,7 @@ def generate_site(
         "diff": comp_diff,
         "screens_diff": screen_diff,
         "blank_pngs": blank_pngs,
+        "missing_pngs": missing_pngs,
     }
     (out_dir / "api/catalog.json").write_text(json.dumps(catalog, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (out_dir / "diff.json").write_text(
@@ -705,14 +717,18 @@ def main(argv: list[str]) -> int:
 
     cat = generate_site(args.components, args.baseline, args.out, args.screens, args.screens_baseline, platform_dirs)
     comp_diff = cat["diff"]
-    screens_diff = cat.get("screens_diff", {"changed": [], "minor_drift": []})
+    screens_diff = cat.get("screens_diff") or {"changed": [], "minor_drift": []}
     blank_pngs = cat["blank_pngs"]
+    missing_pngs = cat.get("missing_pngs", [])
     print(
         f"OK: generated design review site at {args.out} "
         f"({cat['components_count']} component specimens, {cat['screens_count']} screens, "
         f"comp_changed={len(comp_diff['changed'])}, screen_changed={len(screens_diff['changed'])}, "
-        f"minor_drift={len(comp_diff['minor_drift'])}, blank={len(blank_pngs)})"
+        f"minor_drift={len(comp_diff['minor_drift'])}, blank={len(blank_pngs)}, missing={len(missing_pngs)})"
     )
+    if missing_pngs:
+        print(f"FAIL: manifest references missing PNG(s): {missing_pngs[:8]}", file=sys.stderr)
+        return 1
     if blank_pngs:
         print(f"FAIL: blank/solid PNG(s) detected: {blank_pngs[:8]}", file=sys.stderr)
         return 1

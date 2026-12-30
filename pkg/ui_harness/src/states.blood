@@ -12,6 +12,7 @@ pub enum ViewportPreset {
     DesktopTiled
     DesktopCompact
     DesktopStandard
+    DesktopBoundary1279
     DesktopWide
 }
 
@@ -24,13 +25,14 @@ pub fn ViewportPreset.dims(vp: ViewportPreset) -> (f32, f32, ui_chess.LayoutMode
         ViewportPreset.DesktopTiled => (780.0, 950.0, ui_chess.LayoutMode.Desktop),
         ViewportPreset.DesktopCompact => (960.0, 640.0, ui_chess.LayoutMode.Desktop),
         ViewportPreset.DesktopStandard => (1280.0, 800.0, ui_chess.LayoutMode.Desktop),
+        ViewportPreset.DesktopBoundary1279 => (1279.0, 800.0, ui_chess.LayoutMode.Desktop),
         ViewportPreset.DesktopWide => (1576.0, 950.0, ui_chess.LayoutMode.Desktop),
     }
 }
 
 pub fn ViewportPreset.is_wide(vp: ViewportPreset) -> bool {
     match vp {
-        ViewportPreset.Landscape | ViewportPreset.Desktop | ViewportPreset.DesktopCompact | ViewportPreset.DesktopStandard | ViewportPreset.DesktopWide => true,
+        ViewportPreset.Landscape | ViewportPreset.Desktop | ViewportPreset.DesktopCompact | ViewportPreset.DesktopStandard | ViewportPreset.DesktopBoundary1279 | ViewportPreset.DesktopWide => true,
         ViewportPreset.Portrait | ViewportPreset.Compact | ViewportPreset.DesktopTiled => false,
     }
 }
@@ -98,6 +100,9 @@ pub struct UiStateSpec {
     pub android_landscape_cutout: bool = false
     pub populated_left_drawer: u8 = 0u8
     pub settings_category: u8 = 0u8
+    pub break_long_names: bool = false
+    pub break_deep_plies: u32 = 0u32
+    pub break_saved_games_override: Option<u32> = .None
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -330,8 +335,25 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
                 app.editor_pos = app.current_position().duplicate()
             },
             ui_chess.SheetKind.SavedGames => {
-                app.saved_games.push(storage.SavedGameRow { id: 1i64, title: "Sicilian Najdorf", pgn: "1. e4 c5 *", ply_count: 14u32 })
-                app.saved_games.push(storage.SavedGameRow { id: 2i64, title: "Ruy Lopez", pgn: "1. e4 e5 2. Nf3 Nc6 3. Bb5 *", ply_count: 22u32 })
+                match spec.break_saved_games_override {
+                    .Some(cnt) => {
+                        app.saved_games.clear()
+                        let si = 0u32
+                        while si < cnt {
+                            app.saved_games.push(storage.SavedGameRow {
+                                id: (si + 1u32).to_i64(),
+                                title: "Game #${si + 1u32} · Sicilian Najdorf",
+                                pgn: "1. e4 c5 2. Nf3 d6 *",
+                                ply_count: 14u32 + (si % 40u32),
+                            })
+                            si = si + 1u32
+                        }
+                    },
+                    .None => {
+                        app.saved_games.push(storage.SavedGameRow { id: 1i64, title: "Sicilian Najdorf", pgn: "1. e4 c5 *", ply_count: 14u32 })
+                        app.saved_games.push(storage.SavedGameRow { id: 2i64, title: "Ruy Lopez", pgn: "1. e4 e5 2. Nf3 Nc6 3. Bb5 *", ply_count: 22u32 })
+                    },
+                }
             },
             ui_chess.SheetKind.Tablebase => {
                 app.apply_tablebase_payload("TB_OK|win|19|Kd3:e2d3:win:19,Ke3:e2e3:win:21,e6:e5e6:draw:0")
@@ -608,6 +630,31 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
     }
     if spec.settings_category > 0u8 {
         app.settings_category = spec.settings_category
+    }
+    if spec.break_long_names {
+        app.player_handle = "Grandmaster_Alexandrovich_Kasparov_999"
+        app.opening_name = "Sicilian Defense: Najdorf Variation, English Attack, Anti-English Long Line"
+    }
+    if spec.break_deep_plies > 0u32 {
+        // Build a deterministic 100-ply legal repeating knight dance (`Nf3 Nf6 Ng1 Ng8` x 25)
+        let pgn = ""
+        let move_num = 1u32
+        let plies = 0u32
+        while plies < spec.break_deep_plies {
+            if (plies % 4u32) == 0u32 {
+                pgn = "${pgn}${move_num}. Nf3 Nf6 "
+                move_num = move_num + 1u32
+            } else if (plies % 4u32) == 2u32 {
+                pgn = "${pgn}${move_num}. Ng1 Ng8 "
+                move_num = move_num + 1u32
+            }
+            plies = plies + 2u32
+        }
+        let _ = app.import_pgn("${pgn}*")
+        app.update(ui_chess.Msg.StepEnd)
+    }
+    if spec.desktop_sidebar_open {
+        app.reconcile_desktop_sidebar_for_viewport()
     }
     app
 }
@@ -1937,6 +1984,75 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.Green,
         populated_left_drawer: 6u8,
+    })
+
+    // 7 Compact "Break-UI" Stress Fixtures (137..143)
+    out.push(UiStateSpec {
+        id: "137_break_compact_320_long_names",
+        label: "Break-UI Compact 320x568 Long Player & Opening Names",
+        group: "compact",
+        viewport: ViewportPreset.Compact,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        break_long_names: true,
+    })
+    out.push(UiStateSpec {
+        id: "138_break_portrait_deep_plies_100",
+        label: "Break-UI Portrait 100-Ply Deep Move List",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        tab: ui_chess.PanelTab.Moves,
+        break_deep_plies: 100u32,
+    })
+    out.push(UiStateSpec {
+        id: "139_break_saved_games_0",
+        label: "Break-UI Saved Games Empty State (0 Rows)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.SavedGames },
+        break_saved_games_override: .Some(0u32),
+    })
+    out.push(UiStateSpec {
+        id: "140_break_saved_games_1",
+        label: "Break-UI Saved Games Single Row (1 Row)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.SavedGames },
+        break_saved_games_override: .Some(1u32),
+    })
+    out.push(UiStateSpec {
+        id: "141_break_saved_games_100",
+        label: "Break-UI Saved Games Long Scroll List (100 Rows)",
+        group: "portrait",
+        viewport: ViewportPreset.Portrait,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.SavedGames },
+        break_saved_games_override: .Some(100u32),
+    })
+    out.push(UiStateSpec {
+        id: "142_break_desktop_1279_drawer_intent",
+        label: "Break-UI Desktop 1279x800 Sidebar Intent (Fallback Sheet)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopBoundary1279,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        desktop_sidebar_open: true,
+    })
+    out.push(UiStateSpec {
+        id: "143_break_desktop_1280_drawer_open",
+        label: "Break-UI Desktop 1280x800 Inline Drawer Open",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        desktop_sidebar_open: true,
     })
 
     out

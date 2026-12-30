@@ -225,11 +225,17 @@ pub fn compute_layout_plan(
         TouchLayoutState.StandardPhone
     }
 
-    // 24dp width / 120ms debounce hysteresis for non-hinge transitions so smooth drags never jitter.
+    // 24dp width / 120ms debounce hysteresis for smooth multi-window drag resizes only;
+    // NEVER debounce hinge transitions or 90-degree phone Portrait <-> Landscape orientation flips!
     let state = if is_tabletop || is_book {
         raw_state
     } else if prev_state is .Some(ps) && ps != raw_state {
-        let within_debounce = snap.timestamp_ns > 0u64
+        let phone_orient_flip = ((ps == TouchLayoutState.StandardPhone || ps == TouchLayoutState.CoverNarrow)
+            && raw_state == TouchLayoutState.ExpandedSplit)
+            || (ps == TouchLayoutState.ExpandedSplit
+                && (raw_state == TouchLayoutState.StandardPhone || raw_state == TouchLayoutState.CoverNarrow))
+        let within_debounce = !phone_orient_flip
+            && snap.timestamp_ns > 0u64
             && prev_change_ns > 0u64
             && snap.timestamp_ns >= prev_change_ns
             && (snap.timestamp_ns - prev_change_ns) < 120_000_000u64

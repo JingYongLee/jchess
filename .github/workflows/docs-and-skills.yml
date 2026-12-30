@@ -1,0 +1,45 @@
+name: Docs & Skills Hygiene
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - "README.md"
+      - "docs/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "scripts/validate_skills_and_docs.py"
+      - "scripts/swarm_preflight.py"
+      - ".github/workflows/docs-and-skills.yml"
+  pull_request:
+    paths:
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - "README.md"
+      - "docs/**"
+      - ".agents/**"
+      - ".claude/**"
+      - "scripts/validate_skills_and_docs.py"
+      - "scripts/swarm_preflight.py"
+      - ".github/workflows/docs-and-skills.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Validate AGENTS.md, skills, symlinks, sidecars, lockfile & Markdown links
+        run: python3 scripts/validate_skills_and_docs.py
+      - name: Ruff & Mypy on skill/docs/preflight scripts
+        run: |
+          pip install --quiet ruff mypy
+          ruff check scripts/validate_skills_and_docs.py scripts/swarm_preflight.py scripts/test_gen_design_site.py
+          mypy scripts/validate_skills_and_docs.py scripts/swarm_preflight.py scripts/test_gen_design_site.py
+      - name: Run gen_design_site unit tests
+        run: PYTHONPATH=scripts python3 -m unittest -v scripts/test_gen_design_site.py

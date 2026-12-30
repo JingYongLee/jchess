@@ -836,3 +836,89 @@ test "fold_matrix_fakeshell_hinge_and_layout_lint" {
     assert checked >= 24u64
     assert hard_fails == 0u64
 }
+
+@tag("native_ui")
+test "e2e_bidirectional_desktop_sidebar_1279_1280_and_resize_edges" {
+    // 1. Bidirectional 1279 <-> 1280 sidebar reconciliation with sidebar intent active:
+    //    exactly one sidebar surface mounted, tab preserved, no dual-mount or vanish.
+    let d = E2EDriver.open(1280.0, 800.0, ui_chess.LayoutMode.Desktop, true)
+    d.app.open_desktop_sidebar_tab(1u8) // RepertoireTrainer
+    d.scene.invalidate()
+    let _ = d.step()
+    assert d.app.desktop_sidebar_open && d.app.desktop_sidebar_tab == 1u8
+    assert d.app.sheet == ui_chess.SheetState.Closed
+
+    // Resize 1280 -> 1279: inline drawer reconciles to fallback RepertoireTrainer sheet
+    let _ = d.resize(1279.0, 800.0)
+    assert d.app.desktop_sidebar_open && d.app.desktop_sidebar_tab == 1u8
+    assert d.app.sheet == (ui_chess.SheetState.Open { kind: ui_chess.SheetKind.RepertoireTrainer })
+    assert ui_chess.check_invariants(d.app).is_empty()
+
+    // Resize 1279 -> 1280: fallback sheet closes cleanly so ONLY inline drawer is mounted
+    let _ = d.resize(1280.0, 800.0)
+    assert d.app.desktop_sidebar_open && d.app.desktop_sidebar_tab == 1u8
+    assert d.app.sheet == ui_chess.SheetState.Closed
+    assert ui_chess.check_invariants(d.app).is_empty()
+
+    // 2. Sweep resize edges (619/620, 639/640, h=0.92w, 1099/1100, 1279/1280, 1439/1440)
+    let edges: [(f32, f32); 12] = [
+        (619.0, 800.0), (620.0, 800.0),
+        (639.0, 800.0), (640.0, 800.0),
+        (800.0, 736.0), (800.0, 737.0),
+        (1099.0, 800.0), (1100.0, 800.0),
+        (1279.0, 800.0), (1280.0, 800.0),
+        (1439.0, 900.0), (1440.0, 900.0),
+    ]
+    for (ew, eh) in edges {
+        let _ = d.resize(ew, eh)
+        assert ui_chess.check_invariants(d.app).is_empty()
+    }
+}
+
+@tag("native_ui")
+test "e2e_break_ui_137_to_143_deep_plies_and_saved_games_scroll" {
+    let specs = build_state_catalog()
+    let found_break = 0u64
+    let i = 0u64
+    while i < specs.len() {
+        let spec = specs[i]
+        if spec.id.starts_with("137_break_")
+            || spec.id.starts_with("138_break_")
+            || spec.id.starts_with("139_break_")
+            || spec.id.starts_with("140_break_")
+            || spec.id.starts_with("141_break_")
+            || spec.id.starts_with("142_break_")
+            || spec.id.starts_with("143_break_")
+        {
+            let (vw, vh, _) = spec.viewport.dims()
+            let app = build_app(spec)
+            if spec.id == "138_break_portrait_deep_plies_100" {
+                assert app.tree.nodes.len() > 100u64
+            } else if spec.id == "139_break_saved_games_0" {
+                assert app.saved_games.len() == 0u64
+            } else if spec.id == "140_break_saved_games_1" {
+                assert app.saved_games.len() == 1u64
+            } else if spec.id == "141_break_saved_games_100" {
+                assert app.saved_games.len() == 100u64
+            } else if spec.id == "142_break_desktop_1279_drawer_intent" {
+                assert app.sheet == (ui_chess.SheetState.Open { kind: ui_chess.SheetKind.GameDatabase })
+            } else if spec.id == "143_break_desktop_1280_drawer_open" {
+                assert app.desktop_sidebar_open && app.sheet == ui_chess.SheetState.Closed
+            }
+            let scene = ui.Scene.open<ui_chess.Msg>(2048u64, vw, vh)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, ui_chess.draw)
+            let findings = ui.lint_layout(scene, ui.LayoutLintConfig { theme: spec.ui_theme, check_viewport_read: false, check_text_below_6pt: true })
+            for f in findings {
+                assert f.rule != ui.LayoutRule.DuplicateSiblingKey
+                assert f.rule != ui.LayoutRule.ZeroSizeInteractive
+                assert f.rule != ui.LayoutRule.CanvasOverflow
+            }
+            assert ui_chess.check_invariants(app).is_empty()
+            found_break = found_break + 1u64
+        }
+        i = i + 1u64
+    }
+    assert found_break == 7u64
+}

@@ -879,11 +879,13 @@ pub fn BoardApp.close_all_sheets(mut s: BoardApp) {
     }
 }
 
-/// Centralized Desktop sidebar opener shared by left rail, `Ctrl+B`, Command Palette, and fallback sheets.
-/// Derives inline drawer (`>= 1280dp`) vs fallback compact sheet (`< 1280dp`) from one logical state.
-pub fn BoardApp.open_desktop_sidebar_tab(mut s: BoardApp, tab: u8) {
-    s.desktop_sidebar_tab = tab
-    s.desktop_sidebar_open = true
+/// Reconciles Desktop sidebar drawer-vs-sheet presentation across viewport resizes (`1279 <-> 1280`).
+/// Guarantees exactly one mounted sidebar surface when `desktop_sidebar_open` is active:
+/// inline drawer at `>= 1280dp`, fallback sheet at `< 1280dp`, preserving `desktop_sidebar_tab`.
+pub fn BoardApp.reconcile_desktop_sidebar_for_viewport(mut s: BoardApp) {
+    if !s.desktop_sidebar_open || s.input_modality != InputModality.PointerDesktop {
+        return
+    }
     if s.viewport_w >= 1280.0 {
         if s.sheet is SheetState.Open { kind } {
             if kind == SheetKind.GameDatabase || kind == SheetKind.RepertoireTrainer || kind == SheetKind.BroadcastBrowser {
@@ -891,6 +893,31 @@ pub fn BoardApp.open_desktop_sidebar_tab(mut s: BoardApp, tab: u8) {
                 s.sheet_back_stack.clear()
             }
         }
+    } else {
+        let target_sheet = if s.desktop_sidebar_tab == 0u8 {
+            SheetKind.GameDatabase
+        } else if s.desktop_sidebar_tab == 1u8 {
+            SheetKind.RepertoireTrainer
+        } else {
+            SheetKind.BroadcastBrowser
+        }
+        let already_matching = match s.sheet {
+            SheetState.Open { kind } => kind == target_sheet,
+            SheetState.Closed => false,
+        }
+        if !already_matching && s.sheet == SheetState.Closed {
+            s.open_sheet_root(target_sheet)
+        }
+    }
+}
+
+/// Centralized Desktop sidebar opener shared by left rail, `Ctrl+B`, Command Palette, and fallback sheets.
+/// Derives inline drawer (`>= 1280dp`) vs fallback compact sheet (`< 1280dp`) from one logical state.
+pub fn BoardApp.open_desktop_sidebar_tab(mut s: BoardApp, tab: u8) {
+    s.desktop_sidebar_tab = tab
+    s.desktop_sidebar_open = true
+    if s.viewport_w >= 1280.0 {
+        s.reconcile_desktop_sidebar_for_viewport()
     } else {
         let target_sheet = if tab == 0u8 {
             SheetKind.GameDatabase
@@ -8426,7 +8453,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let pad_l: f32 = if budget.desktop_chrome {
         0.0
     } else if is_fold_tabletop || is_fold_book {
-        fold_plan.safe_rect.x
+        fold_plan.safe_rect.x + 10.0
     } else if is_fold_cover {
         s.inset_left + 6.0
     } else {
@@ -8435,7 +8462,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let pad_r: f32 = if budget.desktop_chrome {
         0.0
     } else if is_fold_tabletop || is_fold_book {
-        std.num.max(0.0f32, vp_w - (fold_plan.safe_rect.x + fold_plan.safe_rect.w))
+        std.num.max(0.0f32, vp_w - (fold_plan.safe_rect.x + fold_plan.safe_rect.w)) + 10.0
     } else if is_fold_cover {
         s.inset_right + 6.0
     } else {
@@ -8839,7 +8866,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 }
                                             }
                                             if sq_px >= 30.0 && row_i == 7u64 {
-                                                v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
+                                                let fl_pad = if col_i == 7u64 {
+                                                    ui.Insets { top: 2.0, right: 5.5, bottom: 3.5, left: 2.5 }
+                                                } else {
+                                                    ui.Insets.xy(2.5, 2.0)
+                                                }
+                                                v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: fl_pad }) { mut v =>
                                                     v.text("fl_t", file_chars[file.to_u64()], coord_st)
                                                 }
                                             }
@@ -9223,7 +9255,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 }
                                             }
                                             if sq_px >= 30.0 && row_i == 7u64 {
-                                                v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
+                                                let fl_pad = if col_i == 7u64 {
+                                                    ui.Insets { top: 2.0, right: 5.5, bottom: 3.5, left: 2.5 }
+                                                } else {
+                                                    ui.Insets.xy(2.5, 2.0)
+                                                }
+                                                v.row("fl_c", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: fl_pad }) { mut v =>
                                                     v.text("fl_t", file_chars[file.to_u64()], coord_st)
                                                 }
                                             }

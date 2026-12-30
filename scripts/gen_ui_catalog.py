@@ -31,6 +31,7 @@ VIEWPORT_META: dict[str, tuple[str, str, str, str]] = {
     "Desktop": ("1120 × 720", "Desktop", "Expanded", "Standard 16:10 / laptop desktop window"),
     "DesktopTiled": ("780 × 950", "Desktop (Tiled)", "Medium", "Tier 1 — Tiled half-screen desktop (stacked)"),
     "DesktopCompact": ("960 × 640", "Desktop (Compact)", "Expanded", "Tier 2 — Compact split desktop"),
+    "DesktopBoundary1279": ("1279 × 800", "Desktop (1279 Boundary)", "Expanded", "Sidebar sheet/drawer seam stress test (1279dp)"),
     "DesktopStandard": ("1280 × 800", "Desktop", "Expanded", "Tier 3 — Standard desktop (52dp SVG rail + split)"),
     "DesktopWide": ("1576 × 950", "Desktop", "Expanded", "Tier 4 — Wide desktop (52dp rail + 260dp drawer + board)"),
 }

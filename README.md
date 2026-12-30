@@ -14,9 +14,9 @@ A flagship cross-platform chess analysis & play application written in pure **[B
 
 ## Visual Showcase
 
-All **136 deterministic GPU VRT states** (across 8 viewport presets), the live Linux Hyprland `1576 × 950` cold-launch capture, **4-platform L2 real-app goldens**, and **live physical hardware captures** (Pixel 11 + Nothing Phone (2a)) are documented in **[docs/UI_STATES_CATALOG.md](docs/UI_STATES_CATALOG.md)** and published to the live **[Design System & VRT Review Gallery](https://jingyonglee.github.io/jchess/)**.
+All **143 deterministic GPU VRT states** (across 9 viewport presets), the live Linux Hyprland `1576 × 950` cold-launch capture, **4-platform L2 real-app goldens**, and **live physical hardware captures** (Pixel 11 + Nothing Phone (2a)) are documented in **[docs/UI_STATES_CATALOG.md](docs/UI_STATES_CATALOG.md)** and published to the live **[Design System & VRT Review Gallery](https://jingyonglee.github.io/jchess/)**.
 
-| Live Linux Desktop (`1576 × 950`) | Wide & Desktop Contact Sheet (136-State Matrix) |
+| Live Linux Desktop (`1576 × 950`) | Wide & Desktop Contact Sheet (143-State Matrix) |
 |---|---|
 | ![Live Linux Desktop](docs/ui_states/desktop/01_live_hyprland_1576x950.png) | ![Wide Contact Sheet](docs/ui_states/vrt/grid_wide.png) |
 
@@ -64,7 +64,7 @@ pkg/
 ├── ui_kit/         # Chess-agnostic Atomic Design system (5 ChromeThemes, WCAG 2.1 tokens, 6 primitives, overlays, i18n)
 ├── ui_stories/     # Platform-agnostic component story registry (caps: [], depends only on ui + ui_kit)
 ├── ui_chess/       # Shared BoardApp state machine, ActionCaps, PeerPresence, mobile & 4-tier desktop workbench, proofs
-├── ui_harness/     # 136-state headless GPU VRT harness, same-scene component exporter & E2E/a11y tests
+├── ui_harness/     # 143-state headless GPU VRT harness, same-scene component exporter & E2E/a11y tests
 ├── vrt_render/     # Pure-Blood board rasterizer, PNG & animated GIF89a LZW encoder
 ├── app_desktop/    # Linux (Wayland/X11 + wgpu-native) & macOS (Metal) desktop host
 ├── app_storybook/  # Native interactive Desktop Storybook runner with live controls & deep links
@@ -78,13 +78,13 @@ pkg/
 
 - **[docs/QA_FLOWS_INVENTORY.md](docs/QA_FLOWS_INVENTORY.md)** — Exhaustive repeatable QA flows & scenarios inventory (Desktop, Mobile 1-Phone, Mobile 2-Phone BLE, Engines, Storage, Design System)
 - **[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)** — `pkg/ui_kit` + `pkg/ui_stories` + `pkg/app_storybook` architecture, 5 `ChromeTheme` WCAG 2.1 proofs, 6 primitives, and Storybook launch guide
-- **[docs/UI_STATES_CATALOG.md](docs/UI_STATES_CATALOG.md)** — Exhaustive 136-state GPU VRT catalog + contact sheets + live hardware gallery
+- **[docs/UI_STATES_CATALOG.md](docs/UI_STATES_CATALOG.md)** — Exhaustive 143-state GPU VRT catalog + contact sheets + live hardware gallery
 - **[docs/DESKTOP_SPEC.md](docs/DESKTOP_SPEC.md)** — 4-tier responsive Desktop workbench, flat graphite inspector, keyboard shortcuts, and Linux `wgpu-native` packaging
 - **[docs/MENU_SURFACES_SPEC.md](docs/MENU_SURFACES_SPEC.md)** — Menu & Settings IA, surface taxonomy (`S0–S4`), and navigation stack rules
 - **[docs/SPEC.md](docs/SPEC.md)** — Product specification and vertical slice status
 - **[docs/CONTEXT.md](docs/CONTEXT.md)** — Canonical domain glossary
 - **[docs/DECISIONS.md](docs/DECISIONS.md)** — Architectural decision log
-- **[pkg/ui_harness/README.md](pkg/ui_harness/README.md)** — Headless 136-state VRT & component exporter usage
+- **[pkg/ui_harness/README.md](pkg/ui_harness/README.md)** — Headless 143-state VRT & component exporter usage
 - **[ios/README.md](ios/README.md)** — SwiftUI + MetalKit iOS host setup
 
 ---
@@ -115,7 +115,7 @@ JCHESS_STORYBOOK_URL=jchess-storybook://comp_overlay_game_over blood run pkg/app
 ./scripts/build_android_cdylib.sh
 ./scripts/build_ios_staticlib.sh
 
-# Render all 136 headless GPU VRT states + contact sheets locally (macOS Metal / Linux Vulkan)
+# Render all 143 headless GPU VRT states + contact sheets locally (macOS Metal / Linux Vulkan)
 JCHESS_HARNESS_OUT=/tmp/jchess-vrt JCHESS_HARNESS_MODE=all blood run pkg/ui_harness/
 ```
 
