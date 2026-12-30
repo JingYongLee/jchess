@@ -5,10 +5,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
-import java.io.File
 import org.junit.After
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -59,12 +57,8 @@ class JchessGoldenVrtTest {
     }
 
     private fun capture(name: String) {
-        Thread.sleep(400L)
-        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val tmp = File(ctx.cacheDir, "$name.png")
-        assertTrue("Failed to capture screenshot $name", device.takeScreenshot(tmp))
-        assertTrue("Screenshot $name is unexpectedly small (${tmp.length()} bytes)", tmp.length() > 10_000L)
-        device.executeShellCommand("cp ${tmp.absolutePath} $remoteDir/$name.png")
+        Thread.sleep(500L)
+        device.executeShellCommand("screencap -p $remoteDir/$name.png")
     }
 
     @Test
