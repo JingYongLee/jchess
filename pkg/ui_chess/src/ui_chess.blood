@@ -3089,14 +3089,69 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
     true
 }
 
-/// Parses live Lichess broadcast list payloads (`BC_OK|<id>~<title>~<status>|...`) into `s.broadcast_rounds`.
+/// Parses live Lichess broadcast list payloads (`BC_LIST_V2|...` or legacy `BC_OK|...`)
+/// into both `s.broadcast.tournaments` and `s.broadcast_rounds`.
 pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool {
     let trimmed = payload.trim()
+    s.broadcast.loading_list = false
+    if trimmed == "BC_ERR|429" {
+        s.broadcast.status_note = "Lichess rate limit — retrying shortly"
+        return true
+    }
+    if trimmed.starts_with("BC_LIST_V2|") {
+        let body = trimmed[11u64..trimmed.len()].clone()
+        let next_tours = Vec.new<BroadcastTournamentRow>()
+        let next_legacy = Vec.new<BroadcastRoundRow>()
+        for item in body.split("|") {
+            let t = item.trim().clone()
+            if t.is_empty() { continue }
+            let f = t.split("~")
+            if f.len() >= 10u64 {
+                let tour_id = f[0u64].trim().clone()
+                let tour_slug = f[1u64].trim().clone()
+                let name = f[2u64].trim().clone()
+                let round_id = f[3u64].trim().clone()
+                let round_slug = f[4u64].trim().clone()
+                let round_name = f[5u64].trim().clone()
+                let status = f[6u64].trim().clone()
+                let starts_at_ms = std.num.parse_i64(f[7u64].trim()) ?? 0i64
+                let finished_at_ms = std.num.parse_i64(f[8u64].trim()) ?? 0i64
+                let tier = (std.num.parse_u32(f[9u64].trim()) ?? 0u32).to_u8()
+                if !round_id.is_empty() && !name.is_empty() {
+                    let disp_status = if status == "live" { "Live" } else if status == "finished" { "Finished" } else { "Upcoming" }
+                    let legacy_title = if round_name.is_empty() { name.clone() } else { "${name} · ${round_name}" }
+                    next_tours.push(BroadcastTournamentRow {
+                        tour_id,
+                        tour_slug,
+                        name,
+                        round_id: round_id.clone(),
+                        round_slug,
+                        round_name: round_name.clone(),
+                        status,
+                        starts_at_ms,
+                        finished_at_ms,
+                        tier,
+                    })
+                    next_legacy.push(BroadcastRoundRow {
+                        id: round_id,
+                        title: legacy_title,
+                        status: disp_status,
+                        round_name,
+                    })
+                }
+            }
+        }
+        s.broadcast.tournaments = next_tours
+        s.broadcast_rounds = next_legacy
+        s.broadcast.status_note = ""
+        return true
+    }
     if !trimmed.starts_with("BC_OK|") {
         return false
     }
     let body = trimmed[6u64..trimmed.len()].clone()
     let next = Vec.new<BroadcastRoundRow>()
+    let next_tours = Vec.new<BroadcastTournamentRow>()
     for item in body.split("|") {
         let t = item.trim().clone()
         if t.is_empty() {
@@ -3108,6 +3163,16 @@ pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool 
             let title = f[1u64].trim().clone()
             let status = f[2u64].trim().clone()
             if !rid.is_empty() && !title.is_empty() {
+                let st_norm = if status == "Live" { "live" } else if status == "Finished" { "finished" } else { "upcoming" }
+                next_tours.push(BroadcastTournamentRow {
+                    tour_id: rid.clone(),
+                    tour_slug: "broadcast",
+                    name: title.clone(),
+                    round_id: rid.clone(),
+                    round_slug: "round",
+                    round_name: "",
+                    status: st_norm,
+                })
                 next.push(BroadcastRoundRow {
                     id: rid,
                     title,
@@ -3117,7 +3182,83 @@ pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool 
             }
         }
     }
+    s.broadcast.tournaments = next_tours
     s.broadcast_rounds = next
+    s.broadcast.status_note = ""
+    true
+}
+
+/// Parses `BC_ROUND_OK|<rounds>\n<boards>` into `s.broadcast.rounds` and `s.broadcast.boards`
+/// with monotonic `anchored_at_ns = now_ns` for accurate 1 Hz clock countdowns.
+pub fn BoardApp.apply_broadcast_round_meta(
+    mut s: BoardApp,
+    req: BroadcastReqId,
+    payload: str,
+    now_ns: u64,
+) -> bool {
+    if !s.broadcast.accept_req(req) {
+        return false
+    }
+    s.broadcast.loading_round = false
+    let trimmed = payload.trim()
+    if trimmed == "BC_ERR|429" {
+        s.broadcast.status_note = "Lichess rate limit — retrying shortly"
+        return true
+    }
+    if !trimmed.starts_with("BC_ROUND_OK|") {
+        return false
+    }
+    let body = trimmed[12u64..trimmed.len()].clone()
+    let lines = body.split("\n")
+    let rounds_line = if !lines.is_empty() { lines[0u64].trim().clone() } else { "" }
+    let boards_line = if lines.len() >= 2u64 { lines[1u64].trim().clone() } else { "" }
+
+    let next_rounds = Vec.new<BroadcastRoundTab>()
+    if !rounds_line.is_empty() {
+        for item in rounds_line.split("|") {
+            let f = item.trim().split("~")
+            if f.len() >= 7u64 && f[0u64] == "R" {
+                next_rounds.push(BroadcastRoundTab {
+                    id: f[1u64].trim().clone(),
+                    slug: f[2u64].trim().clone(),
+                    name: f[3u64].trim().clone(),
+                    ongoing: f[4u64].trim() == "1",
+                    finished: f[5u64].trim() == "1",
+                    starts_at_ms: std.num.parse_i64(f[6u64].trim()) ?? 0i64,
+                })
+            }
+        }
+    }
+
+    let next_boards = Vec.new<BroadcastBoardRow>()
+    if !boards_line.is_empty() {
+        for item in boards_line.split("|") {
+            let f = item.trim().split("~")
+            if f.len() >= 14u64 && f[0u64] == "B" {
+                next_boards.push(BroadcastBoardRow {
+                    board_num: std.num.parse_u32(f[1u64].trim()) ?? 1u32,
+                    board_id: f[2u64].trim().clone(),
+                    white_name: f[3u64].trim().clone(),
+                    white_title: f[4u64].trim().clone(),
+                    white_elo: std.num.parse_u32(f[5u64].trim()) ?? 0u32,
+                    white_clock_cs: std.num.parse_i64(f[6u64].trim()) ?? -1i64,
+                    black_name: f[7u64].trim().clone(),
+                    black_title: f[8u64].trim().clone(),
+                    black_elo: std.num.parse_u32(f[9u64].trim()) ?? 0u32,
+                    black_clock_cs: std.num.parse_i64(f[10u64].trim()) ?? -1i64,
+                    status: f[11u64].trim().clone(),
+                    white_to_move: f[12u64].trim() != "0",
+                    think_time_s: std.num.parse_i64(f[13u64].trim()) ?? 0i64,
+                    anchored_at_ns: now_ns,
+                })
+            }
+        }
+    }
+    if !next_rounds.is_empty() {
+        s.broadcast.rounds = next_rounds
+    }
+    s.broadcast.boards = next_boards
+    s.broadcast.status_note = ""
     true
 }
 
@@ -4898,34 +5039,52 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.BroadcastSelectTournament { index } => {
             if index < s.broadcast.tournaments.len() {
                 let tr = s.broadcast.tournaments[index]
+                let tslug = tr.tour_slug.clone()
+                let rslug = tr.round_slug.clone()
+                let rid = tr.round_id.clone()
                 s.broadcast.nav = BroadcastNav.RoundBoards {
                     tour_id: tr.tour_id.clone(),
-                    tour_slug: tr.tour_slug.clone(),
+                    tour_slug: tslug.clone(),
                     tour_name: tr.name.clone(),
-                    round_id: tr.round_id.clone(),
-                    round_slug: tr.round_slug.clone(),
+                    round_id: rid.clone(),
+                    round_slug: rslug.clone(),
                     round_name: tr.round_name.clone(),
                 }
                 s.broadcast.loading_round = true
                 s.broadcast.boards.clear()
-                let _ = s.broadcast.next_req(BroadcastReqKind.RoundMeta, tr.round_id.clone(), "")
+                let req = s.broadcast.next_req(BroadcastReqKind.RoundMeta, rid.clone(), "")
+                s.push_effect(HostEffect.FetchBroadcastRoundMeta {
+                    tour_slug: tslug,
+                    round_slug: rslug,
+                    round_id: rid,
+                    req,
+                })
             }
         },
         Msg.BroadcastSelectRound { index } => {
             if index < s.broadcast.rounds.len() {
                 let rd = s.broadcast.rounds[index]
                 if s.broadcast.nav is BroadcastNav.RoundBoards { tour_id, tour_slug, tour_name, .. } {
+                    let tslug = tour_slug.clone()
+                    let rslug = rd.slug.clone()
+                    let rid = rd.id.clone()
                     s.broadcast.nav = BroadcastNav.RoundBoards {
                         tour_id: tour_id.clone(),
-                        tour_slug: tour_slug.clone(),
+                        tour_slug: tslug.clone(),
                         tour_name: tour_name.clone(),
-                        round_id: rd.id.clone(),
-                        round_slug: rd.slug.clone(),
+                        round_id: rid.clone(),
+                        round_slug: rslug.clone(),
                         round_name: rd.name.clone(),
                     }
                     s.broadcast.loading_round = true
                     s.broadcast.boards.clear()
-                    let _ = s.broadcast.next_req(BroadcastReqKind.RoundMeta, rd.id.clone(), "")
+                    let req = s.broadcast.next_req(BroadcastReqKind.RoundMeta, rid.clone(), "")
+                    s.push_effect(HostEffect.FetchBroadcastRoundMeta {
+                        tour_slug: tslug,
+                        round_slug: rslug,
+                        round_id: rid,
+                        req,
+                    })
                 }
             }
         },
@@ -4944,7 +5103,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     _ => "",
                 }
                 if !rid.is_empty() && !bid.is_empty() {
-                    let _ = s.enter_broadcast_board(rid, bid)
+                    let req = s.enter_broadcast_board(rid.clone(), bid.clone())
+                    s.push_effect(HostEffect.FetchBroadcastBoardPgn {
+                        round_id: rid,
+                        board_id: bid,
+                        is_live_poll: false,
+                        req,
+                    })
                 }
             }
         },

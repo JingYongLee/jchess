@@ -1154,4 +1154,35 @@ test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
         anchored_at_ns: 1_000_000_000u64,
     }
     assert fin_row.display_clock_cs(true, 5_000_000_000u64) == 1200i64
+
+    // Slice 4: BC_LIST_V2 + BC_ROUND_OK parsing + monotonic clock anchoring
+    let bc_app = BoardApp.new()
+    bc_app.layout_mode = LayoutMode.Desktop
+    bc_app.input_modality = InputModality.PointerDesktop
+    assert bc_app.apply_broadcasts_payload("BC_LIST_V2|t1~tata-steel~Tata Steel 2026~r1~round-1~Round 1~live~1700000000000~0~5|t2~candidates~Candidates~r2~round-14~Round 14~finished~1700000000000~1700010000000~5")
+    assert bc_app.broadcast.tournaments.len() == 2u64
+    assert bc_app.broadcast.tournaments[0u64].status == "live"
+    assert bc_app.broadcast.tournaments[1u64].status == "finished"
+    bc_app.update(Msg.BroadcastSelectTournament { index: 0u64 })
+    let effs = bc_app.drain_host_effects()
+    let saw_meta = false
+    let meta_req: Option<BroadcastReqId> = .None
+    for e in move effs {
+        if e is HostEffect.FetchBroadcastRoundMeta { round_id, req, .. } {
+            if round_id == "r1" {
+                saw_meta = true
+                meta_req = .Some(req)
+            }
+        }
+    }
+    assert saw_meta
+    if meta_req is .Some(mreq) {
+        let meta_payload = "BC_ROUND_OK|R~r1~round-1~Round 1~1~0~1700000000000|R~r2~round-2~Round 2~0~0~1700086400000\nB~1~gm1~Carlsen, M~GM~2830~540000~Gukesh, D~GM~2783~520000~*~1~12"
+        assert bc_app.apply_broadcast_round_meta(mreq, meta_payload, 10_000_000_000u64)
+        assert bc_app.broadcast.rounds.len() == 2u64
+        assert bc_app.broadcast.boards.len() == 1u64
+        assert bc_app.broadcast.boards[0u64].white_title == "GM"
+        assert bc_app.broadcast.boards[0u64].display_clock_cs(true, 15_000_000_000u64) == 538300i64
+    }
+    assert check_invariants(bc_app).is_empty()
 }

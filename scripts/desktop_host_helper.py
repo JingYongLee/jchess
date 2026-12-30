@@ -258,11 +258,69 @@ def cmd_load_study(study_id: str, chapter_id: str = "") -> str:
     return body.strip() if code == 200 else ""
 
 
+def _clean_bc_field(text: str) -> str:
+    return text.replace("|", " ").replace("~", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ").strip()
+
+
+def _safe_slug(raw: str) -> str:
+    return "".join(ch for ch in raw if ch.isalnum() or ch in "-_")
+
+
+def _bc_http_get(url: str, accept: str) -> tuple[int, str]:
+    tok = load_auth().get("access_token", "").strip()
+    if tok:
+        code, body = http_get(url, accept=accept, token=tok)
+        if code not in (401, 403):
+            return code, body
+    return http_get(url, accept=accept, token=None)
+
+
+def _split_pgn_games(raw_pgn: str) -> list[str]:
+    """Header-aware multi-game PGN splitter (never relies on naive triple-newline assumptions)."""
+    games: list[str] = []
+    cur: list[str] = []
+    saw_moves = False
+    for line in raw_pgn.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and saw_moves and cur:
+            block = "\n".join(cur).strip()
+            if block:
+                games.append(block)
+            cur = [line]
+            saw_moves = False
+        else:
+            if stripped and not stripped.startswith("["):
+                saw_moves = True
+            cur.append(line)
+    if cur:
+        block = "\n".join(cur).strip()
+        if block:
+            games.append(block)
+    return games
+
+
+def _extract_board_id_from_pgn(game_pgn: str) -> str:
+    """Extracts the 8-char Lichess broadcast study/game ID from [GameURL "..."] or [Site "..."]."""
+    for header in ('[GameURL "', '[Site "'):
+        for line in game_pgn.splitlines():
+            s = line.strip()
+            if s.startswith(header) and s.endswith('"]'):
+                url = s[len(header) : -2].strip().rstrip("/")
+                parts = [p for p in url.split("/") if p]
+                if parts:
+                    tail = parts[-1]
+                    if tail.isalnum() and 4 <= len(tail) <= 16:
+                        return tail
+    return ""
+
+
 def cmd_broadcast_list() -> str:
-    code, body = http_get(
-        "https://lichess.org/api/broadcast?nb=12",
+    code, body = _bc_http_get(
+        "https://lichess.org/api/broadcast?nb=24",
         accept="application/x-ndjson",
     )
+    if code == 429:
+        return "BC_ERR|429"
     if code != 200 or not body.strip():
         return ""
     rows: list[str] = []
@@ -280,7 +338,10 @@ def cmd_broadcast_list() -> str:
         rounds = obj.get("rounds")
         if not isinstance(tour, dict) or not isinstance(rounds, list) or not rounds:
             continue
-        tour_name = str(tour.get("name", "")).replace("|", " ").replace("~", " ").strip()
+        tour_id = _safe_slug(str(tour.get("id", "")))
+        tour_slug = _safe_slug(str(tour.get("slug", ""))) or tour_id
+        tour_name = _clean_bc_field(str(tour.get("name", "")))
+        tier = int(tour.get("tier", 0) or 0)
         picked = rounds[0]
         for r in rounds:
             if isinstance(r, dict) and r.get("ongoing"):
@@ -288,30 +349,112 @@ def cmd_broadcast_list() -> str:
                 break
         if not isinstance(picked, dict):
             continue
-        rid = str(picked.get("id", "")).strip()
-        rname = str(picked.get("name", "")).replace("|", " ").replace("~", " ").strip()
-        status = "Live" if picked.get("ongoing") else ("Finished" if picked.get("finished") else "Upcoming")
-        title = f"{tour_name} · {rname}" if rname else tour_name
-        if rid and title:
-            rows.append(f"{rid}~{title}~{status}")
-        if len(rows) >= 12:
+        rid = _safe_slug(str(picked.get("id", "")))
+        rslug = _safe_slug(str(picked.get("slug", ""))) or rid
+        rname = _clean_bc_field(str(picked.get("name", "")))
+        starts_at = int(picked.get("startsAt", 0) or 0)
+        finished_at = int(picked.get("finishedAt", 0) or 0)
+        if picked.get("ongoing"):
+            status = "live"
+        elif picked.get("finished") or finished_at > 0:
+            status = "finished"
+        else:
+            status = "upcoming"
+        if rid and tour_name:
+            rows.append(
+                f"{tour_id}~{tour_slug}~{tour_name}~{rid}~{rslug}~{rname}~{status}~{starts_at}~{finished_at}~{tier}"
+            )
+        if len(rows) >= 24:
             break
-    return f"BC_OK|{'|'.join(rows)}" if rows else ""
+    return f"BC_LIST_V2|{'|'.join(rows)}" if rows else ""
 
 
-def cmd_broadcast_round_pgn(round_id: str) -> str:
-    safe_id = "".join(ch for ch in round_id if ch.isalnum() or ch in "-_")
+def cmd_broadcast_round_meta(tour_slug: str, round_slug: str, round_id: str) -> str:
+    safe_tour = _safe_slug(tour_slug) or "broadcast"
+    safe_round = _safe_slug(round_slug) or "round"
+    safe_id = _safe_slug(round_id)
     if not safe_id:
         return ""
-    code, body = http_get(
+    code, body = _bc_http_get(
+        f"https://lichess.org/api/broadcast/{safe_tour}/{safe_round}/{safe_id}",
+        accept="application/json",
+    )
+    if code == 429:
+        return "BC_ERR|429"
+    if code != 200 or not body.strip():
+        return ""
+    try:
+        obj = json.loads(body)
+    except Exception:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+
+    round_rows: list[str] = []
+    raw_rounds = obj.get("rounds")
+    if isinstance(raw_rounds, list):
+        for r in raw_rounds:
+            if not isinstance(r, dict):
+                continue
+            rid = _safe_slug(str(r.get("id", "")))
+            rslug = _safe_slug(str(r.get("slug", ""))) or rid
+            rname = _clean_bc_field(str(r.get("name", "")))
+            ongoing = "1" if r.get("ongoing") else "0"
+            finished = "1" if (r.get("finished") or int(r.get("finishedAt", 0) or 0) > 0) else "0"
+            starts_at = int(r.get("startsAt", 0) or 0)
+            if rid:
+                round_rows.append(f"R~{rid}~{rslug}~{rname}~{ongoing}~{finished}~{starts_at}")
+
+    board_rows: list[str] = []
+    raw_games = obj.get("games")
+    if isinstance(raw_games, list):
+        for idx, g in enumerate(raw_games, start=1):
+            if not isinstance(g, dict):
+                continue
+            bid = _safe_slug(str(g.get("id", ""))) or str(idx)
+            players = g.get("players")
+            wp = players[0] if isinstance(players, list) and len(players) >= 1 and isinstance(players[0], dict) else {}
+            bp = players[1] if isinstance(players, list) and len(players) >= 2 and isinstance(players[1], dict) else {}
+            w_name = _clean_bc_field(str(wp.get("name", "White"))) or "White"
+            w_title = _clean_bc_field(str(wp.get("title", "")))
+            w_elo = int(wp.get("rating", 0) or 0)
+            w_clk = int(wp.get("clock", -1)) if wp.get("clock") is not None else -1
+            b_name = _clean_bc_field(str(bp.get("name", "Black"))) or "Black"
+            b_title = _clean_bc_field(str(bp.get("title", "")))
+            b_elo = int(bp.get("rating", 0) or 0)
+            b_clk = int(bp.get("clock", -1)) if bp.get("clock") is not None else -1
+            status = _clean_bc_field(str(g.get("status", "*"))) or "*"
+            fen = str(g.get("fen", ""))
+            fen_parts = fen.split()
+            w_to_move = "0" if (len(fen_parts) >= 2 and fen_parts[1] == "b") else "1"
+            think_s = int(g.get("thinkTime", 0) or 0)
+            board_rows.append(
+                f"B~{idx}~{bid}~{w_name}~{w_title}~{w_elo}~{w_clk}~{b_name}~{b_title}~{b_elo}~{b_clk}~{status}~{w_to_move}~{think_s}"
+            )
+    return f"BC_ROUND_OK|{'|'.join(round_rows)}\n{'|'.join(board_rows)}"
+
+
+def cmd_broadcast_round_pgn(round_id: str, board_id: str = "") -> str:
+    safe_id = _safe_slug(round_id)
+    safe_board = _safe_slug(board_id)
+    if not safe_id:
+        return ""
+    code, body = _bc_http_get(
         f"https://lichess.org/api/broadcast/round/{safe_id}.pgn",
         accept="application/x-chess-pgn",
     )
+    if code == 429:
+        return "BC_ERR|429"
     if code != 200 or not body.strip():
         return ""
-    # Extract the first complete game from the round PGN so MoveTree imports cleanly
-    games = body.strip().split("\n\n\n")
-    return games[0].strip() if games else body.strip()
+    games = _split_pgn_games(body)
+    if not games:
+        return body.strip()
+    if safe_board:
+        for g in games:
+            if _extract_board_id_from_pgn(g) == safe_board:
+                return g
+    return games[0]
 
 
 def cmd_oauth() -> str:
@@ -329,6 +472,7 @@ def cmd_oauth() -> str:
             "redirect_uri": REDIRECT_URI,
             "code_challenge_method": "S256",
             "code_challenge": challenge,
+            "scope": "study:read",
             "state": state,
         }
     )
@@ -899,8 +1043,10 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(cmd_load_game(argv[2]))
     elif cmd == "broadcast_list":
         sys.stdout.write(cmd_broadcast_list())
+    elif cmd == "broadcast_round_meta" and len(argv) >= 5:
+        sys.stdout.write(cmd_broadcast_round_meta(argv[2], argv[3], argv[4]))
     elif cmd == "broadcast_round_pgn" and len(argv) >= 3:
-        sys.stdout.write(cmd_broadcast_round_pgn(argv[2]))
+        sys.stdout.write(cmd_broadcast_round_pgn(argv[2], argv[3] if len(argv) >= 4 else ""))
     elif cmd == "chesscom_archives" and len(argv) >= 3:
         sys.stdout.write(cmd_chesscom_archives(argv[2]))
     elif cmd == "chesscom_games" and len(argv) >= 4:
