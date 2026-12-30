@@ -75,8 +75,8 @@ class JchessGoldenVrtTest {
                     parseGen(line) >= minGen
             }
             if (hit != null) {
-                // Allow one extra vsync for Vulkan swapchain presentation before screencap
-                Thread.sleep(350L)
+                // Allow SwiftShader Vulkan swapchain presentation to flush to SurfaceFlinger before screencap
+                Thread.sleep(750L)
                 return parseGen(hit)
             }
             Thread.sleep(250L)
@@ -118,10 +118,10 @@ class JchessGoldenVrtTest {
         launchPreset("g02", "analysis_light", expectSheetOpen = false)
         capture("02_analysis_light")
 
-        // 3. Portrait Menu Sheet + Back-key dismiss verification (requires fresh gen > g3)
+        // 3. Portrait Menu Sheet + tap-scrim dismiss verification (requires fresh gen > g3)
         val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true)
         capture("03_menu_sheet")
-        device.pressBack()
+        device.click(device.displayWidth / 2, 140)
         waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 6_000L)
 
         // 4. Portrait Settings Dark

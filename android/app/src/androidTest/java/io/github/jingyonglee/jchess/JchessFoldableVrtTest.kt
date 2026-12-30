@@ -74,7 +74,7 @@ class JchessFoldableVrtTest {
                     parseGen(line) >= minGen
             }
             if (hit != null) {
-                Thread.sleep(350L)
+                Thread.sleep(850L)
                 return parseGen(hit)
             }
             Thread.sleep(250L)
