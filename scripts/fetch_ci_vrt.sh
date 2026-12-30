@@ -28,8 +28,11 @@ STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jchess-ci-vrt.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 echo "Downloading CI VRT artifacts from completed run ${RUN_ID}..."
-gh run download "$RUN_ID" --name vrt-snapshots-linux --dir "${STAGE_DIR}/linux"
-gh run download "$RUN_ID" --name vrt-snapshots-macos --dir "${STAGE_DIR}/macos"
+gh run download "$RUN_ID" --name vrt-snapshots-linux --dir "${STAGE_DIR}/linux" || true
+gh run download "$RUN_ID" --name vrt-linux-desktop --dir "${STAGE_DIR}/linux-desktop" || true
+gh run download "$RUN_ID" --name vrt-snapshots-macos --dir "${STAGE_DIR}/macos" || true
+gh run download "$RUN_ID" --name vrt-android-emulator --dir "${STAGE_DIR}/android-emulator" || true
+gh run download "$RUN_ID" --name ui-review-site --dir "${STAGE_DIR}/review-site" || true
 
 if [ -n "$OUT_DIR" ]; then
   if [ -e "$OUT_DIR" ]; then

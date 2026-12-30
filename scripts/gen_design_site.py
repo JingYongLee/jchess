@@ -365,12 +365,37 @@ def _strip_private(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
 
 
+def build_platform_goldens_html(platforms: dict[str, list[dict[str, Any]]]) -> str:
+    if not platforms:
+        return '<p class="muted">No live platform L2 captures attached to this build.</p>'
+    blocks: list[str] = []
+    for plat, items in platforms.items():
+        cards: list[str] = []
+        for it in items:
+            rel = html.escape(str(it["rel_path"]))
+            name = html.escape(str(it["name"]))
+            w = int(it["width"])
+            h = int(it["height"])
+            cards.append(
+                f'<article class="comp-card">'
+                f'<div class="meta"><strong>{name}</strong><span>{w}×{h}px · {html.escape(plat)}</span></div>'
+                f'<a href="{rel}"><img src="{rel}" loading="lazy" alt="{name}" /></a>'
+                f"</article>"
+            )
+        blocks.append(
+            f'<h3>{html.escape(plat)} ({len(items)} captures)</h3>'
+            f'<div class="grid">{"".join(cards)}</div>'
+        )
+    return "\n".join(blocks)
+
+
 def generate_site(
     comp_dir: Path | None,
     baseline_dir: Path | None,
     out_dir: Path,
     screens_dir: Path | None = None,
     screens_baseline_dir: Path | None = None,
+    platform_dirs: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "api").mkdir(parents=True, exist_ok=True)
@@ -401,9 +426,45 @@ def generate_site(
         if (comp_dir / "manifest.jsonl").is_file():
             shutil.copy2(comp_dir / "manifest.jsonl", dst_comp / "manifest.jsonl")
 
+    screen_grids: list[str] = []
+    if screens_dir is not None and screens_dir.is_dir():
+        dst_scr = out_dir / "screens"
+        dst_scr.mkdir(parents=True, exist_ok=True)
+        for grid_name in ("grid_portrait.png", "grid_wide.png"):
+            gp = screens_dir / grid_name
+            if gp.is_file():
+                shutil.copy2(gp, dst_scr / grid_name)
+                screen_grids.append(grid_name)
+        if (screens_dir / "manifest.jsonl").is_file():
+            shutil.copy2(screens_dir / "manifest.jsonl", dst_scr / "manifest.jsonl")
+
+    platform_goldens: dict[str, list[dict[str, Any]]] = {}
+    for plat_name, pdir in (platform_dirs or {}).items():
+        if not pdir.is_dir():
+            continue
+        dst_plat = out_dir / "platforms" / plat_name
+        dst_plat.mkdir(parents=True, exist_ok=True)
+        plat_items: list[dict[str, Any]] = []
+        for png in sorted(pdir.glob("*.png")):
+            shutil.copy2(png, dst_plat / png.name)
+            decoded = decode_png_rgb(png)
+            w, h = (decoded[0], decoded[1]) if decoded is not None else (0, 0)
+            plat_items.append(
+                {
+                    "name": png.stem,
+                    "file": png.name,
+                    "rel_path": f"platforms/{plat_name}/{png.name}",
+                    "width": w,
+                    "height": h,
+                    "sha256": sha256_file(png),
+                }
+            )
+        if plat_items:
+            platform_goldens[plat_name] = plat_items
+
     renderer_env = detect_renderer_env()
     catalog: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "renderer_env": renderer_env,
         "themes": CHROME_THEMES,
         "metrics": {
@@ -414,6 +475,8 @@ def generate_site(
         "screens_count": len(screens),
         "components": _strip_private(rows),
         "screens": screens,
+        "screen_grids": screen_grids,
+        "platform_goldens": platform_goldens,
         "diff": comp_diff,
         "screens_diff": screen_diff,
         "blank_pngs": blank_pngs,
@@ -424,18 +487,29 @@ def generate_site(
         encoding="utf-8",
     )
 
+    plat_summary = ", ".join(f"{k}={len(v)}" for k, v in platform_goldens.items()) or "none"
     llms_lines = [
         "# JChess Design System (Blood 0.0.26 / ui_kit)",
         f"- Chrome Themes: {', '.join(str(t['id']) for t in CHROME_THEMES)} (Dark & Porcelain Light, WCAG 2.1 AA verified)",
         "- Touch Metrics: 48dp min target / 48dp row / 48dp action height",
         "- Pointer Metrics: 36dp min target / 40dp row / 38dp action height",
         f"- Component Specimens: {len(rows)}",
-        f"- Screen States: {len(screens)}",
+        f"- Screen States: {len(screens)} (grids: {', '.join(screen_grids) or 'none'})",
+        f"- Platform Goldens (L2): {plat_summary}",
         f"- Perceptual Diff (Components): unchanged={comp_diff['unchanged']}, minor_drift={len(comp_diff['minor_drift'])}, changed={len(comp_diff['changed'])}, added={len(comp_diff['added'])}, removed={len(comp_diff['removed'])}",
         f"- Blank PNG Sanity Check: {'PASS (0 blank)' if not blank_pngs else f'FAIL ({len(blank_pngs)} blank)'}",
     ]
+    if screen_diff is not None:
+        llms_lines.append(
+            f"- Perceptual Diff (L1 Screens): unchanged={screen_diff['unchanged']}, minor_drift={len(screen_diff['minor_drift'])}, changed={len(screen_diff['changed'])}"
+        )
     (out_dir / "llms.txt").write_text("\n".join(llms_lines) + "\n", encoding="utf-8")
 
+    grids_html = "".join(
+        f'<div class="card"><strong>{html.escape(g)}</strong>'
+        f'<a href="screens/{html.escape(g)}"><img src="screens/{html.escape(g)}" style="max-width:100%;height:auto;margin-top:8px;border-radius:8px" loading="lazy" /></a></div>'
+        for g in screen_grids
+    )
     screens_html = "\n".join(
         f'<li><code>{html.escape(s["id"])}</code> — {html.escape(s["label"])} <span class="tag">{html.escape(s["group"])}</span></li>'
         for s in screens
@@ -445,11 +519,18 @@ def generate_site(
         if (diff_dir / f"{sid}.png").is_file():
             det = comp_diff["details"].get(sid, {})
             diff_imgs += f'<div class="card"><strong>{html.escape(sid)}</strong> <span class="muted">max_delta={det.get("max_delta")} diff={det.get("diff_pct")}% mae={det.get("mae")}</span><img src="diff/{html.escape(sid)}.png" style="max-width:100%;height:auto;margin-top:8px;border-radius:8px" /></div>'
+    scr_diff_line = ""
+    if screen_diff is not None:
+        scr_diff_line = (
+            f"<p>L1 Screens: Total <strong>{screen_diff['total']}</strong> · Unchanged <strong>{screen_diff['unchanged']}</strong> · "
+            f"Minor Drift <strong>{len(screen_diff['minor_drift'])}</strong> · Changed <strong>{len(screen_diff['changed'])}</strong></p>"
+        )
     diff_html = (
-        f"<p>Total: <strong>{comp_diff['total']}</strong> · Unchanged: <strong>{comp_diff['unchanged']}</strong> · "
-        f"Minor Drift: <strong>{len(comp_diff['minor_drift'])}</strong> · Changed: <strong>{len(comp_diff['changed'])}</strong> · "
-        f"Added: <strong>{len(comp_diff['added'])}</strong> · Removed: <strong>{len(comp_diff['removed'])}</strong> · "
-        f"Blank PNGs: <strong>{len(blank_pngs)}</strong></p>"
+        f"<p>Components: Total <strong>{comp_diff['total']}</strong> · Unchanged <strong>{comp_diff['unchanged']}</strong> · "
+        f"Minor Drift <strong>{len(comp_diff['minor_drift'])}</strong> · Changed <strong>{len(comp_diff['changed'])}</strong> · "
+        f"Added <strong>{len(comp_diff['added'])}</strong> · Removed <strong>{len(comp_diff['removed'])}</strong> · "
+        f"Blank PNGs <strong>{len(blank_pngs)}</strong></p>"
+        f"{scr_diff_line}"
         f'<div class="grid">{diff_imgs}</div>'
     )
     (out_dir / "diff.html").write_text(
@@ -457,6 +538,7 @@ def generate_site(
         encoding="utf-8",
     )
 
+    plat_count = sum(len(v) for v in platform_goldens.values())
     index_html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -491,7 +573,8 @@ def generate_site(
     <a href="#foundations">1. Foundations</a>
     <a href="#components">2. Components ({len(rows)})</a>
     <a href="#screens">3. Screens ({len(screens)})</a>
-    <a href="#diff">4. Visual Diff</a>
+    <a href="#platforms">4. Platform Goldens ({plat_count})</a>
+    <a href="#diff">5. Visual Diff</a>
   </nav>
 </header>
 <main>
@@ -509,10 +592,15 @@ def generate_site(
   </section>
   <section id="screens">
     <h2>3. Screens ({len(screens)} states)</h2>
+    <div class="grid">{grids_html}</div>
     <ul>{screens_html}</ul>
   </section>
+  <section id="platforms">
+    <h2>4. Platform Goldens (L2 Real-App Captures · {plat_count} screens)</h2>
+    {build_platform_goldens_html(platform_goldens)}
+  </section>
   <section id="diff">
-    <h2>4. Visual Diff</h2>
+    <h2>5. Visual Diff</h2>
     {diff_html}
   </section>
 </main>
@@ -540,12 +628,25 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--baseline", type=Path, default=None, help="Optional baseline components dir for perceptual visual diff")
     parser.add_argument("--screens", type=Path, default=None, help="Optional screen VRT dir containing manifest.jsonl and PNGs")
     parser.add_argument("--screens-baseline", type=Path, default=None, help="Optional baseline screen VRT dir for perceptual diff")
+    parser.add_argument(
+        "--platform-goldens",
+        action="append",
+        default=[],
+        help="Optional real-app L2 golden dir as name=path (repeatable)",
+    )
     parser.add_argument("--out", type=Path, default=ROOT / "vrt-out/review", help="Output directory for review site")
     parser.add_argument("--fail-on-diff", action="store_true", help="Exit non-zero if any perceptual 'changed' diffs or blank PNGs are found")
     parser.add_argument("--approved", action="store_true", help="Bypass --fail-on-diff (for PR label vrt-approved)")
     args = parser.parse_args(argv[1:])
 
-    cat = generate_site(args.components, args.baseline, args.out, args.screens, args.screens_baseline)
+    platform_dirs: dict[str, Path] = {}
+    for spec in args.platform_goldens:
+        if "=" in spec:
+            k, v = spec.split("=", 1)
+            if k.strip() and v.strip():
+                platform_dirs[k.strip()] = Path(v.strip())
+
+    cat = generate_site(args.components, args.baseline, args.out, args.screens, args.screens_baseline, platform_dirs)
     comp_diff = cat["diff"]
     blank_pngs = cat["blank_pngs"]
     print(
