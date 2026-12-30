@@ -64,6 +64,14 @@ pub struct Session {
     pub last_cloud_eval_gen: u64 = 0u64
     pub dirty: bool = false
     pub fonts_bound: bool = false
+    pub is_release_build: bool = true
+    pub host_config_applied: bool = false
+    pub vrt_launch_id: str = ""
+    pub vrt_capture_id: str = ""
+    pub vrt_preset_applied: str = ""
+    pub vrt_frame_gen: u64 = 0u64
+    pub last_logged_vrt_key: str = ""
+    pub atlas_retry_count: u8 = 0u8
     pub reader_enabled: bool = false
     pub reader_tree: Vec<u8> = Vec.new<u8>()
     pub editor_buf: Vec<u8> = Vec.new<u8>()
@@ -1149,8 +1157,108 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
         engine_waiting_for_start: true,
         assets_dir,
         pending_uci_cmds: Vec.new<str>(),
+        is_release_build: is_release,
+        vrt_preset_applied: if !is_release { vrt_state_raw } else { "" },
     }
     std.hot.box_new<Session>(move session)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn read_dp_x16_le(b: [u8], off: u64) -> f32 {
+    let raw = read_u32_le(b, off).to_i32()
+    raw.to_f32() / 16.0
+}
+
+priv fn decode_fold_window_le56(b: [u8], now_ns: u64) -> Option<ui_chess.FoldWindowSnapshot> {
+    if b.len < 56u64 {
+        return .None
+    }
+    let revision = read_u64_le(b, 0u64)
+    let w = read_dp_x16_le(b, 8u64)
+    let h = read_dp_x16_le(b, 12u64)
+    if w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    let in_l = std.num.max(0.0f32, read_dp_x16_le(b, 16u64))
+    let in_t = std.num.max(0.0f32, read_dp_x16_le(b, 20u64))
+    let in_r = std.num.max(0.0f32, read_dp_x16_le(b, 24u64))
+    let in_b = std.num.max(0.0f32, read_dp_x16_le(b, 28u64))
+    let ime_b = std.num.max(0.0f32, read_dp_x16_le(b, 32u64))
+    let flags = read_u32_le(b, 36u64)
+    let posture = match flags & 3u32 {
+        1u32 => ui_chess.FoldPosture.Book,
+        2u32 => ui_chess.FoldPosture.Tabletop,
+        _ => ui_chess.FoldPosture.Flat,
+    }
+    let hinge_axis = match (flags >> 2u32) & 3u32 {
+        1u32 => ui_chess.HingeAxis.Vertical,
+        2u32 => ui_chess.HingeAxis.Horizontal,
+        _ => ui_chess.HingeAxis.None,
+    }
+    let hinge_occlusion = match (flags >> 4u32) & 3u32 {
+        1u32 => ui_chess.HingeOcclusion.Soft,
+        2u32 => ui_chess.HingeOcclusion.Separating,
+        _ => ui_chess.HingeOcclusion.None,
+    }
+    let hx = std.num.max(0.0f32, read_dp_x16_le(b, 40u64))
+    let hy = std.num.max(0.0f32, read_dp_x16_le(b, 44u64))
+    let hw = std.num.max(0.0f32, read_dp_x16_le(b, 48u64))
+    let hh = std.num.max(0.0f32, read_dp_x16_le(b, 52u64))
+    .Some(ui_chess.FoldWindowSnapshot {
+        revision,
+        width_dp: w,
+        height_dp: h,
+        safe_insets: ui.Insets { left: in_l, top: in_t, right: in_r, bottom: in_b },
+        ime_bottom_dp: ime_b,
+        posture,
+        hinge_axis,
+        hinge_occlusion,
+        hinge_rect: ui.Rect { x: hx, y: hy, w: hw, h: hh },
+        timestamp_ns: now_ns,
+    })
+}
+
+priv fn apply_external_host_config(mut s: Session, payload: str) needs { Bridge } {
+    // Format: "v1|<assets_dir>|<debug_flag>|<preset>|<launch_id>"
+    let parts = payload.split("|")
+    if parts.len() < 5u64 || parts[0u64] != "v1" {
+        return
+    }
+    let new_assets = parts[1u64].trim()
+    let debug_flag = parts[2u64].trim()
+    let preset = parts[3u64].trim()
+    let launch_id = parts[4u64].trim()
+
+    if !new_assets.is_empty() && new_assets != s.assets_dir {
+        s.assets_dir = new_assets
+        s.app.piece_atlas.size_px = 0u64
+        s.atlas_retry_count = 0u8
+        s.dirty = true
+    }
+    s.is_release_build = debug_flag != "1"
+    s.vrt_launch_id = launch_id
+    if !s.is_release_build && !preset.is_empty() && (s.vrt_preset_applied != preset || !s.host_config_applied) {
+        let applied = ui_chess.apply_vrt_preset(mut s.app, s.is_release_build, preset)
+        if applied {
+            s.vrt_preset_applied = preset.clone()
+            s.last_logged_vrt_key = ""
+            s.dirty = true
+        }
+        let msg = "JCHESS_VRT_PRESET|launch=${s.vrt_launch_id}|preset=${preset}|applied=${if applied { "1" } else { "0" }}|assets=${s.assets_dir}"
+        Bridge.log_warn(std.bytes.of_str(msg).view_of())
+    }
+    s.host_config_applied = true
+    s.dirty = true
 }
 
 @export("blood_android_configure_paths")
@@ -1347,6 +1455,27 @@ pub fn blood_android_event(
             if s.surface.scroll_page(ev) {
                 s.dirty = true
             }
+        } else if kind == ui.android.EV_EXTERNAL {
+            if a == 1i32 {
+                if decode_fold_window_le56(text, now_ns) is .Some(snap) {
+                    if ui_chess.host_apply_fold_window(mut s.app, snap) {
+                        s.dirty = true
+                    }
+                }
+            } else if a == 2i32 {
+                let cfg_str = std.text.from_utf8_lossy(text)
+                provide { Bridge } {
+                    apply_external_host_config(mut s, cfg_str)
+                }
+            } else if a == 3i32 && !s.is_release_build {
+                let cap_str = std.text.from_utf8_lossy(text)
+                let parts = cap_str.split("|")
+                if !parts.is_empty() {
+                    s.vrt_capture_id = parts[0u64].trim()
+                    s.last_logged_vrt_key = ""
+                    s.dirty = true
+                }
+            }
         } else if kind == ui.engine.EV_RESIZE {
             // EV_RESIZE: update viewport & layout_mode BEFORE route() so the first rotated frame never renders stale orientation!
             if ui_chess.android_apply_resize(mut s.app, a, b) {
@@ -1377,17 +1506,25 @@ pub fn blood_android_event(
                 ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: now_ns },
             )
             provide { Bridge, std.sys.SystemFs, ui.WindowHost } {
-                let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
-                    && s.app.piece_atlas.theme == s.app.piece_theme
-                if !had_atlas {
-                    let uploaded = try {
+                let had_atlas = s.app.piece_atlas.is_complete(s.app.piece_theme, 128u64)
+                if !had_atlas && s.atlas_retry_count < 8u8 {
+                    s.atlas_retry_count = s.atlas_retry_count + 1u8
+                    let upload_err = try {
                         s.app.upload_piece_atlas_to_host(handle, s.assets_dir, 128u64)?
-                        true
+                        ""
                     } catch {
-                        std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => false
+                        std.sys.IoError { .. } => "IoError",
+                        svg.Error.CanvasTooLarge { .. } => "CanvasTooLarge",
+                        svg.Error.InvalidDimension => "InvalidDimension",
+                        svg.Error.LimitExceeded => "LimitExceeded",
                     }
-                    if uploaded {
+                    let complete_now = s.app.piece_atlas.is_complete(s.app.piece_theme, 128u64)
+                    if complete_now {
+                        s.atlas_retry_count = 0u8
                         s.dirty = true
+                    } else {
+                        let msg = "JCHESS_ATLAS_ERR|dir=${s.assets_dir}|try=${s.atlas_retry_count}|err=${if upload_err.is_empty() { "incomplete_upload" } else { upload_err }}"
+                        Bridge.log_warn(std.bytes.of_str(msg).view_of())
                     }
                 }
                 let want_light_icons = s.app.surface_mode == ui_chess.SurfaceMode.Light
@@ -1424,7 +1561,23 @@ pub fn blood_android_event(
                 } else if ui_chess.nearby_handle_field_id(s.app.sheet, s.app.play_hub_mode, s.app.play_setup_step) is .Some(nb_id) {
                     let _ = s.surface.overlay(nb_id)
                 }
+                let had_unshown = s.surface.inner.has_unshown()
                 s.surface.show(handle)
+                if had_unshown {
+                    s.vrt_frame_gen = s.vrt_frame_gen + 1u64
+                }
+                if !s.is_release_build && (!s.vrt_preset_applied.is_empty() || !s.vrt_capture_id.is_empty()) {
+                    let atlas_ok = s.app.piece_atlas.is_complete(s.app.piece_theme, 128u64)
+                    let sheet_open = s.app.sheet != ui_chess.SheetState.Closed
+                    let a_str = if atlas_ok { "1" } else { "0" }
+                    let sh_str = if sheet_open { "1" } else { "0" }
+                    let key = "${s.vrt_launch_id}|${s.vrt_capture_id}|${s.vrt_preset_applied}|${s.app.fold_window.revision}|${s.app.viewport_w.to_i64()}x${s.app.viewport_h.to_i64()}|${a_str}|${sh_str}"
+                    if s.last_logged_vrt_key != key {
+                        s.last_logged_vrt_key = key
+                        let msg = "JCHESS_VRT_FRAME|launch=${s.vrt_launch_id}|cap=${s.vrt_capture_id}|preset=${s.vrt_preset_applied}|rev=${s.app.fold_window.revision}|dims=${s.app.viewport_w.to_i64()}x${s.app.viewport_h.to_i64()}|atlas=${if atlas_ok { "1" } else { "0" }}|sheet=${if sheet_open { "1" } else { "0" }}|gen=${s.vrt_frame_gen}"
+                        Bridge.log_warn(std.bytes.of_str(msg).view_of())
+                    }
+                }
                 if s.reader_enabled {
                     let actions = Vec.new<ui.android.ReaderAction>()
                     s.reader_tree = s.surface.project_reader(actions.view_of())

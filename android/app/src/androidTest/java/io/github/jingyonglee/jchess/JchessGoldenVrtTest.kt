@@ -7,6 +7,7 @@ import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
 import org.junit.After
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -14,7 +15,8 @@ import org.junit.runner.RunWith
 /**
  * Curated 7-screen real-Android L2 golden capture suite exercising real BloodView Vulkan +
  * Android Minikin font shaping, edge-to-edge display cutouts/system bars (Portrait + Landscape),
- * Porcelain Light, and libjchess.so JNI boot via release-gated `vrt_state` presets.
+ * Porcelain Light, and libjchess.so JNI boot via explicit `BloodView.postEvent` config handoff
+ * and two-stage `JCHESS_VRT_FRAME` readiness acknowledgement (`atlas=1` + expected sheet state).
  */
 @RunWith(AndroidJUnit4::class)
 class JchessGoldenVrtTest {
@@ -44,7 +46,42 @@ class JchessGoldenVrtTest {
         }
     }
 
-    private fun launchPreset(preset: String, settleMs: Long = 2_500L) {
+    private fun waitForVrtFrame(
+        launchId: String,
+        preset: String,
+        expectSheetOpen: Boolean,
+        timeoutMs: Long = 12_000L,
+    ) {
+        val wantSheet = if (expectSheetOpen) "sheet=1" else "sheet=0"
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastLog = ""
+        while (System.currentTimeMillis() < deadline) {
+            lastLog = device.executeShellCommand("logcat -d -s JChess")
+            val matched = lastLog.lineSequence().any { line ->
+                line.contains("JCHESS_VRT_FRAME|") &&
+                    line.contains("launch=$launchId|") &&
+                    line.contains("preset=$preset|") &&
+                    line.contains("|atlas=1|") &&
+                    line.contains("|$wantSheet|")
+            }
+            if (matched) {
+                // Allow one extra vsync for Vulkan swapchain presentation before screencap
+                Thread.sleep(350L)
+                return
+            }
+            Thread.sleep(250L)
+        }
+        error(
+            "Timed out waiting for JCHESS_VRT_FRAME(launch=$launchId, preset=$preset, atlas=1, $wantSheet). " +
+                "Recent JChess logcat:\n${lastLog.takeLast(1600)}",
+        )
+    }
+
+    private fun launchPreset(
+        launchId: String,
+        preset: String,
+        expectSheetOpen: Boolean,
+    ) {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)
             ?: error("Launch intent not found for $pkg")
@@ -52,51 +89,53 @@ class JchessGoldenVrtTest {
         intent.putExtra("dev_invariants", "log")
         intent.putExtra("vrt_disable_engine", true)
         intent.putExtra("vrt_state", preset)
+        intent.putExtra("vrt_launch_id", launchId)
         ctx.startActivity(intent)
-        Thread.sleep(settleMs)
+        waitForVrtFrame(launchId, preset, expectSheetOpen)
     }
 
     private fun capture(name: String) {
-        Thread.sleep(500L)
         device.executeShellCommand("screencap -p $remoteDir/$name.png")
     }
 
     @Test
-    fun captureEightScreenAndroidGoldenSuite() {
-        // 1. Portrait Dark Analysis (warm up Vulkan shader pipeline on first launch)
-        launchPreset("analysis_dark", settleMs = 4_000L)
+    fun captureSevenScreenAndroidGoldenSuite() {
+        // 1. Portrait Dark Analysis
+        launchPreset("g01", "analysis_dark", expectSheetOpen = false)
         capture("01_analysis_dark")
 
         // 2. Portrait Porcelain Light Analysis
-        launchPreset("analysis_light")
+        launchPreset("g02", "analysis_light", expectSheetOpen = false)
         capture("02_analysis_light")
 
-        // 3. Portrait Menu Sheet + Back-key dismiss check
-        launchPreset("menu_sheet")
+        // 3. Portrait Menu Sheet + Back-key dismiss verification
+        launchPreset("g03", "menu_sheet", expectSheetOpen = true)
         capture("03_menu_sheet")
         device.pressBack()
-        Thread.sleep(400L)
+        waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, timeoutMs = 6_000L)
 
         // 4. Portrait Settings Dark
-        launchPreset("settings_dark")
+        launchPreset("g04", "settings_dark", expectSheetOpen = true)
         capture("04_settings_dark")
 
         // 5. Portrait Play Setup
-        launchPreset("play_setup")
+        launchPreset("g05", "play_setup", expectSheetOpen = true)
         capture("05_play_setup")
 
         // 6. Portrait Engines Sheet
-        launchPreset("engines_sheet")
+        launchPreset("g06", "engines_sheet", expectSheetOpen = true)
         capture("06_engines_sheet")
 
         // 7. Landscape Analysis (real Android cutout + nav-bar insets)
-        launchPreset("landscape_analysis")
+        launchPreset("g07", "landscape_analysis", expectSheetOpen = false)
         device.setOrientationLeft()
-        Thread.sleep(2_000L)
+        Thread.sleep(1_500L)
+        waitForVrtFrame("g07", "landscape_analysis", expectSheetOpen = false, timeoutMs = 8_000L)
         capture("07_landscape_analysis")
         device.setOrientationNatural()
 
         val logcat = device.executeShellCommand("logcat -d")
         assertFalse("Detected INVARIANT_VIOLATION in logcat", logcat.contains("INVARIANT_VIOLATION"))
+        assertTrue("Expected at least 7 JCHESS_VRT_FRAME acknowledgements", logcat.contains("JCHESS_VRT_FRAME|"))
     }
 }

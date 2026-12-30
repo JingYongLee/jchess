@@ -11,17 +11,25 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.system.Os
+import android.util.Log
 import android.view.HapticFeedbackConstants
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.window.layout.WindowInfoTracker
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -29,11 +37,14 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.launch
 import org.bloodlang.ui.BloodView
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     private var bloodView: BloodView? = null
+    private var foldWindowBridge: FoldWindowBridge? = null
+    private var pendingHostConfigPayload: ByteArray? = null
     private var hostEffectDispatcher: HostEffectDispatcher? = null
     private var engineHost: EngineProcessHost? = null
     private var maia2WeightManager: Maia2WeightManager? = null
@@ -161,6 +172,8 @@ class MainActivity : ComponentActivity() {
         val isDebuggable = BuildConfig.DEBUG &&
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         var vrtDisableEngine = false
+        var vrtStateExtra = ""
+        var vrtLaunchId = "boot"
         if (isDebuggable) {
             Os.setenv("JCHESS_RELEASE_BUILD", "0", true)
             val invExtra = intent?.getStringExtra("dev_invariants")
@@ -169,7 +182,8 @@ class MainActivity : ComponentActivity() {
             val alertExtra = intent?.getStringExtra("dev_alerts")
             val alertMode = alertExtra?.takeIf { it.isNotBlank() } ?: "off"
             Os.setenv("JCHESS_DEV_ALERTS", alertMode, true)
-            val vrtStateExtra = intent?.getStringExtra("vrt_state")?.trim().orEmpty()
+            vrtStateExtra = intent?.getStringExtra("vrt_state")?.trim().orEmpty()
+            vrtLaunchId = intent?.getStringExtra("vrt_launch_id")?.trim().orEmpty().ifEmpty { "boot" }
             Os.setenv("JCHESS_VRT_STATE", vrtStateExtra, true)
             vrtDisableEngine = intent?.getBooleanExtra("vrt_disable_engine", false) == true
         } else {
@@ -179,15 +193,47 @@ class MainActivity : ComponentActivity() {
             Os.setenv("JCHESS_DEV_ALERTS", "off", true)
             Os.setenv("JCHESS_VRT_STATE", "", true)
         }
+        verifyExtractedPieceAssets(File(filesDir, "pieces/regent"))
 
         System.loadLibrary("jchess")
         val view = BloodView(this, BloodView.Blending.SRGB)
         view.id = R.id.blood_surface
         val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
             .getString("active_launcher_icon", "green")
-        view.setDarkStatusBarIcons(savedIcon == "porcelain")
+        val isLightBars = savedIcon == "porcelain"
+        view.setDarkStatusBarIcons(isLightBars)
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = isLightBars
+            isAppearanceLightNavigationBars = isLightBars
+        }
         bloodView = view
+
+        val foldBridge = FoldWindowBridge(this, view)
+        foldWindowBridge = foldBridge
+        foldBridge.attachInsetsListener(view)
+        val cfgStr = "v1|${filesDir.absolutePath}|${if (isDebuggable) "1" else "0"}|$vrtStateExtra|$vrtLaunchId"
+        pendingHostConfigPayload = cfgStr.toByteArray(StandardCharsets.UTF_8)
+        // Register attach listener BEFORE setContentView so postEvent runs as soon as BloodView attaches
+        // and cleanly re-delivers config + fold geometry on reattach.
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                deliverPendingHostConfig(view)
+                foldBridge.pushCurrent(force = true)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {}
+        })
         setContentView(view)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                WindowInfoTracker.getOrCreate(this@MainActivity)
+                    .windowLayoutInfo(this@MainActivity)
+                    .collect { info ->
+                        foldBridge.onWindowLayoutInfo(info)
+                    }
+            }
+        }
 
         // Always-on Host Effect Dispatcher (clipboard, OAuth, BLE, downloads, SFX) —
         // decoupled from UCI engine binary availability or stdin pipe health.
@@ -691,8 +737,62 @@ class MainActivity : ComponentActivity() {
         prefs.edit().putString("active_launcher_icon", targetKey).apply()
     }
 
+    private fun deliverPendingHostConfig(view: BloodView) {
+        val payload = pendingHostConfigPayload ?: return
+        val ok = view.postEvent(FoldWindowBridge.EVENT_CODE_HOST_CONFIG, payload)
+        if (ok) {
+            view.requestFrame()
+        } else {
+            Log.w("JChess", "BloodView.postEvent(HOST_CONFIG) returned false (attached=${view.isAttachedToWindow})")
+        }
+    }
+
+    private fun verifyExtractedPieceAssets(regentDir: File) {
+        val expected = listOf(
+            "wK.svg", "wQ.svg", "wR.svg", "wB.svg", "wN.svg", "wP.svg",
+            "bK.svg", "bQ.svg", "bR.svg", "bB.svg", "bN.svg", "bP.svg",
+        )
+        val missing = expected.filter { name ->
+            val f = File(regentDir, name)
+            !f.isFile || f.length() <= 0L
+        }
+        if (missing.isNotEmpty()) {
+            Log.w("JChess", "Missing extracted piece SVGs in ${regentDir.absolutePath}: $missing")
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        bloodView?.let { v ->
+            val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
+                .getString("active_launcher_icon", "green")
+            val isLightBars = savedIcon == "porcelain"
+            WindowCompat.getInsetsController(window, v).apply {
+                isAppearanceLightStatusBars = isLightBars
+                isAppearanceLightNavigationBars = isLightBars
+            }
+            foldWindowBridge?.pushCurrent(force = true)
+            v.requestFrame()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        val isDebuggable = BuildConfig.DEBUG &&
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            val vrtStateExtra = intent.getStringExtra("vrt_state")?.trim().orEmpty()
+            val vrtLaunchId = intent.getStringExtra("vrt_launch_id")?.trim().orEmpty().ifEmpty { "intent" }
+            if (vrtStateExtra.isNotEmpty()) {
+                val cfgStr = "v1|${filesDir.absolutePath}|1|$vrtStateExtra|$vrtLaunchId"
+                pendingHostConfigPayload = cfgStr.toByteArray(StandardCharsets.UTF_8)
+                bloodView?.let { v ->
+                    deliverPendingHostConfig(v)
+                    foldWindowBridge?.pushCurrent(force = true)
+                }
+            }
+        }
         val pkce = activePkce ?: return
         val code = LichessOAuthHelper.parseCallbackCode(intent.data, pkce.state) ?: return
         activePkce = null
