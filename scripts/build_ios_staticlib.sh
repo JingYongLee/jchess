@@ -19,7 +19,7 @@ fi
 
 OUT_DIR="build/ios/${IOS_SUBDIR}"
 INC_DIR="build/ios/include"
-mkdir -p "$OUT_DIR" "$INC_DIR"
+mkdir -p "$OUT_DIR" "${INC_DIR}/mac"
 
 echo "Building ${IOS_TARGET} staticlib with BLOOD_IOS_SDK=${BLOOD_IOS_SDK}"
 blood build app_ios \
@@ -45,8 +45,10 @@ PY
 )"
 
 echo "Precompiling Blood Metal renderer from ${UI_PKG_DIR}/mac/metal_mac.m for ${CLANG_TARGET}"
-install -m 0644 "${UI_PKG_DIR}/mac/ui_abi.h" "${INC_DIR}/ui_abi.h"
-install -m 0644 "${UI_PKG_DIR}/mac/ui_types.h" "${INC_DIR}/ui_types.h"
+install -m 0644 "${UI_PKG_DIR}/ui_host_abi.h" "${INC_DIR}/ui_host_abi.h"
+install -m 0644 "${UI_PKG_DIR}/ui_host_abi_gen.h" "${INC_DIR}/ui_host_abi_gen.h"
+install -m 0644 "${UI_PKG_DIR}/mac/ui_abi.h" "${INC_DIR}/mac/ui_abi.h"
+install -m 0644 "${UI_PKG_DIR}/mac/ui_types.h" "${INC_DIR}/mac/ui_types.h"
 
 xcrun clang \
     -std=c23 \
