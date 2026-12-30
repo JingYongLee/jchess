@@ -115,6 +115,7 @@ class JchessGoldenVrtTest {
 
     private fun capture(name: String) {
         device.executeShellCommand("screencap -p $remoteDir/$name.png")
+        Thread.sleep(500L)
     }
 
     @Test

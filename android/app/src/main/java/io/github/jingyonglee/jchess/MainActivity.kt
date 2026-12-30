@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
     }
     private var activePkce: LichessOAuthHelper.PkceSession? = null
     private var pendingIconKey: String? = null
+    private var lastPushedNetStatus: String = ""
     @Volatile private var lichessToken: String? = null
     private val mastersCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
@@ -744,7 +745,10 @@ class MainActivity : ComponentActivity() {
             !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) -> "metered"
             else -> "online"
         }
-        EngineProcessHost.nativeFeedClipText("NET_STATUS|$status".toByteArray(StandardCharsets.UTF_8))
+        if (status != lastPushedNetStatus) {
+            lastPushedNetStatus = status
+            EngineProcessHost.nativeFeedClipText("NET_STATUS|$status".toByteArray(StandardCharsets.UTF_8))
+        }
     }
 
     override fun onStop() {
