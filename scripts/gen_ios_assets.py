@@ -14,7 +14,7 @@ XCASSETS = ROOT / "ios" / "Assets.xcassets"
 # 6 JChess themes (primary AppIcon = Obsidian Emerald, plus 5 alternate icons)
 ICON_SPECS: list[tuple[str, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = [
     ("AppIcon", (13, 15, 19), (62, 138, 92), (242, 236, 224)),
-    ("AppIconObsidian", (17, 20, 26), (52, 211, 153), (245, 243, 238)),
+    ("AppIconSlate", (17, 20, 26), (52, 211, 153), (245, 243, 238)),
     ("AppIconWalnut", (28, 20, 15), (176, 114, 62), (246, 232, 212)),
     ("AppIconPorcelain", (240, 238, 232), (62, 118, 86), (26, 30, 36)),
     ("AppIconRuby", (24, 13, 18), (190, 56, 82), (248, 236, 240)),

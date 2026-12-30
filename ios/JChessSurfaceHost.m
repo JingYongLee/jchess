@@ -253,6 +253,7 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
     [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(suspend:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(kbChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(kbHidden:) name:UIKeyboardWillHideNotification object:nil];
@@ -274,6 +275,9 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     _link = nil;
     if (!self.window) { [self suspend:nil]; return; }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    if (@available(iOS 15.0, *)) {
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+    }
     _link.paused = YES;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [self resume:nil];
@@ -286,6 +290,21 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     _dragging = NO;
     _suspended = YES;
     _link.paused = YES;
+    if (_handle && !_trapped) {
+        (void)jchess_ios_flush_lifecycle(_handle);
+        if (_snapshotURL) {
+            NSMutableData *data = [NSMutableData dataWithLength:8192];
+            uint64_t nbytes = jchess_ios_snapshot(_handle, (uint8_t *)data.mutableBytes, data.length);
+            if (nbytes > data.length) {
+                data.length = (NSUInteger)nbytes;
+                nbytes = jchess_ios_snapshot(_handle, (uint8_t *)data.mutableBytes, data.length);
+            }
+            if (nbytes && nbytes <= data.length) {
+                data.length = (NSUInteger)nbytes;
+                (void)[data writeToURL:_snapshotURL options:NSDataWritingAtomic error:nil];
+            }
+        }
+    }
 }
 
 - (void)resume:(NSNotification *)n {
@@ -589,6 +608,40 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
     if (!field.markedTextRange) [self send:JcKey mods:0 a:UI_KEY_ENTER b:0 text:nil];
     return NO;
+}
+
+- (BOOL)accessibilityScroll:(UIAccessibilityScrollDirection)direction {
+    if (direction != UIAccessibilityScrollDirectionDown && direction != UIAccessibilityScrollDirectionUp) return NO;
+    [self point:JcMove at:CGPointMake(_size.width / 2.0, _size.height / 2.0)];
+    CGFloat delta = (_size.height / 3.0) * (direction == UIAccessibilityScrollDirectionDown ? -1.0 : 1.0);
+    [self send:JcScroll mods:0 a:0 b:jcFixed(delta) text:nil];
+    UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, nil);
+    return YES;
+}
+
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    UIKey *key = presses.anyObject.key;
+    if (key) {
+        int code = 0;
+        switch (key.keyCode) {
+            case UIKeyboardHIDUsageKeyboardEscape: code = UI_KEY_ESCAPE; break;
+            case UIKeyboardHIDUsageKeyboardTab: code = UI_KEY_TAB; break;
+            case UIKeyboardHIDUsageKeyboardReturnOrEnter: code = UI_KEY_ENTER; break;
+            case UIKeyboardHIDUsageKeyboardLeftArrow: code = UI_KEY_LEFT; break;
+            case UIKeyboardHIDUsageKeyboardRightArrow: code = UI_KEY_RIGHT; break;
+            case UIKeyboardHIDUsageKeyboardUpArrow: code = UI_KEY_UP; break;
+            case UIKeyboardHIDUsageKeyboardDownArrow: code = UI_KEY_DOWN; break;
+            case UIKeyboardHIDUsageKeyboardHome: code = UI_KEY_HOME; break;
+            case UIKeyboardHIDUsageKeyboardEnd: code = UI_KEY_END; break;
+            default: break;
+        }
+        if (code != 0) {
+            uint32_t m = (key.modifierFlags & UIKeyModifierShift) ? 2u : 0u;
+            [self send:JcKey mods:m a:code b:0 text:nil];
+            return;
+        }
+    }
+    [super pressesBegan:presses withEvent:event];
 }
 @end
 

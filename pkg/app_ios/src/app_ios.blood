@@ -27,6 +27,7 @@ pub struct IosSession {
     pub surface: ui.ios.Surface<ui_chess.Msg>
     pub app: ui_chess.BoardApp
     pub assets_dir: str = "assets"
+    pub last_tick_ns: u64 = 0u64
     pub dirty: bool = false
 }
 
@@ -98,6 +99,20 @@ pub fn jchess_ios_configure_paths(
     ok ?? false
 }
 
+@export("jchess_ios_flush_lifecycle")
+pub fn jchess_ios_flush_lifecycle(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        provide { std.sys.SystemFs } {
+            let _ = s.app.flush_auto_save()
+            true
+        }
+    }
+    ok ?? false
+}
+
 @export("jchess_ios_close")
 pub fn jchess_ios_close(handle: u64) -> bool {
     if handle == 0u64 {
@@ -144,7 +159,7 @@ pub fn jchess_ios_event(
     if handle == 0u64 {
         return 0u32
     }
-    let _ = text
+    let text_s = if !text.is_empty() { std.text.from_utf8_lossy(text) } else { "" }
     let reply = std.hot.try_with_box_mut<IosSession, u32>(handle) { mut s =>
         s.app.system_reduced_motion = reduce_motion
         s.app.reduced_motion = s.app.system_reduced_motion || s.app.user_reduced_motion
@@ -155,19 +170,23 @@ pub fn jchess_ios_event(
             b,
             t_ns,
         }
-        if kind == 2u32 {
-            ui.ios.route(mut s.surface.window, mut s.app, ev)
-            if a > 0i32 && b > 0i32 {
-                s.app.viewport_w = a.to_f32() / 16.0
-                s.app.viewport_h = b.to_f32() / 16.0
-                s.app.layout_mode = if a > b {
-                    ui_chess.LayoutMode.Landscape
-                } else {
-                    ui_chess.LayoutMode.Portrait
-                }
+        if kind == ui.engine.EV_RESIZE {
+            // Resize BEFORE routing so the first rotated frame never renders stale orientation.
+            if ui_chess.android_apply_resize(mut s.app, a, b) {
                 s.dirty = true
             }
-        } else if kind == 1u32 {
+            ui.ios.route(mut s.surface.window, mut s.app, ev)
+        } else if kind == ui.engine.EV_TICK {
+            let dt_ms: i64 = if s.last_tick_ns > 0u64 && t_ns > s.last_tick_ns {
+                std.num.clamp(((t_ns - s.last_tick_ns) / 1_000_000u64).to_i64(), 0i64, 250i64)
+            } else {
+                0i64
+            }
+            s.last_tick_ns = t_ns
+            if ui_chess.android_tick_state(mut s.app, t_ns, dt_ms) {
+                s.dirty = true
+            }
+            ui.ios.route(mut s.surface.window, mut s.app, ev)
             provide { std.sys.SystemFs, ui.WindowHost } {
                 let had_atlas = s.app.piece_atlas.ids[0u64].is_some()
                     && s.app.piece_atlas.theme == s.app.piece_theme
@@ -196,8 +215,22 @@ pub fn jchess_ios_event(
                 }
                 s.surface.frame(s.app, handle)
             }
+        } else if kind == ui.engine.EV_PREEDIT || kind == ui.engine.EV_COMMIT {
+            // Route iOS UITextField IME commits/preedits directly into the focused v.text_field.
+            if ev.ime_input(text_s.clone()) is .Some(inp) {
+                s.surface.window.input(mut s.app, inp)
+                s.dirty = true
+            }
         } else {
+            let prev_cursor = s.app.tree.cursor
+            let prev_theme = s.app.board_theme
+            let prev_piece = s.app.piece_theme
+            let prev_flip = s.app.flipped
+            let prev_sheet = s.app.sheet
             ui.ios.route(mut s.surface.window, mut s.app, ev)
+            if ui_chess.android_post_route_check(mut s.app, kind, prev_cursor, prev_theme, prev_piece, prev_flip, prev_sheet) {
+                s.dirty = true
+            }
             let effects = s.app.drain_host_effects()
             provide { std.sys.SystemFs } {
                 for eff in move effects {
@@ -222,7 +255,21 @@ pub fn jchess_ios_event(
                 }
             }
         }
-        let req = s.surface.requests(0u32, s.dirty)
+        let host_flags = ui_chess.compute_android_host_flags(
+            s.app,
+            ui_chess.AndroidHostInputs {
+                engine_active: false,
+                review_active: s.app.review_state is ui_chess.ReviewState.Running { .. },
+                scene_wants_frame: s.dirty,
+            },
+        )
+        let req = s.surface.requests(256u32, s.dirty)
+        if host_flags.wants_frame {
+            req = req | 1u32
+        }
+        if host_flags.wants_capture {
+            req = req | ui.ios.REQ_DRAGGING
+        }
         s.dirty = false
         req
     }
