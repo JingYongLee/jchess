@@ -230,6 +230,17 @@ pub enum Msg {
     AddCurrentToRepertoire
     OpenBroadcastRound { index: u64 }
     RefreshBroadcasts
+    BroadcastSetFilter { filter: BroadcastFilter }
+    BroadcastSelectTournament { index: u64 }
+    BroadcastSelectRound { index: u64 }
+    BroadcastBackToTournaments
+    BroadcastSelectBoard { index: u64 }
+    BroadcastJumpToLive
+    BroadcastDetach
+    BroadcastSaveAsAnalysisGame
+    BroadcastTogglePinBoard { board_id: str }
+    BroadcastTogglePinnedOnly
+    BroadcastSearchChanged { query: str }
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
@@ -410,6 +421,7 @@ pub struct BoardApp {
     pub active_srs_expected_uci: str = ""
     pub active_srs_feedback: str = ""
     pub broadcast_rounds: Vec<BroadcastRoundRow> = Vec.new<BroadcastRoundRow>()
+    pub broadcast: BroadcastState = BroadcastState.new()
     pub flipped: bool = false
     pub layout_mode: LayoutMode = LayoutMode.Portrait
     pub input_modality: InputModality = InputModality.TouchMobile
@@ -1638,14 +1650,20 @@ priv fn on_cursor_navigated(mut s: BoardApp) {
     s.human_trap_uci = .None
     s.static_eval_summary = ""
     s.tablebase = TablebaseState.Idle
-    s.cursor_dirty = true
+    if !s.broadcast.is_active() {
+        s.cursor_dirty = true
+    } else {
+        s.sync_broadcast_cursor_mode()
+    }
     s.refresh_opening()
     s.refresh_chesscom_pos_cache()
 }
 
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     on_cursor_navigated(mut s)
-    s.storage_dirty = true
+    if !s.broadcast.is_active() {
+        s.storage_dirty = true
+    }
 }
 
 priv fn static_material_cp(pos: chess.Position) -> i32 {
@@ -2792,6 +2810,199 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
     played
 }
 
+/// Stashes the user's durable analysis document before entering a transient broadcast board session.
+pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
+    if s.broadcast.stashed_doc.is_some() {
+        return
+    }
+    s.broadcast.stashed_doc = .Some(StashedDocument {
+        pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+        cursor: s.tree.cursor,
+        active_tab: s.active_tab,
+        desktop_top_tab: s.desktop_top_tab,
+        flipped: s.flipped,
+        storage_dirty: s.storage_dirty,
+        cursor_dirty: s.cursor_dirty,
+    })
+}
+
+/// Detaches the active broadcast board session, invalidating all in-flight broadcast responses
+/// and optionally restoring the user's stashed durable document.
+pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
+    let was_active = s.broadcast.is_active() || s.broadcast.stashed_doc.is_some()
+    s.broadcast.session = BroadcastSession.Detached
+    s.broadcast.streaming = false
+    s.broadcast.session_epoch = s.broadcast.session_epoch + 1u64
+    let stash = std.mem.replace(mut s.broadcast.stashed_doc, .None)
+    if restore_stash && was_active {
+        if stash is .Some(doc) {
+            if !doc.pgn.is_empty() {
+                let _ = s.import_pgn(doc.pgn)
+            } else {
+                s.tree = chess.MoveTree.startpos()
+                s.pgn_headers = Map.new<str, str>()
+            }
+            if doc.cursor < s.tree.nodes.len() {
+                let _ = s.tree.go_to(doc.cursor)
+            }
+            s.active_tab = doc.active_tab
+            s.desktop_top_tab = doc.desktop_top_tab
+            s.flipped = doc.flipped
+            s.storage_dirty = doc.storage_dirty
+            s.cursor_dirty = doc.cursor_dirty
+            s.refresh_opening()
+        }
+    }
+}
+
+/// Enters a transient broadcast board session (`LoadingBoard`), stashing the user's durable
+/// analysis document and issuing a correlated `BroadcastReqId`.
+pub fn BoardApp.enter_broadcast_board(mut s: BoardApp, round_id: str, board_id: str) -> BroadcastReqId {
+    if s.play.is_active() || s.retry_drill.is_active() {
+        return s.broadcast.next_req(BroadcastReqKind.BoardPgn, round_id, board_id)
+    }
+    if s.broadcast.nav == BroadcastNav.Closed {
+        s.broadcast.nav = BroadcastNav.RoundBoards {
+            tour_id: "",
+            tour_slug: "",
+            tour_name: "Live Broadcast",
+            round_id: round_id.clone(),
+            round_slug: "",
+            round_name: "",
+        }
+    }
+    s.stash_doc_for_broadcast()
+    s.broadcast.streaming = false
+    s.broadcast.session = BroadcastSession.LoadingBoard {
+        round_id: round_id.clone(),
+        board_id: board_id.clone(),
+    }
+    s.broadcast.next_req(BroadcastReqKind.BoardPgn, round_id, board_id)
+}
+
+/// Applies a correlated broadcast board PGN load, transitioning `LoadingBoard -> FollowingLive | ViewingFinished`.
+/// Rejects stale packets without mutating `BoardApp`.
+pub fn BoardApp.apply_broadcast_board_pgn(
+    mut s: BoardApp,
+    req: BroadcastReqId,
+    pgn: str,
+    is_ongoing: bool,
+) -> bool {
+    if !s.broadcast.accept_req(req) {
+        return false
+    }
+    if s.play.is_active() || s.retry_drill.is_active() {
+        return false
+    }
+    s.stash_doc_for_broadcast()
+    if !s.import_pgn(pgn) {
+        return false
+    }
+    // Advance cursor to the end of the authoritative mainline (`live_head_node_id`).
+    let cur = 0u64
+    while cur < s.tree.nodes.len() && !s.tree.nodes[cur].children.is_empty() {
+        cur = s.tree.nodes[cur].children[0u64]
+    }
+    let _ = s.tree.go_to(cur)
+    let rev = match s.broadcast.session {
+        BroadcastSession.FollowingLive { position_revision, .. } => position_revision + 1u64,
+        BroadcastSession.ExploringLive { position_revision, .. } => position_revision + 1u64,
+        BroadcastSession.ViewingFinished { position_revision, .. } => position_revision + 1u64,
+        _ => 1u64,
+    }
+    if is_ongoing {
+        s.broadcast.session = BroadcastSession.FollowingLive {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: cur,
+            position_revision: rev,
+        }
+        s.broadcast.streaming = true
+        let _ = s.broadcast.next_req(BroadcastReqKind.LiveStream, req.round_id, req.board_id)
+    } else {
+        s.broadcast.session = BroadcastSession.ViewingFinished {
+            round_id: req.round_id.clone(),
+            board_id: req.board_id.clone(),
+            live_head_node_id: cur,
+            position_revision: rev,
+        }
+        s.broadcast.streaming = false
+    }
+    s.storage_dirty = false
+    s.cursor_dirty = false
+    s.refresh_opening()
+    true
+}
+
+/// Synchronizes `FollowingLive <-> ExploringLive` when the user moves the cursor in a broadcast session.
+pub fn BoardApp.sync_broadcast_cursor_mode(mut s: BoardApp) {
+    match s.broadcast.session {
+        BroadcastSession.FollowingLive { round_id, board_id, live_head_node_id, position_revision } => {
+            if s.tree.cursor != live_head_node_id {
+                s.broadcast.session = BroadcastSession.ExploringLive {
+                    round_id: round_id.clone(),
+                    board_id: board_id.clone(),
+                    live_head_node_id,
+                    position_revision,
+                }
+            }
+        },
+        BroadcastSession.ExploringLive { round_id, board_id, live_head_node_id, position_revision } => {
+            if s.tree.cursor == live_head_node_id {
+                s.broadcast.session = BroadcastSession.FollowingLive {
+                    round_id: round_id.clone(),
+                    board_id: board_id.clone(),
+                    live_head_node_id,
+                    position_revision,
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Explicitly clones the current transient broadcast board into a durable analysis game tab
+/// and detaches the broadcast session so the user owns the game permanently.
+pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
+    if !s.broadcast.is_active() {
+        return false
+    }
+    let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*")
+    let bc_cur = s.tree.cursor
+    let bc_title = if s.opening_name.is_empty() { "Broadcast Game" } else { s.opening_name.clone() }
+    // Ensure the user's stashed durable game is preserved in `game_tabs` if tabs are active.
+    if s.broadcast.stashed_doc is .Some(stashed) {
+        if s.game_tabs.is_empty() {
+            s.game_tabs.push(GameTab {
+                title: "Game 1",
+                pgn: stashed.pgn.clone(),
+                cursor: stashed.cursor,
+            })
+            s.active_game_tab = 0u64
+        } else if s.active_game_tab < s.game_tabs.len() {
+            s.game_tabs[s.active_game_tab].pgn = stashed.pgn.clone()
+            s.game_tabs[s.active_game_tab].cursor = stashed.cursor
+        }
+    }
+    // Detach without restoring stash so the cloned broadcast tree becomes the active durable tab.
+    s.detach_broadcast_session(false)
+    if s.game_tabs.len() < 6u64 {
+        s.game_tabs.push(GameTab {
+            title: bc_title,
+            pgn: bc_pgn.clone(),
+            cursor: bc_cur,
+        })
+        s.active_game_tab = s.game_tabs.len() - 1u64
+    } else if !s.game_tabs.is_empty() {
+        let last = s.game_tabs.len() - 1u64
+        s.game_tabs[last] = GameTab { title: bc_title, pgn: bc_pgn.clone(), cursor: bc_cur }
+        s.active_game_tab = last
+    }
+    s.storage_dirty = true
+    s.cursor_dirty = true
+    true
+}
+
 /// Parses live Lichess broadcast list payloads (`BC_OK|<id>~<title>~<status>|...`) into `s.broadcast_rounds`.
 pub fn BoardApp.apply_broadcasts_payload(mut s: BoardApp, payload: str) -> bool {
     let trimmed = payload.trim()
@@ -3583,6 +3794,9 @@ priv fn BoardApp.apply_external_uci_move_with_clocks(mut s: BoardApp, uci: str, 
 }
 
 priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
+    if s.broadcast.is_active() {
+        s.detach_broadcast_session(true)
+    }
     s.play.opponent = s.play_draft.opponent
     s.play.side_choice = s.play_draft.side_choice
     s.play.tc = s.play_draft.tc
@@ -4144,6 +4358,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(false)
+            }
             s.play.mode = AppMode.Analysis
             s.play.result = GameResult.Ongoing
             s.play.ble_match_id = 0u64
@@ -4240,6 +4457,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if index < s.game_tabs.len() && index != s.active_game_tab {
+                if s.broadcast.is_active() {
+                    s.detach_broadcast_session(true)
+                }
                 if s.active_game_tab < s.game_tabs.len() {
                     s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                     s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
@@ -4258,6 +4478,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.NewGameTab => {
             if s.play.is_active() {
                 return
+            }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(true)
             }
             if s.game_tabs.is_empty() {
                 s.game_tabs.push(GameTab {
@@ -4282,6 +4505,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.CloseGameTab { index } => {
             if s.play.is_active() {
                 return
+            }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(true)
             }
             if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() && !s.game_tabs[index].pinned {
                 let old_active = s.active_game_tab
@@ -4484,8 +4710,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.push_effect(HostEffect.QueryRefDb { epd: s.current_position().to_epd() })
                 } else if tab == 1u8 {
                     s.push_effect(HostEffect.RefreshSrsCards)
-                } else if tab == 2u8 && s.broadcast_rounds.is_empty() {
-                    s.push_effect(HostEffect.FetchBroadcasts)
+                } else if tab == 2u8 {
+                    if s.broadcast.nav == BroadcastNav.Closed {
+                        s.broadcast.nav = BroadcastNav.TournamentList
+                    }
+                    if s.broadcast_rounds.is_empty() && s.broadcast.tournaments.is_empty() {
+                        s.broadcast.loading_list = true
+                        let _ = s.broadcast.next_req(BroadcastReqKind.List, "", "")
+                        s.push_effect(HostEffect.FetchBroadcasts)
+                    }
                 }
             }
         },
@@ -4569,7 +4802,106 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.RefreshBroadcasts => {
+            s.broadcast.loading_list = true
+            let _ = s.broadcast.next_req(BroadcastReqKind.List, "", "")
             s.push_effect(HostEffect.FetchBroadcasts)
+        },
+        Msg.BroadcastSetFilter { filter } => {
+            s.broadcast.filter = filter
+        },
+        Msg.BroadcastSelectTournament { index } => {
+            if index < s.broadcast.tournaments.len() {
+                let tr = s.broadcast.tournaments[index]
+                s.broadcast.nav = BroadcastNav.RoundBoards {
+                    tour_id: tr.tour_id.clone(),
+                    tour_slug: tr.tour_slug.clone(),
+                    tour_name: tr.name.clone(),
+                    round_id: tr.round_id.clone(),
+                    round_slug: tr.round_slug.clone(),
+                    round_name: tr.round_name.clone(),
+                }
+                s.broadcast.loading_round = true
+                s.broadcast.boards.clear()
+                let _ = s.broadcast.next_req(BroadcastReqKind.RoundMeta, tr.round_id.clone(), "")
+            }
+        },
+        Msg.BroadcastSelectRound { index } => {
+            if index < s.broadcast.rounds.len() {
+                let rd = s.broadcast.rounds[index]
+                if s.broadcast.nav is BroadcastNav.RoundBoards { tour_id, tour_slug, tour_name, .. } {
+                    s.broadcast.nav = BroadcastNav.RoundBoards {
+                        tour_id: tour_id.clone(),
+                        tour_slug: tour_slug.clone(),
+                        tour_name: tour_name.clone(),
+                        round_id: rd.id.clone(),
+                        round_slug: rd.slug.clone(),
+                        round_name: rd.name.clone(),
+                    }
+                    s.broadcast.loading_round = true
+                    s.broadcast.boards.clear()
+                    let _ = s.broadcast.next_req(BroadcastReqKind.RoundMeta, rd.id.clone(), "")
+                }
+            }
+        },
+        Msg.BroadcastBackToTournaments => {
+            s.broadcast.nav = BroadcastNav.TournamentList
+            s.broadcast.loading_round = false
+        },
+        Msg.BroadcastSelectBoard { index } => {
+            if s.play.is_active() || s.retry_drill.is_active() {
+                return
+            }
+            if index < s.broadcast.boards.len() {
+                let bid = s.broadcast.boards[index].board_id.clone()
+                let rid = match s.broadcast.nav {
+                    BroadcastNav.RoundBoards { round_id, .. } => round_id.clone(),
+                    _ => "",
+                }
+                if !rid.is_empty() && !bid.is_empty() {
+                    let _ = s.enter_broadcast_board(rid, bid)
+                }
+            }
+        },
+        Msg.BroadcastJumpToLive => {
+            if s.broadcast.session is BroadcastSession.ExploringLive { round_id, board_id, live_head_node_id, position_revision } {
+                if live_head_node_id < s.tree.nodes.len() {
+                    let _ = s.tree.go_to(live_head_node_id)
+                    s.broadcast.session = BroadcastSession.FollowingLive {
+                        round_id: round_id.clone(),
+                        board_id: board_id.clone(),
+                        live_head_node_id,
+                        position_revision,
+                    }
+                    on_cursor_navigated(mut s)
+                }
+            }
+        },
+        Msg.BroadcastDetach => {
+            s.detach_broadcast_session(true)
+        },
+        Msg.BroadcastSaveAsAnalysisGame => {
+            let _ = s.save_broadcast_as_analysis_game()
+        },
+        Msg.BroadcastTogglePinBoard { board_id } => {
+            let found = false
+            let next = Vec.new<str>()
+            for pid in s.broadcast.pinned_board_ids {
+                if pid == board_id {
+                    found = true
+                } else {
+                    next.push(pid.clone())
+                }
+            }
+            if !found {
+                next.push(board_id.clone())
+            }
+            s.broadcast.pinned_board_ids = next
+        },
+        Msg.BroadcastTogglePinnedOnly => {
+            s.broadcast.pinned_only = !s.broadcast.pinned_only
+        },
+        Msg.BroadcastSearchChanged { query } => {
+            s.broadcast.search_query = query.clone()
         },
         Msg.RequestTablebaseQuery => {
             if s.is_analysis_suppressed() {
@@ -5009,6 +5341,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() {
                 return
             }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(true)
+            }
             if index < s.game_tabs.len() {
                 if s.active_game_tab < s.game_tabs.len() {
                     s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
@@ -5047,6 +5382,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.context_menu = .None
             if s.play.is_active() {
                 return
+            }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(true)
             }
             if index < s.game_tabs.len() {
                 if s.active_game_tab < s.game_tabs.len() {
@@ -5558,6 +5896,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(false)
+            }
             if index < s.saved_games.len() {
                 let pgn = s.saved_games[index].pgn.clone()
                 if s.import_pgn(pgn) {
@@ -5797,6 +6138,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.EditorApply => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
+            }
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(false)
             }
             chess.sanitize_castling_rights(mut s.editor_pos)
             if chess.validate_standard_position(s.editor_pos) is .Some(err_msg) {

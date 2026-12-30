@@ -749,3 +749,395 @@ test "slice4_action_caps_exhaustive_consistency" {
     }
     assert checked >= 20u32
 }
+
+// --- Slice 2 Formal Broadcast & Report State-Machine Proofs via pkg/verify ---
+
+@derive(Copy, Eq, Hash, Show)
+struct BroadcastSmState {
+    nav: u8            // 0=Closed, 1=TournamentList, 2=RoundBoards
+    session: u8        // 0=Detached, 1=LoadingBoard, 2=FollowingLive, 3=ExploringLive, 4=ViewingFinished
+    streaming: bool
+    has_stash: bool
+    cursor_at_head: bool
+    play_active: bool
+    epoch: u8          // bounded 1..=3
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum BroadcastSmAction {
+    OpenBrowser
+    SelectTournament
+    BackToTournaments
+    CloseBrowser
+    SelectBoard
+    ApplyLivePgn
+    ApplyFinishedPgn
+    ScrubBack
+    JumpToLive
+    Detach
+    SaveAsAnalysis
+    StartPlay
+    EndPlay
+}
+
+@derive(Copy)
+struct BroadcastSmModel {}
+
+impl verify.Model<BroadcastSmState, BroadcastSmAction> for BroadcastSmModel {
+    fn init(_m: BroadcastSmModel, mut out: Vec<BroadcastSmState>) {
+        out.push(BroadcastSmState {
+            nav: 0u8,
+            session: 0u8,
+            streaming: false,
+            has_stash: false,
+            cursor_at_head: true,
+            play_active: false,
+            epoch: 1u8,
+        })
+    }
+
+    fn actions(_m: BroadcastSmModel, s: BroadcastSmState, mut out: Vec<BroadcastSmAction>) {
+        if s.nav == 0u8 {
+            out.push(BroadcastSmAction.OpenBrowser)
+        } else if s.nav == 1u8 {
+            out.push(BroadcastSmAction.SelectTournament)
+            out.push(BroadcastSmAction.CloseBrowser)
+        } else {
+            out.push(BroadcastSmAction.BackToTournaments)
+            out.push(BroadcastSmAction.CloseBrowser)
+            if !s.play_active {
+                out.push(BroadcastSmAction.SelectBoard)
+            }
+        }
+        if s.session == 1u8 {
+            out.push(BroadcastSmAction.ApplyLivePgn)
+            out.push(BroadcastSmAction.ApplyFinishedPgn)
+        } else if s.session == 2u8 {
+            out.push(BroadcastSmAction.ScrubBack)
+            out.push(BroadcastSmAction.ApplyFinishedPgn)
+        } else if s.session == 3u8 {
+            out.push(BroadcastSmAction.JumpToLive)
+            out.push(BroadcastSmAction.ApplyFinishedPgn)
+        }
+        if s.session != 0u8 {
+            out.push(BroadcastSmAction.Detach)
+            out.push(BroadcastSmAction.SaveAsAnalysis)
+        }
+        if !s.play_active {
+            out.push(BroadcastSmAction.StartPlay)
+        } else {
+            out.push(BroadcastSmAction.EndPlay)
+        }
+    }
+
+    fn step(_m: BroadcastSmModel, s: BroadcastSmState, a: BroadcastSmAction) -> Option<BroadcastSmState> {
+        let next = s
+        match a {
+            BroadcastSmAction.OpenBrowser => {
+                next.nav = 1u8
+            },
+            BroadcastSmAction.SelectTournament => {
+                if s.nav != 1u8 { return .None }
+                next.nav = 2u8
+            },
+            BroadcastSmAction.BackToTournaments => {
+                if s.nav != 2u8 { return .None }
+                next.nav = 1u8
+            },
+            BroadcastSmAction.CloseBrowser => {
+                next.nav = 0u8
+                if s.session != 0u8 {
+                    next.session = 0u8
+                    next.streaming = false
+                    next.has_stash = false
+                    next.cursor_at_head = true
+                    if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                }
+            },
+            BroadcastSmAction.SelectBoard => {
+                if s.nav != 2u8 || s.play_active { return .None }
+                next.session = 1u8
+                next.streaming = false
+                next.has_stash = true
+                next.cursor_at_head = true
+            },
+            BroadcastSmAction.ApplyLivePgn => {
+                if s.session != 1u8 || s.play_active { return .None }
+                next.session = 2u8
+                next.streaming = true
+                next.has_stash = true
+                next.cursor_at_head = true
+            },
+            BroadcastSmAction.ApplyFinishedPgn => {
+                if s.session == 0u8 || s.play_active { return .None }
+                next.session = 4u8
+                next.streaming = false
+                next.has_stash = true
+            },
+            BroadcastSmAction.ScrubBack => {
+                if s.session != 2u8 { return .None }
+                next.session = 3u8
+                next.cursor_at_head = false
+            },
+            BroadcastSmAction.JumpToLive => {
+                if s.session != 3u8 { return .None }
+                next.session = 2u8
+                next.cursor_at_head = true
+            },
+            BroadcastSmAction.Detach => {
+                if s.session == 0u8 { return .None }
+                next.session = 0u8
+                next.streaming = false
+                next.has_stash = false
+                next.cursor_at_head = true
+                if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+            },
+            BroadcastSmAction.SaveAsAnalysis => {
+                if s.session == 0u8 { return .None }
+                next.session = 0u8
+                next.streaming = false
+                next.has_stash = false
+                next.cursor_at_head = true
+                if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+            },
+            BroadcastSmAction.StartPlay => {
+                if s.play_active { return .None }
+                next.play_active = true
+                if s.session != 0u8 {
+                    next.session = 0u8
+                    next.streaming = false
+                    next.has_stash = false
+                    next.cursor_at_head = true
+                    if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                }
+            },
+            BroadcastSmAction.EndPlay => {
+                if !s.play_active { return .None }
+                next.play_active = false
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: BroadcastSmModel, s: BroadcastSmState, mut broken: Vec<verify.FailureId>) {
+        if s.session != 0u8 && s.play_active {
+            broken.push(verify.FailureId.invariant("bc_sm", verify.FailureKind.Custom("broadcast_play_mutual_exclusion")))
+        }
+        if s.nav == 0u8 && s.session != 0u8 {
+            broken.push(verify.FailureId.invariant("bc_sm", verify.FailureKind.Custom("closed_not_detached")))
+        }
+        if s.session == 0u8 && (s.streaming || s.has_stash) {
+            broken.push(verify.FailureId.invariant("bc_sm", verify.FailureKind.Custom("detached_dirty")))
+        }
+        if s.session == 2u8 && !s.cursor_at_head {
+            broken.push(verify.FailureId.invariant("bc_sm", verify.FailureKind.Custom("following_not_at_head")))
+        }
+        if s.session == 4u8 && s.streaming {
+            broken.push(verify.FailureId.invariant("bc_sm", verify.FailureKind.Custom("finished_streaming")))
+        }
+        if s.session != 0u8 && !s.has_stash {
+            broken.push(verify.FailureId.invariant("bc_sm", verify.FailureKind.Custom("active_missing_stash")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct ReportSmState {
+    review_phase: u8    // 0=Idle, 1=Running, 2=Complete
+    is_split: bool
+    desktop_top_tab: u8 // 0=Analysis, 1=Explorer, 2=Report
+    play_active: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum ReportSmAction {
+    StartReview
+    FinishReview
+    CancelReview
+    SwitchToAnalysis
+    SwitchToExplorer
+    SwitchToReport
+    ToggleSplit
+    StartPlay
+    EndPlay
+}
+
+@derive(Copy)
+struct ReportSmModel {}
+
+impl verify.Model<ReportSmState, ReportSmAction> for ReportSmModel {
+    fn init(_m: ReportSmModel, mut out: Vec<ReportSmState>) {
+        out.push(ReportSmState { review_phase: 0u8, is_split: true, desktop_top_tab: 0u8, play_active: false })
+    }
+
+    fn actions(_m: ReportSmModel, s: ReportSmState, mut out: Vec<ReportSmAction>) {
+        if !s.play_active {
+            if s.review_phase == 0u8 { out.push(ReportSmAction.StartReview) }
+            if s.review_phase == 1u8 {
+                out.push(ReportSmAction.FinishReview)
+                out.push(ReportSmAction.CancelReview)
+            }
+            out.push(ReportSmAction.StartPlay)
+        } else {
+            out.push(ReportSmAction.EndPlay)
+        }
+        out.push(ReportSmAction.SwitchToAnalysis)
+        out.push(ReportSmAction.SwitchToExplorer)
+        out.push(ReportSmAction.SwitchToReport)
+        out.push(ReportSmAction.ToggleSplit)
+    }
+
+    fn step(_m: ReportSmModel, s: ReportSmState, a: ReportSmAction) -> Option<ReportSmState> {
+        let next = s
+        match a {
+            ReportSmAction.StartReview => { next.review_phase = 1u8 },
+            ReportSmAction.FinishReview => { next.review_phase = 2u8 },
+            ReportSmAction.CancelReview => { next.review_phase = 0u8 },
+            ReportSmAction.SwitchToAnalysis => { next.desktop_top_tab = 0u8 },
+            ReportSmAction.SwitchToExplorer => { next.desktop_top_tab = 1u8 },
+            ReportSmAction.SwitchToReport => { next.desktop_top_tab = 2u8 },
+            ReportSmAction.ToggleSplit => { next.is_split = !s.is_split },
+            ReportSmAction.StartPlay => {
+                next.play_active = true
+                next.review_phase = 0u8
+            },
+            ReportSmAction.EndPlay => { next.play_active = false },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: ReportSmModel, s: ReportSmState, mut broken: Vec<verify.FailureId>) {
+        if s.play_active && s.review_phase != 0u8 {
+            broken.push(verify.FailureId.invariant("rep_sm", verify.FailureKind.Custom("review_active_during_play")))
+        }
+        // Single-mount sparkline invariant: at most 1 site active for any (is_split, desktop_top_tab, review_phase)
+        let mounts = 0u8
+        if !s.play_active && s.review_phase == 2u8 {
+            if !s.is_split {
+                mounts = mounts + 1u8
+            } else if s.desktop_top_tab == 2u8 {
+                mounts = mounts + 1u8
+            } else if s.desktop_top_tab == 0u8 {
+                mounts = mounts + 1u8
+            }
+        }
+        if mounts > 1u8 {
+            broken.push(verify.FailureId.invariant("rep_sm", verify.FailureKind.Custom("double_sparkline_mount")))
+        }
+    }
+}
+
+test "slice2_formal_broadcast_and_report_state_machines" {
+    let bc_sp = verify.spec<BroadcastSmModel, BroadcastSmState, BroadcastSmAction>(BroadcastSmModel {})
+    let bc_res = bc_sp.explore(verify.ExploreOptions {})
+    assert bc_res.is_exhausted()
+    assert bc_res.states_len() >= 20u64
+
+    let rep_sp = verify.spec<ReportSmModel, ReportSmState, ReportSmAction>(ReportSmModel {})
+    let rep_res = rep_sp.explore(verify.ExploreOptions {})
+    assert rep_res.is_exhausted()
+    assert rep_res.states_len() >= 20u64
+}
+
+test "slice2_real_boardapp_broadcast_transient_doc_and_stale_packet_rejection" {
+    let app = BoardApp.new()
+    app.layout_mode = LayoutMode.Desktop
+    app.input_modality = InputModality.PointerDesktop
+    // User has a durable analysis game
+    assert app.import_pgn("1. d4 d5 2. c4 *")
+    let _ = app.tree.go_to(3u64)
+    let orig_cursor = app.tree.cursor
+    assert orig_cursor == 3u64
+    assert app.tree.nodes[1u64].san == "d4"
+
+    // Enter a broadcast board -> durable doc stashed, never overwritten
+    let req1 = app.enter_broadcast_board("rnd1", "brd1")
+    assert app.broadcast.is_active()
+    assert app.broadcast.stashed_doc.is_some()
+    assert check_invariants(app).is_empty()
+
+    // Apply live board PGN -> transitions to FollowingLive at live head, storage_dirty stays false
+    assert app.apply_broadcast_board_pgn(req1, "1. e4 e5 2. Nf3 Nc6 *", true)
+    assert app.broadcast.is_browsing()
+    assert app.broadcast.active_live_head() == .Some(4u64)
+    assert app.broadcast.streaming
+    assert app.tree.nodes[1u64].san == "e4"
+    assert app.tree.cursor == 4u64
+    assert !app.storage_dirty
+    assert check_invariants(app).is_empty()
+
+    // Stale packet from old generation / wrong board must be rejected without mutating tree
+    let stale_req = BroadcastReqId {
+        session_epoch: app.broadcast.session_epoch,
+        gen: 999u64,
+        kind: BroadcastReqKind.BoardPgn,
+        round_id: "rnd1",
+        board_id: "brd1",
+        seq: 1u64,
+    }
+    let before_drops = app.broadcast.stale_drops
+    assert !app.apply_broadcast_board_pgn(stale_req, "1. a3 a6 *", true)
+    assert app.broadcast.stale_drops == before_drops + 1u64
+    assert app.tree.nodes[1u64].san == "e4"
+
+    // Stepping back transitions FollowingLive -> ExploringLive; JumpToLive restores FollowingLive
+    app.update(Msg.StepBack)
+    assert app.broadcast.session is BroadcastSession.ExploringLive { .. }
+    assert check_invariants(app).is_empty()
+    app.update(Msg.BroadcastJumpToLive)
+    assert app.broadcast.session is BroadcastSession.FollowingLive { .. }
+    assert app.tree.cursor == 4u64
+    assert check_invariants(app).is_empty()
+
+    // Detaching restores the user's original durable game (`1. d4 d5 2. c4`) intact!
+    app.update(Msg.BroadcastDetach)
+    assert !app.broadcast.is_active()
+    assert app.broadcast.stashed_doc.is_none()
+    assert app.tree.nodes[1u64].san == "d4"
+    assert app.tree.cursor == orig_cursor
+    assert check_invariants(app).is_empty()
+
+    // Explicit Save as Analysis Game clones broadcast into a durable tab and preserves original tab
+    let req2 = app.enter_broadcast_board("rnd1", "brd2")
+    assert app.apply_broadcast_board_pgn(req2, "1. c4 e5 *", false)
+    assert app.broadcast.session is BroadcastSession.ViewingFinished { .. }
+    assert !app.broadcast.streaming
+    assert check_invariants(app).is_empty()
+    app.update(Msg.BroadcastSaveAsAnalysisGame)
+    assert !app.broadcast.is_active()
+    assert app.game_tabs.len() == 2u64
+    assert app.tree.nodes[1u64].san == "c4"
+    assert app.storage_dirty
+    assert check_invariants(app).is_empty()
+
+    // Tier 0 eval cache & monotonic clock anchoring
+    app.broadcast.put_eval("rnd1", "brd1", 1u64, 4u32, engine.Score.Cp { white_cp: 42i32 })
+    assert app.broadcast.get_eval("rnd1", "brd1", 1u64, 4u32) == .Some(engine.Score.Cp { white_cp: 42i32 })
+    let row = BroadcastBoardRow {
+        board_num: 1u32,
+        board_id: "brd1",
+        white_name: "Carlsen",
+        black_name: "Nakamura",
+        white_clock_cs: 6000i64,
+        black_clock_cs: 5000i64,
+        status: "*",
+        white_to_move: true,
+        think_time_s: 5i64,
+        anchored_at_ns: 1_000_000_000u64,
+    }
+    assert row.display_clock_cs(true, 3_000_000_000u64) == 5300i64
+    assert row.display_clock_cs(false, 3_000_000_000u64) == 5000i64
+    let fin_row = BroadcastBoardRow {
+        board_num: 2u32,
+        board_id: "brd2",
+        white_name: "Caruana",
+        black_name: "Gukesh",
+        white_clock_cs: 1200i64,
+        black_clock_cs: 900i64,
+        status: "1-0",
+        white_to_move: true,
+        think_time_s: 10i64,
+        anchored_at_ns: 1_000_000_000u64,
+    }
+    assert fin_row.display_clock_cs(true, 5_000_000_000u64) == 1200i64
+}

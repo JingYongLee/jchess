@@ -1,0 +1,328 @@
+namespace ui_chess
+
+/// Filter pill for Level 1 (Tournaments) in Desktop Live Broadcasts.
+@derive(Copy, Eq, Hash, Show)
+pub enum BroadcastFilter {
+    Live
+    Upcoming
+    Finished
+}
+
+/// Level 1 / Level 2-3 navigation state for Desktop Live Broadcasts.
+@derive(Eq, Show)
+pub enum BroadcastNav {
+    Closed
+    TournamentList
+    RoundBoards {
+        tour_id: str
+        tour_slug: str
+        tour_name: str
+        round_id: str
+        round_slug: str
+        round_name: str
+    }
+}
+
+/// Active board spectator session state (strictly orthogonal to navigation).
+@derive(Eq, Show)
+pub enum BroadcastSession {
+    Detached
+    LoadingBoard {
+        round_id: str
+        board_id: str
+    }
+    FollowingLive {
+        round_id: str
+        board_id: str
+        live_head_node_id: u64
+        position_revision: u64
+    }
+    ExploringLive {
+        round_id: str
+        board_id: str
+        live_head_node_id: u64
+        position_revision: u64
+    }
+    ViewingFinished {
+        round_id: str
+        board_id: str
+        live_head_node_id: u64
+        position_revision: u64
+    }
+}
+
+/// Request kind for correlation and stale-response rejection.
+@derive(Copy, Eq, Hash, Show)
+pub enum BroadcastReqKind {
+    List
+    RoundMeta
+    BoardPgn
+    LiveStream
+}
+
+/// Monotonic request correlation identifier preventing stale async packets from mutating state.
+@derive(Eq, Show)
+pub struct BroadcastReqId {
+    pub session_epoch: u64
+    pub gen: u64
+    pub kind: BroadcastReqKind
+    pub round_id: str
+    pub board_id: str
+    pub seq: u64
+}
+
+/// Tournament summary row for Level 1 (Tournaments list).
+pub struct BroadcastTournamentRow {
+    pub tour_id: str
+    pub tour_slug: str
+    pub name: str
+    pub round_id: str
+    pub round_slug: str
+    pub round_name: str
+    pub status: str          // "live" | "upcoming" | "finished"
+    pub starts_at_ms: i64 = 0i64
+    pub finished_at_ms: i64 = 0i64
+    pub tier: u8 = 0u8
+}
+
+/// Round tab entry for Level 2 (Round selector within a tournament).
+pub struct BroadcastRoundTab {
+    pub id: str
+    pub slug: str
+    pub name: str
+    pub ongoing: bool = false
+    pub finished: bool = false
+    pub starts_at_ms: i64 = 0i64
+}
+
+/// Board pairing row for Level 3 (Boards within a round).
+pub struct BroadcastBoardRow {
+    pub board_num: u32
+    pub board_id: str
+    pub white_name: str
+    pub white_title: str = ""
+    pub white_elo: u32 = 0u32
+    pub white_clock_cs: i64 = -1i64
+    pub black_name: str
+    pub black_title: str = ""
+    pub black_elo: u32 = 0u32
+    pub black_clock_cs: i64 = -1i64
+    pub status: str = "*"             // "*" | "1-0" | "0-1" | "1/2-1/2"
+    pub white_to_move: bool = true
+    pub think_time_s: i64 = 0i64
+    pub anchored_at_ns: u64 = 0u64
+    pub position_revision: u64 = 0u64
+    pub ply: u32 = 0u32
+    pub eval_score: Option<engine.Score> = .None
+}
+
+/// Tier 0 server `[%eval]` cache entry keyed by `(round_id, board_id, position_revision, ply)`.
+@derive(Eq, Show)
+pub struct BroadcastBoardEval {
+    pub round_id: str
+    pub board_id: str
+    pub position_revision: u64
+    pub ply: u32
+    pub score: engine.Score
+}
+
+/// Snapshot of the user's durable analysis document stashed while spectating a transient broadcast board.
+pub struct StashedDocument {
+    pub pgn: str
+    pub cursor: u64
+    pub active_tab: PanelTab
+    pub desktop_top_tab: u8
+    pub flipped: bool
+    pub storage_dirty: bool
+    pub cursor_dirty: bool
+}
+
+/// Complete Desktop-only Live Broadcasts state machine & transient workspace container.
+pub struct BroadcastState {
+    pub nav: BroadcastNav = BroadcastNav.Closed
+    pub session: BroadcastSession = BroadcastSession.Detached
+    pub filter: BroadcastFilter = BroadcastFilter.Live
+    pub session_epoch: u64 = 1u64
+    pub list_gen: u64 = 0u64
+    pub round_gen: u64 = 0u64
+    pub board_gen: u64 = 0u64
+    pub live_gen: u64 = 0u64
+    pub last_live_seq: u64 = 0u64
+    pub stale_drops: u64 = 0u64
+    pub streaming: bool = false
+    pub loading_list: bool = false
+    pub loading_round: bool = false
+    pub search_query: str = ""
+    pub pinned_only: bool = false
+    pub pinned_board_ids: Vec<str> = Vec.new<str>()
+    pub tournaments: Vec<BroadcastTournamentRow> = Vec.new<BroadcastTournamentRow>()
+    pub rounds: Vec<BroadcastRoundTab> = Vec.new<BroadcastRoundTab>()
+    pub boards: Vec<BroadcastBoardRow> = Vec.new<BroadcastBoardRow>()
+    pub eval_cache: Vec<BroadcastBoardEval> = Vec.new<BroadcastBoardEval>()
+    pub status_note: str = ""
+    pub stashed_doc: Option<StashedDocument> = .None
+}
+
+pub fn BroadcastState.new() -> BroadcastState {
+    BroadcastState {}
+}
+
+pub fn BroadcastState.is_active(b: BroadcastState) -> bool {
+    b.session != BroadcastSession.Detached
+}
+
+pub fn BroadcastState.is_browsing(b: BroadcastState) -> bool {
+    b.nav != BroadcastNav.Closed
+}
+
+pub fn BroadcastState.active_live_head(b: BroadcastState) -> Option<u64> {
+    match b.session {
+        BroadcastSession.FollowingLive { live_head_node_id, .. } => .Some(live_head_node_id),
+        BroadcastSession.ExploringLive { live_head_node_id, .. } => .Some(live_head_node_id),
+        BroadcastSession.ViewingFinished { live_head_node_id, .. } => .Some(live_head_node_id),
+        _ => .None,
+    }
+}
+
+pub fn BroadcastState.active_board_key(b: BroadcastState) -> Option<(str, str)> {
+    match b.session {
+        BroadcastSession.LoadingBoard { round_id, board_id } => .Some((round_id.clone(), board_id.clone())),
+        BroadcastSession.FollowingLive { round_id, board_id, .. } => .Some((round_id.clone(), board_id.clone())),
+        BroadcastSession.ExploringLive { round_id, board_id, .. } => .Some((round_id.clone(), board_id.clone())),
+        BroadcastSession.ViewingFinished { round_id, board_id, .. } => .Some((round_id.clone(), board_id.clone())),
+        BroadcastSession.Detached => .None,
+    }
+}
+
+/// Issues a fresh correlated request identifier and bumps the corresponding generation counter.
+pub fn BroadcastState.next_req(mut b: BroadcastState, kind: BroadcastReqKind, round_id: str, board_id: str) -> BroadcastReqId {
+    let gen: u64 = match kind {
+        BroadcastReqKind.List => {
+            b.list_gen = b.list_gen + 1u64
+            b.list_gen
+        },
+        BroadcastReqKind.RoundMeta => {
+            b.round_gen = b.round_gen + 1u64
+            b.round_gen
+        },
+        BroadcastReqKind.BoardPgn => {
+            b.board_gen = b.board_gen + 1u64
+            b.board_gen
+        },
+        BroadcastReqKind.LiveStream => {
+            b.live_gen = b.live_gen + 1u64
+            b.last_live_seq = 0u64
+            b.live_gen
+        },
+    }
+    BroadcastReqId {
+        session_epoch: b.session_epoch,
+        gen,
+        kind,
+        round_id: round_id.clone(),
+        board_id: board_id.clone(),
+        seq: 1u64,
+    }
+}
+
+/// Validates an incoming async broadcast response against the current epoch, generation, target, and sequence.
+/// Rejects stale packets without mutating state and increments `stale_drops`.
+pub fn BroadcastState.accept_req(mut b: BroadcastState, req: BroadcastReqId) -> bool {
+    if req.session_epoch != b.session_epoch {
+        b.stale_drops = b.stale_drops + 1u64
+        return false
+    }
+    let gen_ok = match req.kind {
+        BroadcastReqKind.List => req.gen == b.list_gen,
+        BroadcastReqKind.RoundMeta => req.gen == b.round_gen,
+        BroadcastReqKind.BoardPgn => {
+            if req.gen != b.board_gen {
+                false
+            } else {
+                match b.active_board_key() {
+                    .Some((rid, bid)) => rid == req.round_id && bid == req.board_id,
+                    .None => false,
+                }
+            }
+        },
+        BroadcastReqKind.LiveStream => {
+            if req.gen != b.live_gen || !b.streaming || req.seq <= b.last_live_seq {
+                false
+            } else {
+                match b.session {
+                    BroadcastSession.FollowingLive { round_id, board_id, .. } => round_id == req.round_id && board_id == req.board_id,
+                    BroadcastSession.ExploringLive { round_id, board_id, .. } => round_id == req.round_id && board_id == req.board_id,
+                    _ => false,
+                }
+            }
+        },
+    }
+    if !gen_ok {
+        b.stale_drops = b.stale_drops + 1u64
+        return false
+    }
+    if req.kind == BroadcastReqKind.LiveStream {
+        b.last_live_seq = req.seq
+    }
+    true
+}
+
+/// Stores or updates a Tier 0 server `[%eval]` entry in the bounded per-board cache.
+pub fn BroadcastState.put_eval(
+    mut b: BroadcastState,
+    round_id: str,
+    board_id: str,
+    position_revision: u64,
+    ply: u32,
+    score: engine.Score,
+) {
+    let i = 0u64
+    while i < b.eval_cache.len() {
+        let e = b.eval_cache[i]
+        if e.round_id == round_id && e.board_id == board_id && e.position_revision == position_revision && e.ply == ply {
+            b.eval_cache[i].score = score
+            return
+        }
+        i = i + 1u64
+    }
+    if b.eval_cache.len() >= 256u64 {
+        let _ = try { b.eval_cache.remove(0u64)? } catch { std.NotFound { .. } => BroadcastBoardEval { round_id: "", board_id: "", position_revision: 0u64, ply: 0u32, score: engine.Score.Cp { white_cp: 0i32 } } }
+    }
+    b.eval_cache.push(BroadcastBoardEval { round_id: round_id.clone(), board_id: board_id.clone(), position_revision, ply, score })
+}
+
+/// Looks up a Tier 0 server `[%eval]` entry for `(round_id, board_id, position_revision, ply)`.
+pub fn BroadcastState.get_eval(
+    b: BroadcastState,
+    round_id: str,
+    board_id: str,
+    position_revision: u64,
+    ply: u32,
+) -> Option<engine.Score> {
+    for e in b.eval_cache {
+        if e.round_id == round_id && e.board_id == board_id && e.position_revision == position_revision && e.ply == ply {
+            return .Some(e.score)
+        }
+    }
+    .None
+}
+
+/// Computes remaining clock in centiseconds using monotonic anchor subtraction (`think_time_s` + elapsed ns),
+/// saturating at 0 and freezing clocks for non-ongoing boards.
+pub fn BroadcastBoardRow.display_clock_cs(row: BroadcastBoardRow, for_white: bool, now_ns: u64) -> i64 {
+    let base_cs = if for_white { row.white_clock_cs } else { row.black_clock_cs }
+    if base_cs < 0i64 {
+        return -1i64
+    }
+    if row.status != "*" || row.white_to_move != for_white {
+        return base_cs
+    }
+    let think_cs = if row.think_time_s > 0i64 { row.think_time_s * 100i64 } else { 0i64 }
+    let elapsed_cs: i64 = if row.anchored_at_ns > 0u64 && now_ns > row.anchored_at_ns {
+        ((now_ns - row.anchored_at_ns) / 10_000_000u64).to_i64()
+    } else {
+        0i64
+    }
+    let rem = base_cs - think_cs - elapsed_cs
+    if rem < 0i64 { 0i64 } else { rem }
+}
