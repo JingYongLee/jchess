@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -294,6 +295,43 @@ def check_no_glyph_only_buttons() -> None:
         print("OK: zero glyph-only interactive buttons across ui_chess and ui_kit")
 
 
+def check_ios_parity() -> None:
+    """Linux-runnable iOS ABI, XcodeGen folder-reference, framework, and license parity checks."""
+    app_ios = (ROOT / "pkg/app_ios/src/app_ios.blood").read_text(encoding="utf-8")
+    bridge = (ROOT / "ios/JChessBridge.h").read_text(encoding="utf-8")
+    exports = sorted(set(re.findall(r'@export\("(jchess_ios_[a-zA-Z0-9_]+)"\)', app_ios)))
+    missing_decls = [sym for sym in exports if not re.search(rf"\b{re.escape(sym)}\s*\(", bridge)]
+    if missing_decls:
+        fail(f"ios/JChessBridge.h missing @export declarations: {missing_decls}")
+    else:
+        print(f"OK: all {len(exports)} iOS @export symbols declared in ios/JChessBridge.h")
+
+    proj = (ROOT / "ios/project.yml").read_text(encoding="utf-8")
+    if "type: folder" not in proj or "../assets" not in proj:
+        fail("ios/project.yml must mount ../assets with `type: folder` to avoid SVG collisions")
+    req_fws = [
+        "Metal.framework",
+        "QuartzCore.framework",
+        "CoreText.framework",
+        "CoreGraphics.framework",
+        "ImageIO.framework",
+        "UniformTypeIdentifiers.framework",
+        "CoreVideo.framework",
+        "IOSurface.framework",
+    ]
+    missing_fws = [fw for fw in req_fws if fw not in proj]
+    if missing_fws:
+        fail(f"ios/project.yml missing required Apple frameworks: {missing_fws}")
+    else:
+        print("OK: ios/project.yml mounts ../assets as folder and links all 8 required Apple frameworks")
+
+    pat = json.loads((ROOT / "native/patricia.json").read_text(encoding="utf-8"))
+    if pat.get("license") != "MIT":
+        fail(f"native/patricia.json license must be 'MIT' (got {pat.get('license')!r})")
+    else:
+        print("OK: native/patricia.json declares verified MIT license")
+
+
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
     require_goldens = "--require-goldens" in sys.argv[1:]
@@ -303,6 +341,7 @@ def main() -> None:
     check_no_glyph_only_buttons()
     check_package_caps_manifests()
     check_ios_oauth_redirect_parity()
+    check_ios_parity()
     check_state_machine_invariants()
     check_vrt_catalog_integrity(require_goldens=require_goldens)
     check_jni_descriptor_parity()

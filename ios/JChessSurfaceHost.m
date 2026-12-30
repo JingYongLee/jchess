@@ -1,0 +1,632 @@
+#import "JChessSurfaceHost.h"
+#import "JChessBridge.h"
+#import "ui_abi.h"
+#import <QuartzCore/CAMetalLayer.h>
+
+// HostEvent kinds & reply bitflags matching Blood 0.0.26 ui.ios.Surface
+enum { JcTick = 1, JcResize = 2, JcMove = 3, JcDown = 4, JcUp = 5, JcScroll = 6, JcKey = 7 };
+enum { JcSelect = 256 };
+enum { JcWantsFrame = 1, JcWantsKeyboard = 2, JcSnapshot = 4, JcDragging = 16 };
+
+@interface JChessSurfaceView : UIView <UITextFieldDelegate>
+@property(nonatomic) uint64_t handle;
+@property(nonatomic) uint64_t field, mirrored;
+@property(nonatomic, copy) NSString *fieldText;
+@property(nonatomic) NSRange fieldSelection;
+@property(nonatomic) UiMetal *renderer;
+@property(nonatomic) NSURL *snapshotURL;
+@property(nonatomic) NSURL *dbURL;
+@property(nonatomic) NSURL *openingsURL;
+@property(nonatomic) NSURL *assetsURL;
+@property(nonatomic) CADisplayLink *link;
+@property(nonatomic) UITextField *input;
+@property(nonatomic) NSUInteger editorBytes;
+@property(nonatomic) NSDictionary<NSNumber *, UIAccessibilityElement *> *elements;
+@property(nonatomic, weak) UITouch *finger;
+@property(nonatomic) CGPoint origin, previous;
+@property(nonatomic) BOOL dragging, controlDrag, wantsKeyboard, mirroring, suspended, retry, inFlight, trapped;
+@property(nonatomic) CGSize size;
+@property(nonatomic) CGFloat scale;
+@property(nonatomic) CGFloat imeBottomPt;
+- (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
+- (void)pushInsets;
+@end
+
+@interface JChessA11yElement : UIAccessibilityElement
+@property(nonatomic) uint64_t node;
+@end
+
+static UIAccessibilityTraits jcA11yTraits(const UiA11yNode *node) {
+    UIAccessibilityTraits traits = UIAccessibilityTraitStaticText;
+    if (node->role == UI_A11Y_ROLE_BUTTON || node->role == UI_A11Y_ROLE_SWITCH) {
+        traits = UIAccessibilityTraitButton;
+        if (node->role == UI_A11Y_ROLE_SWITCH) {
+            if (@available(iOS 17.0, *)) {
+                traits |= UIAccessibilityTraitToggleButton;
+            }
+        }
+    }
+    if (node->flags & UI_A11Y_FLAG_DISABLED) traits |= UIAccessibilityTraitNotEnabled;
+    if (node->flags & (UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED)) traits |= UIAccessibilityTraitSelected;
+    return traits;
+}
+
+@implementation JChessA11yElement
+- (BOOL)accessibilityActivate {
+    if (!(self.accessibilityTraits & UIAccessibilityTraitButton) ||
+        (self.accessibilityTraits & UIAccessibilityTraitNotEnabled)) return NO;
+    JChessSurfaceView *surface = self.accessibilityContainer;
+    if (surface.elements[@(_node)] != self) return NO;
+    return [surface send:UI_EV_A11Y_ACTION mods:UI_A11Y_ACT_PRESS a:(int32_t)_node b:(int32_t)(_node >> 32) text:nil];
+}
+@end
+
+static NSMapTable<NSNumber *, JChessSurfaceView *> *jcActiveSurfaces(void) {
+    static NSMapTable<NSNumber *, JChessSurfaceView *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSMapTable strongToWeakObjectsMapTable];
+    });
+    return table;
+}
+
+static JChessSurfaceView *jcSurface(uint64_t h) {
+    if (!h || !NSThread.isMainThread) return nil;
+    JChessSurfaceView *s = [jcActiveSurfaces() objectForKey:@(h)];
+    return s && s.inFlight && s.handle == h ? s : nil;
+}
+
+static NSString *jcSpan(const uint8_t *p, uint64_t n, uint32_t start, uint32_t size) {
+    if (!size || start > n || size > n - start) return nil;
+    return [[NSString alloc] initWithBytes:p + start length:size encoding:NSUTF8StringEncoding];
+}
+
+// --- Blood WindowHost C symbols bridged to Blood Metal renderer (`metal_mac.m`) ---
+
+float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, uint64_t weight,
+                            const uint8_t *family, uint64_t len) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !s.renderer) return 0.0f;
+    return ui_metal_measure_text(s.renderer, p, n, pt, (uint32_t)weight, family, len);
+}
+
+uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !s.renderer || !out || out_cap < 4u || face > UINT32_MAX) return 0;
+    float m[4] = { 0 };
+    if (!ui_metal_font_metrics(s.renderer, size_pt, (uint32_t)face, m)) return 0;
+    memcpy(out, m, sizeof m);
+    return 4;
+}
+
+uint64_t blood_ui_font(uint64_t h, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !s.renderer || face > 255u) return 0;
+    bool ok = false;
+    @autoreleasepool {
+        ok = ui_metal_register_face(s.renderer, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 3u ? 3u : weight));
+    }
+    return ok ? 1u : 0u;
+}
+
+uint64_t blood_ui_image(uint64_t h, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h_px) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !s.renderer || image > UINT32_MAX || w > UINT32_MAX || h_px > UINT32_MAX) return 0;
+    uint32_t got = 0;
+    @autoreleasepool {
+        got = ui_metal_upload_image(s.renderer, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h_px);
+    }
+    return got;
+}
+
+uint64_t blood_ui_image_release(uint64_t h, uint64_t image) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !s.renderer || image == 0 || image > UINT32_MAX) return 0;
+    ui_metal_release_image(s.renderer, (uint32_t)image);
+    return 1;
+}
+
+uint64_t blood_ui_field_offsets(uint64_t h, const uint8_t *text, uint64_t len, float size,
+                                uint64_t face, const uint64_t *bytes, uint64_t count,
+                                float *out, uint64_t cap) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !s.renderer) return 0;
+    @autoreleasepool {
+        return ui_metal_field_offsets(s.renderer, text, len, size, face, bytes, count, out, cap);
+    }
+}
+
+uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
+
+uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
+    const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
+    const StrokeInst *lines, uint64_t nl, const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc,
+    uint64_t flags, uint64_t sidebar) {
+    JChessSurfaceView *s = jcSurface(h);
+    const uint64_t known_flags = 1uLL | 6uLL | (uint64_t)UI_PRESENT_OFFSCREEN | (uint64_t)UI_PRESENT_SYNC_TX;
+    if (!s || !s.renderer || (flags & ~known_flags) != 0uLL || sidebar || (nq | nt | ni | nr | nl | nm | nc) > UINT32_MAX) return 0;
+    bool offscreen = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
+    bool sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0uLL) && [NSThread isMainThread];
+    if (!offscreen && nq && q[0].fill[3] == 1 && q[0].rect[2] >= s.size.width && q[0].rect[3] >= s.size.height) {
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+        CGFloat rgba[] = {q[0].fill[0], q[0].fill[1], q[0].fill[2], 1};
+        CGColorRef color = CGColorCreate(space, rgba);
+        s.superview.backgroundColor = [UIColor colorWithCGColor:color];
+        CGColorRelease(color);
+        CGColorSpaceRelease(space);
+    }
+    uint64_t dropped = ui_metal_dropped_frames(s.renderer);
+    uint64_t us = ui_metal_render_frame(s.renderer, q, (uint32_t)nq, tri, (uint32_t)nt, icons, (uint32_t)ni,
+        runs, (uint32_t)nr, bytes, nb, lines, (uint32_t)nl, images, (uint32_t)nm, clips, (uint32_t)nc,
+        0, (sync_tx ? UI_METAL_FRAME_SYNC : 0u) | (offscreen ? UI_METAL_FRAME_OFFSCREEN : 0u));
+    if (sync_tx) ui_metal_trace_sync_tx(s.renderer, 8u, false, 0uLL);
+    s.retry = ui_metal_dropped_frames(s.renderer) != dropped;
+    return us;
+}
+
+uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t count,
+    const uint64_t *removed, uint64_t removedCount, const uint8_t *p, uint64_t n, uint64_t focus, uint64_t focusChanged) {
+    (void)removed; (void)focus; (void)focusChanged;
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || count > UINT32_MAX || (count && !nodes) || (removedCount && !removed) || (n && !p)) return 0;
+    BOOL editor = count == 1 && nodes[0].role == UI_A11Y_ROLE_TEXT_FIELD && nodes[0].w == 0.0f && nodes[0].h == 0.0f;
+    if (editor) {
+        s.field = nodes[0].id;
+        s.fieldText = nodes[0].value_len ? (jcSpan(p, n, nodes[0].value_at, nodes[0].value_len) ?: @"") : @"";
+        uint32_t lo = nodes[0].pos_in_set;
+        uint32_t hi = nodes[0].set_size >= lo ? nodes[0].set_size : lo;
+        s.fieldSelection = NSMakeRange(lo, hi - lo);
+        return 1;
+    }
+    s.field = 0;
+    s.fieldText = nil;
+    s.fieldSelection = NSMakeRange(0, 0);
+    NSArray *prevOrdered = s.accessibilityElements;
+    BOOL layoutChanged = (prevOrdered == nil && count > 0) || (prevOrdered.count != count);
+    NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+    NSMutableDictionary *next = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)count];
+    for (uint64_t i = 0; i < count; i++) {
+        const UiA11yNode *node = &nodes[i];
+        NSNumber *key = @(node->id);
+        JChessA11yElement *existing = (JChessA11yElement *)s.elements[key];
+        JChessA11yElement *e = existing ?: [[JChessA11yElement alloc] initWithAccessibilityContainer:s];
+        CGRect frame = CGRectMake(node->x, node->y, node->w, node->h);
+        if (!layoutChanged && (!existing || prevOrdered[(NSUInteger)i] != e ||
+            !CGRectEqualToRect(e.accessibilityFrameInContainerSpace, frame))) {
+            layoutChanged = YES;
+        }
+        e.node = node->id;
+        e.accessibilityLabel = jcSpan(p, n, node->label_at, node->label_len);
+        e.accessibilityValue = jcSpan(p, n, node->value_at, node->value_len);
+        e.accessibilityTraits = jcA11yTraits(node);
+        e.accessibilityFrameInContainerSpace = frame;
+        next[key] = e;
+        [ordered addObject:e];
+    }
+    s.elements = next;
+    s.accessibilityElements = ordered;
+    if (layoutChanged) {
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, nil);
+    }
+    return 1;
+}
+
+uint64_t blood_ui_a11y_announce(uint64_t h, const uint8_t *p, uint64_t n, uint64_t polite) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || !p || !n || n > UINT32_MAX) return 0;
+    NSString *msg = jcSpan(p, n, 0, (uint32_t)n);
+    if (!msg.length) return 0;
+    NSAttributedString *attr = [[NSAttributedString alloc]
+        initWithString:msg
+            attributes:@{UIAccessibilitySpeechAttributeQueueAnnouncement: @(polite != 0)}];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, attr);
+    return 1;
+}
+
+uint64_t blood_ui_set_ime_cursor(uint64_t h, const UiImeCursor *cursor, uint64_t count) {
+    JChessSurfaceView *s = jcSurface(h);
+    if (!s || count != 1 || !cursor) return 0;
+    if (cursor->active) {
+        uint32_t lo = cursor->sel_start;
+        uint32_t hi = cursor->sel_end >= lo ? cursor->sel_end : lo;
+        s.fieldSelection = NSMakeRange(lo, hi - lo);
+    }
+    return 1;
+}
+
+static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
+
+@implementation JChessSurfaceView
++ (Class)layerClass { return CAMetalLayer.class; }
+- (BOOL)canBecomeFirstResponder { return YES; }
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _input = [[UITextField alloc] initWithFrame:CGRectZero];
+    _input.autocorrectionType = UITextAutocorrectionTypeNo;
+    _input.isAccessibilityElement = NO;
+    _input.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _input.returnKeyType = UIReturnKeyDone;
+    _input.delegate = self;
+    [self addSubview:_input];
+    [self addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)]];
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
+    [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(kbChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [nc addObserver:self selector:@selector(kbHidden:) name:UIKeyboardWillHideNotification object:nil];
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_link invalidate];
+    if (_handle && !_trapped) {
+        (void)jchess_ios_close(_handle);
+    }
+    if (_renderer) ui_metal_destroy(_renderer);
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [_link invalidate];
+    _link = nil;
+    if (!self.window) { [self suspend:nil]; return; }
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    _link.paused = YES;
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    [self resume:nil];
+}
+
+- (void)suspend:(NSNotification *)n {
+    (void)n;
+    _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
+    _suspended = YES;
+    _link.paused = YES;
+}
+
+- (void)resume:(NSNotification *)n {
+    (void)n;
+    _suspended = NO;
+    _size = CGSizeZero;
+    [self setNeedsLayout];
+}
+
+- (void)kbChanged:(NSNotification *)n {
+    NSValue *val = n.userInfo[UIKeyboardFrameEndUserInfoKey];
+    if (!val) return;
+    CGRect endRect = val.CGRectValue;
+    CGFloat screenH = self.window.bounds.size.height;
+    _imeBottomPt = MAX(0.0, screenH - endRect.origin.y);
+    [self pushInsets];
+}
+
+- (void)kbHidden:(NSNotification *)n {
+    (void)n;
+    _imeBottomPt = 0.0;
+    [self pushInsets];
+}
+
+- (void)pushInsets {
+    if (!_handle || _trapped) return;
+    UIEdgeInsets ins = self.safeAreaInsets;
+    (void)jchess_ios_set_insets(
+        _handle,
+        (float)ins.top,
+        (float)ins.bottom,
+        (float)ins.left,
+        (float)ins.right,
+        (float)_imeBottomPt
+    );
+    uint32_t tc = blood_last_trap_code();
+    if (tc != 0) {
+        const char *msg = blood_last_trap_msg();
+        NSLog(@"jchess iOS FFI trap in jchess_ios_set_insets: code=%u msg=%s", tc, msg ? msg : "");
+        _trapped = YES;
+        _link.paused = YES;
+    }
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self pushInsets];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
+    CGFloat scale = self.window.screen.scale;
+    if (_suspended || _trapped || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
+    if (_handle && _renderer && CGSizeEqualToSize(_size, size) && _scale == scale) return;
+    _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
+    if (!_handle) {
+        NSData *data = _snapshotURL ? [NSData dataWithContentsOfURL:_snapshotURL] : nil;
+        _handle = jchess_ios_open((const uint8_t *)data.bytes, data.length);
+        uint32_t tc = blood_last_trap_code();
+        if (!_handle || tc != 0) {
+            const char *msg = blood_last_trap_msg();
+            NSLog(@"jchess iOS open failed: code=%u msg=%s", tc, msg ? msg : "");
+            _trapped = YES;
+            return;
+        }
+        NSData *dbData = [(_dbURL.path ?: @"jchess.db") dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *opData = [(_openingsURL.path ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *asData = [(_assetsURL.path ?: @"assets") dataUsingEncoding:NSUTF8StringEncoding];
+        (void)jchess_ios_configure_paths(
+            _handle,
+            (const uint8_t *)dbData.bytes, dbData.length,
+            (const uint8_t *)opData.bytes, opData.length,
+            (const uint8_t *)asData.bytes, asData.length
+        );
+        tc = blood_last_trap_code();
+        if (tc != 0) {
+            const char *msg = blood_last_trap_msg();
+            NSLog(@"jchess iOS configure_paths trap: code=%u msg=%s", tc, msg ? msg : "");
+            _trapped = YES;
+            return;
+        }
+    }
+    if (!_renderer) {
+        _renderer = ui_metal_create((__bridge void *)self.layer, size.width, size.height, scale, false);
+        if (!_renderer) { NSLog(@"jchess iOS: cannot initialize Metal renderer"); return; }
+    } else {
+        ui_metal_resize(_renderer, size.width, size.height, scale);
+    }
+    _size = size;
+    _scale = scale;
+    [self pushInsets];
+    [self send:JcResize mods:0 a:jcFixed(size.width) b:jcFixed(size.height) text:nil];
+    [self send:JcTick mods:0 a:jcFixed(size.width) b:jcFixed(size.height) text:nil];
+}
+
+- (void)tick:(CADisplayLink *)link {
+    (void)link;
+    [self send:_retry ? JcResize : JcTick mods:0 a:jcFixed(_size.width) b:jcFixed(_size.height) text:nil];
+}
+
+- (NSRange)selection {
+    NSString *current = _input.text ?: @"";
+    UITextRange *r = _input.selectedTextRange;
+    if (!r) return NSMakeRange(current.length, 0);
+    NSInteger start = [_input offsetFromPosition:_input.beginningOfDocument toPosition:r.start];
+    NSInteger len = [_input offsetFromPosition:r.start toPosition:r.end];
+    if (start < 0) start = 0;
+    if (len < 0) len = 0;
+    NSUInteger uStart = MIN((NSUInteger)start, current.length);
+    NSUInteger uLen = MIN((NSUInteger)len, current.length - uStart);
+    return NSMakeRange(uStart, uLen);
+}
+
+- (void)mirror:(BOOL)edited {
+    if (!_fieldText) return;
+    BOOL switched = _mirrored != _field;
+    if (!switched && _input.markedTextRange) return;
+    NSString *current = _input.text ?: @"";
+    NSRange at = _fieldSelection;
+    if (edited && !switched) {
+        at = [self selection];
+        if (![current isEqualToString:_fieldText]) {
+            NSUInteger tail = current.length >= NSMaxRange(at) ? current.length - NSMaxRange(at) : 0;
+            at = NSMakeRange(_fieldText.length > tail ? _fieldText.length - tail : 0, 0);
+        }
+    }
+    BOOL replaced = switched || ![current isEqualToString:_fieldText];
+    if (replaced) _input.text = _fieldText;
+    _mirrored = _field;
+    NSUInteger n = _fieldText.length;
+    NSUInteger start = MIN(at.location, n);
+    NSUInteger end = MIN(NSMaxRange(at), n);
+    NSRange clamped = NSMakeRange(start, end >= start ? end - start : 0);
+    if (!replaced && NSEqualRanges(clamped, [self selection])) return;
+    UITextPosition *a = [_input positionFromPosition:_input.beginningOfDocument offset:(NSInteger)clamped.location];
+    UITextPosition *b = [_input positionFromPosition:_input.beginningOfDocument offset:(NSInteger)NSMaxRange(clamped)];
+    if (a && b) _input.selectedTextRange = [_input textRangeFromPosition:a toPosition:b];
+}
+
+- (void)syncKeyboard:(BOOL)edited {
+    if (_wantsKeyboard) {
+        _mirroring = YES;
+        if (_input.isFirstResponder) {
+            [self mirror:edited];
+        } else if (!_finger) {
+            [self mirror:NO];
+            if ([_input becomeFirstResponder]) [self mirror:NO];
+        }
+        _mirroring = NO;
+    } else if (!_finger && (_input.isFirstResponder || _input.hasText || _mirrored)) {
+        _mirroring = YES;
+        if (_input.isFirstResponder) [_input resignFirstResponder];
+        _input.text = @"";
+        _mirrored = 0;
+        _mirroring = NO;
+    }
+}
+
+- (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text {
+    if (_suspended || _trapped || !_renderer || !_handle || _inFlight || !NSThread.isMainThread) return NO;
+    uint64_t handle = _handle;
+    NSNumber *key = @(handle);
+    NSMapTable<NSNumber *, JChessSurfaceView *> *active = jcActiveSurfaces();
+    if ([active objectForKey:key]) return NO;
+    _inFlight = YES;
+    [active setObject:self forKey:key];
+    uint32_t requests = jchess_ios_event(
+        handle, kind, mods, a, b,
+        (uint64_t)(CACurrentMediaTime() * 1e9),
+        UIAccessibilityIsReduceMotionEnabled(),
+        (const uint8_t *)text.bytes, text.length
+    );
+    if ([active objectForKey:key] == self) [active removeObjectForKey:key];
+    _inFlight = NO;
+    uint32_t tc = blood_last_trap_code();
+    if (tc != 0) {
+        const char *msg = blood_last_trap_msg();
+        NSLog(@"jchess iOS FFI trap in jchess_ios_event(%u): code=%u msg=%s", kind, tc, msg ? msg : "");
+        _trapped = YES;
+        _link.paused = YES;
+        return NO;
+    }
+    _link.paused = !_retry && !(requests & JcWantsFrame);
+    if (kind == JcDown && _finger) _controlDrag = (requests & JcDragging) != 0;
+    else if (!_finger) _controlDrag = NO;
+    if ((requests & JcSnapshot) && _snapshotURL) {
+        NSMutableData *data = [NSMutableData dataWithLength:8192];
+        uint64_t n = jchess_ios_snapshot(_handle, (uint8_t *)data.mutableBytes, data.length);
+        if (n > data.length) {
+            data.length = (NSUInteger)n;
+            n = jchess_ios_snapshot(_handle, (uint8_t *)data.mutableBytes, data.length);
+        }
+        if (n && n <= data.length) {
+            data.length = (NSUInteger)n;
+            NSError *err = nil;
+            if (![data writeToURL:_snapshotURL options:NSDataWritingAtomic error:&err]) {
+                NSLog(@"jchess iOS snapshot save failed: %@", err);
+            }
+        }
+    }
+    _editorBytes = requests >> 8;
+    _wantsKeyboard = (requests & JcWantsKeyboard) != 0;
+    [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
+    return YES;
+}
+
+- (void)point:(uint32_t)kind at:(CGPoint)p {
+    [self send:kind mods:0 a:jcFixed(p.x) b:jcFixed(p.y) text:nil];
+}
+
+- (void)hover:(UIHoverGestureRecognizer *)r {
+    if (!_finger) [self point:JcMove at:r.state == UIGestureRecognizerStateEnded ? CGPointMake(-1, -1) : [r locationInView:self]];
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    _finger = touches.anyObject;
+    _origin = _previous = [_finger locationInView:self];
+    _dragging = _controlDrag = NO;
+    [self point:JcDown at:_origin];
+}
+
+- (void)track:(UITouch *)touch {
+    CGPoint p = [touch locationInView:self];
+    if (_controlDrag) {
+        if (!CGPointEqualToPoint(p, _previous)) {
+            _previous = p;
+            [self point:JcMove at:p];
+        }
+        return;
+    }
+    if (!_dragging && hypot(p.x - _origin.x, p.y - _origin.y) > 7.0) {
+        _dragging = YES;
+        [self point:UI_EV_BLUR at:_origin];
+    }
+    if (_dragging) {
+        [self send:JcScroll mods:0 a:0 b:jcFixed(p.y - _previous.y) text:nil];
+        _previous = p;
+    }
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (_finger && [touches containsObject:_finger]) [self track:_finger];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (!_finger || ![touches containsObject:_finger]) return;
+    UITouch *touch = _finger;
+    [self track:touch];
+    BOOL wasDragging = _dragging;
+    _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
+    if (!wasDragging) [self point:JcUp at:[touch locationInView:self]];
+    else [self syncKeyboard:NO];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (!_finger || (touches && ![touches containsObject:_finger])) return;
+    _finger = nil;
+    _controlDrag = NO;
+    _dragging = NO;
+    [self point:UI_EV_BLUR at:_origin];
+}
+
+- (void)textFieldDidChangeSelection:(UITextField *)field {
+    if (_mirroring || _inFlight || !_wantsKeyboard || _mirrored != _field || !_fieldText || field.markedTextRange) return;
+    NSString *current = field.text ?: @"";
+    if (![current isEqualToString:_fieldText]) return;
+    NSRange r = [self selection];
+    if (!NSEqualRanges(r, _fieldSelection)) {
+        _fieldSelection = r;
+        [self send:JcSelect mods:0 a:(int32_t)r.location b:(int32_t)NSMaxRange(r) text:nil];
+    }
+}
+
+- (void)edited:(NSNotification *)n {
+    (void)n;
+    if (_mirroring || !_wantsKeyboard) return;
+    NSData *text = [(_input.text ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    [self send:_input.markedTextRange ? UI_EV_PREEDIT : UI_EV_COMMIT mods:0 a:0 b:0 text:text];
+    [self textFieldDidChangeSelection:_input];
+}
+
+- (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)replacement {
+    NSString *current = field.text ?: @"";
+    if (NSMaxRange(range) > current.length) return NO;
+    NSString *value = [current stringByReplacingCharactersInRange:range withString:replacement];
+    NSUInteger oldBytes = [current lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger newBytes = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return (newBytes <= _editorBytes || newBytes < oldBytes) &&
+           [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound;
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+    if (!field.markedTextRange) [self send:JcKey mods:0 a:UI_KEY_ENTER b:0 text:nil];
+    return NO;
+}
+@end
+
+@implementation JChessSurfaceViewController {
+    NSURL *_snapshotURL;
+    NSURL *_dbURL;
+    NSURL *_openingsURL;
+    NSURL *_assetsURL;
+}
+
+- (instancetype)initWithSnapshotURL:(NSURL *)snapshotURL
+                              dbURL:(NSURL *)dbURL
+                        openingsURL:(nullable NSURL *)openingsURL
+                          assetsURL:(NSURL *)assetsURL {
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        _snapshotURL = snapshotURL;
+        _dbURL = dbURL;
+        _openingsURL = openingsURL;
+        _assetsURL = assetsURL;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:0.051 green:0.059 blue:0.075 alpha:1.0];
+    JChessSurfaceView *surface = [[JChessSurfaceView alloc] initWithFrame:CGRectZero];
+    surface.snapshotURL = _snapshotURL;
+    surface.dbURL = _dbURL;
+    surface.openingsURL = _openingsURL;
+    surface.assetsURL = _assetsURL;
+    surface.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:surface];
+    [NSLayoutConstraint activateConstraints:@[
+        [surface.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [surface.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [surface.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [surface.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+}
+@end

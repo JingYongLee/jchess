@@ -73,13 +73,22 @@ pub fn jchess_ios_snapshot(handle: u64, mut out: [u8]) -> u64 {
 }
 
 @export("jchess_ios_configure_paths")
-pub fn jchess_ios_configure_paths(handle: u64, db_path: [u8], openings_path: [u8]) -> bool {
+pub fn jchess_ios_configure_paths(
+    handle: u64,
+    db_path: [u8],
+    openings_path: [u8],
+    assets_dir: [u8],
+) -> bool {
     if handle == 0u64 {
         return false
     }
     let db_str = try { std.text.from_utf8_slice(db_path)? } catch { std.Malformed { .. } => return false }
     let op_str = try { std.text.from_utf8_slice(openings_path)? } catch { std.Malformed { .. } => return false }
+    let assets_str = try { std.text.from_utf8_slice(assets_dir)? } catch { std.Malformed { .. } => return false }
     let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        if !assets_str.is_empty() {
+            s.assets_dir = assets_str.clone()
+        }
         provide { std.sys.SystemFs } {
             let loaded_op = s.app.load_openings_from_path(op_str)
             let restored = s.app.auto_restore_from_db(db_str)
@@ -130,10 +139,12 @@ pub fn jchess_ios_event(
     b: i32,
     t_ns: u64,
     reduce_motion: bool,
+    text: [u8],
 ) -> u32 {
     if handle == 0u64 {
         return 0u32
     }
+    let _ = text
     let reply = std.hot.try_with_box_mut<IosSession, u32>(handle) { mut s =>
         s.app.system_reduced_motion = reduce_motion
         s.app.reduced_motion = s.app.system_reduced_motion || s.app.user_reduced_motion

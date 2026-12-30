@@ -4,13 +4,16 @@ options:
   deploymentTarget:
     iOS: "16.0"
 
-targets:
-  JChess:
+targetTemplates:
+  JChessAppBase:
     type: application
     platform: iOS
     sources:
       - path: JChessApp.swift
+      - path: JChessSurfaceHost.m
+      - path: Assets.xcassets
       - path: ../assets
+        type: folder
         buildPhase: resources
     info:
       path: Info.plist
@@ -18,16 +21,74 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.jingyonglee.jchess
         SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/JChessBridge.h
-        LIBRARY_SEARCH_PATHS:
+        CLANG_C_LANGUAGE_STANDARD: c23
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        HEADER_SEARCH_PATHS:
           - $(inherited)
+          - $(SRCROOT)/../build/ios/include
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
+          - $(inherited)
+          - $(SRCROOT)/../build/ios/sim-arm64
+          - $(SRCROOT)/../build/ios
+        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
+          - $(inherited)
+          - $(SRCROOT)/../build/ios/device-arm64
           - $(SRCROOT)/../build/ios
         OTHER_LDFLAGS:
           - $(inherited)
           - -ljchess_ios
+          - -lblood_metal_ios
           - -lsqlite3
     dependencies:
       - sdk: Metal.framework
-      - sdk: MetalKit.framework
       - sdk: QuartzCore.framework
       - sdk: CoreText.framework
       - sdk: CoreGraphics.framework
+      - sdk: ImageIO.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: CoreVideo.framework
+      - sdk: IOSurface.framework
+
+targets:
+  JChess-AppStoreMit:
+    templates: [JChessAppBase]
+    settings:
+      base:
+        PRODUCT_NAME: JChess
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) JCHESS_FLAVOR_APPSTORE_MIT
+        GCC_PREPROCESSOR_DEFINITIONS: $(inherited) JCHESS_FLAVOR_APPSTORE_MIT=1
+
+  JChess-SideloadFull:
+    templates: [JChessAppBase]
+    settings:
+      base:
+        PRODUCT_NAME: JChess
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jingyonglee.jchess.sideload
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) JCHESS_FLAVOR_SIDELOAD_FULL
+        GCC_PREPROCESSOR_DEFINITIONS: $(inherited) JCHESS_FLAVOR_SIDELOAD_FULL=1
+
+  JChessUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: JChessUITests
+    dependencies:
+      - target: JChess-AppStoreMit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jingyonglee.jchess.uitests
+        TEST_TARGET_NAME: JChess-AppStoreMit
+
+schemes:
+  JChess-AppStoreMit:
+    build:
+      targets:
+        JChess-AppStoreMit: all
+        JChessUITests: [test]
+    test:
+      targets:
+        - JChessUITests
+  JChess-SideloadFull:
+    build:
+      targets:
+        JChess-SideloadFull: all
