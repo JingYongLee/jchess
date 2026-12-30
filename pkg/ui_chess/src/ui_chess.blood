@@ -5929,12 +5929,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if index < s.chesscom_games.len() {
                 let g = s.chesscom_games[index]
                 if g.rules == "chess" && !g.pgn.is_empty() {
-                    let ply_cnt = match try {
+                    let ply_opt: Option<u64> = try {
                         let parsed = chess.parse_pgn(g.pgn.clone())?
-                        Option.Some<u64>(parsed.tree.branch_path().len())
+                        .Some(parsed.tree.branch_path().len())
                     } catch {
-                        chess.FenError { .. } | chess.NotationError { .. } => Option.None<u64>
-                    } {
+                        chess.FenError { .. } | chess.NotationError { .. } => .None
+                    }
+                    let ply_cnt = match ply_opt {
                         .Some(n) => if n > 0u64 { (n - 1u64).to_u32() } else { 0u32 },
                         .None => 0u32,
                     }
@@ -7278,35 +7279,37 @@ priv fn square_is_light(sq: chess.Square) -> bool {
     ((sq.file.to_u64() + sq.rank.to_u64()) % 2u64) == 1u64
 }
 
-priv fn square_color(s: BoardApp, pos: chess.Position, sq: chess.Square, in_check_king: Option<chess.Square>) -> ui.Color {
-    let _ = in_check_king
+@derive(Copy)
+priv struct BoardSquareStyles {
+    pub light: ui.StyleId
+    pub dark: ui.StyleId
+    pub last_light: ui.StyleId
+    pub last_dark: ui.StyleId
+    pub selected: ui.StyleId
+    pub premove_light: ui.StyleId
+    pub premove_dark: ui.StyleId
+    pub piece_white: ui.StyleId
+    pub piece_black: ui.StyleId
+}
+
+priv fn square_style_id(st: BoardSquareStyles, s: BoardApp, sq: chess.Square) -> ui.StyleId {
+    let is_light = square_is_light(sq)
     if s.play.premove is .Some(pm) {
         if pm.from == sq || pm.to == sq {
-            let pm_rgb = if square_is_light(sq) { 0x5B7DB8u32 } else { 0x3E5D94u32 }
-            return ui.Color.from_rgb(pm_rgb, 1.0)
+            return if is_light { st.premove_light } else { st.premove_dark }
         }
     }
     if s.interaction.selected_square() is .Some(sel) {
         if sel == sq {
-            return ui.Color.from_rgb(0xB9ADA0u32, 1.0)
+            return st.selected
         }
     }
     if s.tree.nodes[s.tree.cursor].mv is .Some(lm) {
         if lm.from == sq || lm.to == sq {
-            let rgb = if square_is_light(sq) {
-                s.board_theme.last_move_light_rgb()
-            } else {
-                s.board_theme.last_move_dark_rgb()
-            }
-            return ui.Color.from_rgb(rgb, 1.0)
+            return if is_light { st.last_light } else { st.last_dark }
         }
     }
-    let rgb = if square_is_light(sq) {
-        s.board_theme.light_rgb()
-    } else {
-        s.board_theme.dark_rgb()
-    }
-    ui.Color.from_rgb(rgb, 1.0)
+    if is_light { st.light } else { st.dark }
 }
 
 priv fn status_text(s: BoardApp, pos: chess.Position) -> str {
@@ -8474,6 +8477,18 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         shadow_alpha: if pal.is_light { 0.14 } else { 0.36 },
         clip_children: true,
     })
+    // Pre-intern all 7 board square styles + 2 fallback piece styles once per frame (zero v.style() in 8x8 loops)
+    let sq_styles = BoardSquareStyles {
+        light: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.board_theme.light_rgb(), 1.0)) }),
+        dark: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.board_theme.dark_rgb(), 1.0)) }),
+        last_light: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.board_theme.last_move_light_rgb(), 1.0)) }),
+        last_dark: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.board_theme.last_move_dark_rgb(), 1.0)) }),
+        selected: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xB9ADA0u32, 1.0)) }),
+        premove_light: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x5B7DB8u32, 1.0)) }),
+        premove_dark: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3E5D94u32, 1.0)) }),
+        piece_white: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)) }),
+        piece_black: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x111111u32, 1.0)) }),
+    }
     let hide_eval_now = s.is_analysis_suppressed()
     let best_dest: Option<chess.Square> = if s.show_arrows && !hide_eval_now {
         match s.live_analysis.best_uci {
@@ -8612,7 +8627,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         let sq = chess.Square { file, rank }
                                         let is_light = (file + rank) % 2u8 == 1u8
                                         let coord_st = if is_light { coord_on_light } else { coord_on_dark }
-                                        let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
+                                        let sq_style = square_style_id(sq_styles, s, sq)
                                         v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
                                             if s.input_modality == InputModality.PointerDesktop {
                                                 v.describe_click_label("${file_chars[file.to_u64()]}${rank_chars[rank.to_u64()]}")
@@ -8656,11 +8671,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
-                                                        let ink = match p.side {
-                                                            chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
-                                                            chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                                        let p_style = match p.side {
+                                                            chess.Side.White => sq_styles.piece_white,
+                                                            chess.Side.Black => sq_styles.piece_black,
                                                         }
-                                                        let p_style = v.style(ui.Style { color: .Some(ink) })
                                                         v.text("p", piece_glyph(p), p_style)
                                                     }
                                                 } else if legal_targets.contains(sq) {
@@ -8976,7 +8990,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         let sq = chess.Square { file, rank }
                                         let is_light = (file + rank) % 2u8 == 1u8
                                         let coord_st = if is_light { coord_on_light } else { coord_on_dark }
-                                        let sq_style = v.style(ui.Style { bg: .Some(square_color(s, pos, sq, in_check_king)) })
+                                        let sq_style = square_style_id(sq_styles, s, sq)
                                         v.stack_at("sq", sq.index(), ui.Box { w: .Fixed(sq_px), h: .Fixed(sq_px), style: sq_style }) { mut v =>
                                             if s.input_modality == InputModality.PointerDesktop {
                                                 v.describe_click_label("${file_chars[file.to_u64()]}${rank_chars[rank.to_u64()]}")
@@ -9020,11 +9034,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
-                                                        let ink = match p.side {
-                                                            chess.Side.White => ui.Color.from_rgb(0xFFFFFFu32, 1.0),
-                                                            chess.Side.Black => ui.Color.from_rgb(0x111111u32, 1.0),
+                                                        let p_style = match p.side {
+                                                            chess.Side.White => sq_styles.piece_white,
+                                                            chess.Side.Black => sq_styles.piece_black,
                                                         }
-                                                        let p_style = v.style(ui.Style { color: .Some(ink) })
                                                         v.text("p", piece_glyph(p), p_style)
                                                     }
                                                 } else if legal_targets.contains(sq) {
@@ -10331,8 +10344,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             let ec = 0u64
                                             while ec < 8u64 {
                                                 let sq = chess.Square { file: ec.to_u8(), rank: (7u64 - er).to_u8() }
-                                                let rgb = if square_is_light(sq) { s.board_theme.light_rgb() } else { s.board_theme.dark_rgb() }
-                                                let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+                                                let st = if square_is_light(sq) { sq_styles.light } else { sq_styles.dark }
                                                 v.col_at("es", sq.index(), ui.Box { w: .Fixed(ed_sq), h: .Fixed(ed_sq), align: .Center, justify: .Center, style: st }) { mut v =>
                                                     v.on_click(Msg.EditorTapSquare { sq })
                                                     if s.editor_pos.piece_at(sq) is .Some(ep) {

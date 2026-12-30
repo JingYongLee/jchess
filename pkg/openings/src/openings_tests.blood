@@ -52,3 +52,29 @@ test "load_lichess_names_tsv_and_lookup_openings" {
         }
     }
 }
+
+test "openings_load_file_in_memory_via_memfs" {
+    provide { std.sys.MemFs } {
+        let tsv = "epd\teco\tname\nr1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq -\tC60\tRuy Lopez\n"
+        let bs: [u8] = tsv
+        let buf = Vec.with_capacity<u8>(bs.len())
+        for b in bs {
+            buf.push(b)
+        }
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.Fs.write("/mem/openings.tsv", buf)?
+        let book = OpeningBook.load_file("/mem/openings.tsv")?
+        assert book.len() == 1u64
+        let t = chess.MoveTree.startpos()
+        for san in ["e4", "e5", "Nf3", "Nc6", "Bb5"] {
+            let mv = chess.parse_san_move(t.current_position(), san)?
+            let _ = t.play_move(mv)?
+        }
+        let found = book.find_for_tree(t)
+        assert found is .Some(_)
+        if found is .Some(o) {
+            assert o.eco == "C60"
+            assert o.name == "Ruy Lopez"
+        }
+    }
+}

@@ -458,3 +458,57 @@ test "slice3_pgn_eval_parsing_and_cursor_independent_reconciliation" {
     assert t.cursor == r5.live_head_node_id
     assert t.nodes[t.cursor].san == "e4"
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_zero_alloc_board_queries(pos: Position) -> bool {
+    let wk_ok = pos.piece_at(Square { file: 4u8, rank: 0u8 }) == .Some(Piece { side: Side.White, kind: PieceKind.King })
+    let atk = is_square_attacked(pos, Square { file: 4u8, rank: 2u8 }, Side.White)
+    let chk = is_in_check(pos, Side.White)
+    wk_ok && atk && !chk
+}
+
+test "zero_alloc_board_query_budget" {
+    let pos = Position.startpos()
+    assert check_zero_alloc_board_queries(pos)
+}
+
+test "fuzz_fen_pgn_and_random_legal_walk_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 1. Random legal move walk from startpos: FEN round-trip + PGN export/parse round-trip
+    let tree = MoveTree.startpos()
+    let step = 0u64
+    while step < 12u64 {
+        let pos = tree.current_position()
+        let legals = legal_moves(pos)
+        if legals.is_empty() {
+            break
+        }
+        let idx = t.pick(legals.len())
+        let mv = legals[idx]
+        let _ = tree.play_move(mv)?
+        let fen1 = tree.current_position().to_fen()
+        let pos2 = Position.from_fen(fen1)?
+        assert pos2.to_fen() == fen1
+        step = step + 1u64
+    }
+    let exported = export_pgn(tree, "*")
+    let reparsed = parse_pgn(exported)?
+    assert reparsed.tree.nodes.len() == tree.nodes.len()
+
+    // 2. Arbitrary byte-drawn strings must NEVER panic in FEN/PGN/[%eval] parsers
+    let alphabet: [u8; 20] = [
+        47u8, 32u8, 45u8, 48u8, 49u8, 56u8, 112u8, 75u8, 107u8, 119u8,
+        98u8, 91u8, 93u8, 123u8, 125u8, 35u8, 43u8, 46u8, 101u8, 52u8,
+    ]
+    let len = t.pick(24u64)
+    let buf = Vec.with_capacity<u8>(len)
+    let i = 0u64
+    while i < len {
+        buf.push(alphabet[t.pick(20u64)])
+        i = i + 1u64
+    }
+    let noise = std.text.from_utf8_lossy(buf.view_of())
+    let _ = try { let _ = Position.from_fen(noise)?; true } catch { FenError { .. } => false }
+    let _ = try { let _ = parse_pgn(noise)?; true } catch { FenError { .. } | NotationError { .. } => false }
+    let _ = parse_pgn_eval_tag(noise)
+}

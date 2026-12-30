@@ -19,6 +19,9 @@ bool     jchess_ios_apply_maia2_payload(uint64_t handle, const uint8_t *payload,
 uint64_t jchess_ios_snapshot(uint64_t handle, uint8_t *out, size_t out_len);
 bool     jchess_ios_close(uint64_t handle);
 
+uint32_t    blood_last_trap_code(void);
+const char *blood_last_trap_msg(void);
+
 #ifdef __cplusplus
 }
 #endif
