@@ -251,6 +251,7 @@ pub enum Msg {
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
+    EditorSet960 { enabled: bool }
     RunGameReview
     CancelGameReview
     ResumeGameReview
@@ -320,6 +321,11 @@ pub enum Msg {
     EditorSelectBrush { piece: Option<chess.Piece> }
     EditorTapSquare { sq: chess.Square }
     EditorToggleSide
+    EditorFlipBoard
+    EditorToggleRules
+    EditorToggleCastling { side: chess.Side, queen_side: bool }
+    EditorSetEnPassant { sq: Option<chess.Square> }
+    EditorCopyFen
     EditorClearBoard
     EditorStartPos
     EditorApply
@@ -597,6 +603,9 @@ pub struct BoardApp {
     pub editor_pos: chess.Position = chess.Position.startpos()
     pub editor_error: str = ""
     pub editor_brush: Option<chess.Piece> = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen })
+    pub editor_flipped: bool = false
+    pub editor_rules_open: bool = false
+    pub editor_castling_intent: chess.CastlingRights = chess.CastlingRights {}
     pub play: PlaySession = PlaySession.idle()
     pub play_hub_mode: u8 = 0u8
     pub play_setup_step: u8 = 0u8
@@ -850,9 +859,34 @@ pub fn BoardApp.is_sheet_kind_valid(s: BoardApp, kind: SheetKind) -> bool {
     }
 }
 
+priv fn BoardApp.editor_reconcile_position(mut s: BoardApp) {
+    s.editor_pos.castling.white_king_side = match s.editor_castling_intent.white_king_side {
+        .Some(rf) => if chess.is_valid_castling_rook(s.editor_pos, chess.Side.White, false, rf) { .Some(rf) } else { .None },
+        .None => .None,
+    }
+    s.editor_pos.castling.white_queen_side = match s.editor_castling_intent.white_queen_side {
+        .Some(rf) => if chess.is_valid_castling_rook(s.editor_pos, chess.Side.White, true, rf) { .Some(rf) } else { .None },
+        .None => .None,
+    }
+    s.editor_pos.castling.black_king_side = match s.editor_castling_intent.black_king_side {
+        .Some(rf) => if chess.is_valid_castling_rook(s.editor_pos, chess.Side.Black, false, rf) { .Some(rf) } else { .None },
+        .None => .None,
+    }
+    s.editor_pos.castling.black_queen_side = match s.editor_castling_intent.black_queen_side {
+        .Some(rf) => if chess.is_valid_castling_rook(s.editor_pos, chess.Side.Black, true, rf) { .Some(rf) } else { .None },
+        .None => .None,
+    }
+    chess.sanitize_castling_rights(mut s.editor_pos)
+}
+
 priv fn BoardApp.init_sheet_on_enter(mut s: BoardApp, kind: SheetKind) {
     if kind == SheetKind.BoardEditor {
         s.editor_pos = s.current_position().duplicate()
+        chess.sanitize_castling_rights(mut s.editor_pos)
+        s.editor_castling_intent = s.editor_pos.castling
+        s.editor_brush = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Queen })
+        s.editor_flipped = s.flipped
+        s.editor_rules_open = false
         s.editor_error = ""
     } else if kind == SheetKind.PlaySetup || kind == SheetKind.BluetoothPlay {
         s.play_draft = PlaySetupDraft.from_session(s.play, s.play_setup_960, s.new_game_960_num)
@@ -3076,6 +3110,27 @@ pub fn BoardApp.current_search_request(s: BoardApp) -> engine.SearchRequest {
     }
 }
 
+/// Commits a validated typed `Position` into `BoardApp`, preserving `chess960` even when castling rights are empty.
+priv fn BoardApp.apply_validated_position(mut s: BoardApp, pos: chess.Position) {
+    s.chess960 = pos.chess960
+    if pos.chess960 {
+        s.pgn_headers.insert("Variant", "Chess960")
+    } else {
+        let _ = s.pgn_headers.remove("Variant")
+    }
+    let _ = s.pgn_headers.remove("FEN")
+    let _ = s.pgn_headers.remove("SetUp")
+    s.tree = chess.MoveTree.new(pos)
+    s.node_eval_ids.clear()
+    s.node_eval_scores.clear()
+    s.node_eval_best.clear()
+    s.interaction = BoardInteraction.Idle
+    s.review_state = ReviewState.Idle
+    s.banner = StatusBanner.None
+    s.prune_invalid_sheets()
+    s.on_position_changed()
+}
+
 /// Imports a FEN string into `BoardApp`, resetting the `MoveTree` or surfacing `StatusBanner.ImportError`.
 pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
     let ok = try {
@@ -3084,16 +3139,7 @@ pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
         if chess.validate_standard_position(pos).is_some() {
             false
         } else {
-            s.chess960 = pos.chess960
-            s.tree = chess.MoveTree.new(pos)
-            s.node_eval_ids.clear()
-            s.node_eval_scores.clear()
-            s.node_eval_best.clear()
-            s.interaction = BoardInteraction.Idle
-            s.review_state = ReviewState.Idle
-            s.banner = StatusBanner.None
-            s.prune_invalid_sheets()
-            s.on_position_changed()
+            s.apply_validated_position(pos)
             true
         }
     } catch {
@@ -6288,6 +6334,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.EditorToggle960 => {
             s.editor_pos.chess960 = !s.editor_pos.chess960
+            s.editor_reconcile_position()
+            s.editor_error = ""
+        },
+        Msg.EditorSet960 { enabled } => {
+            if s.editor_pos.chess960 != enabled {
+                s.editor_pos.chess960 = enabled
+                s.editor_reconcile_position()
+                s.editor_error = ""
+            }
         },
         Msg.RunGameReview => {
             if s.play.is_active() {
@@ -7558,6 +7613,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.EditorSelectBrush { piece } => {
             s.editor_brush = piece
+            s.editor_error = ""
         },
         Msg.EditorTapSquare { sq } => {
             let cur = s.editor_pos.piece_at(sq)
@@ -7566,14 +7622,80 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 s.editor_pos.board[sq.index()] = s.editor_brush
             }
-            chess.sanitize_castling_rights(mut s.editor_pos)
+            s.editor_reconcile_position()
             s.editor_error = ""
         },
         Msg.EditorToggleSide => {
             s.editor_pos.side = s.editor_pos.side.other()
+            s.editor_reconcile_position()
             s.editor_error = ""
         },
+        Msg.EditorFlipBoard => {
+            s.editor_flipped = !s.editor_flipped
+        },
+        Msg.EditorToggleRules => {
+            s.editor_rules_open = !s.editor_rules_open
+        },
+        Msg.EditorToggleCastling { side, queen_side } => {
+            let cur_on = match side {
+                chess.Side.White => if queen_side { s.editor_pos.castling.white_queen_side.is_some() } else { s.editor_pos.castling.white_king_side.is_some() },
+                chess.Side.Black => if queen_side { s.editor_pos.castling.black_queen_side.is_some() } else { s.editor_pos.castling.black_king_side.is_some() },
+            }
+            let next_rf: Option<u8> = if cur_on {
+                .None
+            } else {
+                chess.castling_rook_candidate(s.editor_pos, side, queen_side)
+            }
+            match side {
+                chess.Side.White => {
+                    if queen_side {
+                        s.editor_castling_intent.white_queen_side = next_rf
+                    } else {
+                        s.editor_castling_intent.white_king_side = next_rf
+                    }
+                },
+                chess.Side.Black => {
+                    if queen_side {
+                        s.editor_castling_intent.black_queen_side = next_rf
+                    } else {
+                        s.editor_castling_intent.black_king_side = next_rf
+                    }
+                },
+            }
+            s.editor_reconcile_position()
+            s.editor_error = ""
+        },
+        Msg.EditorSetEnPassant { sq } => {
+            match sq {
+                .None => {
+                    s.editor_pos.ep_square = .None
+                },
+                .Some(target) => {
+                    let cands = chess.eligible_ep_squares(s.editor_pos)
+                    let ok = for c in cands {
+                        if c == target {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if ok {
+                        s.editor_pos.ep_square = .Some(target)
+                        s.editor_pos.halfmove = 0u32
+                    }
+                },
+            }
+            s.editor_error = ""
+        },
+        Msg.EditorCopyFen => {
+            s.editor_reconcile_position()
+            if chess.validate_standard_position(s.editor_pos).is_none() {
+                s.push_effect(HostEffect.ClipboardCopyFen { fen: s.editor_pos.to_fen() })
+            }
+        },
         Msg.EditorClearBoard => {
+            let keep_side = s.editor_pos.side
+            let keep_960 = s.editor_pos.chess960
             let empty = chess.Position.startpos()
             let i = 0u64
             while i < 64u64 {
@@ -7582,32 +7704,37 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             empty.board[4u64] = .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.King })
             empty.board[60u64] = .Some(chess.Piece { side: chess.Side.Black, kind: chess.PieceKind.King })
+            empty.side = keep_side
+            empty.chess960 = keep_960
             empty.castling = chess.CastlingRights.none()
             empty.ep_square = .None
+            empty.halfmove = 0u32
+            empty.fullmove = 1u32
             s.editor_pos = empty
+            s.editor_castling_intent = chess.CastlingRights.none()
             s.editor_error = ""
         },
         Msg.EditorStartPos => {
             s.editor_pos = chess.Position.startpos()
+            s.editor_castling_intent = s.editor_pos.castling
             s.editor_error = ""
         },
         Msg.EditorApply => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(false)
-            }
-            chess.sanitize_castling_rights(mut s.editor_pos)
+            s.editor_reconcile_position()
             if chess.validate_standard_position(s.editor_pos) is .Some(err_msg) {
                 s.editor_error = err_msg
                 return
             }
-            s.editor_error = ""
-            let fen = s.editor_pos.to_fen()
-            if s.import_fen(fen) {
-                s.close_all_sheets()
+            if s.broadcast.is_active() {
+                s.detach_broadcast_session(false)
             }
+            s.editor_error = ""
+            let next_pos = s.editor_pos.duplicate()
+            s.apply_validated_position(next_pos)
+            s.close_all_sheets()
         },
         Msg.PlaySelectOpponent { opp } => {
             s.play_draft.opponent = opp
@@ -9453,6 +9580,254 @@ priv fn split_pv_two_lines(full_san: str) -> (str, str) {
     (line1, line2)
 }
 
+priv fn draw_board_editor_sheet(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    pal: Palette,
+    sq_styles: BoardSquareStyles,
+    board_frame_style: ui.StyleId,
+    s: BoardApp,
+    panel_max_w: f32,
+    vp_w: f32,
+) {
+    let is_touch_ed = s.input_modality == InputModality.TouchMobile
+    let ed_avail_w: f32 = std.num.max(256.0f32, std.num.min(panel_max_w - 32.0, vp_w - 48.0))
+    let ed_sq: f32 = std.f32.floor(std.num.min(44.0f32, ed_avail_w / 8.0))
+    let ed_px: f32 = ed_sq * 8.0
+    let ed_pc_px: f32 = std.num.max(24.0f32, ed_sq - 6.0)
+    let ed_ctl_h: f32 = if is_touch_ed { 44.0 } else { 32.0 }
+    let ed_pal_w: f32 = if is_touch_ed { 44.0 } else { 36.0 }
+    let ed_pal_h: f32 = if is_touch_ed { 44.0 } else { 34.0 }
+    let ed_pal_img: f32 = if is_touch_ed { 30.0 } else { 24.0 }
+    let ed_chip_idle = if is_touch_ed { kit.tape_chip } else { kit.desk_chip_idle }
+    let ed_chip_active = if is_touch_ed { kit.tape_active } else { kit.desk_chip_active }
+
+    v.row("ed_wrap", ui.Box { w: .Fill, h: .Fixed(ed_px), justify: .Center }) { mut v =>
+        v.col("ed_grid", ui.Box { w: .Fixed(ed_px), h: .Fixed(ed_px), gap: 0.0, style: board_frame_style }) { mut v =>
+            let er = 0u64
+            while er < 8u64 {
+                v.row_at("er", er, ui.Box { w: .Fixed(ed_px), h: .Fixed(ed_sq), gap: 0.0 }) { mut v =>
+                    let ec = 0u64
+                    while ec < 8u64 {
+                        let file_i = if s.editor_flipped { 7u64 - ec } else { ec }
+                        let rank_i = if s.editor_flipped { er } else { 7u64 - er }
+                        let sq = chess.Square { file: file_i.to_u8(), rank: rank_i.to_u8() }
+                        let st = if square_is_light(sq) { sq_styles.light } else { sq_styles.dark }
+                        v.col_at("es", sq.index(), ui.Box { w: .Fixed(ed_sq), h: .Fixed(ed_sq), align: .Center, justify: .Center, style: st }) { mut v =>
+                            v.on_click(Msg.EditorTapSquare { sq })
+                            v.describe_click_label("Edit square ${sq.to_str()}")
+                            if s.editor_pos.piece_at(sq) is .Some(ep) {
+                                if s.piece_atlas.get(ep) is .Some(img_id) {
+                                    v.image("ep_i", ui.Size { w: ed_pc_px, h: ed_pc_px }, img_id)
+                                } else {
+                                    v.text("ep_t", piece_glyph(ep), kit.text_primary)
+                                }
+                            }
+                        }
+                        ec = ec + 1u64
+                    }
+                }
+                er = er + 1u64
+            }
+        }
+    }
+
+    // Orientation & board reset actions
+    v.row("ed_tools", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+        v.button_box("ed_flip", "Flip", .Fill, .Fixed(ed_ctl_h), ed_chip_idle, Msg.EditorFlipBoard)
+        v.button_box("ed_start", "Start pos", .Fill, .Fixed(ed_ctl_h), ed_chip_idle, Msg.EditorStartPos)
+        v.button_box("ed_clear", "Clear", .Fill, .Fixed(ed_ctl_h), ed_chip_idle, Msg.EditorClearBoard)
+        v.describe_click_label("Clear board, keep kings")
+    }
+
+    // Piece brush palette (White, Black, Erase)
+    let w_kinds: [chess.PieceKind; 6] = [chess.PieceKind.King, chess.PieceKind.Queen, chess.PieceKind.Rook, chess.PieceKind.Bishop, chess.PieceKind.Knight, chess.PieceKind.Pawn]
+    let w_lbls: [str; 6] = ["K", "Q", "R", "B", "N", "P"]
+    let w_names: [str; 6] = ["White king", "White queen", "White rook", "White bishop", "White knight", "White pawn"]
+    v.row("ed_w", ui.Box { w: .Fill, h: .Fixed(ed_pal_h), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+        let wi = 0u64
+        while wi < 6u64 {
+            let pc = chess.Piece { side: chess.Side.White, kind: w_kinds[wi] }
+            let sel_w = s.editor_brush == .Some(pc)
+            if s.piece_atlas.get(pc) is .Some(tex_w) {
+                v.row_at("ew_p", wi, ui.Box { w: .Fixed(ed_pal_w), h: .Fixed(ed_pal_h), align: .Center, justify: .Center, style: if sel_w { ed_chip_active } else { kit.tape_chip } }) { mut v =>
+                    v.on_click(Msg.EditorSelectBrush { piece: .Some(pc) })
+                    v.describe_click_label(w_names[wi])
+                    v.image("ew_i", ui.Size { w: ed_pal_img, h: ed_pal_img }, tex_w)
+                }
+            } else {
+                v.button_box("ew_${wi}", w_lbls[wi], .Fixed(ed_pal_w), .Fixed(ed_pal_h), if sel_w { ed_chip_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .Some(pc) })
+            }
+            wi = wi + 1u64
+        }
+    }
+    let b_lbls: [str; 6] = ["k", "q", "r", "b", "n", "p"]
+    let b_names: [str; 6] = ["Black king", "Black queen", "Black rook", "Black bishop", "Black knight", "Black pawn"]
+    let blk_swatch = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xCBD5E1u32, 1.0)),
+        border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+    })
+    v.row("ed_b", ui.Box { w: .Fill, h: .Fixed(ed_pal_h), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+        let bi = 0u64
+        while bi < 6u64 {
+            let pc = chess.Piece { side: chess.Side.Black, kind: w_kinds[bi] }
+            let sel_b = s.editor_brush == .Some(pc)
+            if s.piece_atlas.get(pc) is .Some(tex_b) {
+                v.row_at("eb_p", bi, ui.Box { w: .Fixed(ed_pal_w), h: .Fixed(ed_pal_h), align: .Center, justify: .Center, style: if sel_b { ed_chip_active } else { blk_swatch } }) { mut v =>
+                    v.on_click(Msg.EditorSelectBrush { piece: .Some(pc) })
+                    v.describe_click_label(b_names[bi])
+                    v.image("eb_i", ui.Size { w: ed_pal_img, h: ed_pal_img }, tex_b)
+                }
+            } else {
+                v.button_box("eb_${bi}", b_lbls[bi], .Fixed(ed_pal_w), .Fixed(ed_pal_h), if sel_b { ed_chip_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .Some(pc) })
+            }
+            bi = bi + 1u64
+        }
+    }
+    v.row("ed_er", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+        v.button_box("eb_clr", "Erase square", .Fill, .Fixed(ed_ctl_h), if s.editor_brush.is_none() { ed_chip_active } else { ed_chip_idle }, Msg.EditorSelectBrush { piece: .None })
+        let side_lbl = match s.editor_pos.side {
+            chess.Side.White => "White to move",
+            chess.Side.Black => "Black to move",
+        }
+        v.button_box("ed_side", side_lbl, .Fill, .Fixed(ed_ctl_h), kit.btn_default, Msg.EditorToggleSide)
+    }
+
+    // Progressive disclosure: Variant, Castling rights, En passant, Draft FEN
+    let c_count = (if s.editor_pos.castling.white_king_side.is_some() { 1u32 } else { 0u32 })
+        + (if s.editor_pos.castling.white_queen_side.is_some() { 1u32 } else { 0u32 })
+        + (if s.editor_pos.castling.black_king_side.is_some() { 1u32 } else { 0u32 })
+        + (if s.editor_pos.castling.black_queen_side.is_some() { 1u32 } else { 0u32 })
+    let var_lbl = if s.editor_pos.chess960 { "Chess960" } else { "Standard" }
+    let ep_sum = match s.editor_pos.ep_square {
+        .Some(ep) => ep.to_str(),
+        .None => "-",
+    }
+    let rules_btn_lbl = if s.editor_rules_open {
+        "Hide Rules & FEN"
+    } else {
+        "Rules & FEN · ${var_lbl} · ${c_count} castling · EP ${ep_sum}"
+    }
+    v.row("ed_rules_row", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), align: .Center }) { mut v =>
+        v.button_box("ed_rules_btn", rules_btn_lbl, .Fill, .Fixed(ed_ctl_h), if s.editor_rules_open { ed_chip_active } else { ed_chip_idle }, Msg.EditorToggleRules)
+        v.describe_switch(s.editor_rules_open)
+    }
+
+    let live_err = chess.validate_standard_position(s.editor_pos)
+    if s.editor_rules_open {
+        v.col("ed_rules_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0), style: kit.group_card }) { mut v =>
+            // Variant
+            v.text("ed_var_lbl", "Variant", kit.text_side_muted)
+            v.row("ed_var_row", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+                v.button_box("ed_std", "Standard", .Fill, .Fixed(ed_ctl_h), if !s.editor_pos.chess960 { ed_chip_active } else { ed_chip_idle }, Msg.EditorSet960 { enabled: false })
+                v.button_box("ed_960", "Chess960", .Fill, .Fixed(ed_ctl_h), if s.editor_pos.chess960 { ed_chip_active } else { ed_chip_idle }, Msg.EditorSet960 { enabled: true })
+            }
+
+            // Castling rights (2x2 grid; auto-disabled when king/rook ineligible)
+            v.text("ed_cast_lbl", "Castling rights", kit.text_side_muted)
+            let wk_on = s.editor_pos.castling.white_king_side.is_some()
+            let wq_on = s.editor_pos.castling.white_queen_side.is_some()
+            let bk_on = s.editor_pos.castling.black_king_side.is_some()
+            let bq_on = s.editor_pos.castling.black_queen_side.is_some()
+            let wk_ok = wk_on || chess.castling_rook_candidate(s.editor_pos, chess.Side.White, false).is_some()
+            let wq_ok = wq_on || chess.castling_rook_candidate(s.editor_pos, chess.Side.White, true).is_some()
+            let bk_ok = bk_on || chess.castling_rook_candidate(s.editor_pos, chess.Side.Black, false).is_some()
+            let bq_ok = bq_on || chess.castling_rook_candidate(s.editor_pos, chess.Side.Black, true).is_some()
+
+            v.row("ed_cast_w", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+                if wk_ok {
+                    v.button_box("ed_c_wk", "White O-O", .Fill, .Fixed(ed_ctl_h), if wk_on { ed_chip_active } else { ed_chip_idle }, Msg.EditorToggleCastling { side: chess.Side.White, queen_side: false })
+                } else {
+                    v.row("ed_c_wk_dis", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), align: .Center, justify: .Center, style: kit.base.btn_disabled }) { mut v =>
+                        v.describe(ui.DISABLED, "White O-O unavailable")
+                        v.text("ed_c_wk_t", "White O-O", kit.text_side_muted)
+                    }
+                }
+                if wq_ok {
+                    v.button_box("ed_c_wq", "White O-O-O", .Fill, .Fixed(ed_ctl_h), if wq_on { ed_chip_active } else { ed_chip_idle }, Msg.EditorToggleCastling { side: chess.Side.White, queen_side: true })
+                } else {
+                    v.row("ed_c_wq_dis", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), align: .Center, justify: .Center, style: kit.base.btn_disabled }) { mut v =>
+                        v.describe(ui.DISABLED, "White O-O-O unavailable")
+                        v.text("ed_c_wq_t", "White O-O-O", kit.text_side_muted)
+                    }
+                }
+            }
+            v.row("ed_cast_b", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+                if bk_ok {
+                    v.button_box("ed_c_bk", "Black O-O", .Fill, .Fixed(ed_ctl_h), if bk_on { ed_chip_active } else { ed_chip_idle }, Msg.EditorToggleCastling { side: chess.Side.Black, queen_side: false })
+                } else {
+                    v.row("ed_c_bk_dis", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), align: .Center, justify: .Center, style: kit.base.btn_disabled }) { mut v =>
+                        v.describe(ui.DISABLED, "Black O-O unavailable")
+                        v.text("ed_c_bk_t", "Black O-O", kit.text_side_muted)
+                    }
+                }
+                if bq_ok {
+                    v.button_box("ed_c_bq", "Black O-O-O", .Fill, .Fixed(ed_ctl_h), if bq_on { ed_chip_active } else { ed_chip_idle }, Msg.EditorToggleCastling { side: chess.Side.Black, queen_side: true })
+                } else {
+                    v.row("ed_c_bq_dis", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), align: .Center, justify: .Center, style: kit.base.btn_disabled }) { mut v =>
+                        v.describe(ui.DISABLED, "Black O-O-O unavailable")
+                        v.text("ed_c_bq_t", "Black O-O-O", kit.text_side_muted)
+                    }
+                }
+            }
+
+            // En passant target (None + legally capturable targets only)
+            v.text("ed_ep_lbl", "En passant target", kit.text_side_muted)
+            let ep_cands = chess.eligible_ep_squares(s.editor_pos)
+            if ep_cands.is_empty() {
+                v.text("ed_ep_none_note", "No eligible en-passant target.", kit.text_side_muted)
+            } else {
+                let ep_none_sel = s.editor_pos.ep_square.is_none()
+                v.row("ed_ep_r0", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+                    v.button_box("ed_ep_none", "None", .Fill, .Fixed(ed_ctl_h), if ep_none_sel { ed_chip_active } else { ed_chip_idle }, Msg.EditorSetEnPassant { sq: .None })
+                    let ei = 0u64
+                    while ei < ep_cands.len() && ei < 3u64 {
+                        let esq = ep_cands[ei]
+                        let sel_ep = s.editor_pos.ep_square == .Some(esq)
+                        v.button_box("ed_ep_${ei}", esq.to_str(), .Fill, .Fixed(ed_ctl_h), if sel_ep { ed_chip_active } else { ed_chip_idle }, Msg.EditorSetEnPassant { sq: .Some(esq) })
+                        ei = ei + 1u64
+                    }
+                }
+                if ep_cands.len() > 3u64 {
+                    v.row("ed_ep_r1", ui.Box { w: .Fill, h: .Fixed(ed_ctl_h), gap: 6.0, align: .Center }) { mut v =>
+                        let ei2 = 3u64
+                        while ei2 < ep_cands.len() {
+                            let esq2 = ep_cands[ei2]
+                            let sel_ep2 = s.editor_pos.ep_square == .Some(esq2)
+                            v.button_box("ed_ep_${ei2}", esq2.to_str(), .Fill, .Fixed(ed_ctl_h), if sel_ep2 { ed_chip_active } else { ed_chip_idle }, Msg.EditorSetEnPassant { sq: .Some(esq2) })
+                            ei2 = ei2 + 1u64
+                        }
+                    }
+                }
+            }
+
+            // Draft FEN preview + Copy FEN
+            v.text("ed_fen_lbl", "Position FEN", kit.text_side_muted)
+            let draft_fen = s.editor_pos.to_fen()
+            let ed_fen_mono = v.style(ui.Style {
+                color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+                font: ui.Font { face: kit.faces.mono, size_pt: 11.5, explicit_face: true },
+            })
+            v.col("ed_fen_box", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(8.0), style: kit.base.info_box }) { mut v =>
+                v.text_box("ed_fen_txt", draft_fen, .Fill, .Hug, ed_fen_mono)
+            }
+            ui_kit.fill_button_opt(mut v, kit.base, "ed_copy_fen", "Copy FEN", ui_kit.ButtonKind.Secondary, live_err.is_some(), Msg.EditorCopyFen)
+        }
+    }
+
+    let play_locked = s.play.is_active() && s.play.result == GameResult.Ongoing
+    if play_locked {
+        v.text("ed_err", "Finish or leave the active game to apply.", kit.text_destructive)
+    } else if live_err is .Some(err_t) {
+        v.text("ed_err", err_t, kit.text_destructive)
+    } else if !s.editor_error.is_empty() {
+        v.text("ed_err", s.editor_error, kit.text_destructive)
+    }
+}
+
 pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     // Always read v.width()/v.height() so Blood ui marks this frame `reads_viewport = true`
     // and immediately rebuilds on compositor/window resize (no stale 1120x720 cold-launch frame!).
@@ -10879,7 +11254,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     spec.max_w
                 }
                 let pinned_top_h: f32 = if kind == SheetKind.ChessComImport { 104.0 } else { 0.0 }
-                let footer_reserve: f32 = if kind == SheetKind.PlaySetup { 60.0 } else { 0.0 }
+                let footer_reserve: f32 = if kind == SheetKind.PlaySetup || kind == SheetKind.BoardEditor { 60.0 } else { 0.0 }
                 let hdr_reserve: f32 = if is_desktop_modal { 86.0 } else { 88.0 }
                 let scroll_max_h: f32 = std.num.max(96.0f32, max_sheet_h - hdr_reserve - pinned_top_h - s.inset_bottom - footer_reserve)
                 let sh_title = match kind {
@@ -10927,13 +11302,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     } else {
                         SheetGrabState.Idle
                     }
+                    let close_lbl = if kind == SheetKind.BoardEditor { "Cancel" } else { "Done" }
                     if tier == ui_kit.SurfaceTier.TwoPane {
                         let hdr_pad = ui.Insets { top: 14.0, right: 16.0, bottom: 0.0, left: 16.0 }
                         v.col("sh_hdr_pad", ui.Box { w: .Fill, h: .Hug, pad: hdr_pad }) { mut v =>
-                            draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0)
+                            draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0, close_lbl)
                         }
                     } else {
-                        draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0)
+                        draw_sheet_header(mut v, kit, sh_title, grab_st, show_hdr_back, vp_w < 360.0, close_lbl)
                     }
                     if kind == SheetKind.ChessComImport {
                         let is_touch_in = s.input_modality == InputModality.TouchMobile
@@ -11790,93 +12166,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             v.text("fpv_note", "Scores from White's perspective - tap any line to play", kit.text_side_muted)
                         },
                         SheetKind.BoardEditor => {
-                            let ed_sq: f32 = 34.0
-                            let ed_px: f32 = ed_sq * 8.0
-                            let ed_pc_px: f32 = 28.0
-                            v.row("ed_wrap", ui.Box { w: .Fill, h: .Fixed(ed_px), justify: .Center }) { mut v =>
-                                v.col("ed_grid", ui.Box { w: .Fixed(ed_px), h: .Fixed(ed_px), gap: 0.0, style: board_frame_style }) { mut v =>
-                                    let er = 0u64
-                                    while er < 8u64 {
-                                        v.row_at("er", er, ui.Box { w: .Fixed(ed_px), h: .Fixed(ed_sq), gap: 0.0 }) { mut v =>
-                                            let ec = 0u64
-                                            while ec < 8u64 {
-                                                let sq = chess.Square { file: ec.to_u8(), rank: (7u64 - er).to_u8() }
-                                                let st = if square_is_light(sq) { sq_styles.light } else { sq_styles.dark }
-                                                v.col_at("es", sq.index(), ui.Box { w: .Fixed(ed_sq), h: .Fixed(ed_sq), align: .Center, justify: .Center, style: st }) { mut v =>
-                                                    v.on_click(Msg.EditorTapSquare { sq })
-                                                    if s.editor_pos.piece_at(sq) is .Some(ep) {
-                                                        if s.piece_atlas.get(ep) is .Some(img_id) {
-                                                            v.image("ep_i", ui.Size { w: ed_pc_px, h: ed_pc_px }, img_id)
-                                                        } else {
-                                                            v.text("ep_t", piece_glyph(ep), kit.text_primary)
-                                                        }
-                                                    }
-                                                }
-                                                ec = ec + 1u64
-                                            }
-                                        }
-                                        er = er + 1u64
-                                    }
-                                }
-                            }
-                            let w_kinds: [chess.PieceKind; 6] = [chess.PieceKind.King, chess.PieceKind.Queen, chess.PieceKind.Rook, chess.PieceKind.Bishop, chess.PieceKind.Knight, chess.PieceKind.Pawn]
-                            let w_lbls: [str; 6] = ["K", "Q", "R", "B", "N", "P"]
-                            v.row("ed_w", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
-                                let wi = 0u64
-                                while wi < 6u64 {
-                                    let pc = chess.Piece { side: chess.Side.White, kind: w_kinds[wi] }
-                                    let sel_w = s.editor_brush == .Some(pc)
-                                    if s.piece_atlas.get(pc) is .Some(tex_w) {
-                                        v.row_at("ew_p", wi, ui.Box { w: .Fixed(38.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: if sel_w { kit.tape_active } else { kit.tape_chip } }) { mut v =>
-                                            v.on_click(Msg.EditorSelectBrush { piece: .Some(pc) })
-                                            v.image("ew_i", ui.Size { w: 26.0, h: 26.0 }, tex_w)
-                                        }
-                                    } else {
-                                        v.button_styled("ew_${wi}", w_lbls[wi], if sel_w { kit.tape_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .Some(pc) })
-                                    }
-                                    wi = wi + 1u64
-                                }
-                            }
-                            let b_lbls: [str; 6] = ["k", "q", "r", "b", "n", "p"]
-                            let blk_swatch = v.style(ui.Style {
-                                bg: .Some(ui.Color.from_rgb(0xCBD5E1u32, 1.0)),
-                                border_w: 1.0,
-                                border: .Some(ui.Color.from_rgb(pal.border_rgb, pal.border_alpha)),
-                                corners: ui.CornerShape.Squircle,
-                                radius: 8.0,
-                            })
-                            v.row("ed_b", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
-                                let bi = 0u64
-                                while bi < 6u64 {
-                                    let pc = chess.Piece { side: chess.Side.Black, kind: w_kinds[bi] }
-                                    let sel_b = s.editor_brush == .Some(pc)
-                                    if s.piece_atlas.get(pc) is .Some(tex_b) {
-                                        v.row_at("eb_p", bi, ui.Box { w: .Fixed(38.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: if sel_b { kit.tape_active } else { blk_swatch } }) { mut v =>
-                                            v.on_click(Msg.EditorSelectBrush { piece: .Some(pc) })
-                                            v.image("eb_i", ui.Size { w: 26.0, h: 26.0 }, tex_b)
-                                        }
-                                    } else {
-                                        v.button_styled("eb_${bi}", b_lbls[bi], if sel_b { kit.tape_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .Some(pc) })
-                                    }
-                                    bi = bi + 1u64
-                                }
-                            }
-                            v.row("ed_er", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
-                                v.button_styled("eb_clr", "Erase Square", if s.editor_brush.is_none() { kit.tape_active } else { kit.tape_chip }, Msg.EditorSelectBrush { piece: .None })
-                            }
-                            if !s.editor_error.is_empty() {
-                                v.text("ed_err", s.editor_error, kit.text_destructive)
-                            }
-                            v.row("ed_act", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
-                                let side_lbl = match s.editor_pos.side {
-                                    chess.Side.White => "White to move",
-                                    chess.Side.Black => "Black to move",
-                                }
-                                v.button_styled("ed_side", side_lbl, kit.btn_default, Msg.EditorToggleSide)
-                                v.button_styled("ed_960", if s.editor_pos.chess960 { "Chess960" } else { "Standard" }, if s.editor_pos.chess960 { kit.btn_active } else { kit.btn_default }, Msg.EditorToggle960)
-                                v.button_styled("ed_clear", "Clear", kit.btn_default, Msg.EditorClearBoard)
-                                v.button_styled("ed_apply", "Apply", kit.btn_active, Msg.EditorApply)
-                            }
+                            draw_board_editor_sheet(mut v, kit, pal, sq_styles, board_frame_style, s, panel_max_w, vp_w)
                         },
                         SheetKind.PlaySetup => {
                             let dr = s.play_draft
@@ -12484,6 +12774,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     draw_fill_button(mut v, kit, "btn_start_play", "Start Game", ui_kit.ButtonKind.Primary, Msg.PlayStartGame)
                                 }
                             }
+                        }
+                    } else if kind == SheetKind.BoardEditor {
+                        let play_locked = s.play.is_active() && s.play.result == GameResult.Ongoing
+                        let ed_disabled = play_locked || chess.validate_standard_position(s.editor_pos).is_some()
+                        v.row("ed_apply_pin", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center }) { mut v =>
+                            ui_kit.fill_button_opt(mut v, kit.base, "ed_apply", "Apply Position", ui_kit.ButtonKind.Primary, ed_disabled, Msg.EditorApply)
                         }
                     }
                     }

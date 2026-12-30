@@ -512,3 +512,40 @@ test "fuzz_fen_pgn_and_random_legal_walk_roundtrip" (seed: u64, mut t: std.Tape)
     let _ = try { let _ = parse_pgn(noise)?; true } catch { FenError { .. } | NotationError { .. } => false }
     let _ = parse_pgn_eval_tag(noise)
 }
+
+test "board_editor_castling_ep_and_admission_invariants" {
+    // 1. Standard mode rejects non-corner rooks after toggling from Chess960
+    let p960 = Position.from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/4KR1R w F - 0 1")?
+    assert p960.chess960
+    assert p960.castling.white_king_side == .Some(5u8) // inner f1 rook preserved
+    assert is_valid_castling_rook(p960, Side.White, false, 5u8)
+    // Outermost rook candidate in Chess960 picks h1 (file 7), not f1 (file 5)
+    assert castling_rook_candidate(p960, Side.White, false) == .Some(7u8)
+    p960.chess960 = false
+    sanitize_castling_rights(mut p960)
+    assert p960.castling.white_king_side.is_none()
+
+    // 2. Chess960 edge-file king (a1/h1) cannot castle (Stockfish 19 parity)
+    let edge_k = Position.from_fen("4k3/8/8/8/8/8/8/K6R w H - 0 1")?
+    assert castling_rook_candidate(edge_k, Side.White, false).is_none()
+    sanitize_castling_rights(mut edge_k)
+    assert edge_k.castling.white_king_side.is_none()
+
+    // 3. Wrong-rank EP and >4 castling chars rejected by engine admission
+    assert validate_engine_fen("4k3/8/8/8/4P3/8/8/4K3 w - e3 0 1").is_some()
+    assert validate_engine_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkqK - 0 1").is_some()
+
+    // 4. Eligible EP squares filter out pinned pawns (horizontal discovered check) & keep legal ones
+    // White king a5, White pawn d5, Black pawn e5, Black rook h5 -> d5xe6 would expose a5 king to h5 rook!
+    let pinned_ep = Position.from_fen("4k3/8/8/K2Pp2r/8/8/8/8 w - - 0 1")?
+    assert eligible_ep_squares(pinned_ep).is_empty()
+    // Remove Black rook from h5 -> e6 is now a legal EP target
+    let legal_ep = Position.from_fen("4k3/8/8/K2Pp3/8/8/8/8 w - - 0 1")?
+    let cands = eligible_ep_squares(legal_ep)
+    assert cands.len() == 1u64
+    assert cands[0u64] == Square { file: 4u8, rank: 5u8 } // e6
+
+    // 5. Occupied origin square (e7) makes e6 structurally invalid
+    let occ_orig = Position.from_fen("4k3/4n3/8/K2Pp3/8/8/8/8 w - - 0 1")?
+    assert eligible_ep_squares(occ_orig).is_empty()
+}

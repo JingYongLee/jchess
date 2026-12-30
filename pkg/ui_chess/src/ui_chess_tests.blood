@@ -3282,3 +3282,75 @@ test "broadcast_real_pgn_golden_clock_attribution_and_reconciliation" {
     assert !app.tree.nodes[0u64].authoritative
     assert !app.tree.nodes[1u64].authoritative
 }
+
+test "board_editor_castling_intent_ep_copy_and_apply_invariants" {
+    let app = BoardApp.new()
+    app.flipped = true
+    app.update(Msg.OpenSheet { kind: SheetKind.BoardEditor })
+    assert app.editor_flipped
+    assert !app.editor_rules_open
+
+    // 1. Flip is editor-local (does not mutate main board flipped)
+    app.update(Msg.EditorFlipBoard)
+    assert !app.editor_flipped
+    assert app.flipped
+
+    // 2. Castling intent preservation: removing h1 rook revokes O-O, restoring h1 rook restores it
+    app.update(Msg.EditorSelectBrush { piece: .None })
+    app.update(Msg.EditorTapSquare { sq: chess.Square { file: 7u8, rank: 0u8 } })
+    assert app.editor_pos.castling.white_king_side.is_none()
+    app.update(Msg.EditorSelectBrush { piece: .Some(chess.Piece { side: chess.Side.White, kind: chess.PieceKind.Rook }) })
+    app.update(Msg.EditorTapSquare { sq: chess.Square { file: 7u8, rank: 0u8 } })
+    assert app.editor_pos.castling.white_king_side == .Some(7u8)
+
+    // 3. Explicit OFF stays OFF even if rook is re-placed
+    app.update(Msg.EditorToggleCastling { side: chess.Side.White, queen_side: false })
+    assert app.editor_pos.castling.white_king_side.is_none()
+    assert app.editor_castling_intent.white_king_side.is_none()
+
+    // 4. Clear preserves side-to-move & variant, clears castling intent
+    app.update(Msg.EditorToggleSide)
+    app.update(Msg.EditorSet960 { enabled: true })
+    app.update(Msg.EditorClearBoard)
+    assert app.editor_pos.side == chess.Side.Black
+    assert app.editor_pos.chess960
+    assert app.editor_castling_intent.is_empty()
+
+    // 5. Apply preserves Chess960 even when castling rights are empty (`-`)
+    app.update(Msg.EditorApply)
+    assert app.chess960
+    assert app.current_position().chess960
+    assert app.sheet == SheetState.Closed
+
+    // 6. En passant selection resets halfmove clock, side-toggle clears invalid EP, and EditorCopyFen copies draft FEN
+    let ep_pos = chess.Position.from_fen("4k3/8/8/K2Pp3/8/8/8/8 w - - 14 25")?
+    let app2 = BoardApp.with_position(ep_pos)
+    app2.update(Msg.OpenSheet { kind: SheetKind.BoardEditor })
+    app2.update(Msg.EditorSetEnPassant { sq: .Some(chess.Square { file: 4u8, rank: 5u8 }) })
+    assert app2.editor_pos.ep_square == .Some(chess.Square { file: 4u8, rank: 5u8 })
+    assert app2.editor_pos.halfmove == 0u32
+    app2.host_effects.clear()
+    app2.update(Msg.EditorCopyFen)
+    assert app2.host_effects.len() == 1u64
+    if app2.host_effects[0u64] is HostEffect.ClipboardCopyFen { fen } {
+        assert fen == "4k3/8/8/K2Pp3/8/8/8/8 w - e6 0 25"
+    } else {
+        assert false
+    }
+    app2.update(Msg.EditorToggleSide)
+    assert app2.editor_pos.ep_square.is_none()
+
+    // 7. Invalid Apply MUST NOT detach an active Live Broadcast session
+    let app3 = BoardApp.new()
+    app3.broadcast.session = BroadcastSession.FollowingLive {
+        round_id: "r1",
+        board_id: "b1",
+        live_head_node_id: 0u64,
+        position_revision: 1u64,
+    }
+    app3.update(Msg.OpenSheet { kind: SheetKind.BoardEditor })
+    app3.editor_pos.board[4u64] = .None // remove White king -> invalid draft
+    app3.update(Msg.EditorApply)
+    assert app3.editor_error == "Each side must have exactly one King"
+    assert app3.broadcast.is_active()
+}

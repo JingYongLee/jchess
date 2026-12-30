@@ -953,20 +953,26 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
         headers.insert(move key, move val)
     }
 
+    let is_960_hdr = match headers.get_view("Variant") {
+        .Some(v_hdr) => v_hdr == "Chess960" || v_hdr == "Fischerandom",
+        .None => false,
+    }
     let root_pos = match headers.get_view("FEN") {
         .Some(fen_v) => {
             let parsed = Position.from_fen(fen_v.clone())?
+            if is_960_hdr {
+                parsed.chess960 = true
+            }
             if validate_standard_position(parsed) is .Some(reason) {
                 fail FenError { msg: reason }
             }
+            sanitize_castling_rights(mut parsed)
             parsed
         },
         .None => Position.startpos(),
     }
-    if headers.get_view("Variant") is .Some(v_hdr) {
-        if v_hdr == "Chess960" || v_hdr == "Fischerandom" {
-            root_pos.chess960 = true
-        }
+    if is_960_hdr {
+        root_pos.chess960 = true
     }
     let tree = MoveTree.new(root_pos)
     let stack = Vec.new<u64>()
