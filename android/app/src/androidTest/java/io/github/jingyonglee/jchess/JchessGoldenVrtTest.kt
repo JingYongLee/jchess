@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
+import java.io.File
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -28,7 +29,8 @@ class JchessGoldenVrtTest {
         Configurator.getInstance().waitForIdleTimeout = 0L
         Configurator.getInstance().waitForSelectorTimeout = 2_000L
         device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-        device.executeShellCommand("rm -rf $remoteDir && mkdir -p $remoteDir")
+        device.executeShellCommand("rm -rf $remoteDir")
+        device.executeShellCommand("mkdir -p $remoteDir")
         device.executeShellCommand("logcat -c")
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
@@ -58,11 +60,11 @@ class JchessGoldenVrtTest {
 
     private fun capture(name: String) {
         Thread.sleep(400L)
-        val dst = "$remoteDir/$name.png"
-        device.executeShellCommand("screencap -p $dst")
-        val sizeStr = device.executeShellCommand("stat -c %s $dst").trim()
-        val bytes = sizeStr.toLongOrNull() ?: 0L
-        assertTrue("Screenshot $name is unexpectedly small ($bytes bytes)", bytes > 10_000L)
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val tmp = File(ctx.cacheDir, "$name.png")
+        assertTrue("Failed to capture screenshot $name", device.takeScreenshot(tmp))
+        assertTrue("Screenshot $name is unexpectedly small (${tmp.length()} bytes)", tmp.length() > 10_000L)
+        device.executeShellCommand("cp ${tmp.absolutePath} $remoteDir/$name.png")
     }
 
     @Test
