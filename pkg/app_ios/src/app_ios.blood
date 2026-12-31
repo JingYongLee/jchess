@@ -134,6 +134,13 @@ priv fn apply_inbound_message(mut s: IosSession, raw: str) -> bool {
         s.app.automation_mode = true
         s.app.diag_lifecycle = ui_chess.DiagnosticsLifecycle.Disabled
         s.app.crash_reporting_active = false
+        let kept = Vec.new<str>()
+        for eff in s.outbound_effects {
+            if !eff.starts_with("CRASH_CONSENT|1|") {
+                kept.push(eff.clone())
+            }
+        }
+        s.outbound_effects = kept
         return false
     }
     if trimmed.starts_with("CRASH_CONSENT_ACK|") {
@@ -455,6 +462,10 @@ pub fn jchess_ios_set_build_info(handle: u64, payload: [u8]) -> bool {
             app_flavor: flv,
             build_timestamp_utc: ts,
         }
+        if parts.len() >= 9u64 && parts[8u64].trim() == "1" {
+            s.app.automation_mode = true
+        }
+        s.app.reconcile_diagnostics_after_bootstrap()
         s.dirty = true
         true
     }
@@ -501,7 +512,6 @@ pub fn jchess_ios_configure_paths(
         provide { std.sys.SystemFs } {
             let loaded_op = s.app.load_openings_from_path(op_str)
             let restored = s.app.auto_restore_from_db(db_str)
-            s.app.reconcile_diagnostics_after_bootstrap()
             loaded_op || restored
         }
     }

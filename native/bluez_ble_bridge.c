@@ -65,11 +65,14 @@ typedef struct {
     char host_challenge[256];
     char last_notify_val[512];
     size_t last_notify_len;
+    uint64_t host_gen;
     sd_bus_slot *slot_om;
     sd_bus_slot *slot_svc;
     sd_bus_slot *slot_move;
     sd_bus_slot *slot_chal;
     sd_bus_slot *slot_adv;
+    sd_bus_slot *slot_reg_app;
+    sd_bus_slot *slot_reg_adv;
     sd_bus_slot *slot_sig_ifaces;
     sd_bus_slot *slot_sig_props;
     PeerEntry peers[MAX_PEERS];
@@ -145,7 +148,49 @@ static bool adapter_is_powered(BridgeState *st) {
     return r >= 0 && powered != 0;
 }
 
-/* --- GATT Peripheral (Host) D-Bus handlers --- */
+static void emit_preflight(BridgeState *st) {
+    if (!find_adapter(st)) {
+        emit_line("BLE_PREFLIGHT|No Bluetooth adapter found");
+    } else if (!adapter_is_powered(st)) {
+        emit_line("BLE_PREFLIGHT|BT_OFF");
+    } else {
+        emit_line("BLE_PREFLIGHT|READY");
+    }
+}
+
+static void enable_bluetooth(BridgeState *st) {
+    if (!find_adapter(st)) {
+        emit_line("BLE_PREFLIGHT|No Bluetooth adapter found");
+        emit_line("BLE_STATUS|No Bluetooth adapter found");
+        return;
+    }
+    if (adapter_is_powered(st)) {
+        emit_line("BLE_PREFLIGHT|READY");
+        return;
+    }
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    int r = sd_bus_set_property(
+        st->bus,
+        BLUEZ_SERVICE,
+        st->adapter_path,
+        "org.bluez.Adapter1",
+        "Powered",
+        &err,
+        "b",
+        1
+    );
+    if (r < 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "BLE_STATUS|Turn on Bluetooth failed: %s",
+                 err.message ? err.message : strerror(-r));
+        emit_line("BLE_PREFLIGHT|BT_OFF");
+        emit_line(msg);
+        sd_bus_error_free(&err);
+        return;
+    }
+    sd_bus_error_free(&err);
+    emit_preflight(st);
+}
 
 static int prop_svc_uuid(sd_bus *b, const char *p, const char *i, const char *prop,
                          sd_bus_message *reply, void *ud, sd_bus_error *err) {
@@ -321,6 +366,9 @@ static const sd_bus_vtable adv_vtable[] = {
 };
 
 static void stop_all(BridgeState *st) {
+    st->host_gen++;
+    st->slot_reg_app = sd_bus_slot_unref(st->slot_reg_app);
+    st->slot_reg_adv = sd_bus_slot_unref(st->slot_reg_adv);
     if (st->scanning && st->adapter_path[0] != '\0') {
         sd_bus_call_method(st->bus, BLUEZ_SERVICE, st->adapter_path,
                            "org.bluez.Adapter1", "StopDiscovery", NULL, NULL, "");
@@ -354,9 +402,68 @@ static void stop_all(BridgeState *st) {
     st->slot_adv = sd_bus_slot_unref(st->slot_adv);
 }
 
+static int on_register_adv_reply(sd_bus_message *m, void *ud, sd_bus_error *ret_err) {
+    (void)ret_err;
+    BridgeState *st = (BridgeState *)ud;
+    st->slot_reg_adv = sd_bus_slot_unref(st->slot_reg_adv);
+    if (!st->app_registered) return 0;
+    const sd_bus_error *err = sd_bus_message_get_error(m);
+    if (err) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "BLE_STATUS|BLE advertise failed: %s",
+                 err->message ? err->message : (err->name ? err->name : "unknown"));
+        emit_line(msg);
+        stop_all(st);
+        return 0;
+    }
+    st->adv_registered = true;
+    st->hosting = true;
+    emit_line("BLE_STATUS|Hosting · Waiting for challenger");
+    return 0;
+}
+
+static int on_register_app_reply(sd_bus_message *m, void *ud, sd_bus_error *ret_err) {
+    (void)ret_err;
+    BridgeState *st = (BridgeState *)ud;
+    st->slot_reg_app = sd_bus_slot_unref(st->slot_reg_app);
+    if (!st->slot_om) return 0;
+    const sd_bus_error *err = sd_bus_message_get_error(m);
+    if (err) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "BLE_STATUS|GATT register failed: %s",
+                 err->message ? err->message : (err->name ? err->name : "unknown"));
+        emit_line(msg);
+        stop_all(st);
+        return 0;
+    }
+    st->app_registered = true;
+
+    /* Async RegisterAdvertisement so our event loop can answer BlueZ's Properties.GetAll callback. */
+    int r = sd_bus_call_method_async(
+        st->bus, &st->slot_reg_adv,
+        BLUEZ_SERVICE, st->adapter_path,
+        "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
+        on_register_adv_reply, st,
+        "oa{sv}", ADV_PATH, 0
+    );
+    if (r < 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "BLE_STATUS|BLE advertise failed: %s", strerror(-r));
+        emit_line(msg);
+        stop_all(st);
+    }
+    return 0;
+}
+
 static void start_host(BridgeState *st, const char *challenge_info) {
     stop_all(st);
-    if (!find_adapter(st) || !adapter_is_powered(st)) {
+    if (!find_adapter(st)) {
+        emit_line("BLE_PREFLIGHT|No Bluetooth adapter found");
+        emit_line("BLE_STATUS|No Bluetooth adapter found");
+        return;
+    }
+    if (!adapter_is_powered(st)) {
+        emit_line("BLE_PREFLIGHT|BT_OFF");
         emit_line("BLE_STATUS|Turn on Bluetooth first");
         return;
     }
@@ -373,40 +480,21 @@ static void start_host(BridgeState *st, const char *challenge_info) {
         return;
     }
 
-    sd_bus_error err = SD_BUS_ERROR_NULL;
-    int r = sd_bus_call_method(
-        st->bus, BLUEZ_SERVICE, st->adapter_path,
+    /* Async RegisterApplication so our event loop can answer BlueZ's ObjectManager.GetManagedObjects callback. */
+    int r = sd_bus_call_method_async(
+        st->bus, &st->slot_reg_app,
+        BLUEZ_SERVICE, st->adapter_path,
         "org.bluez.GattManager1", "RegisterApplication",
-        &err, NULL, "oa{sv}", APP_ROOT_PATH, 0
+        on_register_app_reply, st,
+        "oa{sv}", APP_ROOT_PATH, 0
     );
     if (r < 0) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "BLE_STATUS|GATT register failed: %s", err.message ? err.message : strerror(-r));
+        snprintf(msg, sizeof(msg), "BLE_STATUS|GATT register failed: %s", strerror(-r));
         emit_line(msg);
-        sd_bus_error_free(&err);
         stop_all(st);
         return;
     }
-    st->app_registered = true;
-    sd_bus_error_free(&err);
-
-    r = sd_bus_call_method(
-        st->bus, BLUEZ_SERVICE, st->adapter_path,
-        "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement",
-        &err, NULL, "oa{sv}", ADV_PATH, 0
-    );
-    if (r < 0) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "BLE_STATUS|BLE advertise failed: %s", err.message ? err.message : strerror(-r));
-        emit_line(msg);
-        sd_bus_error_free(&err);
-        stop_all(st);
-        return;
-    }
-    st->adv_registered = true;
-    st->hosting = true;
-    sd_bus_error_free(&err);
-    emit_line("BLE_STATUS|Hosting · Waiting for challenger");
 }
 
 static void record_discovered_peer(BridgeState *st, const char *path, const char *name, const char *addr) {
@@ -490,11 +578,34 @@ static void scan_existing_peers(BridgeState *st) {
 
 static void start_scan(BridgeState *st) {
     stop_all(st);
-    if (!find_adapter(st) || !adapter_is_powered(st)) {
+    if (!find_adapter(st)) {
+        emit_line("BLE_PREFLIGHT|No Bluetooth adapter found");
+        emit_line("BLE_STATUS|No Bluetooth adapter found");
+        return;
+    }
+    if (!adapter_is_powered(st)) {
+        emit_line("BLE_PREFLIGHT|BT_OFF");
         emit_line("BLE_STATUS|Turn on Bluetooth first");
         return;
     }
     st->peer_count = 0;
+    /* Best-effort LE transport filter so BlueZ actively scans BLE advertisements. */
+    sd_bus_message *filt = NULL;
+    if (sd_bus_message_new_method_call(st->bus, &filt, BLUEZ_SERVICE, st->adapter_path,
+                                       "org.bluez.Adapter1", "SetDiscoveryFilter") >= 0) {
+        if (sd_bus_message_open_container(filt, 'a', "{sv}") >= 0) {
+            if (sd_bus_message_open_container(filt, 'e', "sv") >= 0) {
+                sd_bus_message_append(filt, "s", "Transport");
+                sd_bus_message_open_container(filt, 'v', "s");
+                sd_bus_message_append(filt, "s", "le");
+                sd_bus_message_close_container(filt);
+                sd_bus_message_close_container(filt);
+            }
+            sd_bus_message_close_container(filt);
+        }
+        sd_bus_call(st->bus, filt, 0, NULL, NULL);
+        sd_bus_message_unref(filt);
+    }
     sd_bus_error err = SD_BUS_ERROR_NULL;
     int r = sd_bus_call_method(st->bus, BLUEZ_SERVICE, st->adapter_path,
                                "org.bluez.Adapter1", "StartDiscovery", &err, NULL, "");
@@ -586,7 +697,8 @@ static void connect_peer(BridgeState *st, size_t idx) {
     }
     sd_bus_error_free(&err);
 
-    for (int attempt = 0; attempt < 20; attempt++) {
+    for (int attempt = 0; attempt < 50; attempt++) {
+        while (sd_bus_process(st->bus, NULL) > 0) {}
         if (resolve_remote_chars(st)) break;
         struct timespec ts = { 0, 100000000L };
         nanosleep(&ts, NULL);
@@ -697,6 +809,33 @@ static int on_properties_changed(sd_bus_message *m, void *ud, sd_bus_error *err)
             }
             sd_bus_message_exit_container(m);
         }
+    } else if (strcmp(iface, "org.bluez.Adapter1") == 0 &&
+               (st->adapter_path[0] == '\0' || (path && strcmp(path, st->adapter_path) == 0))) {
+        if (sd_bus_message_enter_container(m, 'a', "{sv}") > 0) {
+            while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+                const char *k = NULL;
+                if (sd_bus_message_read(m, "s", &k) < 0) break;
+                if (strcmp(k, "Powered") == 0) {
+                    int powered = 0;
+                    if (sd_bus_message_read(m, "v", "b", &powered) >= 0) {
+                        if (powered) {
+                            emit_line("BLE_PREFLIGHT|READY");
+                        } else {
+                            bool had_link = st->peer_notifying || st->connected_dev_path[0] != '\0';
+                            stop_all(st);
+                            emit_line("BLE_PREFLIGHT|BT_OFF");
+                            if (had_link) {
+                                emit_line("BLE_LINK_LOST|bt_off");
+                            }
+                        }
+                    }
+                } else {
+                    sd_bus_message_skip(m, "v");
+                }
+                sd_bus_message_exit_container(m);
+            }
+            sd_bus_message_exit_container(m);
+        }
     } else if (st->scanning && strcmp(iface, "org.bluez.Device1") == 0) {
         scan_existing_peers(st);
     }
@@ -718,13 +857,9 @@ static void handle_command(BridgeState *st, char *line) {
     if (n == 0) return;
 
     if (strcmp(line, "CHECK_PREFLIGHT") == 0) {
-        if (!find_adapter(st)) {
-            emit_line("BLE_PREFLIGHT|No Bluetooth adapter found");
-        } else if (!adapter_is_powered(st)) {
-            emit_line("BLE_PREFLIGHT|Turn on Bluetooth first");
-        } else {
-            emit_line("BLE_PREFLIGHT|READY");
-        }
+        emit_preflight(st);
+    } else if (strcmp(line, "ENABLE_BT") == 0) {
+        enable_bluetooth(st);
     } else if (strncmp(line, "HOST|", 5) == 0) {
         start_host(st, line + 5);
     } else if (strcmp(line, "SCAN") == 0) {

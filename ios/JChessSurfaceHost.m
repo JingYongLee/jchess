@@ -441,7 +441,14 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
 #else
         NSString *platStr = @"iOS arm64";
 #endif
-        NSString *biPayload = [NSString stringWithFormat:@"%@|0|%@||arm64-ios|Metal|%@|", btStr, platStr, flavorStr];
+        NSString *autoStr = @"0";
+#ifdef DEBUG
+        NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
+        if ([env[@"JCHESS_AUTOMATION"] isEqualToString:@"1"] || env[@"JCHESS_VRT_STATE"].length > 0) {
+            autoStr = @"1";
+        }
+#endif
+        NSString *biPayload = [NSString stringWithFormat:@"%@|0|%@||arm64-ios|Metal|%@||%@", btStr, platStr, flavorStr, autoStr];
         NSData *biData = [biPayload dataUsingEncoding:NSUTF8StringEncoding];
         (void)jchess_ios_set_build_info(_handle, (const uint8_t *)biData.bytes, biData.length);
         tc = blood_last_trap_code();

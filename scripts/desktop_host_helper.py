@@ -503,6 +503,9 @@ def _parse_retry_after(raw: str | None, floor_s: int = 60) -> int:
         return floor_s
 
 
+MAX_BC_HTTP_BYTES = 4 * 1024 * 1024
+
+
 def _bc_http_get_with_retry(url: str, accept: str, timeout: float = 12.0) -> tuple[int, str, int]:
     tok = load_auth().get("access_token", "").strip()
     tokens: list[str | None] = [tok, None] if tok else [None]
@@ -516,10 +519,13 @@ def _bc_http_get_with_retry(url: str, accept: str, timeout: float = 12.0) -> tup
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return int(resp.status), resp.read().decode("utf-8", errors="replace"), 0
+                raw = resp.read(MAX_BC_HTTP_BYTES + 1)
+                if len(raw) > MAX_BC_HTTP_BYTES:
+                    raw = raw[:MAX_BC_HTTP_BYTES]
+                return int(resp.status), raw.decode("utf-8", errors="replace"), 0
         except urllib.error.HTTPError as e:
             code = int(e.code)
-            body = e.read().decode("utf-8", errors="replace")
+            body = e.read(65536).decode("utf-8", errors="replace")
             retry_s = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None, 60) if code == 429 else 0
             last_code, last_body, last_retry = code, body, retry_s
             if use_tok and code in (401, 403):
@@ -593,10 +599,13 @@ class BroadcastPgnStreamFramer:
         else:
             norm = text.replace("\r\n", "\n").replace("\r", "\n")
         self._buf += norm
-        if len(self._buf) > self.MAX_PGN_BYTES:
+        while len(self._buf) > self.MAX_PGN_BYTES:
             # Drop oversized corrupt prefix cleanly to next double newline
             cut = self._buf.find("\n\n")
-            self._buf = self._buf[cut + 2 :] if cut != -1 else ""
+            if cut == -1:
+                self._buf = ""
+                break
+            self._buf = self._buf[cut + 2 :]
 
     def feed_bytes(self, chunk: bytes) -> list[str]:
         if not chunk:
@@ -953,10 +962,12 @@ def cmd_broadcast_round_pgn(round_id: str, board_id: str = "") -> str:
         if s_code == -1:
             return "BC_ERR|OFFLINE"
         if s_code == 200 and s_body.strip():
-            s_games = _split_pgn_games(s_body)
-            if s_games:
+            s_trimmed = s_body.strip()
+            s_games = _split_pgn_games(s_trimmed)
+            if s_games and s_games[0].lstrip().startswith("["):
                 return s_games[0]
-            return s_body.strip()
+            if s_trimmed.startswith("[") and "\n\n" in s_trimmed.replace("\r\n", "\n"):
+                return s_trimmed
     code, body, retry_s = _bc_http_get_with_retry(
         f"{_lichess_base_url()}/api/broadcast/round/{safe_id}.pgn",
         accept="application/x-chess-pgn",

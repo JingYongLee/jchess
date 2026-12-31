@@ -115,6 +115,16 @@ pub struct BroadcastActiveMeta {
     pub clock_state: BroadcastClockState = BroadcastClockState.Unknown
 }
 
+pub fn compute_bc_clock_state(status: str, w_cs: i64, b_cs: i64) -> BroadcastClockState {
+    if status != "*" {
+        BroadcastClockState.Final
+    } else if w_cs < 0i64 && b_cs < 0i64 {
+        BroadcastClockState.Unknown
+    } else {
+        BroadcastClockState.Running
+    }
+}
+
 pub fn BroadcastActiveMeta.from_row(round_id: str, row: BroadcastBoardRow) -> BroadcastActiveMeta {
     // Normalize REST `clock - thinkTime` ONCE at receipt for the active mover (clamp at 0, preserve unknown -1)
     let think_cs = if row.think_time_s > 0i64 { row.think_time_s * 100i64 } else { 0i64 }
@@ -431,6 +441,38 @@ pub fn BroadcastState.get_eval(
         }
     }
     .None
+}
+
+/// Looks up a Tier 0 server `[%eval]` entry for the active broadcast session at `ply`.
+pub fn BroadcastState.active_server_eval(b: BroadcastState, ply: u32) -> Option<engine.Score> {
+    match b.session {
+        BroadcastSession.FollowingLive { round_id, board_id, position_revision, .. }
+        | BroadcastSession.ExploringLive { round_id, board_id, position_revision, .. }
+        | BroadcastSession.ViewingFinished { round_id, board_id, position_revision, .. } => {
+            b.get_eval(round_id, board_id, position_revision, ply)
+        },
+        _ => .None,
+    }
+}
+
+/// Returns indices into `b.boards` matching the active `pinned_only` and `search_query` filters.
+pub fn BroadcastState.filtered_board_indices(b: BroadcastState) -> Vec<u64> {
+    let matched = Vec.new<u64>()
+    let q = b.search_query.lower()
+    let mi = 0u64
+    while mi < b.boards.len() {
+        let row = b.boards[mi]
+        let is_pinned = b.pinned_board_ids.contains(row.board_id)
+        let matches_pin = !b.pinned_only || is_pinned
+        let matches_q = q.is_empty()
+            || row.white_name.lower().contains(q)
+            || row.black_name.lower().contains(q)
+        if matches_pin && matches_q {
+            matched.push(mi)
+        }
+        mi = mi + 1u64
+    }
+    matched
 }
 
 /// Computes remaining clock in centiseconds using monotonic anchor subtraction (`think_time_s` + elapsed ns),

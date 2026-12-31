@@ -255,5 +255,5 @@ Browse rendered frames in the [Screens gallery](https://jingyonglee.github.io/jc
 | 179 | `179_desktop_broadcast_paused_server_eval_light` | `DesktopStandard` (1280 × 800) | Green (Light) | Desktop Broadcast Light Paused Primary with Server Eval & Engine Chip |
 | 180 | `180_desktop_broadcast_fault_indigo_no_score` | `DesktopTiled` (780 × 950) | SlateBlue (Dark) | Desktop Broadcast Tiled Dark Slate Fault State & Engine Chip Reachable |
 | 181 | `181_desktop_broadcast_past_page2_light` | `DesktopStandard` (1280 × 800) | Green (Light) | Desktop Broadcast Light Finished/Past Events List |
-| 182 | `182_desktop_broadcast_compact_search_page2` | `DesktopBoundary1279` (1279 × 800) | Green (Dark) | Desktop Compact S3 Broadcast Browser Modal |
-| 183 | `183_desktop_broadcast_boards_41_60_walnut` | `DesktopStandard` (1280 × 800) | Walnut (Dark) | Desktop Broadcast Walnut 103-Board Swiss Window (No Sidebar Clocks) |
+| 182 | `182_desktop_broadcast_compact_search_page2` | `DesktopBoundary1279` (1279 × 800) | Green (Dark) | Desktop Compact S3 Broadcast Browser Modal (Search Page 2) |
+| 183 | `183_desktop_broadcast_boards_41_60_walnut` | `DesktopStandard` (1280 × 800) | Walnut (Dark) | Desktop Broadcast Walnut 103-Board Swiss Window (Boards 41-60) |

@@ -612,8 +612,18 @@ pub fn draw_desktop_compact_inspector(
                         v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
                         v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
                     } else {
+                        let bc_srv_ev: Option<engine.Score> = s.active_broadcast_server_eval()
+                        if bc_srv_ev is .Some(sc) {
+                            v.row("dci_ev_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: kit.desk_tab_active }) { mut v =>
+                                v.text("dci_ev_t", format_desktop_eval_2dp(sc), kit.text_side_active)
+                            }
+                        }
                         v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            let st_txt = if s.engine_paused { "${s.running_engine_label()} · Paused" } else { "${s.running_engine_label()} · Analyzing…" }
+                            let st_txt = if s.engine_paused {
+                                if bc_srv_ev is .Some(_) { "${s.running_engine_label()} · Paused · Broadcast eval" } else { "${s.running_engine_label()} · Paused" }
+                            } else {
+                                "${s.running_engine_label()} · Analyzing…"
+                            }
                             v.text("dci_pv_t", st_txt, kit.text_side_muted)
                         }
                         v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
@@ -1218,20 +1228,7 @@ pub fn draw_desktop_broadcast_browser(mut v: ui.View<Msg>, kit: UiKit, s: BoardA
                 v.text("bc_bemp", "No boards in this round yet.", kit.text_muted)
             } else {
                 // Slice C: bounded 20-row filtered window over ALL boards (reaches all 100+ Swiss boards cleanly)
-                let matched_idxs = Vec.new<u64>()
-                let mi = 0u64
-                while mi < s.broadcast.boards.len() {
-                    let row = s.broadcast.boards[mi]
-                    let is_pinned = s.broadcast.pinned_board_ids.contains(row.board_id)
-                    let matches_pin = !s.broadcast.pinned_only || is_pinned
-                    let matches_q = s.broadcast.search_query.is_empty()
-                        || row.white_name.lower().contains(s.broadcast.search_query.lower())
-                        || row.black_name.lower().contains(s.broadcast.search_query.lower())
-                    if matches_pin && matches_q {
-                        matched_idxs.push(mi)
-                    }
-                    mi = mi + 1u64
-                }
+                let matched_idxs = s.broadcast.filtered_board_indices()
                 let total_m = matched_idxs.len()
                 let page_sz = 20u64
                 let page_off = if total_m == 0u64 {
@@ -1244,10 +1241,18 @@ pub fn draw_desktop_broadcast_browser(mut v: ui.View<Msg>, kit: UiKit, s: BoardA
                 let page_end = std.num.min(page_off + page_sz, total_m)
                 if total_m > page_sz {
                     v.row("bc_bpgr", ui.Box { w: .Fill, h: .Hug, min_h: 26.0, gap: 6.0, align: .Center }) { mut v =>
-                        v.button_styled("bc_bp_prev", "Prev", kit.desk_chip_idle, Msg.BroadcastStepBoardPage { delta: -1i32 })
+                        if page_off > 0u64 {
+                            v.button_styled("bc_bp_prev", "Prev", kit.desk_chip_idle, Msg.BroadcastStepBoardPage { delta: -1i32 })
+                        } else {
+                            v.text("bc_bp_prev_d", "Prev", kit.text_side_muted)
+                        }
                         v.text("bc_bp_rng", "${page_off + 1u64}–${page_end} of ${total_m}", kit.desk_clock_tabular)
                         v.row("bc_bp_sp", ui.Box { w: .Fill, h: .Fixed(1.0) }) { _ => {} }
-                        v.button_styled("bc_bp_next", "Next", kit.desk_chip_idle, Msg.BroadcastStepBoardPage { delta: 1i32 })
+                        if page_end < total_m {
+                            v.button_styled("bc_bp_next", "Next", kit.desk_chip_idle, Msg.BroadcastStepBoardPage { delta: 1i32 })
+                        } else {
+                            v.text("bc_bp_next_d", "Next", kit.text_side_muted)
+                        }
                     }
                 }
                 let active_bid = match s.broadcast.active_board_key() {

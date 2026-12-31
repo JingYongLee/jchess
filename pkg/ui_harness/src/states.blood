@@ -111,6 +111,8 @@ pub struct UiStateSpec {
     pub build_info_preset: u8 = 0u8
     pub byo_preset: u8 = 0u8
     pub privacy_preset: u8 = 0u8
+    /// Optional vertical scroll offset applied after warm-up pass (for scrolling sheets to bottom groups).
+    pub sheet_scroll_dy: f32 = 0.0
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -631,7 +633,7 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
         app.desktop_sidebar_tab = 2u8
         let _ = app.apply_broadcasts_payload("BC_LIST_V3|t1~tata-steel~VGF0YSBTdGVlbCBNYXN0ZXJzIDIwMjY=~r9~round-9~Um91bmQgOQ==~live~1700000000000~0~5~r9~r8,round-8,Um91bmQgOA==,0,1,1700000000000;r9,round-9,Um91bmQgOQ==,1,0,1700086400000|t2~candidates~RklERSBDYW5kaWRhdGVz~r4~round-4~Um91bmQgNA==~finished~1700000000000~1700010000000~5~r4~r4,round-4,Um91bmQgNA==,0,1,1700000000000|t3~norway~Tm9yd2F5IENoZXNz~r1~round-1~Um91bmQgMQ==~upcoming~1700086400000~0~5~r1~r1,round-1,Um91bmQgMQ==,0,0,1700086400000")
         app.broadcast.nav = ui_chess.BroadcastNav.TournamentList
-        if spec.populated_left_drawer >= 4u8 {
+        if spec.populated_left_drawer >= 4u8 && spec.populated_left_drawer != 11u8 {
             app.broadcast.nav = ui_chess.BroadcastNav.RoundBoards {
                 tour_id: "t1",
                 tour_slug: "tata-steel",
@@ -662,9 +664,67 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
                     r_idx = r_idx + 1u64
                 }
                 app.broadcast.pinned_board_ids.push("gm1")
+            } else if spec.populated_left_drawer == 12u8 {
+                // Compact modal search + page 2 (25 matching boards, page_offset=20 -> 21-25 of 25)
+                app.broadcast.boards.clear()
+                let bi = 1u32
+                while bi <= 25u32 {
+                    app.broadcast.boards.push(ui_chess.BroadcastBoardRow {
+                        board_num: bi,
+                        board_id: "sb${bi}",
+                        white_name: "GM Alpha ${bi}",
+                        white_title: "GM",
+                        white_elo: 2650u32 + bi,
+                        white_clock_cs: 360000i64,
+                        black_name: "GM Beta ${bi}",
+                        black_title: "GM",
+                        black_elo: 2620u32 + bi,
+                        black_clock_cs: 350000i64,
+                        status: "*",
+                        white_to_move: true,
+                        think_time_s: 0i64,
+                        anchored_at_ns: 10_000_000_000u64,
+                    })
+                    bi = bi + 1u32
+                }
+                app.broadcast.search_query = "GM"
+                app.broadcast.board_page_offset = 20u64
+            } else if spec.populated_left_drawer == 13u8 {
+                // 103-board Swiss round sliced to Boards 41-60
+                app.broadcast.boards.clear()
+                let bi = 1u32
+                while bi <= 103u32 {
+                    app.broadcast.boards.push(ui_chess.BroadcastBoardRow {
+                        board_num: bi,
+                        board_id: "sw${bi}",
+                        white_name: "Swiss White ${bi}",
+                        white_title: "GM",
+                        white_elo: 2700u32 - bi,
+                        white_clock_cs: 420000i64,
+                        black_name: "Swiss Black ${bi}",
+                        black_title: "IM",
+                        black_elo: 2580u32 - bi,
+                        black_clock_cs: 410000i64,
+                        status: if bi % 3u32 == 0u32 { "1-0" } else { "*" },
+                        white_to_move: (bi % 2u32) == 1u32,
+                        think_time_s: 0i64,
+                        anchored_at_ns: 10_000_000_000u64,
+                    })
+                    bi = bi + 1u32
+                }
+                app.broadcast.board_page_offset = 40u64
             }
+        } else if spec.populated_left_drawer == 11u8 {
+            // Finished / Past tournaments list view
+            app.broadcast.nav = ui_chess.BroadcastNav.TournamentList
+            app.broadcast.filter = ui_chess.BroadcastFilter.Finished
         }
-        if spec.populated_left_drawer == 5u8 || spec.populated_left_drawer == 6u8 || spec.populated_left_drawer == 8u8 {
+        if spec.populated_left_drawer == 5u8
+            || spec.populated_left_drawer == 6u8
+            || spec.populated_left_drawer == 8u8
+            || spec.populated_left_drawer == 9u8
+            || spec.populated_left_drawer == 10u8
+        {
             let breq = app.enter_broadcast_board("r9", "gm1")
             if spec.populated_left_drawer != 8u8 {
                 let pgn_live = "[White \"Carlsen, Magnus\"]\n[Black \"Gukesh, Dommaraju\"]\n[WhiteTitle \"GM\"]\n[BlackTitle \"GM\"]\n[WhiteElo \"2830\"]\n[BlackElo \"2783\"]\n[Result \"*\"]\n\n1. e4 { [%eval 0.25] [%clk 1:30:00] } 1... e5 { [%eval 0.20] [%clk 1:29:45] } 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 { [%eval 0.45] [%clk 1:24:10] } *"
@@ -672,6 +732,17 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
                 if spec.populated_left_drawer == 6u8 {
                     app.update(ui_chess.Msg.StepBack)
                     app.update(ui_chess.Msg.StepBack)
+                } else if spec.populated_left_drawer == 9u8 {
+                    app.broadcast.link = ui_chess.BroadcastLinkState.Live { event_seq: 4u64 }
+                    app.live_analysis.pvs.clear()
+                    app.live_analysis.has_eval = false
+                    app.broadcast.put_eval("r9", "gm1", 1u64, 8u32, engine.Score.Cp { white_cp: 45i32 })
+                } else if spec.populated_left_drawer == 10u8 {
+                    app.broadcast.link = ui_chess.BroadcastLinkState.Live { event_seq: 4u64 }
+                    app.live_analysis.pvs.clear()
+                    app.live_analysis.has_eval = false
+                    app.engine_host_note = "Engine fault: Stockfish exited"
+                    app.desktop_sidebar_open = false
                 }
             }
         }
@@ -2613,6 +2684,7 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
         locale_tag: "de",
         privacy_preset: 2u8,
+        sheet_scroll_dy: 780.0,
     })
     out.push(UiStateSpec {
         id: "178_unfolded_touch_privacy_active_light",
@@ -2623,6 +2695,7 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         board_theme: ui_chess.BoardTheme.Green,
         sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Settings },
         privacy_preset: 3u8,
+        sheet_scroll_dy: 780.0,
     })
     out.push(UiStateSpec {
         id: "179_desktop_broadcast_paused_server_eval_light",
@@ -2634,7 +2707,7 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         position: PositionPreset.SicilianLive,
         engine_paused: true,
         desktop_sidebar_open: true,
-        populated_left_drawer: 5u8,
+        populated_left_drawer: 9u8,
     })
     out.push(UiStateSpec {
         id: "180_desktop_broadcast_fault_indigo_no_score",
@@ -2644,8 +2717,8 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.SlateBlue,
         position: PositionPreset.SicilianLive,
-        desktop_sidebar_open: true,
-        populated_left_drawer: 5u8,
+        desktop_sidebar_open: false,
+        populated_left_drawer: 10u8,
     })
     out.push(UiStateSpec {
         id: "181_desktop_broadcast_past_page2_light",
@@ -2655,27 +2728,27 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         ui_theme: ui.tokens.Theme.Light,
         board_theme: ui_chess.BoardTheme.Green,
         desktop_sidebar_open: true,
-        populated_left_drawer: 4u8,
+        populated_left_drawer: 11u8,
     })
     out.push(UiStateSpec {
         id: "182_desktop_broadcast_compact_search_page2",
-        label: "Desktop Compact S3 Broadcast Browser Modal",
+        label: "Desktop Compact S3 Broadcast Browser Modal (Search Page 2)",
         group: "desktop",
         viewport: ViewportPreset.DesktopBoundary1279,
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.Green,
         sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.BroadcastBrowser },
-        populated_left_drawer: 4u8,
+        populated_left_drawer: 12u8,
     })
     out.push(UiStateSpec {
         id: "183_desktop_broadcast_boards_41_60_walnut",
-        label: "Desktop Broadcast Walnut 103-Board Swiss Window (No Sidebar Clocks)",
+        label: "Desktop Broadcast Walnut 103-Board Swiss Window (Boards 41-60)",
         group: "desktop",
         viewport: ViewportPreset.DesktopStandard,
         ui_theme: ui.tokens.Theme.Dark,
         board_theme: ui_chess.BoardTheme.Walnut,
         desktop_sidebar_open: true,
-        populated_left_drawer: 7u8,
+        populated_left_drawer: 13u8,
     })
 
     out

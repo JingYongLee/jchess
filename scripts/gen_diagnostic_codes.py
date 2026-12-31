@@ -99,6 +99,49 @@ def render_blood(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _extract_quoted_codes(path: Path, anchor: str, closer: str) -> set[str] | None:
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    idx = text.find(anchor)
+    if idx < 0:
+        return None
+    end = text.find(closer, idx)
+    if end < 0:
+        return None
+    block = text[idx:end]
+    import re
+
+    return set(re.findall(r'"([a-z0-9_]+)"', block))
+
+
+def verify_host_allowlists(data: dict[str, Any]) -> list[str]:
+    expected = {item["wire"] for item in data["faults"]} | {
+        item["wire"] for item in data["invariants"] if item["release_eligible"]
+    }
+    errors: list[str] = []
+    targets = [
+        (ROOT / "scripts" / "desktop_host_helper.py", "SENTRY_ALLOWED_FAULTS", "}"),
+        (
+            ROOT / "android" / "app" / "src" / "main" / "java" / "io" / "github" / "jingyonglee" / "jchess" / "SentryController.kt",
+            "ALLOWED_FAULTS",
+            ")",
+        ),
+        (ROOT / "ios" / "Services" / "SentryService.swift", "allowedFaults: Set<String>", "]"),
+    ]
+    for path, anchor, closer in targets:
+        found = _extract_quoted_codes(path, anchor, closer)
+        if found is None:
+            errors.append(f"could not locate {anchor} in {path.relative_to(ROOT)}")
+        elif found != expected:
+            missing = sorted(expected - found)
+            extra = sorted(found - expected)
+            errors.append(
+                f"allowlist drift in {path.relative_to(ROOT)} ({anchor}): missing={missing} extra={extra}"
+            )
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate or check diagnostic_codes_gen.blood")
     ap.add_argument("--check", action="store_true", help="Verify generated output matches on disk")
@@ -114,8 +157,14 @@ def main() -> int:
         if current != rendered:
             print(f"FAIL: {BLOOD_OUT.relative_to(ROOT)} is out of sync; run python3 scripts/gen_diagnostic_codes.py", file=sys.stderr)
             return 1
+        drift = verify_host_allowlists(data)
+        if drift:
+            for err in drift:
+                print(f"FAIL: {err}", file=sys.stderr)
+            return 1
         print(
-            f"OK: diagnostic_codes_gen.blood in sync ({len(data['faults'])} faults, "
+            f"OK: diagnostic_codes_gen.blood + Python/Kotlin/Swift allowlists in sync "
+            f"({len(data['faults'])} faults, "
             f"{len(data['invariants'])} invariants, "
             f"{sum(1 for x in data['invariants'] if x['release_eligible'])} release-eligible)"
         )

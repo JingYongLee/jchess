@@ -650,6 +650,44 @@ priv fn maia2_cache_store(mut jobs: DesktopAsyncJobs, key: str, val: str) {
     jobs.maia2_cache_vals.push(val.clone())
 }
 
+/// Translates `ui_chess` `HostEffect.BleCommand` strings into `jchess-ble-bridge` stdin lines,
+/// matching Android's `MainActivity.dispatchBleCmd` wire format 1:1.
+priv fn translate_desktop_ble_wire_cmd(cmd: str) -> str {
+    if cmd == "PREFLIGHT" || cmd == "CHECK_PREFLIGHT" || cmd == "REQ_PERM" {
+        "CHECK_PREFLIGHT"
+    } else if cmd == "ENABLE_BT" {
+        "ENABLE_BT"
+    } else if cmd == "STOP" || cmd == "DISCONNECT" {
+        "DISCONNECT"
+    } else if cmd == "SCAN" {
+        "SCAN"
+    } else if cmd.starts_with("HOST:") {
+        "HOST|${cmd[5u64..cmd.len()]}"
+    } else if cmd.starts_with("CONNECT:") {
+        "CONNECT|${cmd[8u64..cmd.len()]}"
+    } else if cmd.starts_with("J2:") {
+        "SEND|${cmd[3u64..cmd.len()]}"
+    } else if cmd.starts_with("ACCEPT:") {
+        "SEND|BLE_ACCEPT|${cmd[7u64..cmd.len()]}"
+    } else if cmd.starts_with("READY:") {
+        "SEND|BLE_READY|${cmd[6u64..cmd.len()]}"
+    } else if cmd == "DRAW_OFFER"
+        || cmd == "DRAW_ACCEPT"
+        || cmd == "DRAW_DECLINE"
+        || cmd == "DRAW_REVOKE"
+        || cmd == "TAKEBACK_REQ"
+        || cmd == "TAKEBACK_ACCEPT"
+        || cmd == "RESIGN"
+        || cmd == "REMATCH"
+    {
+        "SEND|BLE_${cmd}"
+    } else if cmd.starts_with("BLE_MOVE") {
+        "SEND|${cmd}"
+    } else {
+        cmd.clone()
+    }
+}
+
 priv fn resolve_ble_bridge_path(assets_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if std.sys.Env.var("JCHESS_BLE_BRIDGE_PATH") is .Some(ov) && !ov.is_empty() && path_exists(ov) {
         return .Some(ov)
@@ -666,8 +704,10 @@ priv fn resolve_ble_bridge_path(assets_dir: str) -> Option<str> needs { std.sys.
     }
     let assets_parent = parent_dir_of(assets_dir)
     if !assets_parent.is_empty() {
-        let b3 = "${assets_parent}/build/jchess-ble-bridge"
+        let b3 = "${assets_parent}/bin/jchess-ble-bridge"
         if path_exists(b3) { return .Some(b3) }
+        let b4 = "${assets_parent}/build/jchess-ble-bridge"
+        if path_exists(b4) { return .Some(b4) }
     }
     .None
 }
@@ -1124,9 +1164,14 @@ pub fn DesktopAsyncJobs.poll(
             }
         }
     }
+    let sentry_check_was_active = jobs.sentry_check.is_some()
     if poll_raw_slot(mut jobs.sentry_check, now_ns) is .Some(payload) {
         let ready = payload.trim() == "SENTRY_READY"
         app.update(ui_chess.Msg.CrashReportingAck { enabled: ready, gen: jobs.sentry_check_gen })
+        changed = true
+    } else if sentry_check_was_active && jobs.sentry_check.is_none() {
+        // Timed out or exited abnormally without output: transition Starting -> Unavailable.
+        app.update(ui_chess.Msg.CrashReportingAck { enabled: false, gen: jobs.sentry_check_gen })
         changed = true
     }
     if poll_raw_slot(mut jobs.sentry_send, now_ns) is .Some(payload) {
@@ -1436,6 +1481,23 @@ pub fn drain_desktop_host_effects(
                 abort_slot(mut jobs.sentry_check)
                 if !enabled {
                     abort_slot(mut jobs.sentry_send)
+                    jobs.sentry_backoff_until_ns = 0u64
+                    // Purge persisted Sentry backoff cache file synchronously on revocation.
+                    let cache_base = match std.sys.Env.var("XDG_CACHE_HOME") {
+                        .Some(c) if !c.is_empty() => c,
+                        _ => match std.sys.Env.var("HOME") {
+                            .Some(h) if !h.is_empty() => "${h}/.cache",
+                            _ => "",
+                        },
+                    }
+                    if !cache_base.is_empty() {
+                        let _ = try {
+                            std.sys.Fs.remove("${cache_base}/jchess/sentry_backoff.txt")?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                    }
                     app.update(ui_chess.Msg.CrashReportingAck { enabled: false, gen })
                     changed = true
                 } else {
@@ -1628,30 +1690,16 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.BleCommand { cmd } => {
-                let wire_cmd = if cmd == "PREFLIGHT" {
-                    "CHECK_PREFLIGHT"
-                } else if cmd.starts_with("HOST:") {
-                    "HOST|${cmd[5u64..cmd.len()]}"
-                } else if cmd.starts_with("CONNECT:") {
-                    "CONNECT|${cmd[8u64..cmd.len()]}"
-                } else if cmd.starts_with("J2:")
-                    || cmd.starts_with("BLE_MOVE")
-                    || cmd.starts_with("ACCEPT:")
-                    || cmd.starts_with("READY:")
-                    || cmd.starts_with("DRAW_")
-                    || cmd.starts_with("REMATCH")
-                    || cmd == "RESIGN"
-                    || cmd == "TAKEBACK"
-                    || cmd == "PING"
-                {
-                    "SEND|${cmd}"
+                if cmd == "DECLINE" {
+                    let _ = send_ble_bridge_line(mut jobs, assets_dir, "SEND|BLE_DECLINE")
+                    let _ = send_ble_bridge_line(mut jobs, assets_dir, "STOP")
                 } else {
-                    cmd.clone()
-                }
-                if !send_ble_bridge_line(mut jobs, assets_dir, wire_cmd) {
-                    if cmd != "STOP" && cmd != "DISCONNECT" {
-                        app.apply_ble_payload("BLE_STATUS|Desktop BLE bridge unavailable (install jchess-ble-bridge)")
-                        changed = true
+                    let wire_cmd = translate_desktop_ble_wire_cmd(cmd)
+                    if !send_ble_bridge_line(mut jobs, assets_dir, wire_cmd) {
+                        if cmd != "STOP" && cmd != "DISCONNECT" {
+                            app.apply_ble_payload("BLE_STATUS|Desktop BLE bridge unavailable (install jchess-ble-bridge)")
+                            changed = true
+                        }
                     }
                 }
             },

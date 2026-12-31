@@ -35,6 +35,7 @@ final class SentryService {
     ]
 
     private static let sharedLock = NSLock()
+    private static let sdkLock = NSLock()
     private static var consentActive = false
     private static var activeDsn = ""
 
@@ -95,13 +96,16 @@ final class SentryService {
 
     @discardableResult
     func setConsent(enabled: Bool) -> Bool {
-        Self.sharedLock.lock()
-        defer { Self.sharedLock.unlock() }
+        Self.sdkLock.lock()
+        defer { Self.sdkLock.unlock() }
 
         if !enabled {
-            // Close gate FIRST so any flush attempted during close() is dropped by beforeSend.
+            // Close gate FIRST under leaf lock so any flush attempted during close() is dropped by beforeSend
+            // without ever acquiring sdkLock (preventing non-reentrant NSLock deadlock).
+            Self.sharedLock.lock()
             Self.consentActive = false
             Self.activeDsn = ""
+            Self.sharedLock.unlock()
             SentrySDK.close()
             _ = purgeIsolatedCache()
             return false
@@ -109,22 +113,34 @@ final class SentryService {
 
         let dsn = resolveDsn()
         guard isValidHttpsDsn(dsn) else {
+            Self.sharedLock.lock()
             Self.consentActive = false
+            Self.sharedLock.unlock()
             return false
         }
 
-        if SentrySDK.isEnabled && Self.activeDsn == dsn {
+        Self.sharedLock.lock()
+        let curDsn = Self.activeDsn
+        Self.sharedLock.unlock()
+
+        if SentrySDK.isEnabled && curDsn == dsn {
+            Self.sharedLock.lock()
             Self.consentActive = true
+            Self.sharedLock.unlock()
             return true
         }
-        if SentrySDK.isEnabled && Self.activeDsn != dsn {
+        if SentrySDK.isEnabled && curDsn != dsn {
+            Self.sharedLock.lock()
             Self.consentActive = false
             Self.activeDsn = ""
+            Self.sharedLock.unlock()
             SentrySDK.close()
         }
 
         guard purgeIsolatedCache() else {
+            Self.sharedLock.lock()
             Self.consentActive = false
+            Self.sharedLock.unlock()
             return false
         }
 
@@ -185,12 +201,16 @@ final class SentryService {
             }
         }
         guard SentrySDK.isEnabled else {
+            Self.sharedLock.lock()
             Self.consentActive = false
             Self.activeDsn = ""
+            Self.sharedLock.unlock()
             return false
         }
+        Self.sharedLock.lock()
         Self.activeDsn = dsn
         Self.consentActive = true
+        Self.sharedLock.unlock()
         return true
     }
 
