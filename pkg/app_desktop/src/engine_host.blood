@@ -126,7 +126,7 @@ pub struct DesktopEngineSlot {
     pub want_normalize: bool = true
     pub synced_minimal: bool = false
     pub want_minimal: bool = false
-    pub synced_lc0_verbose: bool = true
+    pub synced_lc0_verbose: bool = false
     pub want_lc0_verbose: bool = true
     pub synced_weights_path: str = ""
     pub want_weights_path: str = ""
@@ -453,7 +453,7 @@ priv fn sync_primary_slot(
             && host.slots[0u64].budget.can_retry_now(now_ns)
         {
             let bin_path = host.slots[0u64].bin_path.clone()
-            let lc0_gpu = host.caps.vram_mb >= 2048u64
+            let lc0_gpu = host.caps.vram_mb >= 2304u64
             let args = build_primary_args(host, host.slots[0u64].engine_id, app.lc0_weight_path, lc0_gpu)
             let cfg = engine.Config {
                 hash_mb: app.engine_hash_mb,
@@ -480,6 +480,13 @@ priv fn sync_primary_slot(
                 host.slots[0u64].faulted = false
                 host.slots[0u64].status_note = ""
                 host.slots[0u64].last_gen = .None
+                host.slots[0u64].synced_contempt = 0i32
+                host.slots[0u64].synced_normalize = true
+                host.slots[0u64].synced_minimal = false
+                host.slots[0u64].synced_lc0_verbose = false
+                host.slots[0u64].synced_skill = 20u32
+                host.slots[0u64].synced_elo_en = false
+                host.slots[0u64].synced_elo = 2000u32
                 host.slots[0u64].pending_opts_sync = true
                 host.slots[0u64].state_entered_ns = now_ns
                 host.slots[0u64].last_state = engine.State.Starting
@@ -512,7 +519,7 @@ priv fn sync_primary_slot(
     }
     let want_id = app.active_engine_id.clone()
     let bin_path = resolve_kibitzer_bin(want_id, host.primary_bin)
-    let lc0_gpu = host.caps.vram_mb >= 2048u64
+    let lc0_gpu = host.caps.vram_mb >= 2304u64
     let args = build_primary_args(host, want_id, app.lc0_weight_path, lc0_gpu)
     let cfg = engine.Config {
         hash_mb: app.engine_hash_mb,
@@ -545,6 +552,13 @@ priv fn sync_primary_slot(
             host.slots[0u64].faulted = false
             host.slots[0u64].status_note = ""
             host.slots[0u64].last_gen = .None
+            host.slots[0u64].synced_contempt = 0i32
+            host.slots[0u64].synced_normalize = true
+            host.slots[0u64].synced_minimal = false
+            host.slots[0u64].synced_lc0_verbose = false
+            host.slots[0u64].synced_skill = 20u32
+            host.slots[0u64].synced_elo_en = false
+            host.slots[0u64].synced_elo = 2000u32
             host.slots[0u64].synced_weights_path = if want_id == "lc0" { app.lc0_weight_path.clone() } else { "" }
             host.slots[0u64].want_weights_path = host.slots[0u64].synced_weights_path.clone()
             host.slots[0u64].pending_opts_sync = true
@@ -679,11 +693,6 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
         slot.synced_contempt = slot.want_contempt
         send_raw_safe(mut eng, "setoption name Contempt value ${slot.synced_contempt}")
     }
-    if slot.engine_id == "plentychess" && slot.want_normalize != slot.synced_normalize {
-        slot.synced_normalize = slot.want_normalize
-        let n_str = if slot.synced_normalize { "true" } else { "false" }
-        send_raw_safe(mut eng, "setoption name Normalize value ${n_str}")
-    }
     if slot.engine_id == "plentychess" && slot.want_minimal != slot.synced_minimal {
         slot.synced_minimal = slot.want_minimal
         let m_str = if slot.synced_minimal { "true" } else { "false" }
@@ -725,7 +734,7 @@ priv fn sync_kibitzer_slots(
         put_host_eng(mut host, drop_idx, .None)
         let _ = try { let _ = host.slots.pop()?; true } catch { std.NotFound => false }
     }
-    let lc0_gpu = host.caps.vram_mb >= 2048u64
+    let lc0_gpu = host.caps.vram_mb >= 2304u64
     let ki = 0u64
     while ki < app.kibitzers.len() && ki < 3u64 {
         let k = app.kibitzers[ki]
@@ -914,7 +923,7 @@ pub fn DesktopEngineHost.step(
         let eng_opt = take_host_eng(mut host, si)
         if move eng_opt is .Some(eng) {
             if plan.status != engine.SlotStatus.Active {
-                if eng.session.state is engine.State.Searching { .. } {
+                if eng.session.state is engine.State.Searching { .. } || host.slots[si].last_gen.is_some() {
                     stop_safe(mut eng)
                     dirty = true
                 }
@@ -1072,7 +1081,7 @@ pub fn DesktopEngineHost.step(
         let k_eng_opt = take_host_eng(mut host, si2)
         if move k_eng_opt is .Some(eng) {
             if app.engine_paused || lease != engine.Lease.None || plans[si2].status != engine.SlotStatus.Active {
-                if eng.session.state is engine.State.Searching { .. } {
+                if eng.session.state is engine.State.Searching { .. } || host.slots[si2].last_gen.is_some() {
                     stop_safe(mut eng)
                     dirty = true
                 }
@@ -1183,9 +1192,14 @@ pub fn DesktopEngineHost.step(
                                         dirty = true
                                     }
                                 }
-                            } else if !app.is_analysis_suppressed() {
+                            } else if !app.is_analysis_suppressed() && !app.engine_paused {
                                 let ki = idx - 1u64
-                                if ki < app.kibitzers.len() && !eng.session.snapshot.pvs.is_empty() {
+                                if ki < app.kibitzers.len()
+                                    && app.kibitzers[ki].enabled
+                                    && !app.kibitzers[ki].paused_by_lease
+                                    && eng.session.snapshot.gen == app.analysis_inbox.focus_gen
+                                    && !eng.session.snapshot.pvs.is_empty()
+                                {
                                     let top = eng.session.snapshot.pvs[0u64]
                                     app.kibitzers[ki].depth = top.depth
                                     app.kibitzers[ki].eval_cp = match top.score {

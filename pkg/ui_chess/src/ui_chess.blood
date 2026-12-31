@@ -916,6 +916,15 @@ pub fn BoardApp.is_node_reachable(s: BoardApp, node_id: u64, allow_root: bool) -
 }
 
 pub fn BoardApp.is_sheet_kind_valid(s: BoardApp, kind: SheetKind) -> bool {
+    if s.input_modality != InputModality.PointerDesktop {
+        if kind == SheetKind.CommandPalette
+            || kind == SheetKind.GameDatabase
+            || kind == SheetKind.RepertoireTrainer
+            || kind == SheetKind.BroadcastBrowser
+        {
+            return false
+        }
+    }
     match kind {
         SheetKind.MoveContext { node_id } => s.is_node_reachable(node_id, false),
         SheetKind.MoveNote { node_id } => s.is_node_reachable(node_id, true),
@@ -4157,6 +4166,10 @@ pub fn BoardApp.enter_broadcast_board(mut s: BoardApp, round_id: str, board_id: 
     if s.play.is_active() || s.retry_drill.is_active() {
         return s.broadcast.next_req(BroadcastReqKind.BoardPgn, round_id, board_id)
     }
+    // Restore any active SRS drill before stashing durable analysis for broadcast (strict mutual exclusion)
+    if s.active_srs_card_id > 0i64 || s.srs_stashed_doc.is_some() {
+        s.detach_srs_drill(true)
+    }
     if s.broadcast.nav == BroadcastNav.Closed {
         s.broadcast.nav = BroadcastNav.RoundBoards {
             tour_id: "",
@@ -5933,9 +5946,13 @@ priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
     s.play.clock_history.clear()
     s.flipped = human == chess.Side.Black && s.play.opponent != PlayOpponent.PassAndPlay
     match s.play.opponent {
-        PlayOpponent.Stockfish => { s.active_engine_id = "stockfish" },
+        PlayOpponent.Stockfish => {
+            s.active_engine_id = if s.ios_appstore_mit_only { "patricia" } else { "stockfish" }
+        },
         PlayOpponent.Patricia => { s.active_engine_id = "patricia" },
-        PlayOpponent.Berserk => { s.active_engine_id = "berserk" },
+        PlayOpponent.Berserk => {
+            s.active_engine_id = if s.ios_appstore_mit_only { "patricia" } else { "berserk" }
+        },
         _ => {},
     }
     s.chess960 = s.play_draft.chess960
@@ -6493,9 +6510,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(false)
-            }
+            s.detach_transient_sessions(false)
             s.play.mode = AppMode.Analysis
             s.play.result = GameResult.Ongoing
             s.play.ble_match_id = 0u64
@@ -6866,10 +6881,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if index < s.ref_db_games.len() {
                 let pgn = s.ref_db_games[index].pgn.clone()
                 if !pgn.is_empty() {
-                    s.detach_transient_sessions(false)
-                    let _ = s.import_pgn(pgn)
-                    if s.sheet == (SheetState.Open { kind: SheetKind.GameDatabase }) {
-                        s.close_desktop_sidebar()
+                    let valid = try { let _ = chess.parse_pgn(pgn)?; true } catch { chess.FenError { .. } => false, chess.NotationError { .. } => false }
+                    if valid {
+                        s.detach_transient_sessions(false)
+                        let _ = s.import_pgn(pgn)
+                        if s.sheet == (SheetState.Open { kind: SheetKind.GameDatabase }) {
+                            s.close_desktop_sidebar()
+                        }
                     }
                 }
             }
@@ -7455,6 +7473,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.OpenContextMenu { target, x, y, by_keyboard } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
             let cloned_target = match target {
                 ContextTarget.MoveNode { node_id } => ContextTarget.MoveNode { node_id },
                 ContextTarget.PvLine { rank, moves_uci, moves_san } => {
@@ -7651,9 +7672,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.CopyGameTabPgn { index } => {
             s.context_menu = .None
             if index < s.game_tabs.len() {
-                let is_live_active = index == s.active_game_tab && !s.broadcast.is_active() && s.srs_stashed_doc.is_none()
-                let pgn = if is_live_active {
-                    chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                let pgn = if index == s.active_game_tab {
+                    match s.broadcast.stashed_doc {
+                        .Some(st) => st.pgn.clone(),
+                        .None => match s.srs_stashed_doc {
+                            .Some(st) => st.pgn.clone(),
+                            .None => chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+                        },
+                    }
                 } else {
                     let raw = s.game_tabs[index].pgn.clone()
                     if raw.is_empty() { "*" } else { raw }
@@ -7669,7 +7695,19 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.save_current_game_record()
                 } else {
                     let tab = s.game_tabs[index]
-                    let pgn = if tab.pgn.is_empty() { "*" } else { tab.pgn.clone() }
+                    let pgn = if index == s.active_game_tab {
+                        match s.broadcast.stashed_doc {
+                            .Some(st) => st.pgn.clone(),
+                            .None => match s.srs_stashed_doc {
+                                .Some(st) => st.pgn.clone(),
+                                .None => if tab.pgn.is_empty() { "*" } else { tab.pgn.clone() },
+                            },
+                        }
+                    } else if tab.pgn.is_empty() {
+                        "*"
+                    } else {
+                        tab.pgn.clone()
+                    }
                     let title = if tab.title.is_empty() { "Game ${index + 1u64}" } else { tab.title.clone() }
                     let ply_count = 0u32
                     let res_tag = "*"
@@ -8015,6 +8053,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.chesscom_status = ChessComLoadStatus.Ready
         },
         Msg.ChessComPlayPosMove { index } => {
+            if s.is_analysis_suppressed() {
+                return
+            }
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
@@ -8070,6 +8111,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     if s.play.is_active() && s.play.result == GameResult.Ongoing {
                         s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.OpenChessComGame { index } }
                     } else {
+                        s.detach_transient_sessions(false)
                         let _ = s.import_pgn(g.pgn.clone())
                         s.close_all_sheets()
                     }
@@ -8276,14 +8318,15 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(false)
-            }
             if index < s.saved_games.len() {
                 let pgn = s.saved_games[index].pgn.clone()
-                if s.import_pgn(pgn) {
-                    s.play.mode = AppMode.Analysis
-                    s.close_all_sheets()
+                let valid = try { let _ = chess.parse_pgn(pgn)?; true } catch { chess.FenError { .. } => false, chess.NotationError { .. } => false }
+                if valid {
+                    s.detach_transient_sessions(false)
+                    if s.import_pgn(pgn) {
+                        s.play.mode = AppMode.Analysis
+                        s.close_all_sheets()
+                    }
                 }
             }
         },
@@ -8293,10 +8336,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             if index < s.saved_games.len() {
                 let pgn = s.saved_games[index].pgn.clone()
-                if s.import_pgn(pgn) {
-                    s.play.mode = AppMode.Analysis
-                    s.close_all_sheets()
-                    s.update(Msg.RunGameReview)
+                let valid = try { let _ = chess.parse_pgn(pgn)?; true } catch { chess.FenError { .. } => false, chess.NotationError { .. } => false }
+                if valid {
+                    s.detach_transient_sessions(false)
+                    if s.import_pgn(pgn) {
+                        s.play.mode = AppMode.Analysis
+                        s.close_all_sheets()
+                        s.update(Msg.RunGameReview)
+                    }
                 }
             }
         },
@@ -8662,6 +8709,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.close_all_sheets()
         },
         Msg.PlaySelectOpponent { opp } => {
+            if s.ios_appstore_mit_only && (opp == PlayOpponent.Stockfish || opp == PlayOpponent.Berserk) {
+                return
+            }
             s.play_draft.opponent = opp
         },
         Msg.PlaySelectSide { side } => {
@@ -8732,8 +8782,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else if mode == 2u8 {
                 s.play_draft.opponent = PlayOpponent.BluetoothPeer
                 s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
-            } else if s.play_draft.opponent == PlayOpponent.PassAndPlay || s.play_draft.opponent == PlayOpponent.BluetoothPeer {
-                s.play_draft.opponent = PlayOpponent.Stockfish
+            } else if s.play_draft.opponent == PlayOpponent.PassAndPlay
+                || s.play_draft.opponent == PlayOpponent.BluetoothPeer
+                || (s.ios_appstore_mit_only && (s.play_draft.opponent == PlayOpponent.Stockfish || s.play_draft.opponent == PlayOpponent.Berserk))
+            {
+                s.play_draft.opponent = if s.ios_appstore_mit_only { PlayOpponent.Patricia } else { PlayOpponent.Stockfish }
             }
         },
         Msg.PlaySetStep { step } => {
@@ -13457,18 +13510,28 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     if is_wide_ps {
                                         v.row("ps_o_wide", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
                                             v.button_styled("po_m", "Maia-2", if dr.opponent == PlayOpponent.Maia2 { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Maia2 })
-                                            v.button_styled("po_sf", "Stockfish", if dr.opponent == PlayOpponent.Stockfish { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+                                            if !s.ios_appstore_mit_only {
+                                                v.button_styled("po_sf", "Stockfish", if dr.opponent == PlayOpponent.Stockfish { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+                                            }
                                             v.button_styled("po_p", "Patricia", if dr.opponent == PlayOpponent.Patricia { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Patricia })
-                                            v.button_styled("po_b", "Berserk", if dr.opponent == PlayOpponent.Berserk { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Berserk })
+                                            if !s.ios_appstore_mit_only {
+                                                v.button_styled("po_b", "Berserk", if dr.opponent == PlayOpponent.Berserk { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Berserk })
+                                            }
                                         }
                                     } else {
                                         v.row("ps_o1", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
                                             v.button_styled("po_m", "Maia-2", if dr.opponent == PlayOpponent.Maia2 { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Maia2 })
-                                            v.button_styled("po_sf", "Stockfish", if dr.opponent == PlayOpponent.Stockfish { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+                                            if !s.ios_appstore_mit_only {
+                                                v.button_styled("po_sf", "Stockfish", if dr.opponent == PlayOpponent.Stockfish { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+                                            } else {
+                                                v.button_styled("po_p", "Patricia", if dr.opponent == PlayOpponent.Patricia { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Patricia })
+                                            }
                                         }
-                                        v.row("ps_o2", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
-                                            v.button_styled("po_p", "Patricia", if dr.opponent == PlayOpponent.Patricia { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Patricia })
-                                            v.button_styled("po_b", "Berserk", if dr.opponent == PlayOpponent.Berserk { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Berserk })
+                                        if !s.ios_appstore_mit_only {
+                                            v.row("ps_o2", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center }) { mut v =>
+                                                v.button_styled("po_p", "Patricia", if dr.opponent == PlayOpponent.Patricia { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Patricia })
+                                                v.button_styled("po_b", "Berserk", if dr.opponent == PlayOpponent.Berserk { kit.base.selected_card } else { kit.btn_default }, Msg.PlaySelectOpponent { opp: PlayOpponent.Berserk })
+                                            }
                                         }
                                     }
                                     let opp_cue = match dr.opponent {

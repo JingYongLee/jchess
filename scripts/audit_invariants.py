@@ -32,6 +32,9 @@ def check_font_face_bindings() -> None:
     missing = sorted(used_faces - bound_faces)
     if missing:
         fail(f"Unbound ui.FACE_* slots in pkg/app_android/src/app_android.blood: {', '.join(missing)}")
+    for slot_off in (6, 7, 8, 9, 10):
+        if f"ui.FACE_USER + {slot_off}u8" not in android_src:
+            fail(f"Missing explicit ui.FACE_USER + {slot_off}u8 font binding in pkg/app_android/src/app_android.blood")
 
     # Verify every bound font asset file exists under assets/
     for rel_font in re.findall(r'\(\s*ui\.FACE_[A-Z_]+(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', android_src):

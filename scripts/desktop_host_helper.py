@@ -1453,8 +1453,9 @@ def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str, mode: 
     target = _weights_dir() / spec[0]
     if mode == "blitz":
         blitz_target = _weights_dir() / "maia2_blitz.onnx"
-        if blitz_target.exists() and blitz_target.stat().st_size > 0:
-            target = blitz_target
+        if not blitz_target.exists() or blitz_target.stat().st_size == 0:
+            return "MAIA2_ERROR|Maia-2 Blitz weights not installed"
+        target = blitz_target
     if not target.exists() or target.stat().st_size == 0:
         return "MAIA2_UNAVAILABLE"
     if len(bits) != 1152:

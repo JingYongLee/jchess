@@ -142,6 +142,10 @@ final class EngineSupervisor {
                 buf[min(n, buf.count - 1)] = 0
                 let line = String(cString: buf)
                 if !line.isEmpty {
+                    self.lock.lock()
+                    let stillAlive = self.readerRunning && self.epoch == myEpoch
+                    self.lock.unlock()
+                    if !stillAlive { break }
                     self.onLine?("UCI_LINE|\(myEpoch)|\(line)")
                 }
             }
@@ -159,9 +163,8 @@ final class EngineSupervisor {
     }
 
     @objc private func handleMemoryWarning() {
-        // UCI spec forbids setoption while searching: stop active search first.
+        // UCI spec forbids setoption while searching: stop active search only.
         sendCommand("stop\n")
-        sendCommand("setoption name Hash value 16\n")
     }
 
     @objc private func handleDidEnterBackground() {

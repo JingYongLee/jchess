@@ -2671,6 +2671,7 @@ test "phase1_perf_100ply_cursor_nav_zero_doc_dirty_and_batched_pv_moves" {
 test "phase2_desktop_correctness_settings_tabs_context_saved_and_play_guard" {
     // 1. Gameplay settings category (7u8) is accepted without clamping to 0
     let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
     assert app.game_tabs.len() == 1u64
     app.update(Msg.SelectSettingsCategory { cat: 7u8 })
     assert app.settings_category == 7u8
@@ -4307,4 +4308,67 @@ test "slice10_ios_appstore_mit_engine_filter" {
     assert app.active_engine_id == "maia2"
     app.update(Msg.SelectEngineIndex { idx: 2u64 })
     assert app.active_engine_id == "patricia"
+
+    // PlaySetup opponent selection & PlaySetHubMode enforce AppStoreMit
+    app.play_draft.opponent = PlayOpponent.Patricia
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Stockfish })
+    assert app.play_draft.opponent == PlayOpponent.Patricia
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Berserk })
+    assert app.play_draft.opponent == PlayOpponent.Patricia
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Maia2 })
+    assert app.play_draft.opponent == PlayOpponent.Maia2
+    app.play_draft.opponent = PlayOpponent.Stockfish
+    app.update(Msg.PlaySetHubMode { mode: 0u8 })
+    assert app.play_draft.opponent == PlayOpponent.Patricia
+}
+
+test "remediation_srs_broadcast_mutual_exclusion_and_touch_firewall" {
+    // 1. TouchMobile rejects push_sheet(CommandPalette/GameDatabase/etc.) and OpenContextMenu
+    let mob = BoardApp.new()
+    mob.input_modality = InputModality.TouchMobile
+    mob.open_sheet_root(SheetKind.Settings)
+    mob.push_sheet(SheetKind.CommandPalette)
+    assert mob.sheet == (SheetState.Open { kind: SheetKind.Settings })
+    mob.push_sheet(SheetKind.BroadcastBrowser)
+    assert mob.sheet == (SheetState.Open { kind: SheetKind.Settings })
+    mob.update(Msg.OpenContextMenu { target: ContextTarget.MoveNode { node_id: 0u64 }, x: 100.0, y: 100.0, by_keyboard: false })
+    assert mob.context_menu.is_none()
+
+    // 2. Entering a broadcast board while SRS drill is active restores user doc first (no double-stash)
+    let desk = BoardApp.new()
+    desk.input_modality = InputModality.PointerDesktop
+    let _ = desk.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    let orig_len = desk.tree.nodes.len()
+    desk.repertoire_cards.push(RepertoireCard {
+        id: 77i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "d2d4",
+        expected_san: "d4",
+        line_name: "d4 test",
+        for_white: true,
+        srs_level: 0u32,
+    })
+    desk.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    assert desk.active_srs_card_id == 77i64 && desk.srs_stashed_doc.is_some()
+    desk.broadcast.nav = BroadcastNav.RoundBoards {
+        tour_id: "t1",
+        tour_slug: "t1",
+        tour_name: "Tour",
+        round_id: "r1",
+        round_slug: "r1",
+        round_name: "R1",
+    }
+    desk.broadcast.boards.push(BroadcastBoardRow {
+        board_id: "b1",
+        board_num: 1u32,
+        white_name: "W",
+        black_name: "B",
+    })
+    let _ = desk.enter_broadcast_board("r1", "b1")
+    assert desk.active_srs_card_id == 0i64
+    assert desk.srs_stashed_doc.is_none()
+    assert desk.broadcast.is_active()
+    // Leaving broadcast restores original 1. e4 e5 2. Nf3 Nc6 tree, NOT the SRS drill position
+    desk.detach_broadcast_session(true)
+    assert desk.tree.nodes.len() == orig_len
 }

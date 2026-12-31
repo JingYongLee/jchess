@@ -1425,7 +1425,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun postSecondaryPointer(v: BloodView, phase: Int, ev: MotionEvent) {
-        v.getLocationInWindow(bloodViewWinLoc)
+        v.getLocationOnScreen(bloodViewWinLoc)
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val localX = ev.rawX - bloodViewWinLoc[0].toFloat()
         val localY = ev.rawY - bloodViewWinLoc[1].toFloat()
@@ -1470,8 +1470,10 @@ class MainActivity : ComponentActivity() {
             val isSecDown = action == MotionEvent.ACTION_DOWN &&
                 (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
             if (isSecDown) {
-                secondaryPointerActive = true
-                postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                if (!secondaryPointerActive) {
+                    secondaryPointerActive = true
+                    postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                }
                 return true
             }
             if (secondaryPointerActive) {
@@ -1495,8 +1497,10 @@ class MainActivity : ComponentActivity() {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_BUTTON_PRESS -> {
                     if (ev.actionButton == MotionEvent.BUTTON_SECONDARY) {
-                        secondaryPointerActive = true
-                        postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                        if (!secondaryPointerActive) {
+                            secondaryPointerActive = true
+                            postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                        }
                         return true
                     }
                 }

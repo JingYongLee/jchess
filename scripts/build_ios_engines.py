@@ -52,6 +52,8 @@ def verify_ipa_flavor_compliance(ipa_path: Path, flavor: str) -> None:
             if any(marker in n for marker in GPL_IOS_FRAMEWORK_MARKERS)
             or n.endswith(".nnue")
             or n.endswith(".pb.gz")
+            or n.endswith(".nn")
+            or n.endswith(".bin")
         ]
         if forbidden:
             raise RuntimeError(
