@@ -2,7 +2,7 @@ namespace i18n
 
 test "locale_bcp47_endonym_and_parsing" {
     let locs = Locale.selectable()
-    assert locs.len() == 6u64
+    assert locs.len() == 8u64
     let i = 0u64
     while i < locs.len() {
         let loc = locs[i]
@@ -16,6 +16,9 @@ test "locale_bcp47_endonym_and_parsing" {
     assert Locale.from_bcp47("fr-CA") == Locale.Fr
     assert Locale.from_bcp47("es-419") == Locale.Es
     assert Locale.from_bcp47("it-CH") == Locale.It
+    assert Locale.from_bcp47("ru_RU.UTF-8") == Locale.Ru
+    assert Locale.from_bcp47("uk-UA") == Locale.Uk
+    assert Locale.Ru.uses_cyrillic() && Locale.Uk.uses_cyrillic() && !Locale.En.uses_cyrillic()
     assert Locale.from_bcp47("en-XA") == Locale.Pseudo
     assert Locale.from_bcp47("pseudo") == Locale.Pseudo
     assert Locale.from_bcp47("ja-JP") == Locale.En
@@ -34,23 +37,36 @@ test "cldr_plural_rules_for_tier1" {
     assert plural_category(Locale.PtBr, 1i64) == PluralCategory.One
     assert plural_category(Locale.De, 0i64) == PluralCategory.Other
     assert plural_category(Locale.De, -1i64) == PluralCategory.One
-    let _f = PluralCategory.Few
-    let _m = PluralCategory.Many
-    assert _f != _m
+    // East Slavic 3-form CLDR cardinal rules (ru / uk)
+    assert plural_category(Locale.Ru, 0i64) == PluralCategory.Many
+    assert plural_category(Locale.Ru, 1i64) == PluralCategory.One
+    assert plural_category(Locale.Ru, 2i64) == PluralCategory.Few
+    assert plural_category(Locale.Ru, 4i64) == PluralCategory.Few
+    assert plural_category(Locale.Ru, 5i64) == PluralCategory.Many
+    assert plural_category(Locale.Ru, 11i64) == PluralCategory.Many
+    assert plural_category(Locale.Ru, 12i64) == PluralCategory.Many
+    assert plural_category(Locale.Ru, 14i64) == PluralCategory.Many
+    assert plural_category(Locale.Ru, 21i64) == PluralCategory.One
+    assert plural_category(Locale.Uk, 22i64) == PluralCategory.Few
+    assert plural_category(Locale.Uk, 25i64) == PluralCategory.Many
+    assert plural_category(Locale.Uk, 111i64) == PluralCategory.Many
+    assert plural_category(Locale.Uk, 112i64) == PluralCategory.Many
 }
 
 test "all_domains_and_fmt_helpers_non_empty_across_locales" {
-    let all_locs: [Locale; 7] = [
+    let all_locs: [Locale; 9] = [
         Locale.En,
         Locale.Es,
         Locale.Fr,
         Locale.De,
         Locale.PtBr,
         Locale.It,
+        Locale.Ru,
+        Locale.Uk,
         Locale.Pseudo,
     ]
     let li = 0u64
-    while li < 7u64 {
+    while li < 9u64 {
         let loc = all_locs[li]
         assert !t_common(loc, CommonKey.Done).is_empty()
         assert !t_play(loc, PlayKey.PlayGame).is_empty()
@@ -106,6 +122,13 @@ test "move_notation_fan_san_localized_spoken_and_import_normalize" {
     assert format_san_display("Bg5", Locale.PtBr, MoveNotation.LocalizedSan) == "Bg5"
     assert format_san_display("Nc3", Locale.It, MoveNotation.LocalizedSan) == "Cc3"
     assert format_san_display("O-O", Locale.De, MoveNotation.LocalizedSan) == "O-O"
+    // Russian & Ukrainian Cyrillic LocalizedSan (Ru: Л, Uk: Т for Rook)
+    assert format_san_display("Kd2", Locale.Ru, MoveNotation.LocalizedSan) == "Крd2"
+    assert format_san_display("Re1+", Locale.Ru, MoveNotation.LocalizedSan) == "Лe1+"
+    assert format_san_display("Re1+", Locale.Uk, MoveNotation.LocalizedSan) == "Тe1+"
+    assert format_san_display("Nf3", Locale.Uk, MoveNotation.LocalizedSan) == "Кf3"
+    assert normalize_localized_san_token("Тe1+", Locale.Uk) == "Re1+"
+    assert normalize_localized_san_token("Крd2", Locale.Ru) == "Kd2"
 
     // Line formatting
     assert format_san_line_display("1. Nf3 d5 2. c4 e6 3. e8=Q+", Locale.En, MoveNotation.Fan) == "1. ♘f3 d5 2. c4 e6 3. e8=♕+"

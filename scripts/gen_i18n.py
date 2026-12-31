@@ -32,6 +32,8 @@ LOCALES: tuple[tuple[str, str, str, str], ...] = (
     ("de", "De", "de", "Deutsch"),
     ("pt-BR", "PtBr", "pt_br", "Português (Brasil)"),
     ("it", "It", "it", "Italiano"),
+    ("ru", "Ru", "ru", "Русский"),
+    ("uk", "Uk", "uk", "Українська"),
 )
 
 # Verified present in all 4 bundled Outfit TTF weights (outfit_common).
@@ -212,16 +214,24 @@ def render_i18n_core(
     lines.append('    if norm.starts_with("de") { return Locale.De }')
     lines.append('    if norm.starts_with("pt") { return Locale.PtBr }')
     lines.append('    if norm.starts_with("it") { return Locale.It }')
+    lines.append('    if norm.starts_with("ru") { return Locale.Ru }')
+    lines.append('    if norm.starts_with("uk") { return Locale.Uk }')
     lines.append("    Locale.En")
     lines.append("}")
     lines.append("")
 
-    lines.append("pub fn Locale.selectable() -> [Locale; 6] {")
-    lines.append("    [Locale.En, Locale.Es, Locale.Fr, Locale.De, Locale.PtBr, Locale.It]")
+    sel_variants = ", ".join(f"Locale.{variant}" for _b, variant, _s, _e in LOCALES)
+    lines.append(f"pub fn Locale.selectable() -> [Locale; {len(LOCALES)}] {{")
+    lines.append(f"    [{sel_variants}]")
     lines.append("}")
     lines.append("")
 
-    lines.append("/// CLDR cardinal plural categories (Few/Many scaffolded for future Slavic/Arabic locales).")
+    lines.append("pub fn Locale.uses_cyrillic(l: Locale) -> bool {")
+    lines.append("    l == Locale.Ru || l == Locale.Uk")
+    lines.append("}")
+    lines.append("")
+
+    lines.append("/// CLDR cardinal plural categories (including East Slavic 3-form rules for ru/uk).")
     lines.append("@derive(Copy, Eq, Hash, Show)")
     lines.append("pub enum PluralCategory {")
     lines.append("    One")
@@ -234,6 +244,17 @@ def render_i18n_core(
     lines.append("    let abs_n = if n < 0i64 { -n } else { n }")
     lines.append("    match loc {")
     lines.append("        Locale.Fr | Locale.PtBr => if abs_n == 0i64 || abs_n == 1i64 { PluralCategory.One } else { PluralCategory.Other },")
+    lines.append("        Locale.Ru | Locale.Uk => {")
+    lines.append("            let m10 = abs_n % 10i64")
+    lines.append("            let m100 = abs_n % 100i64")
+    lines.append("            if m10 == 1i64 && m100 != 11i64 {")
+    lines.append("                PluralCategory.One")
+    lines.append("            } else if m10 >= 2i64 && m10 <= 4i64 && (m100 < 12i64 || m100 > 14i64) {")
+    lines.append("                PluralCategory.Few")
+    lines.append("            } else {")
+    lines.append("                PluralCategory.Many")
+    lines.append("            }")
+    lines.append("        },")
     lines.append("        _ => if abs_n == 1i64 { PluralCategory.One } else { PluralCategory.Other },")
     lines.append("    }")
     lines.append("}")

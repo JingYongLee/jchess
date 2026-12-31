@@ -28,32 +28,32 @@ def check_font_face_bindings() -> None:
         used_faces.update(re.findall(r"\bui\.FACE_[A-Z_]+\b", p.read_text()))
 
     android_src = (ROOT / "pkg/app_android/src/app_android.blood").read_text()
-    bound_faces = set(re.findall(r"\(\s*(ui\.FACE_[A-Z_]+)\s*,\s*\"[^\"]+\"", android_src))
+    bound_faces = set(re.findall(r"\(\s*(ui\.FACE_[A-Z_]+)(?:\s*\+\s*\d+u8)?\s*,\s*\"[^\"]+\"", android_src))
     missing = sorted(used_faces - bound_faces)
     if missing:
         fail(f"Unbound ui.FACE_* slots in pkg/app_android/src/app_android.blood: {', '.join(missing)}")
 
     # Verify every bound font asset file exists under assets/
-    for rel_font in re.findall(r'\(\s*ui\.FACE_[A-Z_]+\s*,\s*"([^"]+)"', android_src):
+    for rel_font in re.findall(r'\(\s*ui\.FACE_[A-Z_]+(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', android_src):
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             fail(f"Missing font asset referenced by app_android.blood: assets/{rel_font}")
 
-    # Verify Desktop registers all 7 bundled TTFs into ui.FACE_USER + 0..6
+    # Verify Desktop registers all 11 bundled TTFs into ui.FACE_USER + 0..10
     desktop_src = (ROOT / "pkg/app_desktop/src/app_desktop.blood").read_text()
     desk_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', desktop_src)
-    if len(desk_fonts) < 7:
-        fail(f"Expected 7 ui.FACE_USER font bindings in pkg/app_desktop/src/app_desktop.blood, found {len(desk_fonts)}")
+    if len(desk_fonts) < 11:
+        fail(f"Expected 11 ui.FACE_USER font bindings in pkg/app_desktop/src/app_desktop.blood, found {len(desk_fonts)}")
     for rel_font in desk_fonts:
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             fail(f"Missing font asset referenced by app_desktop.blood: assets/{rel_font}")
 
-    # Verify iOS registers all 7 bundled TTFs into ui.FACE_USER + 0..6
+    # Verify iOS registers all 11 bundled TTFs into ui.FACE_USER + 0..10
     ios_src = (ROOT / "pkg/app_ios/src/app_ios.blood").read_text()
     ios_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', ios_src)
-    if len(ios_fonts) < 7:
-        fail(f"Expected 7 ui.FACE_USER font bindings in pkg/app_ios/src/app_ios.blood, found {len(ios_fonts)}")
+    if len(ios_fonts) < 11:
+        fail(f"Expected 11 ui.FACE_USER font bindings in pkg/app_ios/src/app_ios.blood, found {len(ios_fonts)}")
     for rel_font in ios_fonts:
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
@@ -226,6 +226,10 @@ def check_ui_glyph_coverage() -> None:
         ROOT / "assets/fonts/ibm_plex_mono_regular.ttf",
         ROOT / "assets/fonts/ibm_plex_mono_bold.ttf",
         ROOT / "assets/fonts/jchess_figurine.ttf",
+        ROOT / "assets/fonts/ibm_plex_sans_regular.ttf",
+        ROOT / "assets/fonts/ibm_plex_sans_medium.ttf",
+        ROOT / "assets/fonts/ibm_plex_sans_semibold.ttf",
+        ROOT / "assets/fonts/ibm_plex_sans_bold.ttf",
     ]
     font_cps: list[tuple[str, set[int]]] = []
     for fpath in fonts:
@@ -235,8 +239,10 @@ def check_ui_glyph_coverage() -> None:
             return
         font_cps.append((fpath.name, cps))
 
-    # Outfit weights must cover all UI string literals; chess figurines U+2654..U+265F are covered by jchess_figurine.ttf.
+    # Outfit weights cover all Latin UI literals; IBM Plex Sans weights cover Cyrillic locales (ru, uk) & endonyms;
+    # chess figurines U+2654..U+265F are covered by jchess_figurine.ttf.
     outfit_common = set.intersection(*(cps for name, cps in font_cps if name.startswith("outfit_")))
+    plex_sans_common = set.intersection(*(cps for name, cps in font_cps if name.startswith("ibm_plex_sans_")))
     figurine_cps = next(cps for name, cps in font_cps if name == "jchess_figurine.ttf")
     for cp in range(0x2654, 0x2660):
         if cp not in figurine_cps:
@@ -249,6 +255,7 @@ def check_ui_glyph_coverage() -> None:
         for p in sorted((ROOT / "pkg" / pkg / "src").glob("*.blood")):
             if p.name.endswith("_tests.blood"):
                 continue
+            is_cyrillic_table = pkg == "i18n" and p.name in ("loc_ru.blood", "loc_uk.blood")
             for lineno, line in enumerate(p.read_text().splitlines(), 1):
                 code = line.split("//", 1)[0]
                 for m in str_lit_re.finditer(code):
@@ -256,14 +263,18 @@ def check_ui_glyph_coverage() -> None:
                         cp = ord(ch)
                         if cp < 128:
                             continue
-                        if pkg == "i18n" and p.name == "notation.blood" and (0x2654 <= cp <= 0x265F or 0x0400 <= cp <= 0x04FF):
+                        if pkg == "i18n" and p.name == "notation.blood" and 0x2654 <= cp <= 0x265F:
+                            continue
+                        if is_cyrillic_table or (pkg == "i18n" and p.name in ("i18n.blood", "notation.blood") and 0x0400 <= cp <= 0x04FF):
+                            if cp not in plex_sans_common:
+                                missing.append(f"{pkg}/{p.name}:{lineno} U+{cp:04X} (missing from ibm_plex_sans)")
                             continue
                         if cp not in outfit_common:
                             missing.append(f"{pkg}/{p.name}:{lineno} U+{cp:04X}")
     if missing:
-        fail(f"UI string literals use glyphs missing from bundled Outfit TTF weights (tofu box): {missing[:5]}")
+        fail(f"UI string literals use glyphs missing from bundled TTF weights (tofu box): {missing[:5]}")
         return
-    print(f"OK: all UI string literals across {len(ui_pkgs)} UI packages covered by all {len(fonts)} bundled TTF fonts ({len(outfit_common)} common Outfit glyphs)")
+    print(f"OK: all UI string literals across {len(ui_pkgs)} UI packages covered by all {len(fonts)} bundled TTF fonts ({len(outfit_common)} Outfit + {len(plex_sans_common)} IBM Plex Sans glyphs)")
 
 
 def check_piece_svg_assets() -> None:

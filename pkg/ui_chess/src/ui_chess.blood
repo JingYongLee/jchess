@@ -10979,18 +10979,32 @@ priv fn draw_language_settings(
             }
         }
         let choices = i18n.Locale.selectable()
+        let pal = palette_for(s.board_theme, s.surface_mode)
+        let cyr_pri_st = v.style(ui.Style {
+            color: .Some(ui.Color.from_rgb(pal.ink_primary, 1.0)),
+            font: ui.Font { face: ui.FACE_USER + 8u8, size_pt: 13.5, explicit_face: true },
+        })
+        let cyr_act_st = v.style(ui.Style {
+            color: .Some(ui.Color.from_rgb(pal.accent, 1.0)),
+            font: ui.Font { face: ui.FACE_USER + 9u8, size_pt: 13.5, explicit_face: true },
+        })
         let li = 0u64
-        while li < 6u64 {
+        while li < choices.len() {
             let opt = choices[li]
             let is_sel = match s.locale_override {
                 .Some(ov) => ov == opt,
                 .None => false,
             }
+            let lbl_st = if opt.uses_cyrillic() {
+                if is_sel { cyr_act_st } else { cyr_pri_st }
+            } else {
+                if is_sel { kit.text_side_active } else { kit.text_primary }
+            }
             draw_hairline(mut v, kit, "lang_hl_${li}")
             v.row("lang_opt_${li}", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                 v.on_click(Msg.SetLocaleOverride { loc: .Some(opt) })
                 v.row("lang_opt_l_${li}", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("lang_opt_t_${li}", opt.endonym(), if is_sel { kit.text_side_active } else { kit.text_primary })
+                    v.text("lang_opt_t_${li}", opt.endonym(), lbl_st)
                 }
                 if is_sel {
                     v.text("lang_opt_chk_${li}", i18n.t_common(loc, i18n.CommonKey.Active), kit.text_side_active)
@@ -11010,7 +11024,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let vp_h: f32 = if live_vh > 0.0 { live_vh } else { s.viewport_h }
 
     let pal = palette_for(s.board_theme, s.surface_mode)
-    let faces = if s.desktop_fonts_bound { ui_kit.FontFaces.bundled_user() } else { ui_kit.FontFaces.defaults() }
+    let faces = ui_kit.FontFaces.for_locale(s.active_locale(), s.desktop_fonts_bound)
     let kit = UiKit.build_with_faces_and_notation(mut v, pal, faces, s.move_notation == i18n.MoveNotation.Fan, s.active_locale())
     let pos = s.current_position()
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
