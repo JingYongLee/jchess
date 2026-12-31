@@ -3499,3 +3499,19 @@ test "p0_2_repertoire_practice_preserves_active_document_and_storage_snapshot" {
     assert app.tree.cursor == 4u64
     assert chess.export_pgn(app.tree, "*").contains("Bb5")
 }
+
+test "p0_3_timeout_adjudication_fide_art69_bare_king_draws_on_opponent_flag" {
+    let app = BoardApp.new()
+    // Bare White King vs Black King + Queen, Black to move (valid non-check position)
+    assert app.import_fen("4k3/8/8/8/8/3q4/8/4K3 b - - 0 1")
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.PassAndPlay
+    app.play.result = GameResult.Ongoing
+    app.play.tc = TimeControl { base_ms: 1000i64, bonus_ms: 0i64, bonus_mode: BonusMode.Fischer }
+    app.play.clock = ClockState.for_tc(app.play.tc)
+    app.play.clock.black_ms = 50i64
+    app.play.clock.last_tick_ns = 1_000_000_000u64
+    // Advance 200ms -> Black flags! Under FIDE Art. 6.9, bare White King cannot mate -> Draw (reason 6u8)!
+    let _ = app.advance_play_time(1_200_000_000u64, 200i64)
+    assert app.play.result == GameResult.Draw { reason: 6u8 }
+}

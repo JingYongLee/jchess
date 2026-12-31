@@ -461,6 +461,72 @@ pub fn is_insufficient_material(p: Position) -> bool {
     false
 }
 
+/// FIDE Article 6.9: returns `true` iff `winner` has sufficient material to possibly checkmate
+/// `winner.other()` by some sequence of legal moves (used for timeout adjudication).
+pub fn side_has_mating_material(p: Position, winner: Side) -> bool {
+    let w_knights = 0u64
+    let w_bishops = 0u64
+    let w_bishop_colors: u8 = 0u8
+    let l_non_queen_blockers = 0u64
+    let l_bishop_colors: u8 = 0u8
+    let l_other_blockers = 0u64
+
+    let i = 0u64
+    while i < 64u64 {
+        if p.board[i] is .Some(pc) {
+            let f = i % 8u64
+            let r = i / 8u64
+            let sq_color: u8 = if (f + r) % 2u64 == 0u64 { 1u8 } else { 2u8 }
+            if pc.side == winner {
+                match pc.kind {
+                    PieceKind.King => {},
+                    PieceKind.Pawn | PieceKind.Rook | PieceKind.Queen => return true,
+                    PieceKind.Knight => { w_knights = w_knights + 1u64 },
+                    PieceKind.Bishop => {
+                        w_bishops = w_bishops + 1u64
+                        w_bishop_colors = w_bishop_colors | sq_color
+                    },
+                }
+            } else {
+                match pc.kind {
+                    PieceKind.King | PieceKind.Queen => {},
+                    PieceKind.Pawn | PieceKind.Rook | PieceKind.Knight => {
+                        l_non_queen_blockers = l_non_queen_blockers + 1u64
+                        l_other_blockers = l_other_blockers + 1u64
+                    },
+                    PieceKind.Bishop => {
+                        l_non_queen_blockers = l_non_queen_blockers + 1u64
+                        l_bishop_colors = l_bishop_colors | sq_color
+                    },
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let w_minors = w_knights + w_bishops
+    if w_minors == 0u64 {
+        return false
+    }
+    if w_knights >= 2u64 || (w_knights >= 1u64 && w_bishops >= 1u64) || w_bishop_colors == 3u8 {
+        return true
+    }
+    if w_knights == 1u64 {
+        // Lone Knight can checkmate only if loser has a non-Queen blocking piece (Pawn/Rook/Bishop/Knight)
+        return l_non_queen_blockers > 0u64
+    }
+    // Winner has 1+ bishops all on the same square color `w_bishop_colors`:
+    // can checkmate only if loser has a Pawn/Rook/Knight or an opposite-color Bishop.
+    let opp_color: u8 = if w_bishop_colors == 1u8 { 2u8 } else { 1u8 }
+    l_other_blockers > 0u64 || (l_bishop_colors & opp_color) != 0u8
+}
+
+/// FIDE Article 9.3: returns `true` when the 50-move draw is claimable (`halfmove >= 100`)
+/// while the game has not yet ended automatically (checkmate/stalemate/75-move/dead position).
+pub fn can_claim_fifty_move_draw(p: Position) -> bool {
+    p.halfmove >= 100u32 && outcome(p) == GameOutcome.Ongoing
+}
+
 pub fn outcome(p: Position) -> GameOutcome {
     let legals = legal_moves(p)
     if legals.is_empty() {
@@ -469,7 +535,9 @@ pub fn outcome(p: Position) -> GameOutcome {
         }
         return GameOutcome.Stalemate
     }
-    if p.halfmove >= 100u32 {
+    // FIDE Article 9.6.2: 75-move rule (150 halfmoves) is an automatic draw (checkmate takes priority above).
+    // 50-move rule (100..149 halfmoves) is claimable via `can_claim_fifty_move_draw(p)`.
+    if p.halfmove >= 150u32 {
         return GameOutcome.FiftyMoveRule
     }
     if is_insufficient_material(p) {

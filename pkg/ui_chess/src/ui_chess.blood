@@ -2693,7 +2693,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             // Resolve any already-due flag BEFORE freezing clocks for recovery
             if s.play.ble_recovery == BleRecoveryPhase.Connected && s.play.tc.base_ms > 0i64 && s.last_tick_ns > 0u64 {
                 if s.play.clock.tick(s.play.tc, s.current_position().side, s.last_tick_ns) is .Some(flag_res) {
-                    s.finish_game(flag_res)
+                    s.finish_game(adjudicate_timeout_result(s.current_position(), flag_res))
                     return
                 }
             }
@@ -5043,6 +5043,28 @@ pub fn BoardApp.interrupt_game_review(mut s: BoardApp, reason: str) -> bool {
 }
 
 /// Shared host-loop time advancement for Android, Desktop, and iOS.
+/// FIDE Article 6.9 timeout adjudication: if the flagging player's opponent has no
+/// possible checkmating sequence, the game is a Draw (insufficient material) instead of a win on time.
+priv fn adjudicate_timeout_result(pos: chess.Position, flag_res: GameResult) -> GameResult {
+    match flag_res {
+        GameResult.WhiteWins { reason: 2u8 } => {
+            if chess.side_has_mating_material(pos, chess.Side.White) {
+                flag_res
+            } else {
+                GameResult.Draw { reason: 6u8 }
+            }
+        },
+        GameResult.BlackWins { reason: 2u8 } => {
+            if chess.side_has_mating_material(pos, chess.Side.Black) {
+                flag_res
+            } else {
+                GameResult.Draw { reason: 6u8 }
+            }
+        },
+        _ => flag_res,
+    }
+}
+
 /// Enforces strict clock-before-AI ordering: elapsed time is charged and flags settle
 /// BEFORE any delayed AI move fires. Keeps chess clocks running during BLE disconnect recovery:
 /// - Peer absent on peer's turn: peer flags -> provisional time win for present player.
@@ -5118,8 +5140,8 @@ pub fn BoardApp.advance_play_time(mut s: BoardApp, now_ns: u64, dt_ms: i64) -> b
                         // Case B: local player's clock hit 0 while opponent was absent & board locked -> No contest!
                         s.finish_game(GameResult.Draw { reason: 10u8 })
                     } else {
-                        // Normal flag OR Case A (absent peer flagged on their own turn)
-                        s.finish_game(flag_res)
+                        // Normal flag OR Case A (absent peer flagged on their own turn), FIDE Art. 6.9
+                        s.finish_game(adjudicate_timeout_result(s.current_position(), flag_res))
                     }
                 } else if s.play.clock.just_crossed_low {
                     s.push_effect(HostEffect.PlaySfx { name: "low_time" })

@@ -289,13 +289,43 @@ pub fn validate_standard_position(p: Position) -> Option<str> {
     if is_in_check(p, p.side.other()) {
         return .Some("Opponent king cannot already be in check")
     }
+    // Validate castling rights geometry (both Standard and Chess960)
+    if p.castling.white_king_side is .Some(rf) {
+        if !is_valid_castling_rook(p, Side.White, false, rf) {
+            return .Some("Invalid White kingside castling rights")
+        }
+    }
+    if p.castling.white_queen_side is .Some(rf) {
+        if !is_valid_castling_rook(p, Side.White, true, rf) {
+            return .Some("Invalid White queenside castling rights")
+        }
+    }
+    if p.castling.black_king_side is .Some(rf) {
+        if !is_valid_castling_rook(p, Side.Black, false, rf) {
+            return .Some("Invalid Black kingside castling rights")
+        }
+    }
+    if p.castling.black_queen_side is .Some(rf) {
+        if !is_valid_castling_rook(p, Side.Black, true, rf) {
+            return .Some("Invalid Black queenside castling rights")
+        }
+    }
     if p.ep_square is .Some(ep) {
-        let expected_rank: u8 = match p.side {
-            Side.White => 5u8,
-            Side.Black => 2u8,
+        let (expected_rank, pawn_rank, orig_rank): (u8, u8, u8) = match p.side {
+            Side.White => (5u8, 4u8, 6u8),
+            Side.Black => (2u8, 3u8, 1u8),
         }
         if ep.rank != expected_rank {
             return .Some("Invalid en-passant square for side to move")
+        }
+        if p.piece_at(ep).is_some() {
+            return .Some("En-passant target square must be empty")
+        }
+        if p.piece_at(Square { file: ep.file, rank: orig_rank }).is_some() {
+            return .Some("En-passant origin square must be empty")
+        }
+        if p.piece_at(Square { file: ep.file, rank: pawn_rank }) != .Some(Piece { side: p.side.other(), kind: PieceKind.Pawn }) {
+            return .Some("En-passant square requires an opponent pawn on the adjacent rank")
         }
     }
     if p.halfmove > 32767u32 {
@@ -315,6 +345,23 @@ pub fn validate_engine_fen(fen: str) -> Option<str> {
         Position.from_fen(fen)?
     } catch {
         FenError { msg } => return .Some(msg)
+    }
+    // Reject FENs whose raw castling field declares rights that did not resolve to valid rooks
+    let tokens = Vec.new<str>()
+    for tok in fen.trim().split(" ") {
+        if !tok.is_empty() {
+            tokens.push(tok.clone())
+        }
+    }
+    if tokens.len() >= 3u64 && tokens[2u64] != "-" {
+        let cbytes: [u8] = tokens[2u64]
+        let resolved: u64 = (if pos.castling.white_king_side.is_some() { 1u64 } else { 0u64 })
+            + (if pos.castling.white_queen_side.is_some() { 1u64 } else { 0u64 })
+            + (if pos.castling.black_king_side.is_some() { 1u64 } else { 0u64 })
+            + (if pos.castling.black_queen_side.is_some() { 1u64 } else { 0u64 })
+        if cbytes.len() != resolved {
+            return .Some("Castling rights do not match kings and rooks on board")
+        }
     }
     validate_standard_position(pos)
 }

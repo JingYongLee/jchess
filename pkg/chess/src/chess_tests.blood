@@ -597,3 +597,45 @@ test "insufficient_material_fide_dead_positions_and_mixed_minors" {
     let kbb_opp = Position.from_fen("4k3/8/8/8/8/8/8/2B1KB2 w - - 0 1")?
     assert !is_insufficient_material(kbb_opp)
 }
+
+test "p0_3_engine_fen_castling_ep_50_75_move_and_fide_art69" {
+    // 1. Castling rights without matching rooks/king must be rejected by validate_engine_fen
+    assert validate_engine_fen("4k3/8/8/8/8/8/8/4K3 w KQkq - 0 1").is_some()
+    // 2. Structurally impossible EP square (no opponent pawn on e5) must be rejected
+    assert validate_engine_fen("4k3/8/8/8/8/8/8/4K3 w - e6 0 1").is_some()
+    // 3. Valid Chess960 castling must be accepted
+    assert validate_engine_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/4KR1R w F - 0 1").is_none()
+    // 4. 50-move rule (100 halfmoves) is claimable, NOT automatic; 75-move (150) IS automatic; checkmate wins over 150
+    let hm99 = Position.from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 99 60")?
+    assert !can_claim_fifty_move_draw(hm99)
+    let hm100 = Position.from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 100 60")?
+    assert outcome(hm100) == GameOutcome.Ongoing
+    assert can_claim_fifty_move_draw(hm100)
+    let hm149 = Position.from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 149 85")?
+    assert outcome(hm149) == GameOutcome.Ongoing
+    assert can_claim_fifty_move_draw(hm149)
+    let hm150 = Position.from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 150 85")?
+    assert outcome(hm150) == GameOutcome.FiftyMoveRule
+    assert !can_claim_fifty_move_draw(hm150)
+    // Checkmate at halfmove 150 still returns Checkmate (FIDE priority)
+    let mate150 = Position.from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 150 90")?
+    assert outcome(mate150) == GameOutcome.Checkmate { winner: Side.White }
+
+    // 5. FIDE Article 6.9 mating material checks
+    let k_vs_kq = Position.from_fen("4k3/8/8/8/8/8/4q3/4K3 b - - 0 1")?
+    assert !side_has_mating_material(k_vs_kq, Side.White)
+    assert side_has_mating_material(k_vs_kq, Side.Black)
+
+    let kn_vs_kq = Position.from_fen("4k3/8/8/8/8/8/4q3/4K1N1 b - - 0 1")?
+    assert !side_has_mating_material(kn_vs_kq, Side.White)
+    assert side_has_mating_material(kn_vs_kq, Side.Black)
+
+    let kn_vs_kp = Position.from_fen("4k3/4p3/8/8/8/8/8/4K1N1 b - - 0 1")?
+    assert side_has_mating_material(kn_vs_kp, Side.White)
+
+    let kb_vs_kb_same = Position.from_fen("2b1k3/8/8/8/8/8/8/4KB2 b - - 0 1")?
+    assert !side_has_mating_material(kb_vs_kb_same, Side.White)
+
+    let kb_vs_kb_opp = Position.from_fen("4kb2/8/8/8/8/8/8/4KB2 b - - 0 1")?
+    assert side_has_mating_material(kb_vs_kb_opp, Side.White)
+}
