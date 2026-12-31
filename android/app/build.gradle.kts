@@ -97,6 +97,19 @@ android {
             jniLibs.directories += "../../build/android"
             assets.directories += "../../assets"
         }
+        getByName("release") {
+            val pgUuid = (
+                providers.gradleProperty("jchessSentryProguardUuid").orNull
+                    ?: providers.environmentVariable("JCHESS_SENTRY_PROGUARD_UUID").orNull
+                    ?: ""
+                ).trim()
+            if (pgUuid.isNotEmpty()) {
+                val metaDir = layout.buildDirectory.dir("generated/sentryDebugMeta").get().asFile
+                metaDir.mkdirs()
+                File(metaDir, "sentry-debug-meta.properties").writeText("io.sentry.ProguardUuids=$pgUuid\n")
+                assets.directories += metaDir.absolutePath
+            }
+        }
     }
 }
 
