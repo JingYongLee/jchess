@@ -158,6 +158,7 @@ priv fn drain_ios_inbound(mut s: IosSession) {
 }
 
 priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
+    let _ = s.app.flush_crash_consent()
     let effects = s.app.drain_host_effects()
     if effects.is_empty() && !s.app.storage_dirty {
         return
@@ -195,6 +196,14 @@ priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
                 ui_chess.HostEffect.ClipboardCopyFen { fen } => push_outbound_effect(mut s, "CLIP_COPY_FEN|${fen}"),
                 ui_chess.HostEffect.CopyPgn { pgn } => push_outbound_effect(mut s, "COPY_PGN|${pgn}"),
                 ui_chess.HostEffect.CopyBuildInfo { text } => push_outbound_effect(mut s, "COPY_BUILD_INFO|${text}"),
+                ui_chess.HostEffect.SetCrashReporting { enabled, gen } => {
+                    let en = if enabled { "1" } else { "0" }
+                    push_outbound_effect(mut s, "CRASH_CONSENT|${en}|${gen}")
+                },
+                ui_chess.HostEffect.EmitDiagnosticEvent { event } => {
+                    let code = ui_chess.DiagnosticFaultCode.code(event.fault_code)
+                    push_outbound_effect(mut s, "DIAG_EVENT|${code}|${event.engine_id}|${event.platform}|${event.app_version}|${event.build_type}|${event.move_count}|${event.error_code}")
+                },
                 ui_chess.HostEffect.SharePgn { pgn } => push_outbound_effect(mut s, "SHARE_PGN|${pgn}"),
                 ui_chess.HostEffect.SafImportPgn => push_outbound_effect(mut s, "SAF_IMPORT_PGN"),
                 ui_chess.HostEffect.SafExportPgn { pgn } => push_outbound_effect(mut s, "SAF_EXPORT_PGN|${pgn}"),
@@ -389,6 +398,7 @@ pub fn jchess_ios_configure_paths(
         provide { std.sys.SystemFs } {
             let loaded_op = s.app.load_openings_from_path(op_str)
             let restored = s.app.auto_restore_from_db(db_str)
+            s.app.maybe_arm_crash_consent_prompt()
             loaded_op || restored
         }
     }

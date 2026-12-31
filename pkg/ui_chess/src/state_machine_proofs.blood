@@ -1622,3 +1622,214 @@ test "verify_broadcast_stream_state_machine_proof_with_deadlock_and_mutant" {
     BroadcastStreamSmModel {}.check(mutant, mut broken)
     assert !broken.is_empty()
 }
+
+// --- SM-6 Crash-Reporting Consent & Host-Ack State Machine Proof ---
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ConsentSmState {
+    pub automation: bool
+    pub consent: u8          // 0=Undecided, 1=OptedOut, 2=OptedIn
+    pub prompt: u8           // 0=Idle, 1=Countdown, 2=Shown, 3=Done
+    pub persisted: bool
+    pub active: bool
+    pub gen: u8              // bounded 0..4
+    pub pending_ack_gen: u8  // 0=none, 1..4=in-flight enable gen
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConsentSmAction {
+    ArmPrompt
+    TickExpire
+    AcceptPrompt
+    DeclinePrompt
+    ToggleOn
+    ToggleOff
+    PersistOk
+    PersistFail
+    HostAckEnable
+    HostAckStale
+}
+
+@derive(Copy)
+pub struct ConsentSmModel {}
+
+impl verify.Model<ConsentSmState, ConsentSmAction> for ConsentSmModel {
+    fn init(_m: ConsentSmModel, mut out: Vec<ConsentSmState>) {
+        out.push(ConsentSmState {
+            automation: false,
+            consent: 0u8,
+            prompt: 0u8,
+            persisted: false,
+            active: false,
+            gen: 0u8,
+            pending_ack_gen: 0u8,
+        })
+        out.push(ConsentSmState {
+            automation: true,
+            consent: 0u8,
+            prompt: 0u8,
+            persisted: false,
+            active: false,
+            gen: 0u8,
+            pending_ack_gen: 0u8,
+        })
+    }
+
+    fn actions(_m: ConsentSmModel, s: ConsentSmState, mut out: Vec<ConsentSmAction>) {
+        if s.prompt == 0u8 {
+            out.push(ConsentSmAction.ArmPrompt)
+        }
+        if s.prompt == 1u8 {
+            out.push(ConsentSmAction.TickExpire)
+        }
+        if s.prompt == 2u8 {
+            out.push(ConsentSmAction.AcceptPrompt)
+            out.push(ConsentSmAction.DeclinePrompt)
+        }
+        if s.consent != 2u8 && s.gen < 4u8 {
+            out.push(ConsentSmAction.ToggleOn)
+        }
+        if s.consent == 2u8 && s.gen < 4u8 {
+            out.push(ConsentSmAction.ToggleOff)
+        }
+        if !s.persisted && s.consent != 0u8 {
+            out.push(ConsentSmAction.PersistOk)
+            out.push(ConsentSmAction.PersistFail)
+        }
+        if s.pending_ack_gen > 0u8 {
+            out.push(ConsentSmAction.HostAckEnable)
+            out.push(ConsentSmAction.HostAckStale)
+        }
+    }
+
+    fn step(_m: ConsentSmModel, s: ConsentSmState, a: ConsentSmAction) -> Option<ConsentSmState> {
+        let n = s
+        match a {
+            ConsentSmAction.ArmPrompt => {
+                if s.automation {
+                    n.prompt = 3u8
+                } else if s.consent == 0u8 && s.prompt == 0u8 {
+                    n.prompt = 1u8
+                }
+            },
+            ConsentSmAction.TickExpire => {
+                if s.automation || s.consent != 0u8 {
+                    n.prompt = 3u8
+                } else {
+                    n.prompt = 2u8
+                }
+            },
+            ConsentSmAction.AcceptPrompt => {
+                if s.automation {
+                    n.consent = 1u8
+                    n.prompt = 3u8
+                    n.active = false
+                } else {
+                    n.consent = 2u8
+                    n.prompt = 3u8
+                    n.active = false
+                    n.persisted = false
+                    if n.gen < 4u8 { n.gen = n.gen + 1u8 }
+                }
+            },
+            ConsentSmAction.DeclinePrompt => {
+                n.consent = 1u8
+                n.prompt = 3u8
+                n.active = false
+                n.persisted = false
+                if n.gen < 4u8 { n.gen = n.gen + 1u8 }
+            },
+            ConsentSmAction.ToggleOn => {
+                if s.automation {
+                    n.consent = 1u8
+                    n.prompt = 3u8
+                    n.active = false
+                } else {
+                    n.consent = 2u8
+                    n.prompt = 3u8
+                    n.active = false
+                    n.persisted = false
+                    n.gen = n.gen + 1u8
+                }
+            },
+            ConsentSmAction.ToggleOff => {
+                n.consent = 1u8
+                n.prompt = 3u8
+                n.active = false
+                n.persisted = false
+                n.gen = n.gen + 1u8
+            },
+            ConsentSmAction.PersistOk => {
+                n.persisted = true
+                if n.consent == 2u8 && !n.automation {
+                    n.pending_ack_gen = n.gen
+                }
+            },
+            ConsentSmAction.PersistFail => {
+                if n.consent == 2u8 {
+                    n.consent = 1u8
+                    n.active = false
+                    n.persisted = true
+                } else {
+                    n.persisted = true
+                }
+            },
+            ConsentSmAction.HostAckEnable => {
+                let ack_g = s.pending_ack_gen
+                n.pending_ack_gen = 0u8
+                if ack_g == s.gen && s.consent == 2u8 && s.persisted && !s.automation {
+                    n.active = true
+                }
+            },
+            ConsentSmAction.HostAckStale => {
+                // Stale ack (gen != current gen) MUST NEVER activate reporting
+                let stale_g = if s.gen > 0u8 { s.gen - 1u8 } else { 4u8 }
+                n.pending_ack_gen = 0u8
+                if stale_g == s.gen && s.consent == 2u8 && s.persisted && !s.automation {
+                    n.active = true
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: ConsentSmModel, s: ConsentSmState, mut broken: Vec<verify.FailureId>) {
+        // Never active unless opted in, durably persisted, and not in automation mode
+        if s.active && (s.consent != 2u8 || !s.persisted || s.automation) {
+            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("active_without_persisted_opt_in")))
+        }
+        // Prompt can never be shown in automation mode or after a decision has been made
+        if s.prompt == 2u8 && (s.automation || s.consent != 0u8) {
+            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("prompt_shown_illegally")))
+        }
+        // Prompt countdown can never be active after a decision or in automation mode
+        if s.prompt == 1u8 && (s.automation || s.consent != 0u8) {
+            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("prompt_countdown_illegally")))
+        }
+    }
+}
+
+test "verify_crash_consent_state_machine_proof_with_negative_mutants" {
+    let sp = verify.spec<ConsentSmModel, ConsentSmState, ConsentSmAction>(ConsentSmModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: false })
+    assert res.is_exhausted()
+    assert res.states_len() >= 15u64
+
+    // Negative mutant 1: active=true without persisted=true MUST fail
+    let m1 = ConsentSmState { automation: false, consent: 2u8, prompt: 3u8, persisted: false, active: true, gen: 1u8, pending_ack_gen: 0u8 }
+    let b1 = Vec.new<verify.FailureId>()
+    ConsentSmModel {}.check(m1, mut b1)
+    assert !b1.is_empty()
+
+    // Negative mutant 2: active=true while opted out MUST fail
+    let m2 = ConsentSmState { automation: false, consent: 1u8, prompt: 3u8, persisted: true, active: true, gen: 2u8, pending_ack_gen: 0u8 }
+    let b2 = Vec.new<verify.FailureId>()
+    ConsentSmModel {}.check(m2, mut b2)
+    assert !b2.is_empty()
+
+    // Negative mutant 3: prompt shown in automation mode MUST fail
+    let m3 = ConsentSmState { automation: true, consent: 0u8, prompt: 2u8, persisted: false, active: false, gen: 0u8, pending_ack_gen: 0u8 }
+    let b3 = Vec.new<verify.FailureId>()
+    ConsentSmModel {}.check(m3, mut b3)
+    assert !b3.is_empty()
+}

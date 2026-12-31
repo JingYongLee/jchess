@@ -3884,3 +3884,94 @@ test "board_display_options_defaults_toggles_square_style_and_persistence" {
     assert desk.engine_threads == 8u32
     assert desk.engine_hash_mb == 288u32
 }
+
+test "crash_reporting_consent_lifecycle_and_fail_closed_guards" {
+    // 1. Default state is Undecided, fail-closed, never emits diagnostic events
+    let app = BoardApp.new()
+    assert app.crash_consent == CrashReportConsent.Undecided
+    assert app.consent_prompt == ConsentPromptPhase.Idle
+    assert !app.crash_reporting_active
+    app.emit_structured_diagnostic(DiagnosticFaultCode.StorageSaveFailed, 1i32)
+    assert app.drain_host_effects().is_empty()
+
+    // 2. Deferred 2.5s prompt wakes Choreographer during countdown and opens ConfirmAction.CrashReportConsent
+    app.maybe_arm_crash_consent_prompt()
+    assert app.consent_prompt == (ConsentPromptPhase.Countdown { remaining_ms: 2500i32 })
+    let flags_counting = compute_android_host_flags(app, AndroidHostInputs { engine_active: false, review_active: false, scene_wants_frame: false })
+    assert flags_counting.wants_frame
+    assert !app.tick_crash_consent_prompt(1500i64)
+    assert app.confirm_dialog == ConfirmDialogState.None
+    assert app.tick_crash_consent_prompt(1000i64)
+    assert app.consent_prompt == ConsentPromptPhase.Shown
+    assert app.confirm_dialog == (ConfirmDialogState.Pending { action: ConfirmAction.CrashReportConsent })
+    let flags_shown = compute_android_host_flags(app, AndroidHostInputs { engine_active: false, review_active: false, scene_wants_frame: false })
+    assert !flags_shown.wants_frame
+    assert flags_shown.wants_back
+
+    // 3. Dismissing via ConfirmDismiss permanently opts out and never re-prompts
+    app.update(Msg.ConfirmDismiss)
+    assert app.crash_consent == CrashReportConsent.OptedOut
+    assert app.consent_prompt == ConsentPromptPhase.Done
+    assert !app.crash_reporting_active
+    let dis_effs = app.drain_host_effects()
+    assert dis_effs.len() == 1u64
+    assert dis_effs[0u64] is HostEffect.SetCrashReporting { enabled: false, .. }
+    app.maybe_arm_crash_consent_prompt()
+    assert app.consent_prompt == ConsentPromptPhase.Done
+
+    // 4. Opting in requires durable persistence + matching generation ack before emitting diagnostics
+    app.update(Msg.ToggleCrashReporting)
+    assert app.crash_consent == CrashReportConsent.OptedIn
+    assert app.crash_consent_dirty
+    assert !app.crash_consent_persisted
+    assert !app.crash_reporting_active
+    assert app.drain_host_effects().is_empty()
+    let opt_gen = app.crash_consent_gen
+    // Ack before durable persistence MUST NOT activate reporting
+    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
+    assert !app.crash_reporting_active
+    // Simulate durable persistence complete
+    app.crash_consent_persisted = true
+    app.crash_consent_dirty = false
+    // Stale generation ack MUST NOT activate reporting
+    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen - 1u64 })
+    assert !app.crash_reporting_active
+    // Matching generation ack activates reporting
+    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
+    assert app.crash_reporting_active
+
+    // 5. Structured diagnostic event allowlists engine ID and strips custom paths
+    app.active_engine_id = "/home/user/secret/custom_engine"
+    app.emit_structured_diagnostic(DiagnosticFaultCode.EngineTransportFault, 42i32)
+    let diag_effs = app.drain_host_effects()
+    assert diag_effs.len() == 1u64
+    assert diag_effs[0u64] is HostEffect.EmitDiagnosticEvent { event } && event.engine_id == "" && event.error_code == 42i32
+
+    // 6. Opting out immediately clears active flag before ack and blocks further diagnostics
+    app.update(Msg.ToggleCrashReporting)
+    assert app.crash_consent == CrashReportConsent.OptedOut
+    assert !app.crash_reporting_active
+    let rev_effs = app.drain_host_effects()
+    assert rev_effs.len() == 1u64
+    assert rev_effs[0u64] is HostEffect.SetCrashReporting { enabled: false, .. }
+    // Late ack from previous opt-in gen MUST NOT re-activate reporting
+    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
+    assert !app.crash_reporting_active
+
+    // 7. Automation mode suppresses prompt and opt-in
+    let auto_app = BoardApp.new()
+    auto_app.automation_mode = true
+    auto_app.maybe_arm_crash_consent_prompt()
+    assert auto_app.consent_prompt == ConsentPromptPhase.Done
+    assert !auto_app.tick_crash_consent_prompt(5000i64)
+    assert auto_app.confirm_dialog == ConfirmDialogState.None
+    auto_app.update(Msg.ToggleCrashReporting)
+    assert auto_app.crash_consent == CrashReportConsent.OptedOut
+    assert !auto_app.crash_reporting_active
+
+    // 8. AppSnapshot round-trip NEVER restores crash reporting consent or active state
+    let snap_bytes = app.encode_snapshot()
+    let restored = BoardApp.restore_snapshot(snap_bytes.view_of())
+    assert restored.crash_consent == CrashReportConsent.Undecided
+    assert !restored.crash_reporting_active
+}

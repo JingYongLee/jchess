@@ -112,6 +112,7 @@ pub fn BoardApp.apply_prefs_from_db(
     if db_path.is_empty() {
         return
     }
+    s.load_crash_consent_from_db(db_path)
     if storage.try_load_session(db_path) is .Some(snap) {
         s.sound_enabled = snap.sound_enabled
         s.cloud_eval_enabled = snap.cloud_eval_enabled
@@ -168,6 +169,7 @@ pub fn BoardApp.auto_restore_from_db(
         return false
     }
     s.storage_db_path = .Some(db_path.clone())
+    s.load_crash_consent_from_db(db_path)
     s.saved_games = storage.try_list_saved_games_page(db_path, s.saved_games_limit, 0u64)
     s.resume_match_offer = storage.try_load_active_match(db_path)
     let restored = match storage.try_load_session(db_path) {
@@ -187,6 +189,78 @@ pub fn BoardApp.auto_restore_from_db(
 pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
     if s.storage_db_path is .Some(path) {
         return storage.try_save_session(path, s.to_storage_snapshot())
+    }
+    false
+}
+
+/// Loads the authoritative installation-scoped crash-reporting consent from `app_prefs`,
+/// independent of `session_state` (works on first launch before any game exists).
+pub fn BoardApp.load_crash_consent_from_db(mut s: BoardApp, db_path: str) needs { std.sys.Fs } {
+    if db_path.is_empty() {
+        return
+    }
+    match storage.try_load_app_pref(db_path, "crash_reporting_consent") {
+        .Some(v) => {
+            if v == "opted_in" {
+                s.crash_consent = CrashReportConsent.OptedIn
+                s.consent_prompt = ConsentPromptPhase.Done
+                s.crash_consent_persisted = true
+                if !s.automation_mode {
+                    s.crash_consent_gen = s.crash_consent_gen + 1u64
+                    s.push_effect(HostEffect.SetCrashReporting { enabled: true, gen: s.crash_consent_gen })
+                }
+            } else if v == "opted_out" {
+                s.crash_consent = CrashReportConsent.OptedOut
+                s.consent_prompt = ConsentPromptPhase.Done
+                s.crash_consent_persisted = true
+                s.crash_reporting_active = false
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Immediately persists the current `crash_consent` choice to `app_prefs` (never debounced).
+/// Returns `true` if committed to SQLite or when running without a configured DB path.
+pub fn BoardApp.persist_crash_consent_to_db(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    let val = match s.crash_consent {
+        CrashReportConsent.OptedIn => "opted_in",
+        CrashReportConsent.OptedOut => "opted_out",
+        CrashReportConsent.Undecided => "undecided",
+    }
+    if s.storage_db_path is .Some(path) {
+        let ok = storage.try_save_app_pref(path, "crash_reporting_consent", val)
+        if ok {
+            s.crash_consent_persisted = true
+            s.crash_consent_dirty = false
+        }
+        return ok
+    }
+    s.crash_consent_persisted = true
+    s.crash_consent_dirty = false
+    true
+}
+
+/// Immediately flushes any pending crash-reporting consent change to SQLite.
+/// If opt-in persistence succeeds (and not in automation mode), emits `HostEffect.SetCrashReporting { enabled: true }`.
+/// If opt-in persistence fails, rolls back fail-closed to `OptedOut` so reporting never activates unpersisted.
+pub fn BoardApp.flush_crash_consent(mut s: BoardApp) -> bool needs { std.sys.Fs } {
+    if !s.crash_consent_dirty {
+        return false
+    }
+    let ok = s.persist_crash_consent_to_db()
+    if ok {
+        if s.crash_consent == CrashReportConsent.OptedIn && !s.automation_mode {
+            s.push_effect(HostEffect.SetCrashReporting { enabled: true, gen: s.crash_consent_gen })
+        }
+        return true
+    }
+    if s.crash_consent == CrashReportConsent.OptedIn {
+        s.crash_consent = CrashReportConsent.OptedOut
+        s.crash_reporting_active = false
+        s.crash_consent_dirty = false
+        s.save_status = SaveStatus.Failed { reason: "Local save failed" }
+        s.diag_trace.record("consent", "persist failed; rolled back to opted_out")
     }
     false
 }
@@ -217,6 +291,7 @@ pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
         if s.storage_db_path.is_some() {
             s.save_status = SaveStatus.Failed { reason: "Local save failed" }
             s.diag_trace.record("save", "session failed")
+            s.emit_structured_diagnostic(DiagnosticFaultCode.StorageSaveFailed, 1i32)
         }
         return false
     }

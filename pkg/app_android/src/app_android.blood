@@ -813,6 +813,7 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
         let ks = if want_keep { "KEEP_SCREEN:1" } else { "KEEP_SCREEN:0" }
         let _ = Bridge.clip_push_req(std.bytes.of_str(ks).view_of())
     }
+    let _ = s.app.flush_crash_consent()
     let effects = s.app.drain_host_effects()
     for eff in move effects {
         match move eff {
@@ -924,6 +925,14 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
             },
             ui_chess.HostEffect.DeleteSavedGame { id } => {
                 let _ = s.app.persist_delete_saved_game(id)
+            },
+            ui_chess.HostEffect.SetCrashReporting { enabled, gen } => {
+                let en = if enabled { "1" } else { "0" }
+                let _ = Bridge.clip_push_req(std.bytes.of_str("CRASH_CONSENT:${en}:${gen}").view_of())
+            },
+            ui_chess.HostEffect.EmitDiagnosticEvent { event } => {
+                let code = ui_chess.DiagnosticFaultCode.code(event.fault_code)
+                let _ = Bridge.clip_push_req(std.bytes.of_str("DIAG_EVENT:${code}:${event.engine_id}:${event.platform}:${event.app_version}:${event.build_type}:${event.move_count}:${event.error_code}").view_of())
             },
             ui_chess.HostEffect.SafImportPgn => {
                 let _ = Bridge.clip_push_req(std.bytes.of_str("SAF_IMPORT").view_of())
@@ -1338,6 +1347,7 @@ pub fn blood_android_configure_paths(handle: u64, db_path: [u8], openings_path: 
         provide { std.sys.SystemFs } {
             let loaded_op = s.app.load_openings_from_path(op_str)
             let restored = s.app.auto_restore_from_db(db_str)
+            s.app.maybe_arm_crash_consent_prompt()
             loaded_op || restored
         }
     }

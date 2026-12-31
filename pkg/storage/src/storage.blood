@@ -384,6 +384,53 @@ pub fn try_load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs
     }
 }
 
+/// Persists a single installation-scoped key/value preference immediately in `app_prefs`,
+/// independent of `session_state` (never debounced, works on first launch before any game exists).
+pub fn save_app_pref(path: str, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+    p.push(text_param(key))
+    p.push(text_param(val))
+    let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p.view_of())?
+    let _ = db.exec("COMMIT")?
+}
+
+/// Best-effort wrapper around `save_app_pref` returning `true` only on committed write.
+pub fn try_save_app_pref(path: str, key: str, val: str) -> bool needs { std.sys.Fs } {
+    try {
+        save_app_pref(path, key, val)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+/// Reads a single installation-scoped key from `app_prefs`, even when `session_state` is empty.
+pub fn load_app_pref(path: str, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    p.push(text_param(key))
+    let rows = db.query_params("SELECT v FROM app_prefs WHERE k = ?1 LIMIT 1", p.view_of())?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(cell_text(rows, 0u64, 0u64))
+}
+
+/// Best-effort wrapper around `load_app_pref`.
+pub fn try_load_app_pref(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        load_app_pref(path, key)?
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => .None
+    }
+}
+
 priv fn upsert_saved_game_on_db(mut db: bsqlite.Database, row: SavedGameRow) needs { std.sys.Fs } fails { bsqlite.Error } {
     let norm_src = if row.source.is_empty() { "local" } else { row.source.clone() }
     let existing_id: i64 = 0i64

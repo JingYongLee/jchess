@@ -268,5 +268,20 @@ test "sqlite_active_match_dedup_and_pagination" {
         if loaded_bd is .Some(sn_bd) {
             assert !sn_bd.show_coords && !sn_bd.show_last_move && !sn_bd.show_legal_moves && !sn_bd.show_move_badges
         }
+
+        // 7. Installation-scoped app_prefs work independently of session_state (first-launch consent)
+        let fresh_db = "${dir.path()}/fresh_consent.sqlite"
+        assert try_load_session(fresh_db).is_none()
+        assert try_load_app_pref(fresh_db, "crash_reporting_consent").is_none()
+        assert try_save_app_pref(fresh_db, "crash_reporting_consent", "opted_out")
+        assert try_load_session(fresh_db).is_none()
+        assert try_load_app_pref(fresh_db, "crash_reporting_consent") == .Some("opted_out")
+        // Subsequent session saves never clobber independent installation prefs
+        assert try_save_session(fresh_db, SessionSnapshot { pgn: "1. d4 *" })
+        assert try_load_app_pref(fresh_db, "crash_reporting_consent") == .Some("opted_out")
+        assert try_save_app_pref(fresh_db, "crash_reporting_consent", "opted_in")
+        assert try_load_app_pref(fresh_db, "crash_reporting_consent") == .Some("opted_in")
+        // Unwritable path returns false cleanly
+        assert !try_save_app_pref("/nonexistent_jchess_b2_dir/unwritable.sqlite", "crash_reporting_consent", "opted_in")
     }
 }

@@ -48,6 +48,59 @@ pub enum HostEffect {
     LoadBroadcastRound { id: str }
     FetchBroadcastRoundMeta { tour_slug: str, round_slug: str, round_id: str, req: BroadcastReqId }
     FetchBroadcastBoardPgn { round_id: str, board_id: str, is_live_poll: bool, req: BroadcastReqId }
+    SetCrashReporting { enabled: bool, gen: u64 }
+    EmitDiagnosticEvent { event: StructuredDiagnosticEvent }
+}
+
+/// Installation-scoped opt-in consent state for crash & structured diagnostic reporting.
+/// Default is `Undecided` (strictly fail-closed; never transmits until `OptedIn` + persisted + host-acked).
+@derive(Copy, Eq, Hash, Show)
+pub enum CrashReportConsent {
+    Undecided
+    OptedOut
+    OptedIn
+}
+
+/// One-time non-intrusive consent prompt lifecycle.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConsentPromptPhase {
+    Idle
+    Countdown { remaining_ms: i32 }
+    Shown
+    Done
+}
+
+/// Fixed allowlisted fault codes for structured diagnostic events (zero freeform strings, FEN, PGN, or PII).
+@derive(Copy, Eq, Hash, Show)
+pub enum DiagnosticFaultCode {
+    StorageSaveFailed
+    EngineTransportFault
+    EngineStartFailed
+    Maia2LoadFailed
+    BleProtocolError
+    ManualTestEvent
+}
+
+pub fn DiagnosticFaultCode.code(c: DiagnosticFaultCode) -> str {
+    match c {
+        DiagnosticFaultCode.StorageSaveFailed => "storage_save_failed",
+        DiagnosticFaultCode.EngineTransportFault => "engine_transport_fault",
+        DiagnosticFaultCode.EngineStartFailed => "engine_start_failed",
+        DiagnosticFaultCode.Maia2LoadFailed => "maia2_load_failed",
+        DiagnosticFaultCode.BleProtocolError => "ble_protocol_error",
+        DiagnosticFaultCode.ManualTestEvent => "manual_test_event",
+    }
+}
+
+/// Strictly allowlisted structured diagnostic payload. Never carries FEN, PGN, handles, paths, or tokens.
+pub struct StructuredDiagnosticEvent {
+    pub fault_code: DiagnosticFaultCode
+    pub engine_id: str
+    pub platform: str
+    pub app_version: str
+    pub build_type: str
+    pub move_count: u32
+    pub error_code: i32
 }
 
 /// Explicit Maia-2 on-device ONNX companion lifecycle state machine.
@@ -190,6 +243,7 @@ pub enum ConfirmAction {
     LeavePlayMode
     StartNewPlayGame
     DownloadOnMetered { kind: u8 }
+    CrashReportConsent
 }
 
 @derive(Copy, Eq, Show)

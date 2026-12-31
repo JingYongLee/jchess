@@ -216,6 +216,10 @@ priv fn tick_desktop_frame(
     let dirty = false
     let now_ns = std.sys.Clock.now()
     sync_desktop_auto_queries(mut s, mut st, now_ns)
+    // Crash reporting consent persists immediately (never 550ms debounced)
+    if s.flush_crash_consent() {
+        dirty = true
+    }
     // Debounced SQLite auto-save (550ms idle after last mutation/cursor move)
     if s.storage_dirty || s.cursor_dirty {
         if st.save_due_ns == 0u64 {
@@ -239,6 +243,9 @@ priv fn tick_desktop_frame(
         dirty = true
     }
     if s.tick_downloads(dt_ms) {
+        dirty = true
+    }
+    if s.tick_crash_consent_prompt(dt_ms) {
         dirty = true
     }
     if s.maia2_dl.is_active() || s.lc0_dl.is_active() {
@@ -600,7 +607,11 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
     let inv_raw = env_or_default("JCHESS_DEV_INVARIANTS", "")
     let alerts_raw = env_or_default("JCHESS_DEV_ALERTS", "")
     let vrt_state_raw = env_or_default("JCHESS_VRT_STATE", "")
+    let automation_raw = env_or_default("JCHESS_AUTOMATION", "")
     let inc_details_raw = env_or_default("JCHESS_INCLUDE_BUILD_INFO", "")
+    if !vrt_state_raw.is_empty() || e2e_smoke == "1" || automation_raw == "1" {
+        app.automation_mode = true
+    }
     if !sys_loc_raw.is_empty() {
         app.set_system_locale_bcp47(sys_loc_raw)
     }
@@ -625,6 +636,7 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
     if !vrt_state_raw.is_empty() {
         let _ = ui_chess.apply_vrt_preset(mut app, is_release, vrt_state_raw)
     }
+    app.maybe_arm_crash_consent_prompt()
     if e2e_smoke == "1" {
         return run_desktop_e2e_smoke(move app, assets_dir)
     }

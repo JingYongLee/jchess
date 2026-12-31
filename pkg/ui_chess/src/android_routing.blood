@@ -33,6 +33,7 @@ pub fn compute_android_host_flags(
         && (app.play.rematch_offer_sent || app.play.rematch_offered_by_peer)
     let sheet_settling = app.sheet_settle != SheetSettleState.Idle
     let dl_active = app.maia2_dl.is_active() || app.lc0_dl.is_active()
+    let consent_counting = app.consent_prompt is ConsentPromptPhase.Countdown { .. }
     // Phase B.4: Background UCI search (`inputs.engine_active`) is woken via coalesced
     // host notifications (~8 Hz info cadence + immediate bestmove/lifecycle wakes) rather
     // than pinning Choreographer continuously at 60–120 Hz.
@@ -44,6 +45,7 @@ pub fn compute_android_host_flags(
         || rematch_waiting
         || sheet_settling
         || dl_active
+        || consent_counting
         || app.play.resign_armed
         || app.play.ble_vs_splash_ms > 0i32
         || app.play.pending_ai_move.is_some()
@@ -188,6 +190,9 @@ pub fn android_tick_state(mut app: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
         dirty = true
     }
     if app.tick_downloads(dt_ms) {
+        dirty = true
+    }
+    if app.tick_crash_consent_prompt(dt_ms) {
         dirty = true
     }
     dirty
