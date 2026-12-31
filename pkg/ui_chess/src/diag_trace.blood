@@ -1,0 +1,88 @@
+namespace ui_chess
+
+pub const DIAG_TRACE_CAP: u64 = 256u64
+pub const DIAG_DETAIL_MAX: u64 = 160u64
+
+/// Single redacted structured transition event inside the bounded diagnostic trace ring.
+@derive(Eq)
+pub struct DiagTraceEntry {
+    pub seq: u64
+    pub category: str
+    pub detail: str
+}
+
+/// Bounded O(1) circular ring buffer (`<= 256` entries) of redacted structured transition logs
+/// for opt-in support export (excluded from SQLite & snapshot persistence).
+pub struct DiagTraceLog {
+    pub entries: Vec<DiagTraceEntry> = Vec.new<DiagTraceEntry>()
+    pub head: u64 = 0u64
+    pub next_seq: u64 = 1u64
+}
+
+pub fn DiagTraceLog.new() -> DiagTraceLog {
+    DiagTraceLog {}
+}
+
+/// Strips newlines, bearer/OAuth tokens, and local filesystem paths from diagnostic details,
+/// clamping length to `DIAG_DETAIL_MAX` bytes so exported traces never leak secrets or PII.
+pub fn sanitize_trace_detail(raw: str) -> str {
+    let clean = raw.replace("\r", " ").replace("\n", " ").trim()
+    let has_secret = clean.contains("Bearer ")
+        || clean.contains("bearer ")
+        || clean.contains("lip_")
+        || clean.contains("oauth_token")
+        || clean.contains("access_token")
+    if has_secret {
+        return "[redacted-secret]"
+    }
+    let has_path = clean.contains("/home/")
+        || clean.contains("/Users/")
+        || clean.contains("/data/user/")
+        || clean.contains("C:\\")
+    if has_path {
+        return "[redacted-path]"
+    }
+    if clean.len() > DIAG_DETAIL_MAX {
+        return clean[0u64..DIAG_DETAIL_MAX].clone()
+    }
+    clean
+}
+
+/// Appends one redacted entry in O(1) time, overwriting the oldest slot once full.
+pub fn DiagTraceLog.record(mut log: DiagTraceLog, category: str, detail: str) {
+    let entry = DiagTraceEntry {
+        seq: log.next_seq,
+        category: sanitize_trace_detail(category),
+        detail: sanitize_trace_detail(detail),
+    }
+    log.next_seq = log.next_seq + 1u64
+    if log.entries.len() < DIAG_TRACE_CAP {
+        log.entries.push(move entry)
+    } else {
+        log.entries[log.head] = move entry
+        log.head = (log.head + 1u64) % DIAG_TRACE_CAP
+    }
+}
+
+/// Returns the number of retained entries (`<= DIAG_TRACE_CAP`).
+pub fn DiagTraceLog.len(log: DiagTraceLog) -> u64 {
+    log.entries.len()
+}
+
+/// Formats the chronological redacted trace prefixed with `build_header` for opt-in clipboard export.
+pub fn DiagTraceLog.format_export(log: DiagTraceLog, build_header: str) -> str {
+    let lines = Vec.with_capacity<str>(log.entries.len() + 3u64)
+    if !build_header.is_empty() {
+        lines.push(build_header.clone())
+    }
+    let n = log.entries.len()
+    lines.push("--- Diagnostic Trace (${n} events) ---")
+    let i = 0u64
+    while i < n {
+        let idx = if n < DIAG_TRACE_CAP { i } else { (log.head + i) % DIAG_TRACE_CAP }
+        let e = log.entries[idx]
+        lines.push("#${e.seq} [${e.category}] ${e.detail}")
+        i = i + 1u64
+    }
+    std.text.join(lines, "\n")
+}

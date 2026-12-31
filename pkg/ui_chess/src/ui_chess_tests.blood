@@ -3775,3 +3775,50 @@ test "phase_b5_cached_localized_move_labels_and_virtual_window" {
     let (s3, e3) = compute_virtual_row_window(200u64, 195u64, 80u64)
     assert s3 == 120u64 && e3 == 200u64
 }
+
+test "phase_b3_bounded_redacted_diagnostic_trace_export" {
+    let app = BoardApp.new()
+
+    // 1. Redaction strips bearer/Lichess tokens and local filesystem paths
+    app.diag_trace.record("auth", "Bearer lip_supersecret12345")
+    app.diag_trace.record("storage", "open /home/alice/jchess.db failed")
+    app.diag_trace.record("engine", "uci ready")
+    let exp1 = app.diag_trace.format_export(app.build_info.format_clipboard_text())
+    assert !exp1.contains("lip_supersecret12345")
+    assert !exp1.contains("/home/alice")
+    assert exp1.contains("[redacted-secret]")
+    assert exp1.contains("[redacted-path]")
+    assert exp1.contains("#3 [engine] uci ready")
+
+    // 2. Bounded ring buffer retains exactly DIAG_TRACE_CAP (256) most recent entries in order
+    let i = 0u64
+    while i < 300u64 {
+        app.diag_trace.record("uci", "event ${i}")
+        i = i + 1u64
+    }
+    assert app.diag_trace.len() == DIAG_TRACE_CAP
+    let exp2 = app.diag_trace.format_export("")
+    assert !exp2.contains("#1 ")
+    assert !exp2.contains("#47 ")
+    assert exp2.contains("#48 [uci] event 44")
+    assert exp2.contains("#303 [uci] event 299")
+
+    // 3. Fold posture transition records a trace entry and Msg.CopyDiagnosticTrace emits CopyBuildInfo
+    let snap = FoldWindowSnapshot {
+        revision: 1u64,
+        width_dp: 712.0,
+        height_dp: 840.0,
+        safe_insets: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+        ime_bottom_dp: 0.0,
+        posture: FoldPosture.Book,
+        hinge_axis: HingeAxis.Vertical,
+        hinge_occlusion: HingeOcclusion.Soft,
+        hinge_rect: ui.Rect { x: 344.0, y: 0.0, w: 24.0, h: 840.0 },
+        timestamp_ns: 1_000_000_000u64,
+    }
+    assert host_apply_fold_window(mut app, snap)
+    app.host_effects.clear()
+    app.update(Msg.CopyDiagnosticTrace)
+    assert app.host_effects.len() == 1u64
+    assert app.host_effects[0u64] is HostEffect.CopyBuildInfo { text } && text.contains("[fold]")
+}
