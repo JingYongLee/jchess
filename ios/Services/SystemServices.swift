@@ -58,7 +58,7 @@ final class SystemServices {
             if let text = UIPasteboard.general.string, !text.isEmpty {
                 inboundRing.enqueue("CLIP_IN|\(text)")
             }
-        case "CLIP_COPY_FEN", "COPY_PGN":
+        case "CLIP_COPY_FEN", "COPY_PGN", "COPY_BUILD_INFO":
             UIPasteboard.general.string = arg
         case "SHARE_PGN", "SAF_EXPORT_PGN":
             presentShare(items: [arg], presenter: presenter)

@@ -269,6 +269,8 @@ pub enum Msg {
     SetLocaleOverride { loc: Option<i18n.Locale> }
     SetSystemLocale { loc: i18n.Locale }
     SetMoveNotation { mode: i18n.MoveNotation }
+    OpenAboutSettings
+    CopyBuildInfo
     ToggleMoveActions
     ResizeBoardDrag { ev: ui.DragEvent }
     SheetHeaderDrag { ev: ui.DragEvent }
@@ -7971,6 +7973,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.refresh_pv_cache()
             }
         },
+        Msg.OpenAboutSettings => {
+            s.settings_category = 6u8
+            s.open_sheet_root(SheetKind.Settings)
+        },
+        Msg.CopyBuildInfo => {
+            s.push_effect(HostEffect.CopyBuildInfo { text: s.build_info.format_clipboard_text() })
+        },
         Msg.EditorStartPos => {
             s.editor_pos = chess.Position.startpos()
             s.editor_castling_intent = s.editor_pos.castling
@@ -10102,10 +10111,44 @@ priv fn draw_about_credits(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, desktop
     let row_h: f32 = if desktop { 34.0 } else { 40.0 }
     let gh_h: f32 = if desktop { 44.0 } else { 52.0 }
 
+    let loc = s.active_locale()
+    let bi = s.build_info
+    let bt_lbl = match bi.build_type {
+        BuildType.Release => i18n.t_settings(loc, i18n.SettingsKey.AboutBuildTypeRelease),
+        BuildType.Debug => i18n.t_settings(loc, i18n.SettingsKey.AboutBuildTypeDebug),
+        BuildType.Dev => i18n.t_settings(loc, i18n.SettingsKey.AboutBuildTypeDev),
+    }
+
     v.col("ab_top", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0), style: card_st }) { mut v =>
-        v.text_box("ab_ver", "jchess v0.1.0 · Written in Blood 0.0.28", .Fill, .Hug, kit.text_primary_wrap)
-        v.text_box("ab_lic", "First-party code & artwork: Apache-2.0", .Fill, .Hug, kit.text_side_muted_wrap)
-        v.text_box("ab_gpl_note", "Builds bundling GPL engines also carry GPL-3.0-or-later terms (see THIRD_PARTY_NOTICES.md).", .Fill, .Hug, kit.text_side_muted_wrap)
+        v.text_box("ab_ver", "jchess v${bi.version} (${bi.build_number}) · Blood ${bi.blood_version}", .Fill, .Hug, kit.text_primary_wrap)
+        let plat_suffix = if bi.platform_arch.is_empty() { "" } else { " · ${bi.platform_arch}" }
+        v.text_box("ab_btype", "${i18n.t_settings(loc, i18n.SettingsKey.AboutBuildType)}: ${bt_lbl}${plat_suffix}", .Fill, .Hug, kit.text_side_muted_wrap)
+        v.text_box("ab_lic", i18n.t_settings(loc, i18n.SettingsKey.AboutLicense), .Fill, .Hug, kit.text_side_muted_wrap)
+        v.text_box("ab_gpl_note", i18n.t_settings(loc, i18n.SettingsKey.AboutGplNote), .Fill, .Hug, kit.text_side_muted_wrap)
+        v.row("ab_cp_row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }) { mut v =>
+            v.button_styled("ab_copy_bi", i18n.t_settings(loc, i18n.SettingsKey.AboutCopyBuildInfo), kit.btn_default, Msg.CopyBuildInfo)
+        }
+    }
+
+    if bi.include_details {
+        v.text("ab_det_h", i18n.t_settings(loc, i18n.SettingsKey.AboutBuildDetails), hdr_st)
+        v.col("ab_det_grp", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0), style: card_st }) { mut v =>
+            if !bi.commit_sha.is_empty() {
+                v.text_box("ab_d_sha", "Commit: ${bi.commit_sha}", .Fill, .Hug, kit.text_side_muted_wrap)
+            }
+            if !bi.target_abi.is_empty() {
+                v.text_box("ab_d_abi", "Target: ${bi.target_abi}", .Fill, .Hug, kit.text_side_muted_wrap)
+            }
+            if !bi.graphics_backend.is_empty() {
+                v.text_box("ab_d_gfx", "Graphics: ${bi.graphics_backend}", .Fill, .Hug, kit.text_side_muted_wrap)
+            }
+            if !bi.app_flavor.is_empty() {
+                v.text_box("ab_d_flv", "Flavor: ${bi.app_flavor}", .Fill, .Hug, kit.text_side_muted_wrap)
+            }
+            if !bi.build_timestamp_utc.is_empty() {
+                v.text_box("ab_d_ts", "Built: ${bi.build_timestamp_utc}", .Fill, .Hug, kit.text_side_muted_wrap)
+            }
+        }
     }
 
     v.row("ab_gh_row", ui.Box { w: .Fill, h: .Hug, min_h: gh_h, gap: 10.0, pad: ui.Insets.xy(12.0, 8.0), align: .Center, style: card_st }) { mut v =>
@@ -12539,7 +12582,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             // 5. About & Credits
                             v.text("set_abt_h", "About & Credits", kit.text_side_muted)
                             v.col("set_grp_2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_menu_row(mut v, kit, "s_abt", "About & Credits", "v0.1.0 ›", false, Msg.PushSheet { kind: SheetKind.About })
+                                draw_menu_row(mut v, kit, "s_abt", i18n.t_settings(set_loc, i18n.SettingsKey.CatAbout), "v${s.build_info.version} ›", false, Msg.PushSheet { kind: SheetKind.About })
                             }
                         },
                         SheetKind.CommandMenu => {

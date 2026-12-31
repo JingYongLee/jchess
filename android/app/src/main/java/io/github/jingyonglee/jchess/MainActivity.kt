@@ -345,6 +345,11 @@ class MainActivity : ComponentActivity() {
             val pgn = req.removePrefix("COPY_PGN:")
             cm.setPrimaryClip(ClipData.newPlainText("jchess PGN", pgn))
             Toast.makeText(this, "PGN copied", Toast.LENGTH_SHORT).show()
+        } else if (req.startsWith("COPY_BUILD_INFO:")) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            val info = req.removePrefix("COPY_BUILD_INFO:")
+            cm.setPrimaryClip(ClipData.newPlainText("jchess Build Info", info))
+            Toast.makeText(this, "Build info copied", Toast.LENGTH_SHORT).show()
         } else if (req.startsWith("EXPORT_PNG|")) {
             val parts = req.split("|", limit = 5)
             if (parts.size >= 5) {

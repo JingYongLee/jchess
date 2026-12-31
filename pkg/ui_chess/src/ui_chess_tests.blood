@@ -3634,4 +3634,20 @@ test "build_info_fail_closed_defaults_sha_sanitization_and_clipboard_redline" {
     assert txt_on.contains("Blood: ${BLOOD_VERSION}")
     assert txt_on.contains("Graphics: Vulkan")
     assert txt_on.contains("Built: 2026-12-31T00:00:00Z")
+
+    // 5. Dedicated CopyBuildInfo effect (never CopyPgn), OpenAboutSettings, Palette #19 & snapshot isolation
+    app.build_info = bi_off
+    app.host_effects.clear()
+    app.update(Msg.OpenAboutSettings)
+    assert app.settings_category == 6u8
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    app.update(Msg.PaletteRunId { id: 19u8 })
+    assert app.host_effects.len() == 1u64
+    assert app.host_effects[0u64] is HostEffect.CopyBuildInfo { text } && !text.contains("fdcaf28")
+
+    // Snapshot & storage restore NEVER resurrect or overwrite host BuildInfo
+    let rot_bytes = app.encode_snapshot()
+    let restored = BoardApp.restore_snapshot(rot_bytes.view_of())
+    assert restored.build_info.build_type == BuildType.Release
+    assert !restored.build_info.show_indicator()
 }
