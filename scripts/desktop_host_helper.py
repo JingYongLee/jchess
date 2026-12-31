@@ -1060,8 +1060,9 @@ def cmd_clip_paste() -> str:
 def cmd_clip_copy(text: str) -> None:
     for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["pbcopy"]):
         if shutil.which(cmd[0]):
-            subprocess.run(cmd, input=text, text=True, check=False)
-            return
+            res = subprocess.run(cmd, input=text, text=True, check=False)
+            if res.returncode == 0:
+                return
 
 
 def ensure_sfx_wav(name: str) -> Path:
@@ -1444,12 +1445,16 @@ def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
     return "\n".join(lines)
 
 
-def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str) -> str:
+def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str, mode: str = "rapid") -> str:
     """Runs Maia-2 ONNX human-move prediction on CPUExecutionProvider from a 1152-bit 18x8x8 tensor."""
     spec = WEIGHT_SPECS.get("maia2")
     if spec is None:
         return "MAIA2_ERROR|missing weight spec"
     target = _weights_dir() / spec[0]
+    if mode == "blitz":
+        blitz_target = _weights_dir() / "maia2_blitz.onnx"
+        if blitz_target.exists() and blitz_target.stat().st_size > 0:
+            target = blitz_target
     if not target.exists() or target.stat().st_size == 0:
         return "MAIA2_UNAVAILABLE"
     if len(bits) != 1152:
@@ -1626,7 +1631,8 @@ def main(argv: list[str]) -> int:
     elif cmd == "sys_caps":
         sys.stdout.write(cmd_sys_caps())
     elif cmd == "maia2_infer_bits" and len(argv) >= 5:
-        sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4]))
+        maia_mode = argv[5] if len(argv) >= 6 else "rapid"
+        sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4], maia_mode))
     elif cmd == "sentry_send" and len(argv) >= 10:
         sys.stdout.write(
             cmd_sentry_send(
