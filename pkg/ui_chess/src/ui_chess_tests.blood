@@ -595,12 +595,26 @@ test "adversarial_p0_p1_guards_tc_anim_and_editor_validation" {
     assert ed_app.editor_error == "Each side must have exactly one King"
     assert ed_app.sheet == SheetState.Open { kind: SheetKind.BoardEditor }
 
-    // 5. Imported PGN at root still reviews the full mainline
+    // 5. Imported PGN at root reviews the full mainline without fabricating unanalyzed evals
     let rev_app = BoardApp.new()
     assert rev_app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
     rev_app.run_game_review()
     match rev_app.review_state {
         ReviewState.Complete { summary, .. } => {
+            assert summary.unanalyzed_count == 4u32
+            assert summary.white.move_count == 0u32
+        },
+        _ => assert false,
+    }
+    rev_app.record_node_eval(0u64, engine.Score.Cp { white_cp: 20i32 }, "e2e4")
+    rev_app.record_node_eval(1u64, engine.Score.Cp { white_cp: 25i32 }, "e7e5")
+    rev_app.record_node_eval(2u64, engine.Score.Cp { white_cp: 20i32 }, "g1f3")
+    rev_app.record_node_eval(3u64, engine.Score.Cp { white_cp: 25i32 }, "b8c6")
+    rev_app.record_node_eval(4u64, engine.Score.Cp { white_cp: 20i32 }, "f1b5")
+    rev_app.run_game_review()
+    match rev_app.review_state {
+        ReviewState.Complete { summary, .. } => {
+            assert summary.unanalyzed_count == 0u32
             assert summary.white.move_count == 2u32
             assert summary.black.move_count == 2u32
         },

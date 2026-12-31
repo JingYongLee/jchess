@@ -694,3 +694,15 @@ test "p0_5_chess960_deadlocks_rapid_option_ack_race_and_static_eval_dup" {
     let dup = snap.duplicate()
     assert dup.static_eval is .Some(se) && se.raw_lines.len() == 1u64
 }
+
+test "p0_6_no_fabricated_uci_scores_for_pv_only_or_malformed_score" {
+    // PV-only line without a score MUST NOT fabricate Score.Cp { white_cp: 0 }
+    let pv_only = parse_uci_line("info depth 12 pv e2e4 e7e5", chess.Side.White)
+    assert pv_only is UciEvent.Ignored
+    // Malformed non-integer score MUST NOT coerce to 0 cp
+    let bad_cp = parse_uci_line("info depth 12 score cp bogus pv e2e4", chess.Side.White)
+    assert bad_cp is UciEvent.Ignored
+    // Valid score cp 0 is still parsed normally
+    let real_zero = parse_uci_line("info depth 12 score cp 0 pv e2e4", chess.Side.White)
+    assert real_zero is UciEvent.InfoPv { pv } && pv.score == Score.Cp { white_cp: 0i32 }
+}

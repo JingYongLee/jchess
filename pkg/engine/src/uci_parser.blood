@@ -232,7 +232,7 @@ pub fn parse_uci_line(line: str, side_to_move: chess.Side) -> UciEvent {
         }
 
         let pv = PvLine {}
-        let has_score_or_pv = false
+        let has_score = false
         let i = 1u64
         let n = tokens.len()
         let flip_sign = side_to_move == chess.Side.Black
@@ -260,14 +260,17 @@ pub fn parse_uci_line(line: str, side_to_move: chess.Side) -> UciEvent {
                 i = i + 2u64
             } else if tok == "score" && i + 2u64 < n {
                 let stype = tokens[i + 1u64]
-                let raw = parse_i64_or(tokens[i + 2u64], 0i64).to_i32()
-                let norm = if flip_sign { -raw } else { raw }
-                if stype == "cp" {
-                    pv.score = Score.Cp { white_cp: norm }
-                    has_score_or_pv = true
-                } else if stype == "mate" {
-                    pv.score = Score.Mate { white_mate: norm }
-                    has_score_or_pv = true
+                let parsed_raw: Option<i64> = try { .Some(std.num.parse_i64(tokens[i + 2u64])?) } catch { std.Malformed { .. } | std.Overflow => .None }
+                if parsed_raw is .Some(raw64) {
+                    let raw = raw64.to_i32()
+                    let norm = if flip_sign { -raw } else { raw }
+                    if stype == "cp" {
+                        pv.score = Score.Cp { white_cp: norm }
+                        has_score = true
+                    } else if stype == "mate" {
+                        pv.score = Score.Mate { white_mate: norm }
+                        has_score = true
+                    }
                 }
                 i = i + 3u64
                 if i < n {
@@ -295,15 +298,12 @@ pub fn parse_uci_line(line: str, side_to_move: chess.Side) -> UciEvent {
                     pv.pv_uci.push(tokens[i].clone())
                     i = i + 1u64
                 }
-                if !pv.pv_uci.is_empty() {
-                    has_score_or_pv = true
-                }
             } else {
                 i = i + 1u64
             }
         }
 
-        if has_score_or_pv {
+        if has_score {
             return UciEvent.InfoPv { pv }
         }
         return UciEvent.Ignored

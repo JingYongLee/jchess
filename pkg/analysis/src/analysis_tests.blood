@@ -415,3 +415,46 @@ test "null_move_threat_significance_and_lichess_divider_and_brilliant_gate" {
     assert see_after_move_cp(sac_pos, after_rxf7, rxf7) == -400i32
     assert detect_piece_sacrifice(sac_pos, after_rxf7, rxf7)
 }
+
+test "p0_6_unknown_eval_plies_never_inflate_accuracy_or_emit_bogus_drills" {
+    let moves = Vec.new<ReviewMoveInput>()
+    // 1 real blunder by White
+    moves.push(ReviewMoveInput {
+        ply: 1u32,
+        san: "f3",
+        uci: "f2f3",
+        mover: chess.Side.White,
+        best_uci: "e2e4",
+        best_score: engine.Score.Cp { white_cp: 30i32 },
+        played_score: engine.Score.Cp { white_cp: -450i32 },
+        eval_known: true,
+    })
+    // 3 unanalyzed plies (eval_known: false) must NOT be counted as 100% Best or emit turning points
+    moves.push(ReviewMoveInput {
+        ply: 2u32,
+        san: "e5",
+        uci: "e7e5",
+        mover: chess.Side.Black,
+        best_uci: "",
+        best_score: engine.Score.Cp { white_cp: 0i32 },
+        played_score: engine.Score.Cp { white_cp: 0i32 },
+        eval_known: false,
+    })
+    moves.push(ReviewMoveInput {
+        ply: 3u32,
+        san: "g4",
+        uci: "g2g4",
+        mover: chess.Side.White,
+        best_uci: "",
+        best_score: engine.Score.Cp { white_cp: 0i32 },
+        played_score: engine.Score.Cp { white_cp: 0i32 },
+        eval_known: false,
+    })
+    let rep = compute_game_review(moves.view_of())
+    assert rep.unanalyzed_count == 2u32
+    assert rep.white.move_count == 1u32
+    assert rep.white.blunder_count == 1u32
+    assert rep.white.best_count == 0u32
+    assert rep.black.move_count == 0u32
+    assert rep.key_moments.len() == 1u64
+}

@@ -173,6 +173,7 @@ pub struct ReviewMoveInput {
     pub is_only_move: bool = false
     pub is_checkmate: bool = false
     pub dodged_human_trap: bool = false
+    pub eval_known: bool = true
 }
 
 pub struct KeyMoment {
@@ -216,6 +217,7 @@ pub struct GameReviewSummary {
     pub key_moments: Vec<KeyMoment>
     pub ply_white_cp: Vec<i32> = Vec.new<i32>()
     pub ply_scores: Vec<engine.Score> = Vec.new<engine.Score>()
+    pub unanalyzed_count: u32 = 0u32
 }
 
 /// Lichess per-move accuracy formula from winning-chance loss (`0.0..100.0`).
@@ -368,6 +370,7 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
     let key_moments = Vec.new<KeyMoment>()
     let ply_white_cp = Vec.new<i32>()
     let ply_scores = Vec.new<engine.Score>()
+    let unanalyzed_count = 0u32
 
     // Precompute White-perspective Win% series for sliding-window volatility weighting
     let white_wcs = Vec.with_capacity<f64>(moves.len())
@@ -384,6 +387,11 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         }
         ply_white_cp.push(clamped_cp)
         ply_scores.push(m.played_score)
+        if !m.eval_known && !m.is_book && !m.is_checkmate {
+            unanalyzed_count = unanalyzed_count + 1u32
+            mi = mi + 1u64
+            continue
+        }
         let wc_best = winning_chance(m.best_score, m.mover)
         let wc_played = winning_chance(m.played_score, m.mover)
         let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
@@ -478,5 +486,6 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         key_moments,
         ply_white_cp,
         ply_scores,
+        unanalyzed_count,
     }
 }

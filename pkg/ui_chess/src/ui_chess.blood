@@ -2079,30 +2079,6 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     }
 }
 
-priv fn static_material_cp(pos: chess.Position) -> i32 {
-    let score: i32 = 0i32
-    let sq_i = 0u64
-    while sq_i < 64u64 {
-        let sq = chess.Square { file: (sq_i % 8u64).to_u8(), rank: (sq_i / 8u64).to_u8() }
-        if pos.piece_at(sq) is .Some(p) {
-            let val: i32 = match p.kind {
-                chess.PieceKind.Pawn => 100i32,
-                chess.PieceKind.Knight => 320i32,
-                chess.PieceKind.Bishop => 330i32,
-                chess.PieceKind.Rook => 500i32,
-                chess.PieceKind.Queen => 900i32,
-                chess.PieceKind.King => 0i32,
-            }
-            match p.side {
-                chess.Side.White => { score = score + val },
-                chess.Side.Black => { score = score - val },
-            }
-        }
-        sq_i = sq_i + 1u64
-    }
-    score
-}
-
 pub fn BoardApp.record_node_eval(mut s: BoardApp, node_id: u64, score: engine.Score, best_uci: str) {
     let i = 0u64
     while i < s.node_eval_ids.len() {
@@ -3166,16 +3142,19 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
             .None => false,
         }
         let is_mate = chess.is_in_check(cur_pos, cur_pos.side) && chess.legal_moves(cur_pos).is_empty()
-        let (best_score, best_uci) = match s.lookup_node_eval(prev_id) {
+        let prev_eval = s.lookup_node_eval(prev_id)
+        let cur_eval = s.lookup_node_eval(cur_id)
+        let eval_known = prev_eval.is_some() && (is_mate || cur_eval.is_some())
+        let (best_score, best_uci) = match prev_eval {
             .Some((sc, bu)) => (sc, if bu.is_empty() { uci_str.clone() } else { bu }),
-            .None => (engine.Score.Cp { white_cp: static_material_cp(prev_pos) }, uci_str.clone()),
+            .None => (engine.Score.Cp { white_cp: 0i32 }, ""),
         }
         let played_score = if is_mate {
             engine.Score.Mate { white_mate: if prev_pos.side == chess.Side.White { 1i32 } else { -1i32 } }
         } else {
-            match s.lookup_node_eval(cur_id) {
+            match cur_eval {
                 .Some((sc, _)) => sc,
-                .None => engine.Score.Cp { white_cp: static_material_cp(cur_pos) },
+                .None => engine.Score.Cp { white_cp: 0i32 },
             }
         }
         inputs.push(analysis.ReviewMoveInput {
@@ -3190,6 +3169,7 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
             is_book,
             is_sacrifice: is_sac,
             is_checkmate: is_mate,
+            eval_known,
         })
         i = i + 1u64
     }
