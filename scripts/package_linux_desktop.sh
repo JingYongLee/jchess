@@ -141,6 +141,9 @@ fi
 echo "=== 4. Stage relocatable tarball (jchess-desktop + lib/libwgpu_native.so + assets + scripts + notices) ==="
 install -m 755 "$WGPU_SO" "$STAGE_DIR/lib/libwgpu_native.so"
 cp -R assets "$STAGE_DIR/assets"
+if [ -n "${JCHESS_SENTRY_DSN:-}" ]; then
+  printf '%s\n' "$JCHESS_SENTRY_DSN" > "$STAGE_DIR/assets/sentry_dsn.txt"
+fi
 cp scripts/desktop_host_helper.py "$STAGE_DIR/scripts/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$STAGE_DIR/"
 
