@@ -73,4 +73,35 @@ class FoldWindowBridgeTest {
         assertEquals(FoldWindowBridge.AXIS_HORIZONTAL, (flags shr 2) and 3)
         assertEquals(FoldWindowBridge.OCCLUSION_SEPARATING, (flags shr 4) and 3)
     }
+
+    @Test
+    fun clipLocalHingeRectPreservesWindowLocalCoordsInMultiWindow() {
+        // Window-local hinge at x=680..744 in a 1424x1680 multi-window / DeX container
+        // must NOT be offset by screen origin; out-of-bounds edges clamp cleanly.
+        val r = FoldWindowBridge.clipLocalHingeRectPx(
+            featureLeft = 680,
+            featureTop = 0,
+            featureRight = 744,
+            featureBottom = 1680,
+            windowWidthPx = 1424,
+            windowHeightPx = 1680,
+        )
+        assertEquals(680, r[0])
+        assertEquals(0, r[1])
+        assertEquals(64, r[2])
+        assertEquals(1680, r[3])
+
+        val clamped = FoldWindowBridge.clipLocalHingeRectPx(
+            featureLeft = -10,
+            featureTop = 400,
+            featureRight = 2000,
+            featureBottom = 440,
+            windowWidthPx = 1200,
+            windowHeightPx = 1600,
+        )
+        assertEquals(0, clamped[0])
+        assertEquals(400, clamped[1])
+        assertEquals(1200, clamped[2])
+        assertEquals(40, clamped[3])
+    }
 }

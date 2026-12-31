@@ -13,7 +13,10 @@ import java.nio.charset.StandardCharsets
  * All 18x8x8 board tensor encoding, Elo bucketing, 1,880-move indexing, legal-move masking,
  * softmax normalization, and value-head conversion live in Blood (`pkg/analysis/src/maia2_math.blood`).
  */
-class Maia2InferenceEngine(private val modelFile: File) {
+class Maia2InferenceEngine(
+    private val modelFile: File,
+    private val lowRam: Boolean = false,
+) {
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
 
@@ -24,7 +27,7 @@ class Maia2InferenceEngine(private val modelFile: File) {
         return try {
             val e = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
+                setIntraOpNumThreads(if (lowRam) 1 else 2)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             env = e

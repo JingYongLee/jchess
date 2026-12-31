@@ -126,6 +126,26 @@ class FoldWindowBridge(
         const val OCCLUSION_SOFT = 1
         const val OCCLUSION_SEPARATING = 2
 
+        /**
+         * Clamps Jetpack WindowManager's already window-local `FoldingFeature.bounds`
+         * against `[0..windowWidthPx, 0..windowHeightPx]`, preserving exact hinge position
+         * in multi-window / DeX sessions with non-zero screen origins.
+         */
+        fun clipLocalHingeRectPx(
+            featureLeft: Int,
+            featureTop: Int,
+            featureRight: Int,
+            featureBottom: Int,
+            windowWidthPx: Int,
+            windowHeightPx: Int,
+        ): IntArray {
+            val left = max(0, featureLeft)
+            val top = max(0, featureTop)
+            val right = min(max(0, windowWidthPx), featureRight)
+            val bottom = min(max(0, windowHeightPx), featureBottom)
+            return intArrayOf(left, top, max(0, right - left), max(0, bottom - top))
+        }
+
         fun extractFoldGeometry(
             info: WindowLayoutInfo?,
             windowBoundsPx: Rect,
@@ -137,13 +157,18 @@ class FoldWindowBridge(
                 ?: return FoldGeometry(POSTURE_FLAT, AXIS_NONE, OCCLUSION_NONE, 0f, 0f, 0f, 0f)
 
             val fb = feature.bounds
-            // Clip feature bounds into window-local coordinates
-            val localLeft = max(0, fb.left - windowBoundsPx.left)
-            val localTop = max(0, fb.top - windowBoundsPx.top)
-            val localRight = min(windowBoundsPx.width(), fb.right - windowBoundsPx.left)
-            val localBottom = min(windowBoundsPx.height(), fb.bottom - windowBoundsPx.top)
-            val localW = max(0, localRight - localLeft)
-            val localH = max(0, localBottom - localTop)
+            val clipped = clipLocalHingeRectPx(
+                fb.left,
+                fb.top,
+                fb.right,
+                fb.bottom,
+                windowBoundsPx.width(),
+                windowBoundsPx.height(),
+            )
+            val localLeft = clipped[0]
+            val localTop = clipped[1]
+            val localW = clipped[2]
+            val localH = clipped[3]
 
             val axis = when (feature.orientation) {
                 FoldingFeature.Orientation.VERTICAL -> AXIS_VERTICAL

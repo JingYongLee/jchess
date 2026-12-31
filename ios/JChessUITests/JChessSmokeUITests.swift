@@ -48,9 +48,10 @@ final class JChessSmokeUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.0)
 
         // Guard against legacy 320x480 compatibility letterboxing (requires UILaunchScreen in Info.plist)
+        // 600pt admits iPhone SE 2/3 (667pt) while still catching 480pt legacy letterboxing.
         XCTAssertGreaterThanOrEqual(
             window.frame.height,
-            700.0,
+            600.0,
             "iOS window appears letterboxed in legacy compatibility mode (frame=\(window.frame))"
         )
         XCTAssertGreaterThanOrEqual(

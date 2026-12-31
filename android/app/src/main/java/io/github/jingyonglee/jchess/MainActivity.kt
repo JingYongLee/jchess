@@ -13,15 +13,20 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.system.Os
 import android.util.Log
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
@@ -136,6 +141,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x00401000)) {
+            showVulkanUnsupportedView()
+            return
+        }
         volumeControlStream = AudioManager.STREAM_MUSIC
         SoundPlayer.init(this)
         ContextCompat.registerReceiver(
@@ -266,9 +275,10 @@ class MainActivity : ComponentActivity() {
             ).also { it.start() }
         }
 
-        val wm = Maia2WeightManager(File(filesDir, "weights"))
+        val runtime = (application as JchessApplication).runtime
+        val wm = runtime.maia2WeightManager
         maia2WeightManager = wm
-        maia2Engine = Maia2InferenceEngine(wm.weightFile())
+        maia2Engine = runtime.maia2Engine
         if (wm.isInstalled()) {
             feedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
@@ -297,6 +307,38 @@ class MainActivity : ComponentActivity() {
             feedClipText(ev.toByteArray(StandardCharsets.UTF_8))
         }
         chessComClient = ChessComPubApiClient(cacheDir)
+    }
+
+    private fun showVulkanUnsupportedView() {
+        val density = resources.displayMetrics.density
+        val pad = (24 * density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0D1117"))
+            setPadding(pad, pad, pad, pad)
+        }
+        val title = TextView(this).apply {
+            text = getString(R.string.vulkan_required_title)
+            textSize = 20f
+            setTextColor(Color.parseColor("#F0F6FC"))
+            gravity = Gravity.CENTER
+        }
+        val body = TextView(this).apply {
+            text = getString(R.string.vulkan_required_body)
+            textSize = 14f
+            setTextColor(Color.parseColor("#9BA3AE"))
+            gravity = Gravity.CENTER
+            setPadding(0, (12 * density).toInt(), 0, (20 * density).toInt())
+        }
+        val closeBtn = Button(this).apply {
+            text = getString(R.string.close_button)
+            setOnClickListener { finish() }
+        }
+        root.addView(title)
+        root.addView(body)
+        root.addView(closeBtn)
+        setContentView(root)
     }
 
     private fun feedClipText(bytes: ByteArray) {

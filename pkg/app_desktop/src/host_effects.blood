@@ -102,10 +102,20 @@ priv fn spawn_detached_cmd(program: str, args: [str]) -> bool needs { std.sys.Pr
     }
 }
 
+priv fn desktop_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return "${xdg}/jchess"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return "${home}/.cache/jchess"
+    }
+    ".jchess-cache"
+}
+
 /// Non-blocking desktop SFX playback: plays pre-cached WAV directly via `paplay`/`aplay`/`afplay`
 /// (detached, zero UI-thread stall), falling back to detached helper generation on cache miss.
 priv fn play_sfx_nonblocking(assets_dir: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let wav = "${desktop_data_dir()}/sfx/${name}.wav"
+    let wav = "${desktop_cache_dir()}/sfx/${name}.wav"
     if path_exists(wav) {
         if spawn_detached_cmd("paplay", [wav.clone()]) { return }
         if spawn_detached_cmd("aplay", ["-q", wav.clone()]) { return }
