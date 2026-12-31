@@ -168,6 +168,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec("CREATE TABLE IF NOT EXISTS active_match (id INTEGER PRIMARY KEY CHECK (id = 1), format_version INTEGER NOT NULL, match_id TEXT NOT NULL, mode TEXT NOT NULL, role TEXT NOT NULL, local_side TEXT NOT NULL, peer_name TEXT NOT NULL, root_fen TEXT NOT NULL, chess960_num INTEGER NOT NULL, moves_uci TEXT NOT NULL, ply INTEGER NOT NULL, epoch INTEGER NOT NULL, white_ms INTEGER NOT NULL, black_ms INTEGER NOT NULL, delay_ms INTEGER NOT NULL, turn_spent_ms INTEGER NOT NULL, base_ms INTEGER NOT NULL, bonus_ms INTEGER NOT NULL, bonus_mode INTEGER NOT NULL, phase TEXT NOT NULL, deadline_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, resume_data TEXT NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS app_prefs (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS custom_engines (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, executable_path TEXT NOT NULL, resolved_path TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', args_csv TEXT NOT NULL DEFAULT '', id_name TEXT NOT NULL DEFAULT '', id_author TEXT NOT NULL DEFAULT '', trusted INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1, has_threads INTEGER NOT NULL DEFAULT 0, threads_min INTEGER NOT NULL DEFAULT 1, threads_max INTEGER NOT NULL DEFAULT 16, has_hash INTEGER NOT NULL DEFAULT 0, hash_min INTEGER NOT NULL DEFAULT 1, hash_max INTEGER NOT NULL DEFAULT 1024, has_multipv INTEGER NOT NULL DEFAULT 0, multipv_min INTEGER NOT NULL DEFAULT 1, multipv_max INTEGER NOT NULL DEFAULT 5, has_wdl INTEGER NOT NULL DEFAULT 0, has_chess960 INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS custom_engine_options (engine_id TEXT NOT NULL, opt_name TEXT NOT NULL, opt_value TEXT NOT NULL, PRIMARY KEY (engine_id, opt_name))")?
     // Migration-safe column check for pre-existing saved_games tables
     let cols = db.query("PRAGMA table_info(saved_games)")?
     let present = Map.new<str, bool>()
@@ -835,6 +836,106 @@ pub fn delete_custom_engine(path: str, id: str) needs { std.sys.Fs } fails { bsq
     let p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
     p.push(text_param(id))
     let _ = db.exec_params("DELETE FROM custom_engines WHERE id = ?1", p.view_of())?
+    let p2 = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    p2.push(text_param(id))
+    let _ = db.exec_params("DELETE FROM custom_engine_options WHERE engine_id = ?1", p2.view_of())?
+}
+
+pub struct CustomOptionOverrideRow {
+    pub engine_id: str = ""
+    pub opt_name: str = ""
+    pub opt_value: str = ""
+}
+
+pub fn CustomOptionOverrideRow.duplicate(r: CustomOptionOverrideRow) -> CustomOptionOverrideRow {
+    CustomOptionOverrideRow {
+        engine_id: r.engine_id.clone(),
+        opt_name: r.opt_name.clone(),
+        opt_value: r.opt_value.clone(),
+    }
+}
+
+pub fn upsert_custom_engine_option(path: str, row: CustomOptionOverrideRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(3u64)
+    p.push(text_param(row.engine_id))
+    p.push(text_param(row.opt_name))
+    p.push(text_param(row.opt_value))
+    let _ = db.exec_params("INSERT OR REPLACE INTO custom_engine_options (engine_id, opt_name, opt_value) VALUES (?1, ?2, ?3)", p.view_of())?
+}
+
+pub fn delete_custom_engine_option(path: str, engine_id: str, opt_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+    p.push(text_param(engine_id))
+    p.push(text_param(opt_name))
+    let _ = db.exec_params("DELETE FROM custom_engine_options WHERE engine_id = ?1 AND opt_name = ?2", p.view_of())?
+}
+
+pub fn clear_custom_engine_options(path: str, engine_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    p.push(text_param(engine_id))
+    let _ = db.exec_params("DELETE FROM custom_engine_options WHERE engine_id = ?1", p.view_of())?
+}
+
+pub fn list_custom_engine_options(path: str) -> Vec<CustomOptionOverrideRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let rows = db.query("SELECT engine_id, opt_name, opt_value FROM custom_engine_options ORDER BY engine_id ASC, opt_name ASC")?
+    let out = Vec.with_capacity<CustomOptionOverrideRow>(rows.len())
+    let i = 0u64
+    while i < rows.len() {
+        out.push(CustomOptionOverrideRow {
+            engine_id: cell_text(rows, i, 0u64),
+            opt_name: cell_text(rows, i, 1u64),
+            opt_value: cell_text(rows, i, 2u64),
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn try_upsert_custom_engine_option(path: str, row: CustomOptionOverrideRow) -> bool needs { std.sys.Fs } {
+    try {
+        upsert_custom_engine_option(path, row)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+pub fn try_delete_custom_engine_option(path: str, engine_id: str, opt_name: str) -> bool needs { std.sys.Fs } {
+    try {
+        delete_custom_engine_option(path, engine_id, opt_name)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+pub fn try_clear_custom_engine_options(path: str, engine_id: str) -> bool needs { std.sys.Fs } {
+    try {
+        clear_custom_engine_options(path, engine_id)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+pub fn try_list_custom_engine_options(path: str) -> Vec<CustomOptionOverrideRow> needs { std.sys.Fs } {
+    try {
+        list_custom_engine_options(path)?
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Vec.new<CustomOptionOverrideRow>()
+    }
 }
 
 pub fn try_upsert_custom_engine(path: str, row: CustomEngineRow) -> bool needs { std.sys.Fs } {

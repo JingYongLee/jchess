@@ -788,3 +788,37 @@ test "byo_phase1_probe_handshake_bounds_options_and_chess960_guard" {
     let trunc = truncate_utf8_safe(uni, 3u64)
     assert trunc == "Ä"
 }
+
+test "byo_phase2_dynamic_uci_option_validation" {
+    assert is_host_owned_uci_option("Threads")
+    assert is_host_owned_uci_option("hash")
+    assert is_host_owned_uci_option("UCI_Chess960")
+    assert !is_host_owned_uci_option("Ponder")
+
+    let opt_ck = UciOption { name: "Ponder", kind: UciOptionKind.Check { default_val: false } }
+    assert uci_option_default_str(opt_ck) == "false"
+    assert build_validated_custom_option_cmd(opt_ck, "true") == .Some("setoption name Ponder value true")
+    assert build_validated_custom_option_cmd(opt_ck, "yes").is_none()
+
+    let opt_sp = UciOption { name: "Contempt", kind: UciOptionKind.Spin { default_val: 0i64, min_val: -100i64, max_val: 100i64 } }
+    assert build_validated_custom_option_cmd(opt_sp, "-25") == .Some("setoption name Contempt value -25")
+    assert build_validated_custom_option_cmd(opt_sp, "101").is_none()
+    assert build_validated_custom_option_cmd(opt_sp, "-101").is_none()
+
+    let vars = Vec.new<str>()
+    vars.push("Normal")
+    vars.push("Aggressive")
+    let opt_cb = UciOption { name: "Style", kind: UciOptionKind.Combo { default_val: "Normal", vars: move vars } }
+    assert build_validated_custom_option_cmd(opt_cb, "Aggressive") == .Some("setoption name Style value Aggressive")
+    assert build_validated_custom_option_cmd(opt_cb, "Invalid").is_none()
+
+    let opt_tx = UciOption { name: "BookPath", kind: UciOptionKind.Text { default_val: "" } }
+    assert build_validated_custom_option_cmd(opt_tx, "/opt/book.bin") == .Some("setoption name BookPath value /opt/book.bin")
+    assert build_validated_custom_option_cmd(opt_tx, "bad\nquit").is_none()
+
+    let opt_bt = UciOption { name: "Clear Hash", kind: UciOptionKind.Button }
+    assert build_validated_custom_option_cmd(opt_bt, "") == .Some("setoption name Clear Hash")
+
+    let opt_host = UciOption { name: "Threads", kind: UciOptionKind.Spin { default_val: 1i64, min_val: 1i64, max_val: 64i64 } }
+    assert build_validated_custom_option_cmd(opt_host, "4").is_none()
+}

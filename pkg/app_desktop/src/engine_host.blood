@@ -135,6 +135,10 @@ pub struct DesktopEngineSlot {
     pub synced_weights_path: str = ""
     pub want_weights_path: str = ""
     pub pending_opts_sync: bool = false
+    pub custom_opts_dirty: bool = false
+    pub custom_opts_applied: bool = false
+    pub reset_defaults_pending: bool = false
+    pub pending_button_cmds: Vec<str> = Vec.new<str>()
     pub synced_paused: bool = false
     pub state_entered_ns: u64 = 0u64
     pub last_state: engine.State = engine.State.Idle
@@ -162,6 +166,7 @@ pub struct DesktopEngineHost {
     pub poison_breaker: engine.PoisonPillBreaker = engine.PoisonPillBreaker {}
     pub review_multipv_overridden: bool = false
     pub review_active_gen: u64 = 0u64
+    pub review_node_started_ns: u64 = 0u64
     pub rr_cursor: u64 = 0u64
 }
 
@@ -642,6 +647,11 @@ priv fn maybe_lazy_spawn_slot(
         return false
     }
     host.slots[si].spawn_attempted = true
+    if host.slots[si].bin_path.is_empty() {
+        host.slots[si].faulted = true
+        host.slots[si].status_note = if host.slots[si].is_custom { "Missing binary" } else { "Not installed" }
+        return true
+    }
     let spawn_args = Vec.with_capacity<str>(host.slots[si].args.len() + 1u64)
     let has_backend = false
     for a in host.slots[si].args {
@@ -650,7 +660,7 @@ priv fn maybe_lazy_spawn_slot(
         }
         spawn_args.push(a.clone())
     }
-    if host.slots[si].engine_id == "lc0" && !plan.use_gpu && !has_backend {
+    if !host.slots[si].is_custom && host.slots[si].engine_id == "lc0" && !plan.use_gpu && !has_backend {
         spawn_args.push("--backend=eigen")
     }
     let cfg = engine.Config {
@@ -661,7 +671,8 @@ priv fn maybe_lazy_spawn_slot(
         syzygy_path: host.syzygy_path.clone(),
     }
     let spawned: Option<engine.SubprocessEngine> = try {
-        let eng = engine.SubprocessEngine.spawn(host.slots[si].bin_path, spawn_args.view_of(), "", move cfg)?
+        let eng = engine.SubprocessEngine.spawn(host.slots[si].bin_path, spawn_args.view_of(), host.slots[si].cwd_path, move cfg)?
+        eng.session.is_custom_profile = host.slots[si].is_custom
         let ok = try { eng.start()?; true } catch { engine.TransportError { .. } => false }
         if ok {
             .Some(move eng)
@@ -694,7 +705,7 @@ priv fn maybe_lazy_spawn_slot(
 
 /// Strictly gates UCI `setoption` commands on `eng.session.state == engine.State.Ready`
 /// so options are never emitted while a search is still stopping/draining `bestmove`.
-priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.SubprocessEngine) -> bool {
+priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.SubprocessEngine, app: ui_chess.BoardApp) -> bool {
     if !slot.pending_opts_sync {
         return false
     }
@@ -769,6 +780,53 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
             }
         }
     }
+    // Phase 2: apply validated dynamic UCI option overrides & one-shot button commands
+    if slot.role == engine.Role.Primary && slot.custom_opts_dirty {
+        let oi = 0u64
+        while oi < eng.session.options.len() {
+            let opt = eng.session.options[oi]
+            if !engine.is_host_owned_uci_option(opt.name) {
+                match opt.kind {
+                    engine.UciOptionKind.Button => {},
+                    _ => {
+                        match app.find_uci_option_override(slot.engine_id, opt.name) {
+                            .Some(ov) => {
+                                if engine.build_validated_custom_option_cmd(opt, ov) is .Some(cmd) {
+                                    pending_cmds.push(cmd)
+                                }
+                            },
+                            .None => {
+                                if slot.reset_defaults_pending {
+                                    let def_v = engine.uci_option_default_str(opt)
+                                    if engine.build_validated_custom_option_cmd(opt, def_v) is .Some(cmd) {
+                                        pending_cmds.push(cmd)
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+            oi = oi + 1u64
+        }
+    }
+    if slot.role == engine.Role.Primary && !slot.pending_button_cmds.is_empty() {
+        let bi = 0u64
+        while bi < slot.pending_button_cmds.len() {
+            let bname = slot.pending_button_cmds[bi]
+            let oi2 = 0u64
+            while oi2 < eng.session.options.len() {
+                if eng.session.options[oi2].name == bname {
+                    if engine.build_validated_custom_option_cmd(eng.session.options[oi2], "") is .Some(cmd) {
+                        pending_cmds.push(cmd)
+                    }
+                    break
+                }
+                oi2 = oi2 + 1u64
+            }
+            bi = bi + 1u64
+        }
+    }
     // P0.5: route all setoption commands through Session.queue_options (appends isready barrier),
     // and commit synced_* only if every send succeeds.
     let emitted = eng.session.queue_options(move pending_cmds)
@@ -794,8 +852,31 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
     slot.synced_elo_en = slot.want_elo_en
     slot.synced_elo = slot.want_elo
     slot.pending_opts_sync = false
+    slot.custom_opts_dirty = false
+    slot.reset_defaults_pending = false
+    slot.pending_button_cmds.clear()
     slot.last_gen = .None
     true
+}
+
+priv fn resolve_kibitzer_spec(
+    host: DesktopEngineHost,
+    app: ui_chess.BoardApp,
+    engine_id: str,
+) -> (str, str, bool) needs { std.sys.Env, std.sys.Fs } {
+    if resolve_builtin_bin(engine_id, host.initial_primary_id, host.primary_bin) is .Some(b) {
+        return (b, "", false)
+    }
+    if app.find_custom_engine(engine_id) is .Some(ce) {
+        if ce.trusted && !ce.resolved_path.is_empty() {
+            if validate_local_executable(ce.resolved_path) is .Some((res, def_cwd)) {
+                let cwd = if !ce.cwd.is_empty() { ce.cwd.clone() } else { def_cwd }
+                return (res, cwd, true)
+            }
+        }
+        return ("", "", true)
+    }
+    ("", "", false)
 }
 
 priv fn sync_kibitzer_slots(
@@ -814,30 +895,36 @@ priv fn sync_kibitzer_slots(
         let k = app.kibitzers[ki]
         let si = ki + 1u64
         if si >= host.slots.len() {
-            let k_bin = resolve_builtin_bin(k.engine_id, host.initial_primary_id, host.primary_bin) ?? ""
-            let k_args = build_engine_args(k.engine_id, app.lc0_weight_path, lc0_gpu)
+            let (k_bin, k_cwd, k_custom) = resolve_kibitzer_spec(host, app, k.engine_id)
+            let k_args = if k_custom { Vec.new<str>() } else { build_engine_args(k.engine_id, app.lc0_weight_path, lc0_gpu) }
             host.slots.push(DesktopEngineSlot {
                 engine_id: k.engine_id.clone(),
                 label: k.label.clone(),
                 role: engine.Role.Kibitzer,
                 bin_path: k_bin,
+                cwd_path: k_cwd,
+                is_custom: k_custom,
                 args: move k_args,
-                synced_weights_path: if k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" },
-                want_weights_path: if k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" },
+                synced_weights_path: if !k_custom && k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" },
+                want_weights_path: if !k_custom && k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" },
             })
         } else if host.slots[si].engine_id != k.engine_id {
             put_host_eng(mut host, si, .None)
+            let (k_bin, k_cwd, k_custom) = resolve_kibitzer_spec(host, app, k.engine_id)
             host.slots[si].engine_id = k.engine_id.clone()
             host.slots[si].label = k.label.clone()
-            host.slots[si].bin_path = resolve_builtin_bin(k.engine_id, host.initial_primary_id, host.primary_bin) ?? ""
-            host.slots[si].args = build_engine_args(k.engine_id, app.lc0_weight_path, lc0_gpu)
-            host.slots[si].synced_weights_path = if k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" }
+            host.slots[si].bin_path = k_bin
+            host.slots[si].cwd_path = k_cwd
+            host.slots[si].is_custom = k_custom
+            host.slots[si].args = if k_custom { Vec.new<str>() } else { build_engine_args(k.engine_id, app.lc0_weight_path, lc0_gpu) }
+            host.slots[si].synced_weights_path = if !k_custom && k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" }
             host.slots[si].want_weights_path = host.slots[si].synced_weights_path.clone()
             host.slots[si].spawn_attempted = false
             host.slots[si].faulted = false
             host.slots[si].status_note = ""
             host.slots[si].last_gen = .None
-        } else if k.engine_id == "lc0"
+        } else if !host.slots[si].is_custom
+            && k.engine_id == "lc0"
             && !app.lc0_weight_path.is_empty()
             && host.slots[si].want_weights_path != app.lc0_weight_path
         {
@@ -997,13 +1084,25 @@ pub fn DesktopEngineHost.step(
         }
         let eng_opt = take_host_eng(mut host, si)
         if move eng_opt is .Some(eng) {
+            // Phase 2: publish discovered UCI options from primary engine into BoardApp once Ready
+            if si == 0u64 && eng.session.state == engine.State.Ready {
+                if app.live_uci_options_engine_id != host.slots[0u64].engine_id {
+                    app.set_live_uci_options(host.slots[0u64].engine_id, eng.session.options.view_of())
+                    dirty = true
+                }
+                if !host.slots[0u64].custom_opts_applied && app.count_uci_option_overrides(host.slots[0u64].engine_id) > 0u64 {
+                    host.slots[0u64].custom_opts_applied = true
+                    host.slots[0u64].custom_opts_dirty = true
+                    host.slots[0u64].pending_opts_sync = true
+                }
+            }
             if plan.status != engine.SlotStatus.Active {
                 if eng.session.state is engine.State.Searching { .. } || host.slots[si].last_gen.is_some() {
                     stop_safe(mut eng)
                     dirty = true
                 }
                 host.slots[si].last_gen = .None
-            } else if flush_ready_options(mut host.slots[si], mut eng) {
+            } else if flush_ready_options(mut host.slots[si], mut eng, app) {
                 dirty = true
             }
             put_host_eng(mut host, si, .Some(move eng))
@@ -1041,7 +1140,7 @@ pub fn DesktopEngineHost.step(
                         host.review_multipv_overridden = true
                         host.slots[0u64].want_multipv = 1u32
                         host.slots[0u64].pending_opts_sync = true
-                        let _ = flush_ready_options(mut host.slots[0u64], mut eng)
+                        let _ = flush_ready_options(mut host.slots[0u64], mut eng, app)
                     }
                     let cur_idx = idx
                     while cur_idx < queue.len() && app.has_node_eval(queue[cur_idx]) {
@@ -1054,6 +1153,7 @@ pub fn DesktopEngineHost.step(
                             host.slots[0u64].pending_opts_sync = true
                         }
                         host.review_active_gen = 0u64
+                        host.review_node_started_ns = 0u64
                         app.run_game_review()
                         host.slots[0u64].last_gen = .None
                         dirty = true
@@ -1074,6 +1174,7 @@ pub fn DesktopEngineHost.step(
                             let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
                             if ok {
                                 host.slots[0u64].is_bounded_search = true
+                                host.review_node_started_ns = now_ns
                             }
                             let next_sent: Option<u64> = if ok { .Some(cur_idx) } else { sent_idx }
                             app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: next_sent }
@@ -1081,10 +1182,30 @@ pub fn DesktopEngineHost.step(
                         } else {
                             host.review_multipv_overridden = false
                             host.review_active_gen = 0u64
+                            host.review_node_started_ns = 0u64
                             app.run_game_review()
                             host.slots[0u64].last_gen = .None
                             dirty = true
                         }
+                    } else if sent_idx == .Some(cur_idx)
+                        && now_ns > 0u64
+                        && host.review_node_started_ns > 0u64
+                        && now_ns >= host.review_node_started_ns + 15_000_000_000u64
+                    {
+                        stop_safe(mut eng)
+                        if host.review_multipv_overridden {
+                            host.review_multipv_overridden = false
+                            host.slots[0u64].want_multipv = app.multipv
+                            host.slots[0u64].pending_opts_sync = true
+                        }
+                        host.review_active_gen = 0u64
+                        host.review_node_started_ns = 0u64
+                        app.review_state = ui_chess.ReviewState.Interrupted {
+                            queue: move queue,
+                            idx: cur_idx,
+                            reason: "Review timed out on position",
+                        }
+                        dirty = true
                     } else {
                         app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
                     }
@@ -1242,6 +1363,7 @@ pub fn DesktopEngineHost.step(
                                 }
                                 if host.review_active_gen > 0u64 && eng.session.snapshot.gen == host.review_active_gen {
                                     if eng.session.snapshot.bestmove is .Some(bm) {
+                                        host.review_node_started_ns = 0u64
                                         if !eng.session.snapshot.pvs.is_empty() {
                                             let p0 = eng.session.snapshot.pvs[0u64]
                                             if app.review_state is ui_chess.ReviewState.Running { queue, idx: ridx, .. } {
@@ -1250,6 +1372,24 @@ pub fn DesktopEngineHost.step(
                                                     dirty = true
                                                 }
                                             }
+                                        } else {
+                                            // P0.6: engine returned `bestmove` with empty PVs (terminal/minimal engine).
+                                            // Advance past this node instead of stalling in `State.Ready` forever.
+                                            let prev_r = std.mem.replace(mut app.review_state, ui_chess.ReviewState.Idle)
+                                            match move prev_r {
+                                                ui_chess.ReviewState.Running { queue, idx: ridx, .. } => {
+                                                    app.review_state = ui_chess.ReviewState.Running {
+                                                        queue: move queue,
+                                                        idx: ridx + 1u64,
+                                                        sent_idx: .None,
+                                                    }
+                                                },
+                                                other => {
+                                                    app.review_state = move other
+                                                },
+                                            }
+                                            host.review_active_gen = 0u64
+                                            dirty = true
                                         }
                                     }
                                 } else if !eng.session.snapshot.pvs.is_empty() {

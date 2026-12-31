@@ -211,6 +211,11 @@ pub enum Msg {
     CustomEngineCancelProbe
     CustomEngineSaveProfile
     CustomEngineDeleteProfile { id: str }
+    ToggleUciOptionsExpanded
+    UciOptFilterChanged { value: str, anchor: u64, caret: u64 }
+    SetCustomUciOption { engine_id: str, name: str, value: str }
+    TriggerUciButton { engine_id: str, name: str }
+    ResetCustomUciOptions { engine_id: str }
     StepThreads { delta: i32 }
     StepHashMb { delta: i32 }
     StepMultiPv { delta: i32 }
@@ -678,6 +683,7 @@ pub struct BoardApp {
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
     pub retry_return_cursor: Option<u64> = .None
+    pub node_eval_engine_id: str = ""
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
     pub node_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
     pub node_eval_best: Vec<str> = Vec.new<str>()
@@ -742,6 +748,14 @@ pub struct BoardApp {
     pub collapsed_variations: Vec<u64> = Vec.new<u64>()
     pub invariant_mode: InvariantMode = InvariantMode.Off
     pub dev_alerts: DevAlertState = DevAlertState {}
+    pub live_uci_options: Vec<engine.UciOption> = Vec.new<engine.UciOption>()
+    pub live_uci_options_engine_id: str = ""
+    pub custom_option_overrides: Vec<storage.CustomOptionOverrideRow> = Vec.new<storage.CustomOptionOverrideRow>()
+    pub uci_opt_expanded: bool = false
+    pub uci_opt_filter: str = ""
+    pub uci_opt_filter_anchor: u64 = 0u64
+    pub uci_opt_filter_caret: u64 = 0u64
+    pub uci_opt_filter_rev: u64 = 0u64
 }
 
 /// Computes the configured Chess.com user's outcome for a game: 1=Win, 2=Loss, 3=Draw, 0=Unknown.
@@ -952,6 +966,41 @@ pub fn BoardApp.with_position(pos: chess.Position) -> BoardApp {
 pub fn BoardApp.set_opening_book(mut s: BoardApp, move book: openings.OpeningBook) {
     s.opening_book = .Some(book)
     s.refresh_opening()
+}
+
+pub fn BoardApp.find_uci_option_override(s: BoardApp, engine_id: str, opt_name: str) -> Option<str> {
+    let i = 0u64
+    while i < s.custom_option_overrides.len() {
+        let r = s.custom_option_overrides[i]
+        if r.engine_id == engine_id && r.opt_name == opt_name {
+            return .Some(r.opt_value.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BoardApp.count_uci_option_overrides(s: BoardApp, engine_id: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.custom_option_overrides.len() {
+        if s.custom_option_overrides[i].engine_id == engine_id {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+pub fn BoardApp.set_live_uci_options(mut s: BoardApp, engine_id: str, options: [engine.UciOption]) {
+    let next = Vec.with_capacity<engine.UciOption>(options.len())
+    let i = 0u64
+    while i < options.len() {
+        next.push(options[i].duplicate())
+        i = i + 1u64
+    }
+    s.live_uci_options = move next
+    s.live_uci_options_engine_id = engine_id.clone()
 }
 
 pub fn BoardApp.refresh_opening(mut s: BoardApp) {
@@ -2372,6 +2421,7 @@ priv fn BoardApp.clear_node_evals(mut s: BoardApp) {
     s.node_eval_best.clear()
     s.node_eval_wdl.clear()
     s.node_eval_bound.clear()
+    s.node_eval_engine_id = ""
     s.node_eval_depth.clear()
     s.move_list_content_rev = s.move_list_content_rev + 1u64
 }
@@ -2385,6 +2435,10 @@ pub fn BoardApp.record_node_eval_meta(
     bound: engine.ScoreBound,
     depth: u32,
 ) {
+    if !s.node_eval_engine_id.is_empty() && s.node_eval_engine_id != s.active_engine_id {
+        s.clear_node_evals()
+    }
+    s.node_eval_engine_id = s.active_engine_id.clone()
     let i = 0u64
     while i < s.node_eval_ids.len() {
         if s.node_eval_ids[i] == node_id {
@@ -6534,8 +6588,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if s.ios_appstore_mit_only && target_id != "patricia" && target_id != "maia2" {
                     return
                 }
+                let changed = s.active_engine_id != target_id
                 s.active_engine_id = target_id.clone()
                 s.engines_selected_id = target_id.clone()
+                if changed {
+                    s.clear_node_evals()
+                    s.live_uci_options.clear()
+                    s.live_uci_options_engine_id = ""
+                }
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
                 }
@@ -6566,6 +6626,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             if s.active_engine_id != target_id {
                 s.active_engine_id = target_id
+                s.clear_node_evals()
+                s.live_uci_options.clear()
+                s.live_uci_options_engine_id = ""
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
                 }
@@ -6736,14 +6799,139 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 i = i + 1u64
             }
             s.custom_engines = move kept
+            // Remove any kibitzer slots referencing the deleted custom profile
+            let kept_k = Vec.with_capacity<KibitzerSlot>(s.kibitzers.len())
+            let ki = 0u64
+            while ki < s.kibitzers.len() {
+                if s.kibitzers[ki].engine_id != id {
+                    let k = s.kibitzers[ki]
+                    kept_k.push(KibitzerSlot {
+                        engine_id: k.engine_id.clone(),
+                        label: k.label.clone(),
+                        depth: k.depth,
+                        eval_cp: k.eval_cp,
+                        best_uci: k.best_uci.clone(),
+                        pv_san: k.pv_san.clone(),
+                        wdl_text: k.wdl_text.clone(),
+                        enabled: k.enabled,
+                        status_note: k.status_note.clone(),
+                        paused_by_lease: k.paused_by_lease,
+                    })
+                }
+                ki = ki + 1u64
+            }
+            s.kibitzers = move kept_k
+            s.arrow_overlay_key = ""
             if s.active_engine_id == id {
                 s.active_engine_id = "stockfish"
+                s.clear_node_evals()
+                s.live_uci_options.clear()
+                s.live_uci_options_engine_id = ""
+                if s.review_state is ReviewState.Running { .. } {
+                    s.review_state = ReviewState.Idle
+                }
                 s.storage_dirty = true
+            } else if s.node_eval_engine_id == id {
+                s.clear_node_evals()
             }
+            let kept_ov = Vec.new<storage.CustomOptionOverrideRow>()
+            let oi = 0u64
+            while oi < s.custom_option_overrides.len() {
+                if s.custom_option_overrides[oi].engine_id != id {
+                    kept_ov.push(s.custom_option_overrides[oi].duplicate())
+                }
+                oi = oi + 1u64
+            }
+            s.custom_option_overrides = move kept_ov
             if s.engines_selected_id == id {
                 s.engines_selected_id = s.active_engine_id.clone()
             }
             s.push_effect(HostEffect.DeleteCustomEngine { id: id.clone() })
+        },
+        Msg.ToggleUciOptionsExpanded => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.uci_opt_expanded = !s.uci_opt_expanded
+        },
+        Msg.UciOptFilterChanged { value, anchor, caret } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.uci_opt_filter = value.clone()
+            s.uci_opt_filter_anchor = anchor
+            s.uci_opt_filter_caret = caret
+            s.uci_opt_filter_rev = s.uci_opt_filter_rev + 1u64
+        },
+        Msg.SetCustomUciOption { engine_id, name, value } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            if engine.is_host_owned_uci_option(name) || !engine.is_valid_uci_command_line(name) || !engine.is_valid_uci_command_line(value) {
+                return
+            }
+            // Check if value equals discovered default -> clear override instead of storing redundant default
+            let is_default = false
+            if s.live_uci_options_engine_id == engine_id {
+                let li = 0u64
+                while li < s.live_uci_options.len() {
+                    if s.live_uci_options[li].name == name {
+                        if engine.build_validated_custom_option_cmd(s.live_uci_options[li], value).is_none() {
+                            return
+                        }
+                        if engine.uci_option_default_str(s.live_uci_options[li]) == value {
+                            is_default = true
+                        }
+                        break
+                    }
+                    li = li + 1u64
+                }
+            }
+            let next_ov = Vec.new<storage.CustomOptionOverrideRow>()
+            let oi = 0u64
+            while oi < s.custom_option_overrides.len() {
+                let r = s.custom_option_overrides[oi]
+                if !(r.engine_id == engine_id && r.opt_name == name) {
+                    next_ov.push(r.duplicate())
+                }
+                oi = oi + 1u64
+            }
+            if !is_default {
+                next_ov.push(storage.CustomOptionOverrideRow {
+                    engine_id: engine_id.clone(),
+                    opt_name: name.clone(),
+                    opt_value: value.clone(),
+                })
+                s.custom_option_overrides = move next_ov
+                s.push_effect(HostEffect.SetCustomUciOption { engine_id: engine_id.clone(), name: name.clone(), value: value.clone() })
+            } else {
+                s.custom_option_overrides = move next_ov
+                s.push_effect(HostEffect.ClearCustomUciOption { engine_id: engine_id.clone(), name: name.clone() })
+            }
+        },
+        Msg.TriggerUciButton { engine_id, name } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            if engine.is_host_owned_uci_option(name) || !engine.is_valid_uci_command_line(name) {
+                return
+            }
+            s.push_effect(HostEffect.TriggerUciButton { engine_id: engine_id.clone(), name: name.clone() })
+        },
+        Msg.ResetCustomUciOptions { engine_id } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            let next_ov = Vec.new<storage.CustomOptionOverrideRow>()
+            let oi = 0u64
+            while oi < s.custom_option_overrides.len() {
+                if s.custom_option_overrides[oi].engine_id != engine_id {
+                    next_ov.push(s.custom_option_overrides[oi].duplicate())
+                }
+                oi = oi + 1u64
+            }
+            s.custom_option_overrides = move next_ov
+            s.push_effect(HostEffect.ResetCustomUciOptions { engine_id: engine_id.clone() })
         },
         Msg.StepThreads { delta } => {
             let max_thr: i64 = if s.input_modality == InputModality.TouchMobile { 4i64 } else { 16i64 }
@@ -7047,26 +7235,37 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 ki = ki + 1u64
             }
             if !existing && s.kibitzers.len() < 3u64 {
-                let lbl = if engine_id == "stockfish" {
-                    "Stockfish"
+                let lbl_opt: Option<str> = if engine_id == "stockfish" {
+                    .Some("Stockfish")
                 } else if engine_id == "lc0" {
-                    "Leela"
+                    .Some("Leela")
                 } else if engine_id == "patricia" {
-                    "Patricia"
+                    .Some("Patricia")
                 } else if engine_id == "berserk" {
-                    "Berserk"
+                    .Some("Berserk")
                 } else if engine_id == "plentychess" {
-                    "PlentyChess"
+                    .Some("PlentyChess")
                 } else if engine_id == "maia2" {
-                    "Maia-2"
+                    .Some("Maia-2")
+                } else if s.input_modality == InputModality.PointerDesktop {
+                    match s.find_custom_engine(engine_id) {
+                        .Some(ce) => if ce.trusted && !ce.resolved_path.is_empty() {
+                            .Some(ce.display_name.clone())
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    }
                 } else {
-                    engine_id.clone()
+                    .None
                 }
-                s.kibitzers.push(KibitzerSlot {
-                    engine_id: engine_id.clone(),
-                    label: lbl,
-                    enabled: true,
-                })
+                if lbl_opt is .Some(lbl) {
+                    s.kibitzers.push(KibitzerSlot {
+                        engine_id: engine_id.clone(),
+                        label: lbl,
+                        enabled: true,
+                    })
+                }
             }
             s.arrow_overlay_key = ""
         },
@@ -7535,6 +7734,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.RunGameReview => {
             if s.play.is_active() {
                 return
+            }
+            if !s.node_eval_engine_id.is_empty() && s.node_eval_engine_id != s.active_engine_id {
+                s.clear_node_evals()
             }
             s.desktop_top_tab = 2u8
             let q = full_review_path(s.tree)

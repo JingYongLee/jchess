@@ -324,7 +324,17 @@ test "sqlite_active_match_dedup_and_pagination" {
         assert customs[0u64].trusted
         assert customs[0u64].threads_max == 8i64
         assert customs[0u64].has_wdl && !customs[0u64].has_chess960
+
+        // 10. Phase 2: custom_engine_options CRUD & cascade delete
+        assert try_list_custom_engine_options(db_path).is_empty()
+        assert try_upsert_custom_engine_option(db_path, CustomOptionOverrideRow { engine_id: "custom_1", opt_name: "Ponder", opt_value: "true" })
+        assert try_upsert_custom_engine_option(db_path, CustomOptionOverrideRow { engine_id: "custom_1", opt_name: "Contempt", opt_value: "20" })
+        assert try_list_custom_engine_options(db_path).len() == 2u64
+        assert try_delete_custom_engine_option(db_path, "custom_1", "Contempt")
+        assert try_list_custom_engine_options(db_path).len() == 1u64
+        // Deleting parent custom engine cascades to its option overrides
         assert try_delete_custom_engine(db_path, "custom_1")
         assert try_list_custom_engines(db_path).is_empty()
+        assert try_list_custom_engine_options(db_path).is_empty()
     }
 }

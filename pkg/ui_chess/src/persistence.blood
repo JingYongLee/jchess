@@ -184,6 +184,7 @@ pub fn BoardApp.auto_restore_from_db(
     s.saved_games = storage.try_list_saved_games_page(db_path, s.saved_games_limit, 0u64)
     s.resume_match_offer = storage.try_load_active_match(db_path)
     s.custom_engines = storage.try_list_custom_engines(db_path)
+    s.custom_option_overrides = storage.try_list_custom_engine_options(db_path)
     let restored = match storage.try_load_session(db_path) {
         .Some(snap) => {
             s.apply_storage_snapshot(snap)
@@ -214,6 +215,45 @@ pub fn BoardApp.persist_delete_custom_engine(mut s: BoardApp, id: str) -> bool n
     if s.storage_db_path is .Some(path) {
         if storage.try_delete_custom_engine(path, id) {
             s.custom_engines = storage.try_list_custom_engines(path)
+            s.custom_option_overrides = storage.try_list_custom_engine_options(path)
+            return true
+        }
+        return false
+    }
+    true
+}
+
+pub fn BoardApp.persist_set_custom_uci_option(mut s: BoardApp, engine_id: str, opt_name: str, opt_value: str) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        let row = storage.CustomOptionOverrideRow {
+            engine_id: engine_id.clone(),
+            opt_name: opt_name.clone(),
+            opt_value: opt_value.clone(),
+        }
+        if storage.try_upsert_custom_engine_option(path, row) {
+            s.custom_option_overrides = storage.try_list_custom_engine_options(path)
+            return true
+        }
+        return false
+    }
+    true
+}
+
+pub fn BoardApp.persist_clear_custom_uci_option(mut s: BoardApp, engine_id: str, opt_name: str) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_delete_custom_engine_option(path, engine_id, opt_name) {
+            s.custom_option_overrides = storage.try_list_custom_engine_options(path)
+            return true
+        }
+        return false
+    }
+    true
+}
+
+pub fn BoardApp.persist_reset_custom_uci_options(mut s: BoardApp, engine_id: str) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_clear_custom_engine_options(path, engine_id) {
+            s.custom_option_overrides = storage.try_list_custom_engine_options(path)
             return true
         }
         return false

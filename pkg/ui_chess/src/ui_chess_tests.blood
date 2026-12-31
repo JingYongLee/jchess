@@ -4451,3 +4451,110 @@ test "byo_phase1_desktop_s2_firewall_trust_gate_and_path_shortening" {
     let short_p = shorten_path_middle(long_p, 36u64)
     assert short_p.len() <= 38u64 && short_p.contains("…")
 }
+
+test "byo_phase1b_custom_kibitzer_and_review_provenance" {
+    let desk = BoardApp.new()
+    desk.input_modality = InputModality.PointerDesktop
+    desk.custom_engines.push(storage.CustomEngineRow {
+        id: "custom_1",
+        display_name: "Dragon Local",
+        executable_path: "/opt/dragon",
+        resolved_path: "/opt/dragon",
+        cwd: "/opt",
+        id_name: "Dragon 3",
+        id_author: "Komodo",
+        trusted: true,
+        revision: 1u64,
+    })
+
+    // Unknown/untrusted custom IDs are rejected as kibitzers
+    desk.update(Msg.AddKibitzer { engine_id: "unknown_bin" })
+    assert desk.kibitzers.is_empty()
+
+    // Trusted custom engine adds cleanly with its display_name
+    desk.update(Msg.AddKibitzer { engine_id: "custom_1" })
+    assert desk.kibitzers.len() == 1u64
+    assert desk.kibitzers[0u64].engine_id == "custom_1"
+    assert desk.kibitzers[0u64].label == "Dragon Local"
+
+    // TouchMobile cannot add custom kibitzers
+    let mob = BoardApp.new()
+    mob.input_modality = InputModality.TouchMobile
+    mob.custom_engines.push(desk.custom_engines[0u64].duplicate())
+    mob.update(Msg.AddKibitzer { engine_id: "custom_1" })
+    assert mob.kibitzers.is_empty()
+
+    // Game review provenance: evals recorded under stockfish are cleared on engine switch
+    desk.record_node_eval(0u64, engine.Score.Cp { white_cp: 25i32 }, "e2e4")
+    assert desk.has_node_eval(0u64)
+    assert desk.node_eval_engine_id == "stockfish"
+    desk.update(Msg.EnginesSelectProfile { id: "custom_1" })
+    // Browsing does NOT clear evals
+    assert desk.has_node_eval(0u64)
+    // Activating switches engine and clears prior engine's evals
+    desk.update(Msg.EnginesActivateSelected)
+    assert desk.active_engine_id == "custom_1"
+    assert !desk.has_node_eval(0u64)
+    assert desk.node_eval_engine_id.is_empty()
+
+    // Deleting custom engine removes it from kibitzers and falls back to stockfish
+    desk.record_node_eval(0u64, engine.Score.Cp { white_cp: 10i32 }, "d2d4")
+    assert desk.node_eval_engine_id == "custom_1"
+    desk.update(Msg.CustomEngineDeleteProfile { id: "custom_1" })
+    assert desk.kibitzers.is_empty()
+    assert desk.active_engine_id == "stockfish"
+    assert !desk.has_node_eval(0u64)
+}
+
+test "byo_phase2_dynamic_uci_options_inspector_state" {
+    let desk = BoardApp.new()
+    desk.input_modality = InputModality.PointerDesktop
+    let opts = Vec.new<engine.UciOption>()
+    opts.push(engine.UciOption { name: "Threads", kind: engine.UciOptionKind.Spin { default_val: 1i64, min_val: 1i64, max_val: 16i64 } })
+    opts.push(engine.UciOption { name: "Ponder", kind: engine.UciOptionKind.Check { default_val: false } })
+    opts.push(engine.UciOption { name: "Contempt", kind: engine.UciOptionKind.Spin { default_val: 0i64, min_val: -100i64, max_val: 100i64 } })
+    opts.push(engine.UciOption { name: "Clear Hash", kind: engine.UciOptionKind.Button })
+    desk.set_live_uci_options("stockfish", opts.view_of())
+    assert desk.live_uci_options.len() == 4u64
+    assert desk.count_uci_option_overrides("stockfish") == 0u64
+
+    // Host-owned options cannot be overridden through the generic dynamic inspector
+    desk.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Threads", value: "8" })
+    assert desk.count_uci_option_overrides("stockfish") == 0u64
+    assert desk.drain_host_effects().is_empty()
+
+    // Out-of-range spin is rejected
+    desk.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Contempt", value: "999" })
+    assert desk.count_uci_option_overrides("stockfish") == 0u64
+
+    // Valid overrides store and emit SetCustomUciOption
+    desk.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Ponder", value: "true" })
+    desk.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Contempt", value: "15" })
+    assert desk.count_uci_option_overrides("stockfish") == 2u64
+    assert desk.find_uci_option_override("stockfish", "Ponder") == .Some("true")
+    let effs1 = desk.drain_host_effects()
+    assert effs1.len() == 2u64
+
+    // Setting an option back to its default clears the override and emits ClearCustomUciOption
+    desk.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Ponder", value: "false" })
+    assert desk.count_uci_option_overrides("stockfish") == 1u64
+    assert desk.find_uci_option_override("stockfish", "Ponder").is_none()
+    let _ = desk.drain_host_effects()
+
+    // Triggering a UCI button emits TriggerUciButton
+    desk.update(Msg.TriggerUciButton { engine_id: "stockfish", name: "Clear Hash" })
+    assert desk.drain_host_effects().len() == 1u64
+
+    // Reset clears all remaining overrides for that engine
+    desk.update(Msg.ResetCustomUciOptions { engine_id: "stockfish" })
+    assert desk.count_uci_option_overrides("stockfish") == 0u64
+    assert desk.drain_host_effects().len() == 1u64
+
+    // TouchMobile firewall rejects dynamic UCI inspector mutations
+    let mob = BoardApp.new()
+    mob.input_modality = InputModality.TouchMobile
+    mob.update(Msg.ToggleUciOptionsExpanded)
+    assert !mob.uci_opt_expanded
+    mob.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Ponder", value: "true" })
+    assert mob.count_uci_option_overrides("stockfish") == 0u64
+}

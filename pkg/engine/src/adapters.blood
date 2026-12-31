@@ -246,3 +246,97 @@ pub fn build_berserk_options(config: BerserkConfig, options: [UciOption]) -> Vec
     }
     cmds
 }
+
+/// Returns `true` for resource/variant UCI options managed exclusively by the host
+/// budget planner & board state (excluded from the generic dynamic options overrides list).
+pub fn is_host_owned_uci_option(name: str) -> bool {
+    let low = name.trim().lower()
+    low == "threads"
+        || low == "hash"
+        || low == "multipv"
+        || low == "uci_chess960"
+        || low == "uci_showwdl"
+        || low == "syzygypath"
+}
+
+/// Canonical string representation of a discovered `UciOption`'s default value.
+pub fn uci_option_default_str(opt: UciOption) -> str {
+    match opt.kind {
+        UciOptionKind.Check { default_val } => if default_val { "true" } else { "false" },
+        UciOptionKind.Spin { default_val, .. } => "${default_val}",
+        UciOptionKind.Combo { default_val, .. } => default_val.clone(),
+        UciOptionKind.Text { default_val } => default_val.clone(),
+        UciOptionKind.Button => "",
+    }
+}
+
+priv fn parse_signed_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("-") {
+        let rest = s[1u64..s.len()]
+        if rest.is_empty() {
+            return .None
+        }
+        let mag: Option<u64> = try { .Some(std.text.parse_u64(rest)?) } catch { std.Overflow | std.Malformed => .None }
+        match mag {
+            .Some(u) => if u <= 9223372036854775807u64 { .Some(-u.to_i64()) } else { .None },
+            .None => .None,
+        }
+    } else {
+        let mag: Option<u64> = try { .Some(std.text.parse_u64(s)?) } catch { std.Overflow | std.Malformed => .None }
+        match mag {
+            .Some(u) => if u <= 9223372036854775807u64 { .Some(u.to_i64()) } else { .None },
+            .None => .None,
+        }
+    }
+}
+
+/// Validates a user override against a discovered `UciOption` schema and emits a safe
+/// single-line `setoption` command (rejecting CR/LF/NUL, out-of-range spins, unknown combo vars,
+/// and host-owned resource options).
+pub fn build_validated_custom_option_cmd(opt: UciOption, raw_val: str) -> Option<str> {
+    if opt.name.is_empty() || !is_valid_uci_command_line(opt.name) || is_host_owned_uci_option(opt.name) {
+        return .None
+    }
+    match opt.kind {
+        UciOptionKind.Check { .. } => {
+            if raw_val == "true" || raw_val == "false" {
+                .Some("setoption name ${opt.name} value ${raw_val}")
+            } else {
+                .None
+            }
+        },
+        UciOptionKind.Spin { min_val, max_val, .. } => {
+            if parse_signed_i64(raw_val) is .Some(v) {
+                if v >= min_val && v <= max_val {
+                    return .Some("setoption name ${opt.name} value ${v}")
+                }
+            }
+            .None
+        },
+        UciOptionKind.Combo { vars, .. } => {
+            if !is_valid_uci_command_line(raw_val) {
+                return .None
+            }
+            for allowed in vars {
+                if allowed == raw_val {
+                    return .Some("setoption name ${opt.name} value ${raw_val}")
+                }
+            }
+            .None
+        },
+        UciOptionKind.Text { .. } => {
+            if raw_val.len() <= 512u64 && is_valid_uci_command_line(raw_val) {
+                .Some("setoption name ${opt.name} value ${raw_val}")
+            } else {
+                .None
+            }
+        },
+        UciOptionKind.Button => {
+            .Some("setoption name ${opt.name}")
+        },
+    }
+}
