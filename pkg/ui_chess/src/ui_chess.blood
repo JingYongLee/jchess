@@ -3940,6 +3940,15 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
     played
 }
 
+priv fn BoardApp.restore_tree_cursor(mut s: BoardApp, cursor_path: str, cursor: u64) {
+    if !cursor_path.is_empty() && s.tree.go_to_path_uci(cursor_path) {
+        return
+    }
+    if cursor < s.tree.nodes.len() {
+        let _ = s.tree.go_to(cursor)
+    }
+}
+
 /// Stashes the user's durable analysis document before entering a transient broadcast board session.
 pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
     if s.broadcast.stashed_doc.is_some() {
@@ -3948,6 +3957,7 @@ pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
     s.broadcast.stashed_doc = .Some(StashedDocument {
         pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
         cursor: s.tree.cursor,
+        cursor_path: s.tree.cursor_path_uci(),
         active_tab: s.active_tab,
         desktop_top_tab: s.desktop_top_tab,
         flipped: s.flipped,
@@ -4091,9 +4101,7 @@ pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
                 s.tree = chess.MoveTree.startpos()
                 s.pgn_headers = Map.new<str, str>()
             }
-            if doc.cursor < s.tree.nodes.len() {
-                let _ = s.tree.go_to(doc.cursor)
-            }
+            s.restore_tree_cursor(doc.cursor_path, doc.cursor)
             s.active_tab = doc.active_tab
             s.desktop_top_tab = doc.desktop_top_tab
             s.flipped = doc.flipped
@@ -4642,10 +4650,60 @@ pub fn BoardApp.sync_broadcast_cursor_mode(mut s: BoardApp) {
     }
 }
 
+/// Detaches an active Repertoire SRS drill, optionally restoring the user's stashed durable document.
+pub fn BoardApp.detach_srs_drill(mut s: BoardApp, restore: bool) {
+    s.active_srs_card_id = 0i64
+    s.active_srs_expected_uci = ""
+    s.active_srs_feedback = ""
+    let restored_opt: Option<StashedDocument> = match s.srs_stashed_doc {
+        .Some(stashed) => .Some(StashedDocument {
+            pgn: stashed.pgn.clone(),
+            cursor: stashed.cursor,
+            cursor_path: stashed.cursor_path.clone(),
+            active_tab: stashed.active_tab,
+            desktop_top_tab: stashed.desktop_top_tab,
+            flipped: stashed.flipped,
+            storage_dirty: stashed.storage_dirty,
+            cursor_dirty: stashed.cursor_dirty,
+        }),
+        .None => .None,
+    }
+    s.srs_stashed_doc = .None
+    if restore {
+        if restored_opt is .Some(st) {
+            if s.import_pgn(st.pgn) {
+                s.restore_tree_cursor(st.cursor_path, st.cursor)
+            }
+            s.active_tab = st.active_tab
+            s.desktop_top_tab = st.desktop_top_tab
+            s.flipped = st.flipped
+            s.storage_dirty = st.storage_dirty
+            s.cursor_dirty = st.cursor_dirty
+            s.on_position_changed()
+        }
+    }
+}
+
+/// Detaches any transient document overlay (Live Broadcast or Repertoire SRS drill) before
+/// durable document transitions (tab switch/new/close, Play start, Ref DB load).
+priv fn BoardApp.detach_transient_sessions(mut s: BoardApp, restore: bool) {
+    if s.broadcast.is_active() {
+        s.detach_broadcast_session(restore)
+    }
+    if s.active_srs_card_id > 0i64 || s.srs_stashed_doc.is_some() {
+        s.detach_srs_drill(restore)
+    }
+}
+
 /// Explicitly clones the current transient broadcast board into a durable analysis game tab
 /// and detaches the broadcast session so the user owns the game permanently.
+/// At 6-tab capacity, refuses safely without detaching or overwriting any existing tab (pinned or unpinned).
 pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
     if !s.broadcast.is_active() || s.broadcast.session is BroadcastSession.LoadingBoard { .. } {
+        return false
+    }
+    if s.game_tabs.len() >= 6u64 {
+        s.broadcast.status_note = "Close a tab (max 6) before saving this broadcast."
         return false
     }
     // Clear authoritative flags so the cloned durable analysis game is fully editable
@@ -4657,6 +4715,7 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
     let res_hdr = normalize_bc_status(map_get_or(s.pgn_headers, "Result", "*"))
     let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, res_hdr)
     let bc_cur = s.tree.cursor
+    let bc_cur_path = s.tree.cursor_path_uci()
     let bc_title = if s.opening_name.is_empty() { "Broadcast Game" } else { s.opening_name.clone() }
     // Ensure the user's stashed durable game is preserved in `game_tabs` if tabs are active.
     if s.broadcast.stashed_doc is .Some(stashed) {
@@ -4665,27 +4724,24 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
                 title: "Game 1",
                 pgn: stashed.pgn.clone(),
                 cursor: stashed.cursor,
+                cursor_path: stashed.cursor_path.clone(),
             })
             s.active_game_tab = 0u64
         } else if s.active_game_tab < s.game_tabs.len() {
             s.game_tabs[s.active_game_tab].pgn = stashed.pgn.clone()
             s.game_tabs[s.active_game_tab].cursor = stashed.cursor
+            s.game_tabs[s.active_game_tab].cursor_path = stashed.cursor_path.clone()
         }
     }
     // Detach without restoring stash so the cloned broadcast tree becomes the active durable tab.
     s.detach_broadcast_session(false)
-    if s.game_tabs.len() < 6u64 {
-        s.game_tabs.push(GameTab {
-            title: bc_title,
-            pgn: bc_pgn.clone(),
-            cursor: bc_cur,
-        })
-        s.active_game_tab = s.game_tabs.len() - 1u64
-    } else if !s.game_tabs.is_empty() {
-        let last = s.game_tabs.len() - 1u64
-        s.game_tabs[last] = GameTab { title: bc_title, pgn: bc_pgn.clone(), cursor: bc_cur }
-        s.active_game_tab = last
-    }
+    s.game_tabs.push(GameTab {
+        title: bc_title,
+        pgn: bc_pgn.clone(),
+        cursor: bc_cur,
+        cursor_path: bc_cur_path,
+    })
+    s.active_game_tab = s.game_tabs.len() - 1u64
     s.storage_dirty = true
     s.refresh_move_label_cache()
     s.cursor_dirty = true
@@ -5748,9 +5804,7 @@ priv fn BoardApp.apply_external_uci_move_with_clocks(mut s: BoardApp, uci: str, 
 }
 
 priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
-    if s.broadcast.is_active() {
-        s.detach_broadcast_session(true)
-    }
+    s.detach_transient_sessions(true)
     s.play.opponent = s.play_draft.opponent
     s.play.side_choice = s.play_draft.side_choice
     s.play.tc = s.play_draft.tc
@@ -6439,20 +6493,20 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if index < s.game_tabs.len() && index != s.active_game_tab {
-                if s.broadcast.is_active() {
-                    s.detach_broadcast_session(true)
-                }
+                s.detach_transient_sessions(true)
                 if s.active_game_tab < s.game_tabs.len() {
                     s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                     s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                    s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
                     s.game_tabs[s.active_game_tab].title = if s.opening_name.is_empty() { "Game ${s.active_game_tab + 1u64}" } else { s.opening_name.clone() }
                 }
                 s.active_game_tab = index
                 let target_pgn = s.game_tabs[index].pgn.clone()
                 let target_cur = s.game_tabs[index].cursor
+                let target_cur_path = s.game_tabs[index].cursor_path.clone()
                 if !target_pgn.is_empty() {
                     let _ = s.import_pgn(target_pgn)
-                    let _ = s.tree.go_to(target_cur)
+                    s.restore_tree_cursor(target_cur_path, target_cur)
                     s.on_position_changed()
                 }
             }
@@ -6461,26 +6515,32 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(true)
-            }
+            s.detach_transient_sessions(true)
             if s.game_tabs.is_empty() {
                 s.game_tabs.push(GameTab {
                     title: if s.opening_name.is_empty() { "Game 1" } else { s.opening_name.clone() },
                     pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
                     cursor: s.tree.cursor,
+                    cursor_path: s.tree.cursor_path_uci(),
                 })
                 s.active_game_tab = 0u64
             } else if s.active_game_tab < s.game_tabs.len() {
                 s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                 s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
             }
             if s.game_tabs.len() < 6u64 {
                 let next_n = s.game_tabs.len() + 1u64
-                s.game_tabs.push(GameTab { title: "Game ${next_n}", pgn: "*", cursor: 0u64 })
+                s.game_tabs.push(GameTab { title: "Game ${next_n}", pgn: "*", cursor: 0u64, cursor_path: "" })
                 s.active_game_tab = s.game_tabs.len() - 1u64
                 s.tree = chess.MoveTree.startpos()
+                s.chess960 = false
                 s.pgn_headers = Map.new<str, str>()
+                s.clear_node_evals()
+                s.review_state = ReviewState.Idle
+                s.retry_drill = RetryDrillState.Idle
+                s.retry_return_cursor = .None
+                s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
@@ -6488,9 +6548,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(true)
-            }
+            s.detach_transient_sessions(true)
             if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() && !s.game_tabs[index].pinned {
                 let old_active = s.active_game_tab
                 let was_active = index == old_active
@@ -6499,7 +6557,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 while i < s.game_tabs.len() {
                     if i != index {
                         let gt = s.game_tabs[i]
-                        kept.push(GameTab { title: gt.title.clone(), pgn: gt.pgn.clone(), cursor: gt.cursor, pinned: gt.pinned })
+                        kept.push(GameTab { title: gt.title.clone(), pgn: gt.pgn.clone(), cursor: gt.cursor, cursor_path: gt.cursor_path.clone(), pinned: gt.pinned })
                     }
                     i = i + 1u64
                 }
@@ -6513,9 +6571,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if was_active {
                     let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
                     let cur = s.game_tabs[s.active_game_tab].cursor
+                    let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
                     if !pgn.is_empty() {
                         let _ = s.import_pgn(pgn)
-                        let _ = s.tree.go_to(cur)
+                        s.restore_tree_cursor(cur_path, cur)
                         s.on_position_changed()
                     }
                 }
@@ -6704,9 +6763,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.LoadRefDbGame { index } => {
+            if s.play.is_active() || s.retry_drill.is_active() {
+                return
+            }
             if index < s.ref_db_games.len() {
                 let pgn = s.ref_db_games[index].pgn.clone()
                 if !pgn.is_empty() {
+                    s.detach_transient_sessions(false)
                     let _ = s.import_pgn(pgn)
                     if s.sheet == (SheetState.Open { kind: SheetKind.GameDatabase }) {
                         s.close_desktop_sidebar()
@@ -6721,18 +6784,27 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.PracticeRepertoireCard { index } => {
+            if s.play.is_active() || s.retry_drill.is_active() {
+                return
+            }
             if index < s.repertoire_cards.len() {
+                if s.broadcast.is_active() {
+                    s.detach_broadcast_session(true)
+                }
                 let card = s.repertoire_cards[index]
-                if s.srs_stashed_doc.is_none() && s.broadcast.stashed_doc.is_none() {
+                let created_stash = false
+                if s.srs_stashed_doc.is_none() {
                     s.srs_stashed_doc = .Some(StashedDocument {
                         pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"),
                         cursor: s.tree.cursor,
+                        cursor_path: s.tree.cursor_path_uci(),
                         active_tab: s.active_tab,
                         desktop_top_tab: s.desktop_top_tab,
                         flipped: s.flipped,
                         storage_dirty: s.storage_dirty,
                         cursor_dirty: s.cursor_dirty,
                     })
+                    created_stash = true
                 }
                 if s.import_fen(card.fen.clone()) {
                     s.flipped = !card.for_white
@@ -6742,37 +6814,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     if s.sheet == (SheetState.Open { kind: SheetKind.RepertoireTrainer }) {
                         s.close_desktop_sidebar()
                     }
+                } else if created_stash {
+                    s.srs_stashed_doc = .None
                 }
             }
         },
         Msg.ExitRepertoireDrill => {
-            s.active_srs_card_id = 0i64
-            s.active_srs_expected_uci = ""
-            s.active_srs_feedback = ""
-            let restored_opt: Option<StashedDocument> = match s.srs_stashed_doc {
-                .Some(stashed) => .Some(StashedDocument {
-                    pgn: stashed.pgn.clone(),
-                    cursor: stashed.cursor,
-                    active_tab: stashed.active_tab,
-                    desktop_top_tab: stashed.desktop_top_tab,
-                    flipped: stashed.flipped,
-                    storage_dirty: stashed.storage_dirty,
-                    cursor_dirty: stashed.cursor_dirty,
-                }),
-                .None => .None,
-            }
-            if restored_opt is .Some(st) {
-                s.srs_stashed_doc = .None
-                if s.import_pgn(st.pgn.clone()) {
-                    let _ = s.tree.go_to(st.cursor)
-                }
-                s.active_tab = st.active_tab
-                s.desktop_top_tab = st.desktop_top_tab
-                s.flipped = st.flipped
-                s.storage_dirty = st.storage_dirty
-                s.cursor_dirty = st.cursor_dirty
-                s.on_position_changed()
-            }
+            s.detach_srs_drill(true)
         },
         Msg.AddCurrentToRepertoire => {
             if s.tree.cursor > 0u64 && s.tree.cursor < s.tree.nodes.len() {
@@ -7502,13 +7550,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(true)
-            }
+            s.detach_transient_sessions(true)
             if index < s.game_tabs.len() {
                 if s.active_game_tab < s.game_tabs.len() {
                     s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                     s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                    s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
                 }
                 let old_active = s.active_game_tab
                 let kept = Vec.new<GameTab>()
@@ -7520,7 +7567,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             new_active = kept.len()
                         }
                         let t = s.game_tabs[i]
-                        kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, pinned: t.pinned })
+                        kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, cursor_path: t.cursor_path.clone(), pinned: t.pinned })
                     }
                     i = i + 1u64
                 }
@@ -7530,9 +7577,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     if index != old_active {
                         let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
                         let cur = s.game_tabs[s.active_game_tab].cursor
+                        let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
                         if !pgn.is_empty() {
                             let _ = s.import_pgn(pgn)
-                            let _ = s.tree.go_to(cur)
+                            s.restore_tree_cursor(cur_path, cur)
                             s.on_position_changed()
                         }
                     }
@@ -7544,13 +7592,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() {
                 return
             }
-            if s.broadcast.is_active() {
-                s.detach_broadcast_session(true)
-            }
+            s.detach_transient_sessions(true)
             if index < s.game_tabs.len() {
                 if s.active_game_tab < s.game_tabs.len() {
                     s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                     s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
+                    s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
                 }
                 let old_active = s.active_game_tab
                 let active_survived = false
@@ -7564,7 +7611,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             new_active = kept.len()
                         }
                         let t = s.game_tabs[i]
-                        kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, pinned: t.pinned })
+                        kept.push(GameTab { title: t.title.clone(), pgn: t.pgn.clone(), cursor: t.cursor, cursor_path: t.cursor_path.clone(), pinned: t.pinned })
                     }
                     i = i + 1u64
                 }
@@ -7576,9 +7623,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.active_game_tab = s.game_tabs.len() - 1u64
                         let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
                         let cur = s.game_tabs[s.active_game_tab].cursor
+                        let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
                         if !pgn.is_empty() {
                             let _ = s.import_pgn(pgn)
-                            let _ = s.tree.go_to(cur)
+                            s.restore_tree_cursor(cur_path, cur)
                             s.on_position_changed()
                         }
                     }
@@ -8998,12 +9046,24 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.PromoteVariation { node_id } => {
             s.context_menu = .None
-            let _ = s.tree.promote_variation(node_id)
+            if s.tree.promote_variation(node_id) {
+                s.storage_dirty = true
+                s.cursor_dirty = true
+                s.move_list_content_rev = s.move_list_content_rev + 1u64
+                s.refresh_move_label_cache()
+                s.on_position_changed()
+            }
             s.close_all_sheets()
         },
         Msg.PromoteToMainline { node_id } => {
             s.context_menu = .None
-            let _ = s.tree.promote_to_mainline(node_id)
+            if s.tree.promote_to_mainline(node_id) {
+                s.storage_dirty = true
+                s.cursor_dirty = true
+                s.move_list_content_rev = s.move_list_content_rev + 1u64
+                s.refresh_move_label_cache()
+                s.on_position_changed()
+            }
             s.close_all_sheets()
         },
         Msg.DeleteVariation { node_id } => {

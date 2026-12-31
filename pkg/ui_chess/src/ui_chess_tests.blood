@@ -4032,3 +4032,102 @@ test "clipboard_import_n2n6XWUW_multichapter_errors_and_stale_guard" {
     assert app.tree.nodes.len() == 5u64
     assert app.pgn_headers.get_view("Event") == .Some("Opening Study: Chapter 1")
 }
+
+test "slice1_document_ownership_tabs_broadcast_srs_and_play_guards" {
+    // 1. At 6 pinned tabs, BroadcastSaveAsAnalysisGame MUST leave all 6 tabs and active broadcast untouched
+    let app = BoardApp.new()
+    app.game_tabs.clear()
+    let ti = 0u64
+    while ti < 6u64 {
+        app.game_tabs.push(GameTab { title: "Pinned ${ti}", pgn: "1. e4 e5 *", cursor: 2u64, pinned: true })
+        ti = ti + 1u64
+    }
+    app.active_game_tab = 0u64
+    app.broadcast.session = BroadcastSession.FollowingLive { round_id: "r1", board_id: "b1", live_head_node_id: 2u64, position_revision: 1u64 }
+    app.broadcast.stashed_doc = .Some(StashedDocument { pgn: "1. e4 e5 *", cursor: 2u64, active_tab: PanelTab.Moves, desktop_top_tab: 0u8, flipped: false, storage_dirty: false, cursor_dirty: false })
+    assert app.import_pgn("1. d4 d5 *")
+    assert !app.save_broadcast_as_analysis_game()
+    assert app.broadcast.is_active()
+    assert app.game_tabs.len() == 6u64
+    assert app.game_tabs[5u64].pinned && app.game_tabs[5u64].title == "Pinned 5" && app.game_tabs[5u64].pgn == "1. e4 e5 *"
+
+    // 2. Switching tabs during an active SRS drill detaches drill & restores Tab 1 BEFORE saving Tab 1
+    let srs_app = BoardApp.new()
+    assert srs_app.import_pgn("1. e4 c5 2. Nf3 d6 *")
+    srs_app.game_tabs.push(GameTab { title: "Sicilian", pgn: "1. e4 c5 2. Nf3 d6 *", cursor: 4u64 })
+    srs_app.game_tabs.push(GameTab { title: "Queens Gambit", pgn: "1. d4 d5 2. c4 *", cursor: 3u64 })
+    srs_app.active_game_tab = 0u64
+    srs_app.repertoire_cards.push(RepertoireCard { id: 99i64, fen: chess.Position.startpos().to_fen(), expected_uci: "c2c4", expected_san: "c4", line_name: "English", for_white: true, srs_level: 0u32 })
+    srs_app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    assert srs_app.active_srs_card_id == 99i64
+    assert srs_app.srs_stashed_doc.is_some()
+    srs_app.update(Msg.SwitchGameTab { index: 1u64 })
+    assert srs_app.active_srs_card_id == 0i64
+    assert srs_app.srs_stashed_doc.is_none()
+    assert srs_app.game_tabs[0u64].pgn.contains("c5")
+    assert srs_app.active_game_tab == 1u64
+
+    // 3. NewGameTab clears review_state, retry_drill, node_evals, and chess960
+    let rev_app = BoardApp.new()
+    assert rev_app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    rev_app.chess960 = true
+    rev_app.record_node_eval(2u64, engine.Score.Cp(35i32), "g1f3")
+    rev_app.review_state = ReviewState.Running { queue: [0u64, 1u64, 2u64], idx: 1u64, sent_idx: .None }
+    rev_app.update(Msg.NewGameTab)
+    assert !rev_app.chess960
+    assert rev_app.node_eval_ids.is_empty()
+    assert rev_app.review_state is ReviewState.Idle
+    assert check_invariants(rev_app).is_empty()
+
+    // 4. LoadRefDbGame and PracticeRepertoireCard are blocked during active Play mode
+    let play_app = BoardApp.new()
+    play_app.play.mode = AppMode.Playing
+    play_app.play.result = GameResult.Ongoing
+    assert play_app.import_pgn("1. e4 e5 *")
+    play_app.ref_db_games.push(RefDbGameRow { id: 1i64, white: "A", black: "B", result: "1-0", eco: "C20", pgn: "1. d4 d5 2. c4 e6 *" })
+    play_app.repertoire_cards.push(RepertoireCard { id: 10i64, fen: chess.Position.startpos().to_fen(), expected_uci: "c2c4", expected_san: "c4", line_name: "English", for_white: true, srs_level: 0u32 })
+    play_app.update(Msg.LoadRefDbGame { index: 0u64 })
+    play_app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    assert play_app.tree.nodes.len() == 3u64
+    assert play_app.active_srs_card_id == 0i64
+}
+
+test "slice2_stable_uci_cursor_and_promote_persistence" {
+    // 1. Variation promotion marks storage_dirty, cursor_dirty, and bumps move_list_content_rev
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 e5 (1... c5 2. Nf3) 2. Nf3 *")
+    app.storage_dirty = false
+    app.cursor_dirty = false
+    let rev0 = app.move_list_content_rev
+    // Find the `c5` variation node
+    let c5_id = 0u64
+    let ni = 0u64
+    while ni < app.tree.nodes.len() {
+        if app.tree.nodes[ni].san == "c5" {
+            c5_id = ni
+            break
+        }
+        ni = ni + 1u64
+    }
+    assert c5_id > 0u64
+    app.update(Msg.PromoteVariation { node_id: c5_id })
+    assert app.storage_dirty
+    assert app.cursor_dirty
+    assert app.move_list_content_rev > rev0
+
+    // 2. Tab switch restores exact UCI cursor path even when re-imported node IDs shift
+    let tab_app = BoardApp.new()
+    assert tab_app.import_pgn("1. e4 e5 (1... c5 2. Nf3 d6) 2. Nf3 Nc6 *")
+    assert tab_app.tree.go_to_path_uci("e2e4,c7c5,g1f3,d7d6")
+    let target_fen = tab_app.current_position().to_fen()
+    tab_app.game_tabs.push(GameTab { title: "Game 1", pgn: "", cursor: 0u64 })
+    tab_app.game_tabs.push(GameTab { title: "Game 2", pgn: "1. d4 d5 *", cursor: 2u64, cursor_path: "d2d4,d7d5" })
+    tab_app.active_game_tab = 0u64
+    tab_app.update(Msg.SwitchGameTab { index: 1u64 })
+    assert tab_app.game_tabs[0u64].cursor_path == "e2e4,c7c5,g1f3,d7d6"
+    // Corrupt numeric cursor to simulate node-ID renumbering after re-import
+    tab_app.game_tabs[0u64].cursor = 1u64
+    tab_app.update(Msg.SwitchGameTab { index: 0u64 })
+    assert tab_app.current_position().to_fen() == target_fen
+    assert tab_app.tree.cursor_path_uci() == "e2e4,c7c5,g1f3,d7d6"
+}

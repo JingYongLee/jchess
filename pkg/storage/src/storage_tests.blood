@@ -243,7 +243,7 @@ test "sqlite_active_match_dedup_and_pagination" {
         // 5. Phase B.2: Unwritable DB path returns false cleanly without panicking; valid path round-trips cursor_path
         assert !try_save_session("/nonexistent_jchess_b2_dir/unwritable.sqlite", SessionSnapshot { pgn: "1. e4 *", cursor_path: "e2e4" })
         let nested_pgn = "1. e4 e5 (1... c5 2. Nf3 d6) 2. Nf3 *"
-        assert try_save_session(db_path, SessionSnapshot { pgn: nested_pgn, cursor_node: 0u64, cursor_path: "e2e4,c7c5,g1f3,d7d6" })
+        assert try_save_session(db_path, SessionSnapshot { pgn: nested_pgn.clone(), cursor_node: 0u64, cursor_path: "e2e4,c7c5,g1f3,d7d6" })
         let loaded_nested = try_load_session(db_path)
         assert loaded_nested is .Some(_)
         if loaded_nested is .Some(sn) {
@@ -283,5 +283,15 @@ test "sqlite_active_match_dedup_and_pagination" {
         assert try_load_app_pref(fresh_db, "crash_reporting_consent") == .Some("opted_in")
         // Unwritable path returns false cleanly
         assert !try_save_app_pref("/nonexistent_jchess_b2_dir/unwritable.sqlite", "crash_reporting_consent", "opted_in")
+
+        // 8. Cursor-only update atomically updates BOTH cursor_node AND cursor_path
+        assert try_save_session(db_path, SessionSnapshot { pgn: nested_pgn, cursor_node: 4u64, cursor_path: "e2e4,c7c5,g1f3,d7d6" })
+        assert try_update_session_cursor(db_path, 2u64, "e2e4,e7e5")
+        let after_nav = try_load_session(db_path)
+        assert after_nav is .Some(_)
+        if after_nav is .Some(sn_nav) {
+            assert sn_nav.cursor_node == 2u64
+            assert sn_nav.cursor_path == "e2e4,e7e5"
+        }
     }
 }

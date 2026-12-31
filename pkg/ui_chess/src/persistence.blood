@@ -5,9 +5,9 @@ namespace ui_chess
 /// so preference writes or auto-saves NEVER overwrite the user's saved analysis game.
 pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
     let (doc_pgn, doc_cursor, doc_flipped, doc_cursor_path) = match s.broadcast.stashed_doc {
-        .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, ""),
+        .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
         .None => match s.srs_stashed_doc {
-            .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, ""),
+            .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
             .None => (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci()),
         },
     }
@@ -297,7 +297,7 @@ pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
     }
     if s.cursor_dirty && !s.broadcast.is_active() {
         if s.storage_db_path is .Some(path) {
-            if storage.try_update_session_cursor(path, s.tree.cursor) {
+            if storage.try_update_session_cursor(path, s.tree.cursor, s.tree.cursor_path_uci()) {
                 s.cursor_dirty = false
                 s.save_status = SaveStatus.Saved
                 return true
