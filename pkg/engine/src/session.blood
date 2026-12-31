@@ -66,6 +66,7 @@ pub struct Session {
     pub snapshot: AnalysisSnapshot = AnalysisSnapshot {}
     pub in_flight_go: u64 = 0u64
     pub synced_chess960: bool = false
+    pub in_flight_chess960: bool = false
     pub want_chess960: bool = false
     pub last_fault: Option<FaultInfo> = .None
     pub last_dispatched_fen: str = ""
@@ -75,16 +76,19 @@ pub struct Session {
 
 pub fn Session.new(move config: Config) -> Session {
     let c960 = config.chess960
-    Session { config, synced_chess960: c960, want_chess960: c960 }
+    Session { config, synced_chess960: c960, in_flight_chess960: c960, want_chess960: c960 }
 }
 
 priv fn emit_chess960_sync(mut s: Session) -> Vec<str> {
     let out = Vec.new<str>()
     if !s.caps.chess960 {
         s.synced_chess960 = s.want_chess960
+        s.in_flight_chess960 = s.want_chess960
         return out
     }
-    let v = if s.want_chess960 { "true" } else { "false" }
+    let target = s.want_chess960
+    let v = if target { "true" } else { "false" }
+    s.in_flight_chess960 = target
     out.push("setoption name UCI_Chess960 value $v")
     out.push("isready")
     s.state = State.SyncingOptions
@@ -223,8 +227,11 @@ pub fn Session.request_search(mut s: Session, move req: SearchRequest) -> Reques
     match s.state {
         State.Ready => {
             if s.want_chess960 != s.synced_chess960 {
-                s.pending_req = .Some(req)
-                return RequestOutcome.Emit { cmds: emit_chess960_sync(mut s) }
+                let sync_cmds = emit_chess960_sync(mut s)
+                if !sync_cmds.is_empty() {
+                    s.pending_req = .Some(req)
+                    return RequestOutcome.Emit { cmds: sync_cmds }
+                }
             }
             RequestOutcome.Emit { cmds: dispatch_search(mut s, move req) }
         },
@@ -319,14 +326,20 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
         UciEvent.UciOk => {
             s.caps = capabilities_for(s.engine_kind, s.options.view_of())
             s.config.chess960 = s.want_chess960
-            s.synced_chess960 = s.want_chess960
+            s.in_flight_chess960 = s.want_chess960
             let cmds = build_startup_options(s.engine_kind, s.config, s.options.view_of())
             cmds.push("isready")
             cmds
         },
         UciEvent.ReadyOk => {
             if s.state == State.Starting || s.state == State.SyncingOptions {
-                s.synced_chess960 = s.want_chess960
+                s.synced_chess960 = s.in_flight_chess960
+                if s.want_chess960 != s.synced_chess960 {
+                    let sync_cmds = emit_chess960_sync(mut s)
+                    if !sync_cmds.is_empty() {
+                        return sync_cmds
+                    }
+                }
                 s.state = State.Ready
                 if std.mem.take(mut s.pending_req) is .Some(req) {
                     return dispatch_search(mut s, move req)
@@ -369,7 +382,10 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
                     s.state = State.Ready
                     s.active_req = .None
                     if s.want_chess960 != s.synced_chess960 {
-                        return emit_chess960_sync(mut s)
+                        let sync_cmds = emit_chess960_sync(mut s)
+                        if !sync_cmds.is_empty() {
+                            return sync_cmds
+                        }
                     }
                     if std.mem.take(mut s.pending_req) is .Some(next_req) {
                         return dispatch_search(mut s, move next_req)

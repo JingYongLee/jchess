@@ -629,3 +629,68 @@ test "supervision_restart_budget_poison_pill_breaker_and_watchdogs" {
     assert is_watchdog_expired(State.Searching { gen: 1u64 }, 1_000_000_000u64, true, 11_500_000_000u64)
     assert !is_watchdog_expired(State.Searching { gen: 1u64 }, 1_000_000_000u64, false, 999_000_000_000u64)
 }
+
+test "p0_5_chess960_deadlocks_rapid_option_ack_race_and_static_eval_dup" {
+    // 1. Chess960 Deadlock #1: engine without UCI_Chess960 option must still dispatch search
+    let s1 = Session.new(Config {})
+    let _ = s1.start()
+    let _ = s1.on_line("id name MinimalEngine")
+    let _ = s1.on_line("uciok")
+    let _ = s1.on_line("readyok")
+    assert !s1.caps.chess960
+    s1.want_chess960 = true
+    let out1 = s1.request_search(SearchRequest {
+        gen: 1u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert out1 is RequestOutcome.Emit { cmds } && !cmds.is_empty()
+    assert s1.state == State.Searching { gen: 1u64 }
+
+    // 2. Chess960 Deadlock #2: Stopping -> BestMove when !caps.chess960 must dispatch pending_req
+    let _ = s1.request_search(SearchRequest {
+        gen: 2u64,
+        root_fen: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.Black,
+    })
+    s1.want_chess960 = false
+    let after_bm = s1.on_line("bestmove e2e4")
+    assert !after_bm.is_empty()
+    assert s1.state == State.Searching { gen: 2u64 }
+
+    // 3. Rapid-option ack race: toggle true -> SyncingOptions -> toggle false before readyok!
+    // First readyok acknowledges true (in-flight), so session MUST re-emit false + isready!
+    let s2 = Session.new(Config {})
+    let _ = s2.start()
+    let _ = s2.on_line("id name Stockfish 19")
+    let _ = s2.on_line("option name UCI_Chess960 type check default false")
+    let _ = s2.on_line("uciok")
+    let _ = s2.on_line("readyok")
+    assert s2.caps.chess960
+    let c_true = s2.set_chess960(true)
+    assert c_true.len() == 2u64
+    assert s2.state == State.SyncingOptions
+    // Toggle back to false BEFORE readyok arrives
+    let c_mid = s2.set_chess960(false)
+    assert c_mid.is_empty()
+    let after_r1 = s2.on_line("readyok")
+    // Must re-sync false instead of falsely marking false synced!
+    assert s2.state == State.SyncingOptions
+    assert after_r1.len() == 2u64
+    assert after_r1[0u64] == "setoption name UCI_Chess960 value false"
+    let after_r2 = s2.on_line("readyok")
+    assert after_r2.is_empty()
+    assert s2.state == State.Ready
+    assert !s2.synced_chess960
+
+    // 4. AnalysisSnapshot.duplicate must preserve static_eval
+    let snap = AnalysisSnapshot {
+        gen: 9u64,
+        engine_name: "Stockfish 19",
+        static_eval: .Some(StaticEvalReport { raw_lines: ["Final evaluation +0.35 (white side)"] }),
+    }
+    let dup = snap.duplicate()
+    assert dup.static_eval is .Some(se) && se.raw_lines.len() == 1u64
+}
