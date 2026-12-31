@@ -106,7 +106,17 @@ done
 if [ "\$is_compile" -eq 1 ]; then
   exec "${BASE_CC}" -DUI_LINUX_HAS_WGPU=1 "\$@"
 else
-  exec "${BASE_CC}" -DUI_LINUX_HAS_WGPU=1 -L"${WGPU_DIR}/lib" -Wl,-rpath,'\$ORIGIN/lib' -Wl,--enable-new-dtags -Wl,-z,relro,-z,now,-z,noexecstack "\$@"
+  # Strip any toolchain-injected /usr/local/lib rpath so the shipped binary only searches \$ORIGIN/lib.
+  link_args=()
+  for arg in "\$@"; do
+    case "\$arg" in
+      -Wl,-rpath,/usr/local/lib|-Wl,-rpath=/usr/local/lib|-Wl,-rpath,/usr/local/lib64|-Wl,-rpath=/usr/local/lib64)
+        continue
+        ;;
+    esac
+    link_args+=("\$arg")
+  done
+  exec "${BASE_CC}" -DUI_LINUX_HAS_WGPU=1 -L"${WGPU_DIR}/lib" -Wl,-rpath,'\$ORIGIN/lib' -Wl,--enable-new-dtags -Wl,-z,relro,-z,now,-z,noexecstack "\${link_args[@]}"
 fi
 EOF
 chmod +x "$WRAPPER_CC"
