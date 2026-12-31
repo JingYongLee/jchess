@@ -61,7 +61,7 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
 - **Lichess Chess Openings (`chess-openings`)**
   - Source: <https://github.com/lichess-org/chess-openings>
   - License: **CC0 1.0 Universal (Public Domain)** (see `assets/openings/SOURCE.txt`)
-- **DroidChess / JChess Piece Artwork (`regent`, `pebble`, `vertex`)**
+- **JChess Piece Artwork (`regent`, `pebble`, `vertex`)**
   - First-party artwork by Jing Yong Lee, licensed under **Apache-2.0** (see `assets/licenses/pieces-SOURCE.txt`).
 - **GitHub Octicons / Invertocat Mark**
   - Source: <https://github.com/primer/octicons>
