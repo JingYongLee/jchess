@@ -23,7 +23,11 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
             #if DEBUG
             if !vrtPresetApplied {
                 vrtPresetApplied = true
+                if ProcessInfo.processInfo.environment["JCHESS_AUTOMATION"] == "1" {
+                    BloodFFI.pushInbound(handle: handle, payload: "AUTOMATION|1")
+                }
                 if let preset = ProcessInfo.processInfo.environment["JCHESS_VRT_STATE"], !preset.isEmpty {
+                    BloodFFI.pushInbound(handle: handle, payload: "AUTOMATION|1")
                     BloodFFI.pushInbound(handle: handle, payload: "VRT_PRESET|0|\(preset)")
                 }
             }

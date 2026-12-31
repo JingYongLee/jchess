@@ -41,6 +41,7 @@ final class JChessSmokeUITests: XCTestCase {
     func testLaunchRendersFirstFrameAndCapturesPNG() throws {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
+        app.launchEnvironment["JCHESS_AUTOMATION"] = "1"
         app.launch()
 
         let window = app.windows.firstMatch

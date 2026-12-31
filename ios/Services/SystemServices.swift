@@ -10,6 +10,7 @@ final class SystemServices {
     let audio = AudioHapticsService()
     let maia2 = Maia2Service()
     let engines = EngineSupervisor()
+    let sentry = SentryService()
     let ble: BleChessTransportProtocol = BleChessTransport()
     let inboundRing = InboundEventRing()
     private let pathMonitor = NWPathMonitor()
@@ -87,6 +88,24 @@ final class SystemServices {
                 if let url = URL(string: "https://github.com/JingYongLee/jchess") {
                     UIApplication.shared.open(url)
                 }
+            }
+        case "CRASH_CONSENT":
+            let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            let enabled = f.first == "1"
+            let gen = f.count > 1 ? f[1] : "0"
+            let active = sentry.setConsent(enabled: enabled)
+            inboundRing.enqueue("CRASH_CONSENT_ACK|\(active ? "1" : "0")|\(gen)")
+        case "DIAG_EVENT":
+            let f = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            if f.count >= 7 {
+                sentry.emitStructuredDiagnostic(
+                    faultCode: f[0],
+                    engineId: f[1],
+                    appVersion: f[3],
+                    buildType: f[4],
+                    moveCount: Int(f[5]) ?? 0,
+                    errorCode: Int(f[6]) ?? 0
+                )
             }
         case "CLOUD_EVAL":
             let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
