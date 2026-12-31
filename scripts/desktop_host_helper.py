@@ -1335,6 +1335,8 @@ def main(argv: list[str]) -> int:
     elif cmd == "disconnect":
         clear_auth()
         sys.stdout.write("LICHESS_SIGNED_OUT")
+    elif cmd == "open_github":
+        cmd_open_github()
     elif cmd == "clip_paste":
         sys.stdout.write(cmd_clip_paste())
     elif cmd == "clip_copy":
@@ -1354,6 +1356,20 @@ def main(argv: list[str]) -> int:
     elif cmd == "maia2_infer_bits" and len(argv) >= 5:
         sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4]))
     return 0
+
+
+def cmd_open_github() -> None:
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        subprocess.Popen(
+            [opener, "https://github.com/JingYongLee/jchess"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

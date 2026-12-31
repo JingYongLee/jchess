@@ -272,6 +272,7 @@ pub enum Msg {
     RequestMastersQuery
     RequestLichessAuth
     RequestLichessDisconnect
+    OpenGitHubRepo
     ChessComSetInput { value: str, rev: u64, anchor: u64, caret: u64 }
     ChessComClearInput
     ChessComLoadArchives
@@ -6947,6 +6948,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.RequestLichessDisconnect => {
             s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.DisconnectLichess }
         },
+        Msg.OpenGitHubRepo => {
+            s.push_effect(HostEffect.OpenGitHubRepo)
+        },
         Msg.ChessComSetInput { value, rev, anchor, caret } => {
             s.chesscom_input = value.clone()
             s.chesscom_input_rev = rev
@@ -9828,6 +9832,82 @@ priv fn draw_board_editor_sheet(
     }
 }
 
+priv fn draw_about_credits(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, desktop: bool) {
+    let card_st = if desktop { kit.desk_group_flat } else { kit.group_card }
+    let hdr_st = if desktop { kit.desk_eyebrow } else { kit.text_side_muted }
+    let row_h: f32 = if desktop { 32.0 } else { 36.0 }
+    let gh_h: f32 = if desktop { 44.0 } else { 52.0 }
+
+    v.col("ab_top", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0), style: card_st }) { mut v =>
+        v.text("ab_ver", "jchess v0.1.0 · Written in Blood 0.0.28", kit.text_primary)
+        v.text("ab_lic", "First-party code & artwork: Apache-2.0", kit.text_side_muted)
+        v.text("ab_gpl_note", "Builds bundling GPL engines also carry GPL-3.0-or-later terms (see THIRD_PARTY_NOTICES.md).", kit.text_side_muted)
+    }
+
+    v.row("ab_gh_row", ui.Box { w: .Fill, h: .Fixed(gh_h), gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: card_st }) { mut v =>
+        v.on_click(Msg.OpenGitHubRepo)
+        v.describe_click_label("Open JChess repository on GitHub in browser")
+        if s.icon_atlas.get(IconId.GitHub) is .Some(gh_img) {
+            v.image("ab_gh_ic", ui.Size { w: 16.0, h: 16.0 }, gh_img)
+            v.describe_image("GitHub logo")
+        } else {
+            v.text("ab_gh_fb", "GH", kit.text_primary)
+        }
+        v.col("ab_gh_tx", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("ab_gh_t", "JChess on GitHub", kit.text_primary)
+            v.text("ab_gh_u", "github.com/JingYongLee/jchess", kit.text_side_muted)
+        }
+        v.text("ab_gh_arr", "↗", kit.text_side_muted)
+    }
+
+    v.text("ab_eng_h", "Bundled Engines", hdr_st)
+    v.col("ab_grp1", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        v.row("ab_e1", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ae1", "Stockfish 19 · GPL-3.0-or-later", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h1")
+        v.row("ab_e2", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ae2", "Patricia 5.1 · MIT", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h2")
+        v.row("ab_e3", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ae3", "Berserk 14 · GPL-3.0-or-later", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h3")
+        v.row("ab_e4", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ae4", "PlentyChess 8 · GPL-3.0", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h4")
+        v.row("ab_e5", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ae5", "Leela Chess Zero (Lc0 0.32.1) · GPL-3.0-or-later", kit.text_primary) }
+    }
+
+    v.text("ab_nn_h", "Downloadable Neural Models", hdr_st)
+    v.col("ab_grp_nn", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        v.row("ab_n1", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("an1", "Maia-2 (Tang et al., NeurIPS 2024) · MIT", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_hn1")
+        v.row("ab_n2", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("an2", "Lc0 T1-256x10 net (masterkni6) · Permitted", kit.text_primary) }
+    }
+
+    v.text("ab_ext_h", "Optional External UCI Engines", hdr_st)
+    v.col("ab_grp_ext", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        v.row("ab_x1", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ax1", "Toby 2 (AGPL-3.0) · Reckless (AGPL-3.0) · Obsidian (GPL-3.0)", kit.text_primary) }
+    }
+
+    v.text("ab_rt_h", "Platform & Runtime", hdr_st)
+    v.col("ab_grp_rt", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        v.row("ab_r1", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ar1", "Blood 0.0.28 & bsqlite · MIT", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_hr1")
+        v.row("ab_r2", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ar2", "wgpu-native v29.0.1.1 · MIT OR Apache-2.0", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_hr2")
+        v.row("ab_r3", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("ar3", "ONNX Runtime (MIT) · AndroidX (Apache-2.0)", kit.text_primary) }
+    }
+
+    v.text("ab_ast_h", "Assets, Data & Notices", hdr_st)
+    v.col("ab_grp2", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        v.row("ab_a1", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("aa1", "Outfit & IBM Plex Mono · SIL OFL 1.1", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h5")
+        v.row("ab_a2", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("aa2", "DroidChess / JChess Piece Sets · Apache-2.0", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h6")
+        v.row("ab_a3", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("aa3", "Lichess Chess Openings · CC0 1.0", kit.text_primary) }
+        draw_hairline(mut v, kit, "ab_h7")
+        v.row("ab_a4", ui.Box { w: .Fill, h: .Fixed(row_h), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v => v.text("aa4", "GitHub Octicons / Invertocat · MIT", kit.text_primary) }
+    }
+
+    v.text("ab_cc_disc", "Independent open-source application; not affiliated with Lichess or Chess.com.", kit.text_side_muted)
+}
+
 pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     // Always read v.width()/v.height() so Blood ui marks this frame `reads_viewport = true`
     // and immediately rebuilds on compositor/window resize (no stale 1120x720 cold-launch frame!).
@@ -11571,11 +11651,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 } else if s.settings_category == 5u8 {
                                     draw_desktop_shortcuts_content(mut v, kit)
                                 } else {
-                                    v.col("ab_grp", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0), style: kit.desk_group_flat }) { mut v =>
-                                        v.text("ab_ver", "jchess v0.1.0 · Written in Blood", kit.text_primary)
-                                        v.text("ab_lic", "GPL-3.0-or-later · github.com/JingYongLee/jchess", kit.text_side_muted)
-                                        v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
-                                    }
+                                    draw_about_credits(mut v, kit, s, true)
                                 }
                                 }
                             }
@@ -12471,27 +12547,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             }
                         },
                         SheetKind.About => {
-                            v.text("ab_ver", "jchess v0.1.0 · Written in Blood", kit.text_primary)
-                            v.text("ab_lic", "GPL-3.0-or-later · github.com/JingYongLee/jchess", kit.text_side_muted)
-                            v.text("ab_eng_h", "Local Engines & Neural Networks", kit.text_side_muted)
-                            v.col("ab_grp1", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                v.row("ab_e1", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("ae1", "Stockfish 19 · GPL-3.0", kit.text_primary) }
-                                draw_hairline(mut v, kit, "ab_h1")
-                                v.row("ab_e2", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("ae2", "Patricia 5.1 · MIT", kit.text_primary) }
-                                draw_hairline(mut v, kit, "ab_h2")
-                                v.row("ab_e3", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("ae3", "Berserk 14 · GPL-3.0", kit.text_primary) }
-                                draw_hairline(mut v, kit, "ab_h3")
-                                v.row("ab_e4", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("ae4", "Maia-2 (CSSLab) & ONNX Runtime · MIT", kit.text_primary) }
-                                draw_hairline(mut v, kit, "ab_h4")
-                                v.row("ab_e5", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("ae5", "PlentyChess 8 & Leela Chess Zero (Lc0) · GPL-3.0", kit.text_primary) }
-                            }
-                            v.text("ab_ast_h", "Typography, Pieces & Data", kit.text_side_muted)
-                            v.col("ab_grp2", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                v.row("ab_a1", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("aa1", "Outfit & IBM Plex Mono · SIL OFL 1.1", kit.text_primary) }
-                                draw_hairline(mut v, kit, "ab_h5")
-                                v.row("ab_a2", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v => v.text("aa2", "Lichess Chess Openings · CC0 1.0", kit.text_primary) }
-                            }
-                            v.text("ab_cc_disc", "JChess is an independent application and is not affiliated with Chess.com.", kit.text_side_muted)
+                            draw_about_credits(mut v, kit, s, false)
                         },
                         SheetKind.ChessComImport => {
                             if s.chesscom_sheet_mode == 0u8 && !s.chesscom_username.is_empty() {

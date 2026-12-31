@@ -3,6 +3,7 @@ package io.github.jingyonglee.jchess
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -13,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.system.Os
@@ -392,6 +394,11 @@ class MainActivity : ComponentActivity() {
             val pkce = LichessOAuthHelper.createPkceSession()
             activePkce = pkce
             LichessOAuthHelper.launchBrowserAuth(this, pkce)
+        } else if (req == "OPEN_GITHUB") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/JingYongLee/jchess")))
+            } catch (_: ActivityNotFoundException) {
+            }
         } else if (req == "REFRESH_NET") {
             pushNetworkStatus(force = true)
         } else if (req.startsWith("MASTERS|")) {

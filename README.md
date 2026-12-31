@@ -60,7 +60,7 @@ pkg/
 ├── masters/        # Lichess Explorer (Masters/Lichess/Player), OAuth PKCE, Cloud Eval, rate-limit backoff
 ├── openings/       # Offline 3,865-entry CC0 opening name book
 ├── storage/        # SQLite game history, active_match recovery, reference DB, SRS repertoire cards, net manifests
-├── assets_svg/     # Embedded SVG piece sets (regent/pebble/vertex) & 22 monochrome UI icons
+├── assets_svg/     # Embedded SVG piece sets (regent/pebble/vertex) (monochrome UI icons live in pkg/ui_chess/src/snapshot.blood)
 ├── ui_kit/         # Chess-agnostic Atomic Design system (5 ChromeThemes, WCAG 2.1 tokens, 6 primitives, overlays, i18n)
 ├── ui_stories/     # Platform-agnostic component story registry (caps: [], depends only on ui + ui_kit)
 ├── ui_chess/       # Shared BoardApp state machine, ActionCaps, PeerPresence, mobile & 4-tier desktop workbench, proofs
@@ -123,7 +123,9 @@ JCHESS_HARNESS_OUT=/tmp/jchess-vrt JCHESS_HARNESS_MODE=all blood run pkg/ui_harn
 
 ## License & Credits
 
-GNU General Public License v3.0 or later — see [LICENSE](LICENSE).
+JChess's original first-party source code and piece artwork are licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
 
-- **Per-Engine Licenses:** Documented in [`pkg/engine/src/catalog.blood`](pkg/engine/src/catalog.blood) (GPLv3 / MIT). The iOS App Store flavor ships MIT-only local engines (`Patricia` + `Maia-2`).
+Any binary build or package that bundles GPL-licensed chess engines (**Stockfish**, **Berserk**, **PlentyChess**, **Lc0**, including Android builds and the iOS `SideloadFull` flavor) is additionally subject to **GPL-3.0-or-later** redistribution terms for those bundled components. Full third-party notices and attributions live in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+- **Per-Engine Licenses:** Documented in [`pkg/engine/src/catalog.blood`](pkg/engine/src/catalog.blood) (GPL-3.0 / AGPL-3.0 / MIT). The iOS App Store flavor (`AppStoreMit`) ships MIT-only local engines (`Patricia 5.1` + `Maia-2`).
 - **Assets Provenance:** Piece SVG provenance in [assets/licenses/pieces-SOURCE.txt](assets/licenses/pieces-SOURCE.txt), fonts (`Outfit`, `IBM Plex Mono`) in [assets/licenses/fonts-SOURCE.txt](assets/licenses/fonts-SOURCE.txt), and CC0 opening names in [assets/openings/SOURCE.txt](assets/openings/SOURCE.txt).

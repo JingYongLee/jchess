@@ -121,10 +121,11 @@ if [ -f "native/bluez_ble_bridge.c" ] && command -v pkg-config >/dev/null 2>&1 &
     $(pkg-config --cflags --libs libsystemd) -o "$STAGE_DIR/bin/jchess-ble-bridge"
 fi
 
-echo "=== 4. Stage relocatable tarball (jchess-desktop + lib/libwgpu_native.so + assets + scripts) ==="
+echo "=== 4. Stage relocatable tarball (jchess-desktop + lib/libwgpu_native.so + assets + scripts + notices) ==="
 install -m 755 "$WGPU_SO" "$STAGE_DIR/lib/libwgpu_native.so"
 cp -R assets "$STAGE_DIR/assets"
 cp scripts/desktop_host_helper.py "$STAGE_DIR/scripts/"
+cp LICENSE THIRD_PARTY_NOTICES.md "$STAGE_DIR/"
 
 TARBALL="$OUT_DIR/jchess-linux-x86_64.tar.gz"
 tar -czf "$TARBALL" -C "$STAGE_DIR" .

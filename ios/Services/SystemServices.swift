@@ -79,6 +79,12 @@ final class SystemServices {
         case "LICHESS_DISCONNECT":
             lichess.deleteToken()
             inboundRing.enqueue("LICHESS_SIGNED_OUT")
+        case "OPEN_GITHUB":
+            DispatchQueue.main.async {
+                if let url = URL(string: "https://github.com/JingYongLee/jchess") {
+                    UIApplication.shared.open(url)
+                }
+            }
         case "CLOUD_EVAL":
             let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             if f.count == 2 {
