@@ -167,6 +167,11 @@ pub struct ReviewMoveInput {
     pub best_uci: str
     pub best_score: engine.Score
     pub played_score: engine.Score
+    pub best_wdl: Option<engine.Wdl> = .None
+    pub played_wdl: Option<engine.Wdl> = .None
+    pub best_bound: engine.ScoreBound = engine.ScoreBound.Exact
+    pub played_bound: engine.ScoreBound = engine.ScoreBound.Exact
+    pub depth: u32 = 0u32
     pub phase: Option<GamePhase> = .None
     pub is_book: bool = false
     pub is_sacrifice: bool = false
@@ -218,6 +223,8 @@ pub struct GameReviewSummary {
     pub ply_white_cp: Vec<i32> = Vec.new<i32>()
     pub ply_scores: Vec<engine.Score> = Vec.new<engine.Score>()
     pub unanalyzed_count: u32 = 0u32
+    pub uncertain_count: u32 = 0u32
+    pub wdl_backed_count: u32 = 0u32
 }
 
 /// Lichess per-move accuracy formula from winning-chance loss (`0.0..100.0`).
@@ -371,11 +378,13 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
     let ply_white_cp = Vec.new<i32>()
     let ply_scores = Vec.new<engine.Score>()
     let unanalyzed_count = 0u32
+    let uncertain_count = 0u32
+    let wdl_backed_count = 0u32
 
-    // Precompute White-perspective Win% series for sliding-window volatility weighting
+    // Precompute White-perspective expected-points series for sliding-window volatility weighting
     let white_wcs = Vec.with_capacity<f64>(moves.len())
     for m0 in moves {
-        white_wcs.push(winning_chance(m0.played_score, chess.Side.White))
+        white_wcs.push(expected_points_pct(m0.played_score, m0.played_wdl, chess.Side.White))
     }
 
     let mi = 0u64
@@ -392,8 +401,16 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
             mi = mi + 1u64
             continue
         }
-        let wc_best = winning_chance(m.best_score, m.mover)
-        let wc_played = winning_chance(m.played_score, m.mover)
+        let is_exact_bounds = m.best_bound == engine.ScoreBound.Exact && m.played_bound == engine.ScoreBound.Exact
+        let is_shallow = m.depth > 0u32 && m.depth < 10u32
+        if !m.is_book && !m.is_checkmate && (!is_exact_bounds || is_shallow) {
+            uncertain_count = uncertain_count + 1u32
+        }
+        if m.best_wdl.is_some() && m.played_wdl.is_some() {
+            wdl_backed_count = wdl_backed_count + 1u32
+        }
+        let wc_best = expected_points_pct(m.best_score, m.best_wdl, m.mover)
+        let wc_played = expected_points_pct(m.played_score, m.played_wdl, m.mover)
         let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
         let acc = if m.is_book { 100.0 } else { move_accuracy_from_loss(loss) }
         let vol_w = window_volatility(white_wcs.view_of(), mi)
@@ -420,8 +437,8 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         let move_cpl: u64 = if m.is_book { 0u64 } else { std.num.clamp(raw_cpl, 0i64, 1000i64).to_u64() }
 
         let is_best = m.uci == m.best_uci || loss < 1.5
-        let is_brilliant = is_best && m.is_sacrifice && move_cpl <= 15u64 && wc_played >= 45.0 && wc_best < 85.0 && loss < 2.0
-        let is_great = !is_brilliant && is_best && (m.is_only_move || m.dodged_human_trap)
+        let is_brilliant = is_exact_bounds && is_best && m.is_sacrifice && move_cpl <= 15u64 && wc_played >= 45.0 && wc_best < 85.0 && loss < 2.0
+        let is_great = is_exact_bounds && !is_brilliant && is_best && (m.is_only_move || m.dodged_human_trap)
         let is_miss = !is_best && wc_best >= 75.0 && wc_played <= 55.0 && wc_played >= 35.0
         let bucket = if m.is_book {
             ReviewBucket.Book
@@ -431,14 +448,16 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
             ReviewBucket.Great
         } else if is_miss {
             ReviewBucket.Miss
+        } else if m.uci == m.best_uci {
+            ReviewBucket.Best
+        } else if loss >= 20.0 {
+            ReviewBucket.Blunder
+        } else if loss >= 10.0 {
+            ReviewBucket.Mistake
+        } else if loss >= 5.0 {
+            ReviewBucket.Inaccuracy
         } else {
-            match classify_played_move(m.best_uci, m.uci, m.best_score, m.played_score, m.mover) {
-                MoveQuality.Best => ReviewBucket.Best,
-                MoveQuality.Good => ReviewBucket.Good,
-                MoveQuality.Inaccuracy => ReviewBucket.Inaccuracy,
-                MoveQuality.Mistake => ReviewBucket.Mistake,
-                MoveQuality.Blunder => ReviewBucket.Blunder,
-            }
+            ReviewBucket.Good
         }
 
         match m.mover {
@@ -487,5 +506,7 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         ply_white_cp,
         ply_scores,
         unanalyzed_count,
+        uncertain_count,
+        wdl_backed_count,
     }
 }

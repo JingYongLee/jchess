@@ -30,6 +30,24 @@ pub fn winning_chance(score: engine.Score, mover: chess.Side) -> f64 {
     }
 }
 
+/// Calibrated expected-points percentage (`0.0..100.0`) from `mover`'s perspective.
+/// Prefers real engine-reported UCI WDL per-mille (`win + 0.5 * draw`) when available,
+/// falling back to the calibrated logistic `winning_chance` model when WDL is absent.
+pub fn expected_points_pct(score: engine.Score, wdl: Option<engine.Wdl>, mover: chess.Side) -> f64 {
+    if wdl is .Some(w) {
+        let total = w.win.to_f64() + w.draw.to_f64() + w.loss.to_f64()
+        if total > 0.0 {
+            let white_ep = ((w.win.to_f64() + 0.5 * w.draw.to_f64()) / total) * 100.0
+            let clamped = std.num.clamp(white_ep, 0.0, 100.0)
+            return match mover {
+                chess.Side.White => clamped,
+                chess.Side.Black => 100.0 - clamped,
+            }
+        }
+    }
+    winning_chance(score, mover)
+}
+
 /// Deterministic move-quality classification (matches `droidchess` thresholds):
 /// - `Best`: played move equals reference search's best move
 /// - `Blunder`: loss >= 20 pp

@@ -458,3 +458,50 @@ test "p0_6_unknown_eval_plies_never_inflate_accuracy_or_emit_bogus_drills" {
     assert rep.black.move_count == 0u32
     assert rep.key_moments.len() == 1u64
 }
+
+test "review_wdl_expected_points_and_uncertain_bound_tracking" {
+    // Real WDL expected-points: 800 win, 100 draw, 100 loss => White EP = 85.0%, Black EP = 15.0%
+    let wdl_high = engine.Wdl { win: 800u16, draw: 100u16, loss: 100u16 }
+    let wdl_lost = engine.Wdl { win: 100u16, draw: 200u16, loss: 700u16 }
+    let ep_w = expected_points_pct(engine.Score.Cp { white_cp: 0i32 }, .Some(wdl_high), chess.Side.White)
+    let ep_b = expected_points_pct(engine.Score.Cp { white_cp: 0i32 }, .Some(wdl_high), chess.Side.Black)
+    assert ep_w > 84.9 && ep_w < 85.1
+    assert ep_b > 14.9 && ep_b < 15.1
+
+    // Dropping from 85% WDL EP to 20% WDL EP (65 pp loss) must classify as Blunder even if CP was flat
+    let moves = Vec.new<ReviewMoveInput>()
+    moves.push(ReviewMoveInput {
+        ply: 1u32,
+        san: "h4",
+        uci: "h2h4",
+        mover: chess.Side.White,
+        best_uci: "e2e4",
+        best_score: engine.Score.Cp { white_cp: 50i32 },
+        played_score: engine.Score.Cp { white_cp: 50i32 },
+        best_wdl: .Some(wdl_high),
+        played_wdl: .Some(wdl_lost),
+        depth: 16u32,
+        eval_known: true,
+    })
+    // Non-exact bound + sacrifice must NOT earn Brilliant and must increment uncertain_count
+    moves.push(ReviewMoveInput {
+        ply: 2u32,
+        san: "Nxf2",
+        uci: "g4f2",
+        mover: chess.Side.Black,
+        best_uci: "g4f2",
+        best_score: engine.Score.Cp { white_cp: -100i32 },
+        played_score: engine.Score.Cp { white_cp: -100i32 },
+        best_bound: engine.ScoreBound.Lower,
+        played_bound: engine.ScoreBound.Exact,
+        depth: 8u32,
+        is_sacrifice: true,
+        eval_known: true,
+    })
+    let rep = compute_game_review(moves.view_of())
+    assert rep.wdl_backed_count == 1u32
+    assert rep.uncertain_count == 1u32
+    assert rep.white.blunder_count == 1u32
+    assert rep.black.brilliant_count == 0u32
+    assert rep.black.best_count == 1u32
+}

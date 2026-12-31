@@ -601,9 +601,13 @@ pub struct BoardApp {
     pub build_info: BuildInfo = BuildInfo.release_default()
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
+    pub retry_return_cursor: Option<u64> = .None
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
     pub node_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
     pub node_eval_best: Vec<str> = Vec.new<str>()
+    pub node_eval_wdl: Vec<Option<engine.Wdl>> = Vec.new<Option<engine.Wdl>>()
+    pub node_eval_bound: Vec<engine.ScoreBound> = Vec.new<engine.ScoreBound>()
+    pub node_eval_depth: Vec<u32> = Vec.new<u32>()
     pub maia2: Maia2State = Maia2State.NotInstalled
     pub practicality_badges: Vec<analysis.PracticalityBadge> = Vec.new<analysis.PracticalityBadge>()
     pub human_trap_uci: Option<str> = .None
@@ -2083,12 +2087,32 @@ pub fn BoardApp.on_position_changed(mut s: BoardApp) {
     }
 }
 
-pub fn BoardApp.record_node_eval(mut s: BoardApp, node_id: u64, score: engine.Score, best_uci: str) {
+priv fn BoardApp.clear_node_evals(mut s: BoardApp) {
+    s.node_eval_ids.clear()
+    s.node_eval_scores.clear()
+    s.node_eval_best.clear()
+    s.node_eval_wdl.clear()
+    s.node_eval_bound.clear()
+    s.node_eval_depth.clear()
+}
+
+pub fn BoardApp.record_node_eval_meta(
+    mut s: BoardApp,
+    node_id: u64,
+    score: engine.Score,
+    best_uci: str,
+    wdl: Option<engine.Wdl>,
+    bound: engine.ScoreBound,
+    depth: u32,
+) {
     let i = 0u64
     while i < s.node_eval_ids.len() {
         if s.node_eval_ids[i] == node_id {
             s.node_eval_scores[i] = score
             s.node_eval_best[i] = best_uci.clone()
+            if i < s.node_eval_wdl.len() { s.node_eval_wdl[i] = wdl }
+            if i < s.node_eval_bound.len() { s.node_eval_bound[i] = bound }
+            if i < s.node_eval_depth.len() { s.node_eval_depth[i] = depth }
             return
         }
         i = i + 1u64
@@ -2096,6 +2120,13 @@ pub fn BoardApp.record_node_eval(mut s: BoardApp, node_id: u64, score: engine.Sc
     s.node_eval_ids.push(node_id)
     s.node_eval_scores.push(score)
     s.node_eval_best.push(best_uci.clone())
+    s.node_eval_wdl.push(wdl)
+    s.node_eval_bound.push(bound)
+    s.node_eval_depth.push(depth)
+}
+
+pub fn BoardApp.record_node_eval(mut s: BoardApp, node_id: u64, score: engine.Score, best_uci: str) {
+    s.record_node_eval_meta(node_id, score, best_uci, .None, engine.ScoreBound.Exact, 0u32)
 }
 
 pub fn BoardApp.has_node_eval(s: BoardApp, node_id: u64) -> bool {
@@ -2111,6 +2142,20 @@ priv fn BoardApp.lookup_node_eval(s: BoardApp, node_id: u64) -> Option<(engine.S
         i = i + 1u64
     }
     .None
+}
+
+priv fn BoardApp.lookup_node_eval_meta(s: BoardApp, node_id: u64) -> (Option<engine.Wdl>, engine.ScoreBound, u32) {
+    let i = 0u64
+    while i < s.node_eval_ids.len() {
+        if s.node_eval_ids[i] == node_id {
+            let wdl: Option<engine.Wdl> = if i < s.node_eval_wdl.len() { s.node_eval_wdl[i] } else { .None }
+            let bound = if i < s.node_eval_bound.len() { s.node_eval_bound[i] } else { engine.ScoreBound.Exact }
+            let depth = if i < s.node_eval_depth.len() { s.node_eval_depth[i] } else { 0u32 }
+            return (wdl, bound, depth)
+        }
+        i = i + 1u64
+    }
+    (.None, engine.ScoreBound.Exact, 0u32)
 }
 
 /// Recomputes deterministic System 1 (Maia-2) + System 2 (Stockfish/Patricia) practicality badges.
@@ -2757,9 +2802,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.chess960 = s.play_draft.chess960
         s.new_game_960_num = s.play_draft.chess960_num
         s.tree = if s.chess960 { chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num)) } else { chess.MoveTree.startpos() }
-        s.node_eval_ids.clear()
-        s.node_eval_scores.clear()
-        s.node_eval_best.clear()
+        s.clear_node_evals()
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
         s.ble_pending_challenge = .None
@@ -2818,9 +2861,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             s.chess960 = false
             s.tree = chess.MoveTree.startpos()
         }
-        s.node_eval_ids.clear()
-        s.node_eval_scores.clear()
-        s.node_eval_best.clear()
+        s.clear_node_evals()
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
         s.ble_pending_challenge = .None
@@ -2962,9 +3003,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.play.clock = ClockState.for_tc(s.play.tc)
         s.play.clock_history.clear()
         s.tree = if s.chess960 { chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num)) } else { chess.MoveTree.startpos() }
-        s.node_eval_ids.clear()
-        s.node_eval_scores.clear()
-        s.node_eval_best.clear()
+        s.clear_node_evals()
         s.interaction = BoardInteraction.Idle
         s.review_state = ReviewState.Idle
         if s.ble is BleSessionState.Playing { role, peer_name, .. } {
@@ -3091,7 +3130,7 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
             }
         }
         let best_uci = s.live_analysis.best_uci ?? ""
-        s.record_node_eval(s.tree.cursor, top.score, best_uci)
+        s.record_node_eval_meta(s.tree.cursor, top.score, best_uci, top.wdl, top.bound, top.depth)
         // Recompute hardened Only-Move with last-move, opening-book, and Maia-2 findability context
         let last_mv = s.tree.nodes[s.tree.cursor].mv
         let in_book = match s.opening_book {
@@ -3157,7 +3196,16 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
         let is_mate = chess.is_in_check(cur_pos, cur_pos.side) && chess.legal_moves(cur_pos).is_empty()
         let prev_eval = s.lookup_node_eval(prev_id)
         let cur_eval = s.lookup_node_eval(cur_id)
+        let (best_wdl, best_bound, prev_depth) = s.lookup_node_eval_meta(prev_id)
+        let (played_wdl, played_bound, cur_depth) = s.lookup_node_eval_meta(cur_id)
         let eval_known = prev_eval.is_some() && (is_mate || cur_eval.is_some())
+        let eff_depth = if prev_depth > 0u32 && cur_depth > 0u32 {
+            std.num.min(prev_depth, cur_depth)
+        } else if prev_depth > 0u32 {
+            prev_depth
+        } else {
+            cur_depth
+        }
         let (best_score, best_uci) = match prev_eval {
             .Some((sc, bu)) => (sc, if bu.is_empty() { uci_str.clone() } else { bu }),
             .None => (engine.Score.Cp { white_cp: 0i32 }, ""),
@@ -3178,6 +3226,11 @@ pub fn BoardApp.run_game_review(mut s: BoardApp) {
             best_uci,
             best_score,
             played_score,
+            best_wdl,
+            played_wdl,
+            best_bound,
+            played_bound,
+            depth: eff_depth,
             phase: .Some(analysis.detect_game_phase(prev_pos)),
             is_book,
             is_sacrifice: is_sac,
@@ -3215,9 +3268,7 @@ priv fn BoardApp.apply_validated_position(mut s: BoardApp, pos: chess.Position) 
     let _ = s.pgn_headers.remove("FEN")
     let _ = s.pgn_headers.remove("SetUp")
     s.tree = chess.MoveTree.new(pos)
-    s.node_eval_ids.clear()
-    s.node_eval_scores.clear()
-    s.node_eval_best.clear()
+    s.clear_node_evals()
     s.interaction = BoardInteraction.Idle
     s.review_state = ReviewState.Idle
     s.banner = StatusBanner.None
@@ -3334,9 +3385,7 @@ pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
             s.chess960 = game.tree.nodes[0u64].pos.chess960
             s.pgn_headers = game.headers
             s.tree = game.tree
-            s.node_eval_ids.clear()
-            s.node_eval_scores.clear()
-            s.node_eval_best.clear()
+            s.clear_node_evals()
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
             s.banner = StatusBanner.None
@@ -3458,14 +3507,56 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
                 },
                 _ => "",
             }
+            let after_pos = chess.apply_move_unchecked(pos, mv)
+            let is_mate_mv = chess.is_in_check(after_pos, after_pos.side) && chess.legal_moves(after_pos).is_empty()
+            // Also accept an equally strong alternative if its child node has a cached eval within <= 2.0 pp
+            let is_strong_alt = false
+            if !is_mate_mv && mv_uci != expected_best {
+                if s.lookup_node_eval(s.tree.cursor) is .Some((pre_sc, _)) {
+                    let (pre_wdl, _, _) = s.lookup_node_eval_meta(s.tree.cursor)
+                    let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pos.side)
+                    let ch_i = 0u64
+                    let cur_children = s.tree.nodes[s.tree.cursor].children
+                    while ch_i < cur_children.len() {
+                        let cid = cur_children[ch_i]
+                        if s.tree.nodes[cid].mv is .Some(cmv) && cmv.to_uci(pos.chess960) == mv_uci {
+                            if s.lookup_node_eval(cid) is .Some((alt_sc, _)) {
+                                let (alt_wdl, _, _) = s.lookup_node_eval_meta(cid)
+                                let alt_ep = analysis.expected_points_pct(alt_sc, alt_wdl, pos.side)
+                                if pre_ep - alt_ep <= 2.0 {
+                                    is_strong_alt = true
+                                }
+                            }
+                            break
+                        }
+                        ch_i = ch_i + 1u64
+                    }
+                }
+            }
             s.interaction = BoardInteraction.Idle
-            if !expected_best.is_empty() && mv_uci == expected_best {
+            if is_mate_mv {
+                s.retry_drill = RetryDrillState.Active {
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: true,
+                    feedback: "✓ Checkmate! (${mv_uci})",
+                }
+            } else if !expected_best.is_empty() && mv_uci == expected_best {
                 s.retry_drill = RetryDrillState.Active {
                     km_indices: km_indices.clone(),
                     cur,
                     hint_shown,
                     solved: true,
                     feedback: "✓ Best move! (${mv_uci})",
+                }
+            } else if is_strong_alt {
+                s.retry_drill = RetryDrillState.Active {
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: true,
+                    feedback: "✓ Strong alternative! (${mv_uci})",
                 }
             } else {
                 s.retry_drill = RetryDrillState.Active {
@@ -4991,9 +5082,7 @@ priv fn BoardApp.start_ble_rematch_session(mut s: BoardApp, new_match_id: u64) {
     } else {
         chess.MoveTree.startpos()
     }
-    s.node_eval_ids.clear()
-    s.node_eval_scores.clear()
-    s.node_eval_best.clear()
+    s.clear_node_evals()
     s.interaction = BoardInteraction.Idle
     s.review_state = ReviewState.Idle
     if s.ble is BleSessionState.Playing { role, peer_name, .. } {
@@ -5377,9 +5466,7 @@ priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
     } else {
         chess.MoveTree.startpos()
     }
-    s.node_eval_ids.clear()
-    s.node_eval_scores.clear()
-    s.node_eval_best.clear()
+    s.clear_node_evals()
     s.interaction = BoardInteraction.Idle
     s.review_state = ReviewState.Idle
     s.close_all_sheets()
@@ -5518,9 +5605,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.clear_pending_play_actions()
                 if s.banner == StatusBanner.MatchDisputed { s.banner = StatusBanner.None }
                 s.tree = chess.MoveTree.startpos()
-                s.node_eval_ids.clear()
-                s.node_eval_scores.clear()
-                s.node_eval_best.clear()
+                s.clear_node_evals()
                 s.interaction = BoardInteraction.Idle
                 s.review_state = ReviewState.Idle
                 s.close_all_sheets()
@@ -5668,6 +5753,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.close_all_sheets()
             s.active_tab = PanelTab.Report
             if !km_indices.is_empty() {
+                s.retry_return_cursor = .Some(s.tree.cursor)
                 s.retry_drill = RetryDrillState.Active {
                     km_indices: move km_indices,
                     cur: 0u64,
@@ -5772,6 +5858,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.ExitRetryDrill => {
             s.retry_drill = RetryDrillState.Idle
+            s.interaction = BoardInteraction.Idle
+            if s.retry_return_cursor is .Some(ret_nid) {
+                s.retry_return_cursor = .None
+                if ret_nid < s.tree.nodes.len() {
+                    let _ = s.tree.go_to(ret_nid)
+                    s.on_position_changed()
+                }
+            }
         },
         Msg.SetLayoutMode { mode } => {
             s.layout_mode = mode
@@ -5915,9 +6009,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 chess.MoveTree.startpos()
             }
-            s.node_eval_ids.clear()
-            s.node_eval_scores.clear()
-            s.node_eval_best.clear()
+            s.clear_node_evals()
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
             s.close_all_sheets()
@@ -6645,9 +6737,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 match action {
                     ConfirmAction.NewLine => {
                         s.tree = chess.MoveTree.startpos()
-                        s.node_eval_ids.clear()
-                        s.node_eval_scores.clear()
-                        s.node_eval_best.clear()
+                        s.clear_node_evals()
                         s.interaction = BoardInteraction.Idle
                         s.review_state = ReviewState.Idle
                         s.close_all_sheets()
@@ -8243,9 +8333,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 chess.MoveTree.startpos()
             }
-            s.node_eval_ids.clear()
-            s.node_eval_scores.clear()
-            s.node_eval_best.clear()
+            s.clear_node_evals()
             s.interaction = BoardInteraction.Idle
             s.review_state = ReviewState.Idle
             s.on_position_changed()

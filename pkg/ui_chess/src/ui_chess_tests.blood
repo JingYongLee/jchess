@@ -668,6 +668,33 @@ test "docked_report_zero_obstruction_invariant_and_retry_drill" {
     app.update(Msg.ScrubSparkline { bucket: 2u64, total_buckets: 6u64 })
     assert app.sheet == SheetState.Closed
     assert app.active_tab == PanelTab.Report
+
+    // Phase B.1: Retry Mistakes accepts best move / checkmate / equally strong alternative and restores cursor on exit
+    let drill = BoardApp.new()
+    assert drill.import_pgn("1. f3 e5 2. g4 Qh4# 0-1")
+    let end_cursor = drill.tree.cursor
+    // Record real evals showing 2. g4 was a Blunder (best was e2e4 or d2d4)
+    drill.record_node_eval_meta(0u64, engine.Score.Cp { white_cp: 20i32 }, "e2e4", .None, engine.ScoreBound.Exact, 16u32)
+    drill.record_node_eval_meta(1u64, engine.Score.Cp { white_cp: -100i32 }, "e7e5", .None, engine.ScoreBound.Exact, 16u32)
+    drill.record_node_eval_meta(2u64, engine.Score.Cp { white_cp: -110i32 }, "e2e4", .None, engine.ScoreBound.Exact, 16u32)
+    drill.record_node_eval_meta(3u64, engine.Score.Mate { white_mate: -1i32 }, "d8h4", .None, engine.ScoreBound.Exact, 16u32)
+    drill.record_node_eval_meta(4u64, engine.Score.Mate { white_mate: -1i32 }, "", .None, engine.ScoreBound.Exact, 16u32)
+    drill.run_game_review()
+    // Start drill from end_cursor -> jumps to first mistake (pre-ply-1 = node 0, before 1. f3)
+    drill.update(Msg.StartRetryDrill)
+    assert drill.retry_drill.is_active()
+    assert drill.tree.cursor == 0u64
+    // Playing best move e2e4 solves the mistake
+    drill.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    drill.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    assert drill.retry_drill is RetryDrillState.Active { solved: true, .. }
+    // Advancing moves to the second mistake (pre-ply-3 = node 2, before 2. g4)
+    drill.update(Msg.RetryDrillNext)
+    assert drill.tree.cursor == 2u64
+    // Exiting Retry Mistakes restores the original cursor cleanly
+    drill.update(Msg.ExitRetryDrill)
+    assert !drill.retry_drill.is_active()
+    assert drill.tree.cursor == end_cursor
 }
 
 test "single_premove_and_natural_ai_pacing_and_untimed_clamp" {
