@@ -1047,6 +1047,8 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
             let clip_text = effective_clip
             if clip_text.starts_with("NET_STATUS|") {
                 let _ = s.app.apply_net_status_payload(clip_text)
+            } else if clip_text.starts_with("LOCALE|") {
+                s.app.set_system_locale_bcp47(clip_text[7u64..clip_text.len()].clone())
             } else if clip_text.starts_with("CHESSCOM_") {
                 s.app.apply_chesscom_payload(clip_text)
             } else if clip_text.starts_with("CLOUD_EVAL_") {
@@ -1105,7 +1107,7 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
 
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw, alerts_raw, rel_raw, vrt_state_raw) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw, alerts_raw, rel_raw, vrt_state_raw, sys_locale_raw) = provide { std.sys.SystemEnv } {
         (
             std.sys.Env.var("JCHESS_DB_PATH") ?? "",
             std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
@@ -1116,6 +1118,7 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
             std.sys.Env.var("JCHESS_DEV_ALERTS") ?? "",
             std.sys.Env.var("JCHESS_RELEASE_BUILD") ?? "",
             std.sys.Env.var("JCHESS_VRT_STATE") ?? "",
+            std.sys.Env.var("JCHESS_SYSTEM_LOCALE") ?? "",
         )
     }
     let app = if !snapshot.is_empty() {
@@ -1135,6 +1138,9 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
     }
     app.syzygy_path = syzygy_path.clone()
     app.syzygy_tables_count = std.num.parse_u32(syzygy_cnt_str) ?? 0u32
+    if !sys_locale_raw.is_empty() {
+        app.set_system_locale_bcp47(sys_locale_raw)
+    }
     app.can_import_pgn_file = true
     app.can_share_pgn = true
     app.use_platform_editor = true

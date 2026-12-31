@@ -34,6 +34,7 @@ pub enum SheetKind {
     BroadcastBrowser
     GameDatabase
     RepertoireTrainer
+    Language
 }
 
 /// Stable semantic scroll-container key per `SheetKind` (never derived from dynamic titles),
@@ -64,6 +65,7 @@ pub fn SheetKind.scroll_key(kind: SheetKind) -> str {
         SheetKind.BroadcastBrowser => "sheet_scroll_broadcast_browser",
         SheetKind.GameDatabase => "sheet_scroll_game_database",
         SheetKind.RepertoireTrainer => "sheet_scroll_repertoire_trainer",
+        SheetKind.Language => "sheet_scroll_language",
     }
 }
 
@@ -2995,6 +2997,19 @@ pub fn BoardApp.active_locale(s: BoardApp) -> i18n.Locale {
     s.locale_override ?? s.system_locale
 }
 
+/// Updates `system_locale` from a platform BCP-47 / POSIX locale tag (e.g. `"es-MX"`, `"de_DE.UTF-8"`).
+pub fn BoardApp.set_system_locale_bcp47(mut s: BoardApp, tag: str) {
+    let trimmed = tag.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let parsed = i18n.Locale.from_bcp47(trimmed)
+    if s.system_locale != parsed {
+        s.system_locale = parsed
+        s.refresh_pv_cache()
+    }
+}
+
 /// Formats a canonical English SAN move for display in the active locale and notation mode.
 pub fn BoardApp.fmt_move(s: BoardApp, san: str) -> str {
     i18n.format_san_display(san, s.active_locale(), s.move_notation)
@@ -5385,7 +5400,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.SelectSettingsCategory { cat } => {
-            s.settings_category = if cat <= 7u8 { cat } else { 0u8 }
+            s.settings_category = if cat <= 8u8 { cat } else { 0u8 }
             s.storage_dirty = true
         },
         Msg.PaletteSetQuery { value, rev, anchor, caret } => {
@@ -10087,7 +10102,89 @@ priv fn draw_about_credits(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, desktop
         draw_credit_row(mut v, kit, "ab_a4", "GitHub Octicons / Invertocat", "MIT", row_h)
     }
 
-    v.text_box("ab_cc_disc", "Independent open-source application; not affiliated with Lichess or Chess.com.", .Fill, .Hug, kit.text_side_muted_wrap)
+    let loc = s.active_locale()
+    v.text_box("ab_cc_disc", i18n.t_settings(loc, i18n.SettingsKey.AboutDisclaimer), .Fill, .Hug, kit.text_side_muted_wrap)
+}
+
+/// Shared `Language & Notation` settings view rendered inside both Mobile `SheetKind.Language`
+/// and Desktop Two-Pane Settings Category `8`.
+priv fn draw_language_settings(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    s: BoardApp,
+    desktop: bool,
+) {
+    let loc = s.active_locale()
+    let hdr_st = if desktop { kit.desk_eyebrow } else { kit.text_side_muted }
+    let card_st = if desktop { kit.desk_group_flat } else { kit.group_card }
+
+    // 1. Move Notation selector + live preview
+    v.text("lang_not_h", i18n.t_settings(loc, i18n.SettingsKey.MoveNotationTitle), hdr_st)
+    v.col("lang_not_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(12.0, 10.0), style: card_st }) { mut v =>
+        let not_tabs = Vec.new<ui_kit.TabOption<Msg>>()
+        not_tabs.push(ui_kit.TabOption {
+            id: "not_fan",
+            label: i18n.t_settings(loc, i18n.SettingsKey.NotationFan),
+            active: s.move_notation == i18n.MoveNotation.Fan,
+            msg: Msg.SetMoveNotation { mode: i18n.MoveNotation.Fan },
+        })
+        not_tabs.push(ui_kit.TabOption {
+            id: "not_san",
+            label: i18n.t_settings(loc, i18n.SettingsKey.NotationSan),
+            active: s.move_notation == i18n.MoveNotation.San,
+            msg: Msg.SetMoveNotation { mode: i18n.MoveNotation.San },
+        })
+        not_tabs.push(ui_kit.TabOption {
+            id: "not_loc",
+            label: i18n.t_settings(loc, i18n.SettingsKey.NotationLocalized),
+            active: s.move_notation == i18n.MoveNotation.LocalizedSan,
+            msg: Msg.SetMoveNotation { mode: i18n.MoveNotation.LocalizedSan },
+        })
+        ui_kit.segmented_tabs(mut v, kit.base, "lang_not_seg", move not_tabs)
+        let preview_line = s.fmt_move_line("1. Nf3 d5 2. c4 e6 3. e8=Q+")
+        v.row("lang_not_prev", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0), style: kit.metric_tile }) { mut v =>
+            v.text("lang_not_plbl", i18n.t_settings(loc, i18n.SettingsKey.NotationPreviewLabel), kit.text_side_muted)
+            v.text("lang_not_pval", preview_line, kit.move_text)
+        }
+        v.text_box("lang_not_cap", i18n.t_settings(loc, i18n.SettingsKey.NotationCaption), .Fill, .Hug, kit.text_side_muted_wrap)
+    }
+
+    // 2. App Language selector (Follow System + native endonyms)
+    v.text("lang_app_h", i18n.t_settings(loc, i18n.SettingsKey.LanguageTitle), hdr_st)
+    v.col("lang_app_grp", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        let sys_active = s.locale_override.is_none()
+        let sys_sub = i18n.fmt_follow_system_resolved(loc, s.system_locale.endonym())
+        v.row("lang_sys", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 10.0) }) { mut v =>
+            v.on_click(Msg.SetLocaleOverride { loc: .None })
+            v.col("lang_sys_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("lang_sys_l", i18n.t_settings(loc, i18n.SettingsKey.FollowSystem), if sys_active { kit.text_side_active } else { kit.text_primary })
+                v.text("lang_sys_s", sys_sub, kit.text_side_muted)
+            }
+            if sys_active {
+                v.text("lang_sys_chk", i18n.t_common(loc, i18n.CommonKey.Active), kit.text_side_active)
+            }
+        }
+        let choices = i18n.Locale.selectable()
+        let li = 0u64
+        while li < 6u64 {
+            let opt = choices[li]
+            let is_sel = match s.locale_override {
+                .Some(ov) => ov == opt,
+                .None => false,
+            }
+            draw_hairline(mut v, kit, "lang_hl_${li}")
+            v.row("lang_opt_${li}", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(Msg.SetLocaleOverride { loc: .Some(opt) })
+                v.row("lang_opt_l_${li}", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("lang_opt_t_${li}", opt.endonym(), if is_sel { kit.text_side_active } else { kit.text_primary })
+                }
+                if is_sel {
+                    v.text("lang_opt_chk_${li}", i18n.t_common(loc, i18n.CommonKey.Active), kit.text_side_active)
+                }
+            }
+            li = li + 1u64
+        }
+    }
 }
 
 pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
@@ -10100,7 +10197,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
 
     let pal = palette_for(s.board_theme, s.surface_mode)
     let faces = if s.desktop_fonts_bound { ui_kit.FontFaces.bundled_user() } else { ui_kit.FontFaces.defaults() }
-    let kit = UiKit.build_with_faces_and_notation(mut v, pal, faces, s.move_notation == i18n.MoveNotation.Fan)
+    let kit = UiKit.build_with_faces_and_notation(mut v, pal, faces, s.move_notation == i18n.MoveNotation.Fan, s.active_locale())
     let pos = s.current_position()
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
         pos.king_square(pos.side)
@@ -11527,18 +11624,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.Engines => "Engines",
                     SheetKind.ImportExport => "Import & Export",
                     SheetKind.SavedGames => "Saved Games",
-                    SheetKind.Settings => "Settings",
-                    SheetKind.CommandMenu => "Menu",
-                    SheetKind.CommandPalette => "Command Palette",
-                    SheetKind.BroadcastBrowser => "Live Broadcasts",
-                    SheetKind.GameDatabase => "Game Database",
-                    SheetKind.RepertoireTrainer => "Repertoire Trainer",
+                    SheetKind.Settings => i18n.t_settings(s.active_locale(), i18n.SettingsKey.Settings),
+                    SheetKind.Language => i18n.t_settings(s.active_locale(), i18n.SettingsKey.CatLanguage),
+                    SheetKind.CommandMenu => i18n.t_common(s.active_locale(), i18n.CommonKey.Menu),
+                    SheetKind.CommandPalette => i18n.t_desktop(s.active_locale(), i18n.DesktopKey.CommandPalette),
+                    SheetKind.BroadcastBrowser => i18n.t_desktop(s.active_locale(), i18n.DesktopKey.LiveBroadcasts),
+                    SheetKind.GameDatabase => i18n.t_desktop(s.active_locale(), i18n.DesktopKey.GameDatabase),
+                    SheetKind.RepertoireTrainer => i18n.t_desktop(s.active_locale(), i18n.DesktopKey.RepertoireTrainer),
                     SheetKind.FullVariations => "${s.running_engine_label()} - Full Lines",
                     SheetKind.BoardEditor => "Board Editor",
-                    SheetKind.PlaySetup => "Play Game",
+                    SheetKind.PlaySetup => i18n.t_play(s.active_locale(), i18n.PlayKey.PlayGame),
                     SheetKind.MaiaBreakdown => "Maia-2 Prior (${s.maia_elo})",
-                    SheetKind.About => "About & Credits",
-                    SheetKind.NewGame => "New Game",
+                    SheetKind.About => i18n.t_settings(s.active_locale(), i18n.SettingsKey.CatAbout),
+                    SheetKind.NewGame => i18n.t_play(s.active_locale(), i18n.PlayKey.NewGame),
                     SheetKind.MoveContext { node_id } => if node_id < s.tree.nodes.len() { "Move: ${s.fmt_move(s.tree.nodes[node_id].san)}" } else { "Move" },
                     SheetKind.MoveNote { node_id } => if node_id == 0u64 { "Move Note" } else if node_id < s.tree.nodes.len() { "Note: ${s.fmt_move(s.tree.nodes[node_id].san)}" } else { "Move Note" },
                     SheetKind.BoardActions => if is_desktop_modal { "Keyboard Shortcuts" } else { "Board Shortcuts" },
@@ -11672,12 +11770,33 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
                     if tier == ui_kit.SurfaceTier.TwoPane && kind == SheetKind.Settings {
                         let tpm = ui_kit.two_pane_metrics(panel_max_w)
-                        // Visual order puts Gameplay (stored ID 7) 3rd without shifting persisted category IDs 0..6.
-                        let cat_order: [u8; 8] = [0u8, 1u8, 7u8, 2u8, 3u8, 4u8, 5u8, 6u8]
-                        let cat_names: [str; 8] = ["Accounts", "Appearance", "Analysis", "Engines", "Storage", "Shortcuts", "About", "Gameplay"]
-                        let cat_icons: [IconId; 8] = [IconId.Broadcast, IconId.BoardGrid, IconId.Brain, IconId.Settings, IconId.Database, IconId.Help, IconId.Info, IconId.PlayPawn]
-                        let cat_titles: [str; 8] = ["Online Accounts", "Appearance", "Analysis & Feedback", "Engines", "Storage & Tablebases", "Keyboard Shortcuts", "About & Credits", "Gameplay"]
-                        let cat_subs: [str; 8] = [
+                        // Visual order puts Gameplay (7) 3rd and Language & Notation (8) 4th without shifting persisted IDs 0..7.
+                        let loc = s.active_locale()
+                        let cat_order: [u8; 9] = [0u8, 1u8, 7u8, 8u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+                        let cat_names: [str; 9] = [
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAccounts),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAppearance),
+                            i18n.t_analysis(loc, i18n.AnalysisKey.AnalysisBoard),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatEngines),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatStorage),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatShortcuts),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAbout),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatGameplay),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatLanguage),
+                        ]
+                        let cat_icons: [IconId; 9] = [IconId.Broadcast, IconId.BoardGrid, IconId.Brain, IconId.Settings, IconId.Database, IconId.Help, IconId.Info, IconId.PlayPawn, IconId.Repertoire]
+                        let cat_titles: [str; 9] = [
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAccounts),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAppearance),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAnalysis),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatEngines),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatStorage),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatShortcuts),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatAbout),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatGameplay),
+                            i18n.t_settings(loc, i18n.SettingsKey.CatLanguage),
+                        ]
+                        let cat_subs: [str; 9] = [
                             "Connect public accounts for cloud evaluation, explorer and game imports.",
                             "Surface mode, board theme and piece set apply live across every open tab.",
                             "Control analysis arrows, cloud evaluation, sound and motion preferences.",
@@ -11686,13 +11805,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             "Desktop analysis, navigation and playback key bindings.",
                             "Version, license and project information.",
                             "Premoves and automatic queen promotion apply live across every game.",
+                            i18n.t_settings(loc, i18n.SettingsKey.NotationCaption),
                         ]
-                        let cat_idx: u64 = if s.settings_category <= 7u8 { s.settings_category.to_u64() } else { 0u64 }
+                        let cat_idx: u64 = if s.settings_category <= 8u8 { s.settings_category.to_u64() } else { 0u64 }
                         v.rect("tp_sep_top", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_hairline_soft })
                         if tpm.use_top_pills {
                             v.row("tp_pills", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0), style: kit.base.desk_overlay_nav }) { mut v =>
                                 let ci = 0u64
-                                while ci < 8u64 {
+                                while ci < 9u64 {
                                     let cid = cat_order[ci]
                                     let active = s.settings_category == cid
                                     v.button_styled("tp_p_${cid}", cat_names[cid.to_u64()], if active { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SelectSettingsCategory { cat: cid })
@@ -11705,7 +11825,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.col("tp_nav", ui.Box { w: .Fixed(tpm.nav_w), h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 12.0), style: kit.base.desk_overlay_nav }) { mut v =>
                                     v.text("tp_nav_grp1", "Preferences", kit.desk_eyebrow)
                                     let n_i = 0u64
-                                    while n_i < 6u64 {
+                                    while n_i < 7u64 {
                                         let cid = cat_order[n_i]
                                         let active = s.settings_category == cid
                                         draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${cid}", cat_icons[cid.to_u64()], cat_names[cid.to_u64()].clone(), active, Msg.SelectSettingsCategory { cat: cid })
@@ -11713,8 +11833,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                     v.col("tp_nav_sp", ui.Box { w: .Fill, h: .Fixed(8.0) }) { _ => {} }
                                     v.text("tp_nav_grp2", "System", kit.desk_eyebrow)
-                                    let n_j = 6u64
-                                    while n_j < 8u64 {
+                                    let n_j = 7u64
+                                    while n_j < 9u64 {
                                         let cid = cat_order[n_j]
                                         let active = s.settings_category == cid
                                         draw_desktop_nav_row(mut v, kit, s.icon_atlas, "tp_n_${cid}", cat_icons[cid.to_u64()], cat_names[cid.to_u64()].clone(), active, Msg.SelectSettingsCategory { cat: cid })
@@ -11833,6 +11953,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                 } else if s.settings_category == 5u8 {
                                     draw_desktop_shortcuts_content(mut v, kit)
+                                } else if s.settings_category == 8u8 {
+                                    draw_language_settings(mut v, kit, s, true)
                                 } else {
                                     draw_about_credits(mut v, kit, s, true)
                                 }
@@ -12287,10 +12409,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                 }
                             }
-                            // 2. Appearance
-                            v.text("set_app_h", "Appearance", kit.text_side_muted)
+                            // 2. Appearance & Language
+                            let set_loc = s.active_locale()
+                            v.text("set_app_h", i18n.t_settings(set_loc, i18n.SettingsKey.CatAppearance), kit.text_side_muted)
                             v.col("set_app_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
-                                draw_menu_row(mut v, kit, "s_app", "Appearance", "${s.board_theme.display_name()} ›", false, Msg.PushSheet { kind: SheetKind.Appearance })
+                                draw_menu_row(mut v, kit, "s_app", i18n.t_settings(set_loc, i18n.SettingsKey.CatAppearance), "${s.board_theme.display_name()} ›", false, Msg.PushSheet { kind: SheetKind.Appearance })
+                                draw_hairline(mut v, kit, "hl_app_lang")
+                                let lang_det = match s.locale_override {
+                                    .Some(ov) => "${ov.endonym()} ›",
+                                    .None => "${i18n.t_settings(set_loc, i18n.SettingsKey.FollowSystem)} ›",
+                                }
+                                draw_menu_row(mut v, kit, "s_lang", i18n.t_settings(set_loc, i18n.SettingsKey.CatLanguage), lang_det, false, Msg.PushSheet { kind: SheetKind.Language })
                             }
                             // 3. Gameplay
                             v.text("set_gp_h", "Gameplay", kit.text_side_muted)
@@ -12731,6 +12860,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         },
                         SheetKind.About => {
                             draw_about_credits(mut v, kit, s, false)
+                        },
+                        SheetKind.Language => {
+                            draw_language_settings(mut v, kit, s, false)
                         },
                         SheetKind.ChessComImport => {
                             if s.chesscom_sheet_mode == 0u8 && !s.chesscom_username.is_empty() {

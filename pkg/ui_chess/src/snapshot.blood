@@ -664,6 +664,8 @@ pub struct AppSnapshot {
     pub landscape_board_scale: f32 = 1.0
     pub premoves_enabled: bool = true
     pub auto_queen_mode_id: str = "off"
+    pub locale_pref: str = "system"
+    pub move_notation: str = "fan"
 }
 
 pub fn board_theme_from_id(id: str) -> BoardTheme {
@@ -689,6 +691,11 @@ pub fn BoardApp.encode_snapshot(s: BoardApp) -> Vec<u8> {
         landscape_board_scale: s.landscape_board_scale,
         premoves_enabled: s.premoves_enabled,
         auto_queen_mode_id: s.auto_queen_mode.id(),
+        locale_pref: match s.locale_override {
+            .Some(l) => l.bcp47(),
+            .None => "system",
+        },
+        move_notation: s.move_notation.to_pref_str(),
     }
     std.bytes.of_str(std.json.encode<AppSnapshot>(snap))
 }
@@ -717,5 +724,11 @@ pub fn BoardApp.restore_snapshot(bytes: [u8]) -> BoardApp {
     app.landscape_board_scale = if snap.landscape_board_scale < 0.60 || snap.landscape_board_scale > 1.0 { 1.0 } else { snap.landscape_board_scale }
     app.premoves_enabled = snap.premoves_enabled
     app.auto_queen_mode = auto_queen_mode_from_id(snap.auto_queen_mode_id)
+    app.locale_override = if snap.locale_pref == "system" || snap.locale_pref.is_empty() {
+        .None
+    } else {
+        .Some(i18n.Locale.from_bcp47(snap.locale_pref))
+    }
+    app.move_notation = i18n.MoveNotation.from_pref_str(snap.move_notation)
     app
 }

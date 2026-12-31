@@ -563,13 +563,27 @@ pub fn main() -> u8 {
         }
     }
     app.syzygy_path = syzygy_path.clone()
-    let (inv_raw, alerts_raw, rel_raw, vrt_state_raw) = provide { std.sys.SystemEnv } {
+    let (inv_raw, alerts_raw, rel_raw, vrt_state_raw, sys_loc_raw) = provide { std.sys.SystemEnv } {
+        let lc_all = env_or_default("LC_ALL", "")
+        let lc_msg = env_or_default("LC_MESSAGES", "")
+        let lang = env_or_default("LANG", "")
+        let raw_loc = if !lc_all.is_empty() && lc_all != "C" && lc_all != "POSIX" {
+            lc_all
+        } else if !lc_msg.is_empty() && lc_msg != "C" && lc_msg != "POSIX" {
+            lc_msg
+        } else {
+            lang
+        }
         (
             env_or_default("JCHESS_DEV_INVARIANTS", ""),
             env_or_default("JCHESS_DEV_ALERTS", ""),
             env_or_default("JCHESS_RELEASE_BUILD", ""),
             env_or_default("JCHESS_VRT_STATE", ""),
+            raw_loc,
         )
+    }
+    if !sys_loc_raw.is_empty() {
+        app.set_system_locale_bcp47(sys_loc_raw)
     }
     let is_release = rel_raw == "1"
     let (inv_mode, alert_mode) = ui_chess.resolve_dev_modes(is_release, inv_raw, alerts_raw)

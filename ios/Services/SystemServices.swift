@@ -23,6 +23,9 @@ final class SystemServices {
             self?.emitPathStatus(path)
         }
         pathMonitor.start(queue: pathQueue)
+        if let preferred = Locale.preferredLanguages.first, !preferred.isEmpty {
+            inboundRing.enqueue("LOCALE|\(preferred)")
+        }
     }
 
     private func emitPathStatus(_ path: NWPath) {

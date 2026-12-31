@@ -170,6 +170,8 @@ class MainActivity : ComponentActivity() {
         Os.setenv("JCHESS_ASSETS_DIR", filesDir.absolutePath, true)
         Os.setenv("JCHESS_SYZYGY_PATH", syzygyDir.absolutePath, true)
         Os.setenv("JCHESS_SYZYGY_COUNT", syzygyCount.toString(), true)
+        val initialLocaleTag = resources.configuration.locales.get(0)?.toLanguageTag() ?: "en"
+        Os.setenv("JCHESS_SYSTEM_LOCALE", initialLocaleTag, true)
         if (openingsFile != null) {
             Os.setenv("JCHESS_OPENINGS_PATH", openingsFile.absolutePath, true)
         }
@@ -888,6 +890,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val localeTag = newConfig.locales.get(0)?.toLanguageTag() ?: "en"
+        EngineProcessHost.nativeFeedClipText("LOCALE|$localeTag".toByteArray(StandardCharsets.UTF_8))
         bloodView?.let { v ->
             val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
                 .getString("active_launcher_icon", "green")

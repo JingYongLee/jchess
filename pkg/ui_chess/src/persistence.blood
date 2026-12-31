@@ -27,6 +27,11 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
         settings_category: s.settings_category,
         premoves_enabled: s.premoves_enabled,
         auto_queen_mode: s.auto_queen_mode.id(),
+        locale_pref: match s.locale_override {
+            .Some(l) => l.bcp47(),
+            .None => "system",
+        },
+        move_notation: s.move_notation.to_pref_str(),
     }
 }
 
@@ -62,11 +67,18 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.settings_category = snap.settings_category
     s.premoves_enabled = snap.premoves_enabled
     s.auto_queen_mode = auto_queen_mode_from_id(snap.auto_queen_mode)
+    s.locale_override = if snap.locale_pref == "system" || snap.locale_pref.is_empty() {
+        .None
+    } else {
+        .Some(i18n.Locale.from_bcp47(snap.locale_pref))
+    }
+    s.move_notation = i18n.MoveNotation.from_pref_str(snap.move_notation)
     if !snap.player_handle.is_empty() {
         s.player_handle = snap.player_handle.clone()
     }
     s.interaction = BoardInteraction.Idle
     s.on_position_changed()
+    s.refresh_pv_cache()
     s.storage_dirty = false
 }
 
@@ -90,9 +102,16 @@ pub fn BoardApp.apply_prefs_from_db(
         s.settings_category = snap.settings_category
         s.premoves_enabled = snap.premoves_enabled
         s.auto_queen_mode = auto_queen_mode_from_id(snap.auto_queen_mode)
+        s.locale_override = if snap.locale_pref == "system" || snap.locale_pref.is_empty() {
+            .None
+        } else {
+            .Some(i18n.Locale.from_bcp47(snap.locale_pref))
+        }
+        s.move_notation = i18n.MoveNotation.from_pref_str(snap.move_notation)
         if !snap.player_handle.is_empty() {
             s.player_handle = snap.player_handle.clone()
         }
+        s.refresh_pv_cache()
     }
 }
 
