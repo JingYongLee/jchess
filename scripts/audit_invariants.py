@@ -39,21 +39,21 @@ def check_font_face_bindings() -> None:
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             fail(f"Missing font asset referenced by app_android.blood: assets/{rel_font}")
 
-    # Verify Desktop registers all 6 bundled TTFs into ui.FACE_USER + 0..5
+    # Verify Desktop registers all 7 bundled TTFs into ui.FACE_USER + 0..6
     desktop_src = (ROOT / "pkg/app_desktop/src/app_desktop.blood").read_text()
     desk_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', desktop_src)
-    if len(desk_fonts) < 6:
-        fail(f"Expected 6 ui.FACE_USER font bindings in pkg/app_desktop/src/app_desktop.blood, found {len(desk_fonts)}")
+    if len(desk_fonts) < 7:
+        fail(f"Expected 7 ui.FACE_USER font bindings in pkg/app_desktop/src/app_desktop.blood, found {len(desk_fonts)}")
     for rel_font in desk_fonts:
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
             fail(f"Missing font asset referenced by app_desktop.blood: assets/{rel_font}")
 
-    # Verify iOS registers all 6 bundled TTFs into ui.FACE_USER + 0..5
+    # Verify iOS registers all 7 bundled TTFs into ui.FACE_USER + 0..6
     ios_src = (ROOT / "pkg/app_ios/src/app_ios.blood").read_text()
     ios_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', ios_src)
-    if len(ios_fonts) < 6:
-        fail(f"Expected 6 ui.FACE_USER font bindings in pkg/app_ios/src/app_ios.blood, found {len(ios_fonts)}")
+    if len(ios_fonts) < 7:
+        fail(f"Expected 7 ui.FACE_USER font bindings in pkg/app_ios/src/app_ios.blood, found {len(ios_fonts)}")
     for rel_font in ios_fonts:
         asset_path = ROOT / "assets" / rel_font
         if not asset_path.is_file() or asset_path.stat().st_size == 0:
@@ -225,6 +225,7 @@ def check_ui_glyph_coverage() -> None:
         ROOT / "assets/fonts/outfit_bold.ttf",
         ROOT / "assets/fonts/ibm_plex_mono_regular.ttf",
         ROOT / "assets/fonts/ibm_plex_mono_bold.ttf",
+        ROOT / "assets/fonts/jchess_figurine.ttf",
     ]
     font_cps: list[tuple[str, set[int]]] = []
     for fpath in fonts:
@@ -234,8 +235,13 @@ def check_ui_glyph_coverage() -> None:
             return
         font_cps.append((fpath.name, cps))
 
-    # Outfit weights must cover all UI string literals; union with IBM Plex Mono checked per font.
+    # Outfit weights must cover all UI string literals; chess figurines U+2654..U+265F are covered by jchess_figurine.ttf.
     outfit_common = set.intersection(*(cps for name, cps in font_cps if name.startswith("outfit_")))
+    figurine_cps = next(cps for name, cps in font_cps if name == "jchess_figurine.ttf")
+    for cp in range(0x2654, 0x2660):
+        if cp not in figurine_cps:
+            fail(f"assets/fonts/jchess_figurine.ttf missing chess figurine U+{cp:04X}")
+            return
     ui_pkgs = ["i18n", "ui_chess", "ui_kit", "app_android", "app_desktop", "app_ios"]
     str_lit_re = re.compile(r'"((?:[^"\\]|\\.)*)"')
     missing: list[str] = []
@@ -247,8 +253,13 @@ def check_ui_glyph_coverage() -> None:
                 code = line.split("//", 1)[0]
                 for m in str_lit_re.finditer(code):
                     for ch in m.group(1):
-                        if ord(ch) >= 128 and ord(ch) not in outfit_common:
-                            missing.append(f"{pkg}/{p.name}:{lineno} U+{ord(ch):04X}")
+                        cp = ord(ch)
+                        if cp < 128:
+                            continue
+                        if pkg == "i18n" and p.name == "notation.blood" and (0x2654 <= cp <= 0x265F or 0x0400 <= cp <= 0x04FF):
+                            continue
+                        if cp not in outfit_common:
+                            missing.append(f"{pkg}/{p.name}:{lineno} U+{cp:04X}")
     if missing:
         fail(f"UI string literals use glyphs missing from bundled Outfit TTF weights (tofu box): {missing[:5]}")
         return

@@ -1,0 +1,307 @@
+namespace i18n
+
+/// Display-only move notation mode. Canonical SAN is always preserved in `MoveNode.san`,
+/// `repertoire_srs.expected_san`, PGN export, UCI, and online APIs.
+@derive(Copy, Eq, Hash, Show)
+pub enum MoveNotation {
+    Fan
+    San
+    LocalizedSan
+}
+
+pub fn MoveNotation.to_pref_str(m: MoveNotation) -> str {
+    match m {
+        MoveNotation.Fan => "fan",
+        MoveNotation.San => "san",
+        MoveNotation.LocalizedSan => "localized_san",
+    }
+}
+
+pub fn MoveNotation.from_pref_str(raw: str) -> MoveNotation {
+    let norm = raw.trim().lower()
+    if norm == "san" {
+        return MoveNotation.San
+    }
+    if norm == "localized_san" || norm == "localized" {
+        return MoveNotation.LocalizedSan
+    }
+    MoveNotation.Fan
+}
+
+priv fn figurine_for_ascii(b: u8) -> Option<str> {
+    if b == 75u8 { return .Some("♔") } // K
+    if b == 81u8 { return .Some("♕") } // Q
+    if b == 82u8 { return .Some("♖") } // R
+    if b == 66u8 { return .Some("♗") } // B
+    if b == 78u8 { return .Some("♘") } // N
+    .None
+}
+
+priv fn localized_piece_letter(loc: Locale, b: u8) -> Option<str> {
+    match loc {
+        Locale.De => {
+            if b == 75u8 { return .Some("K") }
+            if b == 81u8 { return .Some("D") }
+            if b == 82u8 { return .Some("T") }
+            if b == 66u8 { return .Some("L") }
+            if b == 78u8 { return .Some("S") }
+            .None
+        },
+        Locale.Fr => {
+            if b == 75u8 { return .Some("R") }
+            if b == 81u8 { return .Some("D") }
+            if b == 82u8 { return .Some("T") }
+            if b == 66u8 { return .Some("F") }
+            if b == 78u8 { return .Some("C") }
+            .None
+        },
+        Locale.Es | Locale.It => {
+            if b == 75u8 { return .Some("R") }
+            if b == 81u8 { return .Some("D") }
+            if b == 82u8 { return .Some("T") }
+            if b == 66u8 { return .Some("A") }
+            if b == 78u8 { return .Some("C") }
+            .None
+        },
+        Locale.PtBr => {
+            if b == 75u8 { return .Some("R") }
+            if b == 81u8 { return .Some("D") }
+            if b == 82u8 { return .Some("T") }
+            if b == 66u8 { return .Some("B") }
+            if b == 78u8 { return .Some("C") }
+            .None
+        },
+        _ => {
+            if b == 75u8 { return .Some("K") }
+            if b == 81u8 { return .Some("Q") }
+            if b == 82u8 { return .Some("R") }
+            if b == 66u8 { return .Some("B") }
+            if b == 78u8 { return .Some("N") }
+            .None
+        },
+    }
+}
+
+priv fn map_piece_byte(b: u8, loc: Locale, mode: MoveNotation) -> Option<str> {
+    match mode {
+        MoveNotation.Fan => figurine_for_ascii(b),
+        MoveNotation.LocalizedSan => localized_piece_letter(loc, b),
+        MoveNotation.San => .None,
+    }
+}
+
+/// Format a canonical English SAN move (e.g. `"Nf3"`, `"e8=Q+"`, `"O-O"`) for display.
+/// Maps ONLY leading piece prefix and promotion piece immediately after `'='`.
+/// Never alters lowercase files/ranks or castling notation.
+pub fn format_san_display(san: str, loc: Locale, mode: MoveNotation) -> str {
+    if mode == MoveNotation.San || san.is_empty() {
+        return san.clone()
+    }
+    if san.starts_with("O-O") || san.starts_with("0-0") {
+        return san.clone()
+    }
+    let bytes = std.bytes.of_str(san)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 6u64)
+    let i = 0u64
+    let after_eq = false
+    while i < n {
+        let b = bytes[i]
+        let mapped: Option<str> = if i == 0u64 || after_eq {
+            map_piece_byte(b, loc, mode)
+        } else {
+            .None
+        }
+        after_eq = b == 61u8 // '='
+        if mapped is .Some(rep) {
+            out.push_str(rep)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => san.clone() }
+}
+
+/// Format a space-separated canonical SAN line (e.g. `"1. Nf3 d5 2. c4 e6 3. e8=Q+"`) for display.
+pub fn format_san_line_display(line: str, loc: Locale, mode: MoveNotation) -> str {
+    if mode == MoveNotation.San || line.is_empty() {
+        return line.clone()
+    }
+    let parts = line.split(" ")
+    let out = std.bytes.Bytes.with_capacity(line.len() + 16u64)
+    let i = 0u64
+    while i < parts.len() {
+        let tok = parts[i]
+        let fmt_tok = if tok.ends_with(".") || tok.is_empty() {
+            tok.clone()
+        } else {
+            format_san_display(tok, loc, mode)
+        }
+        if i > 0u64 {
+            out.push_byte(32u8)
+        }
+        out.push_str(fmt_tok)
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => line.clone() }
+}
+
+priv fn spoken_piece_name(loc: Locale, b: u8) -> Option<str> {
+    if b == 75u8 { return .Some(t_chess(loc, ChessKey.PieceKing)) }
+    if b == 81u8 { return .Some(t_chess(loc, ChessKey.PieceQueen)) }
+    if b == 82u8 { return .Some(t_chess(loc, ChessKey.PieceRook)) }
+    if b == 66u8 { return .Some(t_chess(loc, ChessKey.PieceBishop)) }
+    if b == 78u8 { return .Some(t_chess(loc, ChessKey.PieceKnight)) }
+    .None
+}
+
+/// Format a canonical SAN move as a localized spoken string for screen readers.
+pub fn format_san_spoken(san: str, loc: Locale) -> str {
+    if san.is_empty() {
+        return ""
+    }
+    let check_suffix = if san.ends_with("#") {
+        " ${t_chess(loc, ChessKey.SpokenCheckmate)}"
+    } else if san.ends_with("+") {
+        " ${t_chess(loc, ChessKey.SpokenCheck)}"
+    } else {
+        ""
+    }
+    if san.starts_with("O-O-O") || san.starts_with("0-0-0") {
+        return "${t_chess(loc, ChessKey.SpokenCastleLong)}${check_suffix}"
+    }
+    if san.starts_with("O-O") || san.starts_with("0-0") {
+        return "${t_chess(loc, ChessKey.SpokenCastleShort)}${check_suffix}"
+    }
+    let bytes = std.bytes.of_str(san)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i = 0u64
+    let after_eq = false
+    while i < n {
+        let b = bytes[i]
+        if b == 43u8 || b == 35u8 { // '+' or '#'
+            i = i + 1u64
+            continue
+        }
+        if i == 0u64 {
+            if spoken_piece_name(loc, b) is .Some(pname) {
+                out.push_str(pname)
+                out.push_byte(32u8)
+                i = i + 1u64
+                continue
+            }
+        }
+        if b == 120u8 { // 'x'
+            out.push_byte(32u8)
+            out.push_str(t_chess(loc, ChessKey.SpokenTakes))
+            out.push_byte(32u8)
+            i = i + 1u64
+            continue
+        }
+        if b == 61u8 { // '='
+            after_eq = true
+            out.push_byte(32u8)
+            out.push_str(t_chess(loc, ChessKey.SpokenPromotesTo))
+            out.push_byte(32u8)
+            i = i + 1u64
+            continue
+        }
+        if after_eq {
+            after_eq = false
+            if spoken_piece_name(loc, b) is .Some(pname) {
+                out.push_str(pname)
+                i = i + 1u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    let base_s = try { out.to_str()? } catch { std.Malformed { .. } => san.clone() }
+    "${base_s.trim()}${check_suffix}"
+}
+
+priv fn replace_figurine_and_cyrillic(raw: str) -> str {
+    // Handle multi-char Cyrillic "Кр" BEFORE single-char "К", plus all 10 Unicode figurines.
+    raw
+        .replace("♔", "K").replace("♚", "K")
+        .replace("♕", "Q").replace("♛", "Q")
+        .replace("♖", "R").replace("♜", "R")
+        .replace("♗", "B").replace("♝", "B")
+        .replace("♘", "N").replace("♞", "N")
+        .replace("Кр", "K")
+        .replace("Ф", "Q")
+        .replace("Л", "R")
+        .replace("С", "B")
+        .replace("К", "N")
+}
+
+priv fn localized_letter_to_english(loc: Locale, b: u8) -> Option<str> {
+    match loc {
+        Locale.De => {
+            if b == 75u8 { return .Some("K") } // K
+            if b == 68u8 { return .Some("Q") } // D
+            if b == 84u8 { return .Some("R") } // T
+            if b == 76u8 { return .Some("B") } // L
+            if b == 83u8 { return .Some("N") } // S
+            .None
+        },
+        Locale.Fr => {
+            if b == 82u8 { return .Some("K") } // R
+            if b == 68u8 { return .Some("Q") } // D
+            if b == 84u8 { return .Some("R") } // T
+            if b == 70u8 { return .Some("B") } // F
+            if b == 67u8 { return .Some("N") } // C
+            .None
+        },
+        Locale.Es | Locale.It => {
+            if b == 82u8 { return .Some("K") } // R
+            if b == 68u8 { return .Some("Q") } // D
+            if b == 84u8 { return .Some("R") } // T
+            if b == 65u8 { return .Some("B") } // A
+            if b == 67u8 { return .Some("N") } // C
+            .None
+        },
+        Locale.PtBr => {
+            if b == 82u8 { return .Some("K") } // R
+            if b == 68u8 { return .Some("Q") } // D
+            if b == 84u8 { return .Some("R") } // T
+            if b == 66u8 { return .Some("B") } // B
+            if b == 67u8 { return .Some("N") } // C
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Fallback normalizer used ONLY when user clipboard/file PGN import fails canonical `parse_san_move`.
+/// Converts pasted Unicode figurines, Cyrillic `Кр/Ф/Л/С/К`, or locale piece letters into canonical English SAN.
+pub fn normalize_localized_san_token(token: str, loc: Locale) -> str {
+    let step1 = replace_figurine_and_cyrillic(token)
+    if step1.starts_with("O-O") || step1.starts_with("0-0") || step1.is_empty() {
+        return step1
+    }
+    let bytes = std.bytes.of_str(step1)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 2u64)
+    let i = 0u64
+    let after_eq = false
+    while i < n {
+        let b = bytes[i]
+        let mapped: Option<str> = if i == 0u64 || after_eq {
+            localized_letter_to_english(loc, b)
+        } else {
+            .None
+        }
+        after_eq = b == 61u8
+        if mapped is .Some(en_p) {
+            out.push_str(en_p)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => step1 }
+}

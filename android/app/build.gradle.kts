@@ -140,6 +140,7 @@ val verifyAppAssetsAndIcons = tasks.register("verifyAppAssetsAndIcons") {
             "outfit_semibold.ttf",
             "outfit_bold.ttf",
             "ibm_plex_mono_bold.ttf",
+            "jchess_figurine.ttf",
         )) {
             val f = File(fontsDir, font)
             require(f.isFile && f.length() > 0L) { "Missing bundled font asset: ${f.absolutePath}" }

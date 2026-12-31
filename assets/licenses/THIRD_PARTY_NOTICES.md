@@ -56,8 +56,8 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
 
 ## Fonts, Icons, Artwork & Opening Data
 
-- **Outfit** (UI sans-serif typeface) & **IBM Plex Mono** (tabular monospace telemetry typeface)
-  - License: **SIL Open Font License 1.1 (OFL-1.1)** (see `assets/licenses/fonts-SOURCE.txt`)
+- **Outfit** (UI sans-serif typeface), **IBM Plex Mono** (tabular monospace telemetry typeface) & **DejaVu Sans** (subset chess figurine glyphs `U+2654..U+265F` merged into `assets/fonts/jchess_figurine.ttf`)
+  - License: **SIL Open Font License 1.1 (OFL-1.1)** (Outfit, IBM Plex Mono) and **Bitstream Vera / DejaVu Permissive License** (DejaVu Sans chess figurines) (see `assets/licenses/fonts-SOURCE.txt`)
 - **Lichess Chess Openings (`chess-openings`)**
   - Source: <https://github.com/lichess-org/chess-openings>
   - License: **CC0 1.0 Universal (Public Domain)** (see `assets/openings/SOURCE.txt`)

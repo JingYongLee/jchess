@@ -263,6 +263,9 @@ pub enum Msg {
     ConfirmProceed
     ConfirmDismiss
     ToggleEngineStrip
+    SetLocaleOverride { loc: Option<i18n.Locale> }
+    SetSystemLocale { loc: i18n.Locale }
+    SetMoveNotation { mode: i18n.MoveNotation }
     ToggleMoveActions
     ResizeBoardDrag { ev: ui.DragEvent }
     SheetHeaderDrag { ev: ui.DragEvent }
@@ -581,8 +584,13 @@ pub struct BoardApp {
     pub cursor_dirty: bool = false
     pub cached_pv_san_gen: u64 = 0u64
     pub cached_pv_san: Vec<str> = Vec.new<str>()
+    pub cached_pv_san_notation: i18n.MoveNotation = i18n.MoveNotation.Fan
+    pub cached_pv_san_locale: i18n.Locale = i18n.Locale.En
     pub cached_maia_san_gen: u64 = 0u64
     pub cached_maia_san: Vec<str> = Vec.new<str>()
+    pub locale_override: Option<i18n.Locale> = .None
+    pub system_locale: i18n.Locale = i18n.Locale.En
+    pub move_notation: i18n.MoveNotation = i18n.MoveNotation.Fan
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
@@ -1878,7 +1886,7 @@ pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
         let u = pred.top_moves[mi].uci_move
         let san = try {
             let mv = chess.parse_uci_move(cur_pos, u)?
-            chess.move_to_san(cur_pos, mv)
+            s.fmt_move(chess.move_to_san(cur_pos, mv))
         } catch {
             chess.NotationError { .. } => u.clone()
         }
@@ -1887,6 +1895,8 @@ pub fn BoardApp.apply_maia2_desktop_payload(mut s: BoardApp, payload: str) {
     }
     s.cached_maia_san = move msan
     s.cached_maia_san_gen = s.analysis_inbox.focus_gen
+    s.cached_pv_san_notation = s.move_notation
+    s.cached_pv_san_locale = s.active_locale()
     s.maia2 = Maia2State.Ready { pred: .Some(move pred) }
     s.arrow_overlay_key = ""
 }
@@ -2980,6 +2990,59 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
     }
 }
 
+/// Active UI locale (`locale_override` if explicitly set, else `system_locale`).
+pub fn BoardApp.active_locale(s: BoardApp) -> i18n.Locale {
+    s.locale_override ?? s.system_locale
+}
+
+/// Formats a canonical English SAN move for display in the active locale and notation mode.
+pub fn BoardApp.fmt_move(s: BoardApp, san: str) -> str {
+    i18n.format_san_display(san, s.active_locale(), s.move_notation)
+}
+
+/// Formats a space-separated canonical SAN line (e.g. engine PV) for display.
+pub fn BoardApp.fmt_move_line(s: BoardApp, line: str) -> str {
+    i18n.format_san_line_display(line, s.active_locale(), s.move_notation)
+}
+
+/// Formats a canonical SAN move into a spoken screen-reader label in the active locale.
+pub fn BoardApp.fmt_move_spoken(s: BoardApp, san: str) -> str {
+    i18n.format_san_spoken(san, s.active_locale())
+}
+
+/// Rebuilds cached PV and Maia-2 display SANs after a locale or notation-mode change.
+pub fn BoardApp.refresh_pv_cache(mut s: BoardApp) {
+    let pos = s.current_position()
+    let pv_sans = Vec.with_capacity<str>(s.live_analysis.pvs.len())
+    let psi = 0u64
+    while psi < s.live_analysis.pvs.len() {
+        pv_sans.push(s.fmt_move_line(format_numbered_pv(pos, s.live_analysis.pvs[psi].pv_uci.view_of(), 8u64)))
+        psi = psi + 1u64
+    }
+    s.cached_pv_san = move pv_sans
+    s.cached_pv_san_gen = s.live_analysis.gen
+    s.cached_pv_san_notation = s.move_notation
+    s.cached_pv_san_locale = s.active_locale()
+    if s.maia2 is Maia2State.Ready { pred: .Some(mp) } {
+        let msan = Vec.with_capacity<str>(mp.top_moves.len())
+        let mi = 0u64
+        let mlim = std.num.min(mp.top_moves.len(), 6u64)
+        while mi < mlim {
+            let u = mp.top_moves[mi].uci_move
+            let san = try {
+                let mv = chess.parse_uci_move(pos, u)?
+                s.fmt_move(chess.move_to_san(pos, mv))
+            } catch {
+                chess.NotationError { .. } => u.clone()
+            }
+            msan.push(san)
+            mi = mi + 1u64
+        }
+        s.cached_maia_san = move msan
+        s.cached_maia_san_gen = s.analysis_inbox.focus_gen
+    }
+}
+
 /// Drains coalesced engine/Maia-2 updates for the current frame into `live_analysis`
 /// and caches the top evaluation per `MoveTree` node for instant Game Reports.
 pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
@@ -2989,11 +3052,13 @@ pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
         let pv_sans = Vec.with_capacity<str>(s.live_analysis.pvs.len())
         let psi = 0u64
         while psi < s.live_analysis.pvs.len() {
-            pv_sans.push(format_numbered_pv(pos, s.live_analysis.pvs[psi].pv_uci.view_of(), 8u64))
+            pv_sans.push(s.fmt_move_line(format_numbered_pv(pos, s.live_analysis.pvs[psi].pv_uci.view_of(), 8u64)))
             psi = psi + 1u64
         }
         s.cached_pv_san = move pv_sans
         s.cached_pv_san_gen = s.live_analysis.gen
+        s.cached_pv_san_notation = s.move_notation
+        s.cached_pv_san_locale = s.active_locale()
         let top = s.live_analysis.pvs[0u64]
         for pv in s.live_analysis.pvs {
             if pv.rank == 1u32 {
@@ -3152,24 +3217,106 @@ pub fn BoardApp.import_fen(mut s: BoardApp, fen: str) -> bool {
     ok
 }
 
+/// Normalizes localized/figurine move tokens in a PGN string back to canonical English SAN
+/// while preserving `[Tag "..."]` headers, `{comments}`, and `; line comments` verbatim.
+priv fn normalize_localized_pgn(pgn: str, loc: i18n.Locale) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(pgn)
+    let n = bytes.len()
+    let i = 0u64
+    let in_header = false
+    let in_quote = false
+    let in_brace = false
+    let in_semi = false
+    while i < n {
+        let b = bytes[i]
+        if in_semi {
+            out.push_byte(b)
+            if b == 10u8 {
+                in_semi = false
+            }
+            i = i + 1u64
+        } else if in_brace {
+            out.push_byte(b)
+            if b == 125u8 {
+                in_brace = false
+            }
+            i = i + 1u64
+        } else if in_header {
+            out.push_byte(b)
+            if b == 34u8 {
+                in_quote = !in_quote
+            } else if b == 93u8 && !in_quote {
+                in_header = false
+            }
+            i = i + 1u64
+        } else if b == 91u8 {
+            in_header = true
+            out.push_byte(b)
+            i = i + 1u64
+        } else if b == 123u8 {
+            in_brace = true
+            out.push_byte(b)
+            i = i + 1u64
+        } else if b == 59u8 {
+            in_semi = true
+            out.push_byte(b)
+            i = i + 1u64
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 40u8 || b == 41u8 {
+            out.push_byte(b)
+            i = i + 1u64
+        } else {
+            let start = i
+            while i < n {
+                let c = bytes[i]
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 40u8 || c == 41u8 || c == 123u8 || c == 59u8 || c == 91u8 {
+                    break
+                }
+                i = i + 1u64
+            }
+            let tok = pgn[start..i].clone()
+            let norm = i18n.normalize_localized_san_token(tok, loc)
+            out.push_str(norm)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => pgn.clone() }
+}
+
 /// Imports a PGN string (including nested variations & comments) into `BoardApp`.
+/// Falls back to normalizing localized/figurine SAN tokens if canonical parsing fails.
 pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
-    let ok = try {
-        let game = chess.parse_pgn(pgn)?
-        s.chess960 = game.tree.nodes[0u64].pos.chess960
-        s.pgn_headers = game.headers
-        s.tree = game.tree
-        s.node_eval_ids.clear()
-        s.node_eval_scores.clear()
-        s.node_eval_best.clear()
-        s.interaction = BoardInteraction.Idle
-        s.review_state = ReviewState.Idle
-        s.banner = StatusBanner.None
-        s.prune_invalid_sheets()
-        s.on_position_changed()
-        true
+    let parsed: Option<chess.PgnGame> = try {
+        .Some(chess.parse_pgn(pgn)?)
     } catch {
-        chess.FenError { .. } | chess.NotationError { .. } => false
+        chess.FenError { .. } | chess.NotationError { .. } => {
+            let norm = normalize_localized_pgn(pgn, s.active_locale())
+            if norm != pgn {
+                try {
+                    .Some(chess.parse_pgn(norm)?)
+                } catch {
+                    chess.FenError { .. } | chess.NotationError { .. } => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let ok = match parsed {
+        .Some(game) => {
+            s.chess960 = game.tree.nodes[0u64].pos.chess960
+            s.pgn_headers = game.headers
+            s.tree = game.tree
+            s.node_eval_ids.clear()
+            s.node_eval_scores.clear()
+            s.node_eval_best.clear()
+            s.interaction = BoardInteraction.Idle
+            s.review_state = ReviewState.Idle
+            s.banner = StatusBanner.None
+            s.prune_invalid_sheets()
+            s.on_position_changed()
+            true
+        },
+        .None => false,
     }
     if !ok {
         s.banner = StatusBanner.ImportError
@@ -7718,6 +7865,24 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.editor_castling_intent = chess.CastlingRights.none()
             s.editor_error = ""
         },
+        Msg.SetLocaleOverride { loc } => {
+            s.locale_override = loc
+            s.storage_dirty = true
+            s.refresh_pv_cache()
+        },
+        Msg.SetSystemLocale { loc } => {
+            if s.system_locale != loc {
+                s.system_locale = loc
+                s.refresh_pv_cache()
+            }
+        },
+        Msg.SetMoveNotation { mode } => {
+            if s.move_notation != mode {
+                s.move_notation = mode
+                s.storage_dirty = true
+                s.refresh_pv_cache()
+            }
+        },
         Msg.EditorStartPos => {
             s.editor_pos = chess.Position.startpos()
             s.editor_castling_intent = s.editor_pos.castling
@@ -8810,7 +8975,7 @@ pub fn collect_tree_rows(tree: chess.MoveTree, s: BoardApp) -> Vec<TreeRow> {
                 }
             }
             let badge = if !nag_str.is_empty() { nag_str } else if depth == 0u32 { review_badge_for_ply(s, cur_p) } else { "" }
-            let base_lbl = format_ply_san(cur_p, tree.nodes[cur_n].san.clone(), first_in_row && force_first)
+            let base_lbl = format_ply_san(cur_p, s.fmt_move(tree.nodes[cur_n].san), first_in_row && force_first)
             let lbl = if badge.is_empty() { base_lbl } else { "${base_lbl}${badge}" }
             row_ids.push(cur_n)
             row_lbls.push(lbl)
@@ -8961,10 +9126,10 @@ priv fn draw_desktop_split_workbench(
                                 while pi < pv_count {
                                     let pv = s.live_analysis.pvs[pi]
                                     let ev2 = format_desktop_eval_2dp(pv.score)
-                                    let line_san = if s.cached_pv_san_gen == s.live_analysis.gen && pi < s.cached_pv_san.len() {
+                                    let line_san = if s.cached_pv_san_gen == s.live_analysis.gen && s.cached_pv_san_notation == s.move_notation && s.cached_pv_san_locale == s.active_locale() && pi < s.cached_pv_san.len() {
                                         s.cached_pv_san[pi].clone()
                                     } else {
-                                        format_numbered_pv(pos, pv.pv_uci.view_of(), 8u64)
+                                        s.fmt_move_line(format_numbered_pv(pos, pv.pv_uci.view_of(), 8u64))
                                     }
                                     let row_st = if pi == 0u64 { kit.desk_pv_best } else { kit.desk_pv_alt }
                                     v.row_at("pv_row", pi, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 10.0, align: .Center, style: row_st }) { mut v =>
@@ -8974,9 +9139,9 @@ priv fn draw_desktop_split_workbench(
                                         }
                                         v.row("dpv_s", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                             if pi == 0u64 {
-                                                v.text("pv_line", line_san, kit.text_primary)
+                                                v.text("pv_line", line_san, kit.move_text)
                                             } else {
-                                                v.text("dpv_st", line_san, kit.text_muted)
+                                                v.text("dpv_st", line_san, kit.move_text_muted)
                                             }
                                         }
                                     }
@@ -9346,8 +9511,9 @@ priv fn draw_two_tab_workspace(
                     let max_f = std.num.min(cur_kids.len(), 4u64)
                     while fi < max_f {
                         let kid_id = cur_kids[fi]
-                        let ksan = s.tree.nodes[kid_id].san
-                        v.button_styled("fk_${kid_id}", ksan, if fi == 0u64 { kit.tape_active } else { kit.tape_chip }, Msg.SelectNode { node_id: kid_id })
+                        let ksan = s.fmt_move(s.tree.nodes[kid_id].san)
+                        v.button_styled("fk_${kid_id}", ksan, if fi == 0u64 { kit.move_chip_active } else { kit.move_chip }, Msg.SelectNode { node_id: kid_id })
+                        v.describe(0u8, s.fmt_move_spoken(s.tree.nodes[kid_id].san))
                         fi = fi + 1u64
                     }
                 }
@@ -9396,7 +9562,7 @@ priv fn draw_two_tab_workspace(
                                 let nid = tr.node_ids[c]
                                 let lbl = tr.labels[c]
                                 let is_cur = nid == s.tree.cursor
-                                let st = if is_cur { kit.tape_active } else { kit.tape_chip }
+                                let st = if is_cur { kit.move_chip_active } else { kit.move_chip }
                                 // Unique per-node key `"mv_${nid}"` so every move is directly clickable;
                                 // tapping the active move chip opens its contextual MoveContext sheet.
                                 let tap_msg = if is_cur {
@@ -9405,6 +9571,7 @@ priv fn draw_two_tab_workspace(
                                     Msg.SelectNode { node_id: nid }
                                 }
                                 v.button_styled("mv_${nid}", lbl, st, tap_msg)
+                                v.describe(0u8, s.fmt_move_spoken(s.tree.nodes[nid].san))
                                 c = c + 1u64
                             }
                         }
@@ -9433,27 +9600,29 @@ priv fn format_maia2_summary(
     pos: chess.Position,
     pred: analysis.Maia2Prediction,
     badges: [analysis.PracticalityBadge],
+    loc: i18n.Locale,
+    mode: i18n.MoveNotation,
 ) -> str {
     for b in badges {
         match b {
             analysis.PracticalityBadge.HumanTrap { uci_move, human_prob, .. } => {
-                let san = uci_to_san_single(pos, uci_move)
+                let san = i18n.format_san_display(uci_to_san_single(pos, uci_move), loc, mode)
                 let pct = (human_prob * 100.0).to_i64()
                 return "Human trap: ${san} (${pct}% @ ${pred.elo_self})"
             },
             analysis.PracticalityBadge.OnlyComputerMove { uci_move, .. } => {
-                let san = uci_to_san_single(pos, uci_move)
+                let san = i18n.format_san_display(uci_to_san_single(pos, uci_move), loc, mode)
                 return "Only move: ${san} (<5% @ ${pred.elo_self})"
             },
         }
     }
     if !pred.top_moves.is_empty() {
         let m0 = pred.top_moves[0u64]
-        let san0 = uci_to_san_single(pos, m0.uci_move)
+        let san0 = i18n.format_san_display(uci_to_san_single(pos, m0.uci_move), loc, mode)
         let p0 = (m0.prob * 100.0).to_i64()
         if pred.top_moves.len() >= 2u64 {
             let m1 = pred.top_moves[1u64]
-            let san1 = uci_to_san_single(pos, m1.uci_move)
+            let san1 = i18n.format_san_display(uci_to_san_single(pos, m1.uci_move), loc, mode)
             let p1 = (m1.prob * 100.0).to_i64()
             return "Maia-2 (${pred.elo_self}): ${san0} ${p0}% · ${san1} ${p1}%"
         }
@@ -9931,7 +10100,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
 
     let pal = palette_for(s.board_theme, s.surface_mode)
     let faces = if s.desktop_fonts_bound { ui_kit.FontFaces.bundled_user() } else { ui_kit.FontFaces.defaults() }
-    let kit = UiKit.build_with_faces(mut v, pal, faces)
+    let kit = UiKit.build_with_faces_and_notation(mut v, pal, faces, s.move_notation == i18n.MoveNotation.Fan)
     let pos = s.current_position()
     let in_check_king: Option<chess.Square> = if chess.is_in_check(pos, pos.side) {
         pos.king_square(pos.side)
@@ -10306,6 +10475,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let pv_count = if hide_eval_now { 0u64 } else { std.num.min(s.live_analysis.pvs.len(), 3u64) }
 
     v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: if budget.desktop_chrome { kit.desk_canvas } else { bg_style } }) { mut v =>
+        v.describe_locale(s.active_locale().bcp47())
         if s.confirm_dialog == ConfirmDialogState.None {
             let pal_open = s.sheet == SheetState.Open { kind: SheetKind.CommandPalette }
             let set_open = s.sheet == SheetState.Open { kind: SheetKind.Settings }
@@ -10370,7 +10540,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     draw_desktop_left_sidebar(mut v, kit, s)
                 }
                 let maia_strip = match s.maia2 {
-                    Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
+                    Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of(), s.active_locale(), s.move_notation),
                     _ => "",
                 }
                 let touch_board_right = !budget.desktop_chrome && s.board_on_right
@@ -11133,7 +11303,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         draw_header_bar(mut v, kit, s, pos)
                         draw_floating_dock(mut v, kit, s)
                         let maia_strip_t = match s.maia2 {
-                            Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
+                            Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of(), s.active_locale(), s.move_notation),
                             _ => "",
                         }
                         draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip_t)
@@ -11143,7 +11313,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     draw_board_resize_handle(mut v, kit, s, false)
                     draw_floating_dock(mut v, kit, s)
                     let maia_strip_p = match s.maia2 {
-                        Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of()),
+                        Maia2State.Ready { pred: .Some(mpred) } => format_maia2_summary(pos, mpred, s.practicality_badges.view_of(), s.active_locale(), s.move_notation),
                         _ => "",
                     }
                     draw_two_tab_workspace(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip_p)
@@ -11369,8 +11539,8 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     SheetKind.MaiaBreakdown => "Maia-2 Prior (${s.maia_elo})",
                     SheetKind.About => "About & Credits",
                     SheetKind.NewGame => "New Game",
-                    SheetKind.MoveContext { node_id } => if node_id < s.tree.nodes.len() { "Move: ${s.tree.nodes[node_id].san}" } else { "Move" },
-                    SheetKind.MoveNote { node_id } => if node_id == 0u64 { "Move Note" } else if node_id < s.tree.nodes.len() { "Note: ${s.tree.nodes[node_id].san}" } else { "Move Note" },
+                    SheetKind.MoveContext { node_id } => if node_id < s.tree.nodes.len() { "Move: ${s.fmt_move(s.tree.nodes[node_id].san)}" } else { "Move" },
+                    SheetKind.MoveNote { node_id } => if node_id == 0u64 { "Move Note" } else if node_id < s.tree.nodes.len() { "Note: ${s.fmt_move(s.tree.nodes[node_id].san)}" } else { "Move Note" },
                     SheetKind.BoardActions => if is_desktop_modal { "Keyboard Shortcuts" } else { "Board Shortcuts" },
                     SheetKind.Tablebase => "7-Piece Tablebase",
                     SheetKind.BluetoothPlay => "Nearby 2-Player",
@@ -12214,7 +12384,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 let pi = 0u64
                                 while pi < pv_count {
                                     let pv = s.live_analysis.pvs[pi]
-                                    let full_san = format_pv_preview(pos, pv.pv_uci.view_of(), 12u64)
+                                    let full_san = s.fmt_move_line(format_pv_preview(pos, pv.pv_uci.view_of(), 12u64))
                                     let (ln1, ln2) = split_pv_two_lines(full_san)
                                     v.col_at("fpv_item", pi, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.metric_tile }) { mut v =>
                                         v.on_click(Msg.PlayPvLine { index: pi })
@@ -12222,9 +12392,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             draw_eval_pill(mut v, kit, "ev_p", pv.score)
                                             v.text("fpv_d", "Line ${pi + 1u64} - Depth ${pv.depth}", kit.text_side_muted)
                                         }
-                                        v.text("fpv_l1", ln1, if pi == 0u64 { kit.text_primary } else { kit.text_muted })
+                                        v.text("fpv_l1", ln1, if pi == 0u64 { kit.move_text } else { kit.move_text_muted })
                                         if !ln2.is_empty() {
-                                            v.text("fpv_l2", ln2, kit.text_side_muted)
+                                            v.text("fpv_l2", ln2, kit.move_text_muted)
                                         }
                                     }
                                     pi = pi + 1u64
@@ -12713,7 +12883,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             if ti > 0u64 {
                                                 draw_hairline(mut v, kit, "tb_hl_${ti}")
                                             }
-                                            draw_menu_row(mut v, kit, "tb_m_${ti}", tm.san, "${tablebase_category_label(tm.category)} · DTZ ${tm.dtz}", false, Msg.PlayTablebaseMove { index: ti })
+                                            draw_menu_row(mut v, kit, "tb_m_${ti}", s.fmt_move(tm.san), "${tablebase_category_label(tm.category)} · DTZ ${tm.dtz}", false, Msg.PlayTablebaseMove { index: ti })
                                             ti = ti + 1u64
                                         }
                                     }

@@ -553,10 +553,10 @@ pub fn draw_desktop_compact_inspector(
                     } else if !s.live_analysis.pvs.is_empty() {
                         let top = s.live_analysis.pvs[0u64]
                         let ev_s = format_desktop_eval_2dp(top.score)
-                        let pv_s = if s.cached_pv_san_gen == s.live_analysis.gen && !s.cached_pv_san.is_empty() {
+                        let pv_s = if s.cached_pv_san_gen == s.live_analysis.gen && s.cached_pv_san_notation == s.move_notation && s.cached_pv_san_locale == s.active_locale() && !s.cached_pv_san.is_empty() {
                             s.cached_pv_san[0u64].clone()
                         } else {
-                            format_numbered_pv(pos, top.pv_uci.view_of(), 6u64)
+                            s.fmt_move_line(format_numbered_pv(pos, top.pv_uci.view_of(), 6u64))
                         }
                         v.row("dci_ev_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: kit.desk_tab_active }) { mut v =>
                             v.text("dci_ev_t", ev_s, kit.text_side_active)
@@ -564,7 +564,7 @@ pub fn draw_desktop_compact_inspector(
                         v.text("dci_d", "d${top.depth}", kit.desk_move_num)
                         v.row("dci_pv_w", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                             v.on_click(Msg.PlayPvLine { index: 0u64 })
-                            v.text("dci_pv_t", pv_s, kit.text_primary)
+                            v.text("dci_pv_t", pv_s, kit.move_text)
                         }
                         v.button_styled("dci_pause", if s.engine_paused { "Resume" } else { "Pause" }, kit.desk_tab_idle, Msg.ToggleEnginePause)
                         v.button_styled("dci_cfg", "Engines", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
@@ -854,7 +854,7 @@ pub fn draw_desktop_human_lens_card(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
                 while mi < lim {
                     let mm = mpred.top_moves[mi]
                     let pct: i64 = std.num.clamp((mm.prob * 100.0 + 0.5).to_i64(), 0i64, 100i64)
-                    let san = if s.cached_maia_san_gen == s.analysis_inbox.focus_gen && mi < s.cached_maia_san.len() {
+                    let san = if s.cached_maia_san_gen == s.analysis_inbox.focus_gen && s.cached_pv_san_notation == s.move_notation && s.cached_pv_san_locale == s.active_locale() && mi < s.cached_maia_san.len() {
                         s.cached_maia_san[mi].clone()
                     } else {
                         let mv_opt: Option<chess.Move> = try {
@@ -863,14 +863,14 @@ pub fn draw_desktop_human_lens_card(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
                             chess.NotationError { .. } => .None
                         }
                         match mv_opt {
-                            .Some(mv) => chess.move_to_san(pos, mv),
+                            .Some(mv) => s.fmt_move(chess.move_to_san(pos, mv)),
                             .None => mm.uci_move.clone(),
                         }
                     }
                     let bar_w: f32 = std.num.max(4.0f32, (pct.to_f32() / 100.0) * 100.0)
                     v.row_at("hl_m", mi, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
                         v.row("hl_ms", ui.Box { w: .Fixed(48.0), h: .Hug, align: .Center }) { mut v =>
-                            v.text("hl_mst", san, kit.text_primary)
+                            v.text("hl_mst", san, kit.move_text)
                         }
                         v.row("hl_trk", ui.Box { w: .Fixed(100.0), h: .Fixed(6.0), style: kit.bar_track }) { mut v =>
                             v.rect("hl_fill", ui.Box { w: .Fixed(bar_w), h: .Fixed(6.0), style: teal_bar })
@@ -1259,7 +1259,7 @@ pub fn draw_desktop_repertoire_body(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
             v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
                 v.on_click(Msg.PracticeRepertoireCard { index: ri })
                 v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("rc_t", "${card.line_name} · ${card.expected_san}", kit.text_primary)
+                    v.text("rc_t", "${card.line_name} · ${s.fmt_move(card.expected_san)}", kit.move_text)
                 }
                 v.text("rc_lv", "Lv.${card.srs_level}", kit.desk_eval_col)
             }
@@ -1449,11 +1449,12 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 v.text("mt_nt", "${move_num}.", kit.desk_move_num)
             }
             let w_cur = wid == cur_id
-            let w_lbl = "${w_nd.san}${format_nags_inline(w_nd.nags.view_of())}"
+            let w_lbl = "${s.fmt_move(w_nd.san)}${format_nags_inline(w_nd.nags.view_of())}"
             v.row("mt_w", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: if w_cur { kit.desk_move_cur } else { kit.desk_move_san } }) { mut v =>
                 v.on_click(Msg.SelectNode { node_id: wid })
                 v.text("mt_wt", w_lbl, if w_cur { kit.desk_move_cur } else { kit.desk_move_san })
             }
+            v.describe(0u8, s.fmt_move_spoken(w_nd.san))
             v.on_input(|move ev| -> ui.Reply<Msg> {
                 if ev.kind is ui.InputKind.Down { button: ui.Button.Right, .. } {
                     ui.Reply.Send(Msg.OpenContextMenu {
@@ -1469,11 +1470,12 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             if has_b {
                 let b_nd = s.tree.nodes[bid]
                 let b_cur = bid == cur_id
-                let b_lbl = "${b_nd.san}${format_nags_inline(b_nd.nags.view_of())}"
+                let b_lbl = "${s.fmt_move(b_nd.san)}${format_nags_inline(b_nd.nags.view_of())}"
                 v.row("mt_b", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: if b_cur { kit.desk_move_cur } else { kit.desk_move_san } }) { mut v =>
                     v.on_click(Msg.SelectNode { node_id: bid })
                     v.text("mt_bt", b_lbl, if b_cur { kit.desk_move_cur } else { kit.desk_move_san })
                 }
+                v.describe(0u8, s.fmt_move_spoken(b_nd.san))
                 v.on_input(|move ev| -> ui.Reply<Msg> {
                     if ev.kind is ui.InputKind.Down { button: ui.Button.Right, .. } {
                         ui.Reply.Send(Msg.OpenContextMenu {
@@ -1563,7 +1565,8 @@ priv fn draw_desktop_variation_recursive(
         let extra = if spine_len > 1u64 { " +${spine_len - 1u64}" } else { "" }
         v.row_at("mt_var_c", key_base, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 4.0, align: .Center, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: left_pad } }) { mut v =>
             v.rect("mv_gc", ui.Box { w: .Fixed(2.0), h: .Fixed(14.0), style: kit.desk_sep })
-            v.button_styled("mv_exp_${start_id}", "› ${nd0.san}${extra}", kit.desk_move_num, Msg.ToggleVariationCollapse { root_id: start_id })
+            v.button_styled("mv_exp_${start_id}", "› ${s.fmt_move(nd0.san)}${extra}", kit.desk_move_var_btn, Msg.ToggleVariationCollapse { root_id: start_id })
+            v.describe(0u8, s.fmt_move_spoken(nd0.san))
         }
         return
     }
@@ -1595,11 +1598,12 @@ priv fn draw_desktop_variation_recursive(
                 let nd = s.tree.nodes[nid]
                 let is_cur = nid == s.tree.cursor
                 let note_dot = if !nd.comment.is_empty() { "*" } else { "" }
-                let lbl = "${nd.san}${format_nags_inline(nd.nags.view_of())}${note_dot}"
-                v.row("mvv_${nid}", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: if is_cur { kit.desk_move_cur } else { kit.desk_move_num } }) { mut v =>
+                let lbl = "${s.fmt_move(nd.san)}${format_nags_inline(nd.nags.view_of())}${note_dot}"
+                v.row("mvv_${nid}", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: if is_cur { kit.desk_move_cur } else { kit.desk_move_var } }) { mut v =>
                     v.on_click(Msg.SelectNode { node_id: nid })
-                    v.text("mvvt_${nid}", lbl, if is_cur { kit.desk_move_cur } else { kit.desk_move_num })
+                    v.text("mvvt_${nid}", lbl, if is_cur { kit.desk_move_cur } else { kit.desk_move_var })
                 }
+                v.describe(0u8, s.fmt_move_spoken(nd.san))
                 v.on_input(|move ev| -> ui.Reply<Msg> {
                     if ev.kind is ui.InputKind.Down { button: ui.Button.Right, .. } {
                         ui.Reply.Send(Msg.OpenContextMenu {
