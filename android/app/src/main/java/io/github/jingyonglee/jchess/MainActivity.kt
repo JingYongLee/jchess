@@ -22,9 +22,14 @@ import android.system.Os
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.Menu
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -1005,6 +1010,7 @@ class MainActivity : ComponentActivity() {
         val localeTag = newConfig.locales.get(0)?.toLanguageTag() ?: "en"
         feedClipText("LOCALE|$localeTag".toByteArray(StandardCharsets.UTF_8))
         bloodView?.let { v ->
+            cancelSecondaryPointerGesture(v)
             val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
                 .getString("active_launcher_icon", "green")
             val isLightBars = savedIcon == "porcelain"
@@ -1400,5 +1406,124 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private var secondaryPointerActive = false
+    private val bloodViewWinLoc = IntArray(2)
+
+    private fun isEditorInputFocused(v: BloodView): Boolean {
+        return v.isComposingText() || currentFocus is EditText || v.findFocus() is EditText
+    }
+
+    private fun cancelSecondaryPointerGesture(v: BloodView?) {
+        if (!secondaryPointerActive) return
+        secondaryPointerActive = false
+        v?.postEvent(
+            HardwareInputBridge.EVENT_CODE_POINTER_SEC,
+            HardwareInputBridge.encodePointerSecPayload(HardwareInputBridge.PTR_PHASE_CANCEL, 0, 0, 0),
+        )
+    }
+
+    private fun postSecondaryPointer(v: BloodView, phase: Int, ev: MotionEvent) {
+        v.getLocationInWindow(bloodViewWinLoc)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val localX = ev.rawX - bloodViewWinLoc[0].toFloat()
+        val localY = ev.rawY - bloodViewWinLoc[1].toFloat()
+        val xDp16 = Math.round(localX / density * 16f)
+        val yDp16 = Math.round(localY / density * 16f)
+        val mods = HardwareInputBridge.pointerModsFromMeta(ev.metaState)
+        v.postEvent(
+            HardwareInputBridge.EVENT_CODE_POINTER_SEC,
+            HardwareInputBridge.encodePointerSecPayload(phase, mods, xDp16, yDp16),
+        )
+    }
+
+    private fun handleHardwareKeyDown(event: KeyEvent): Boolean {
+        val v = bloodView
+        if (v != null && !isEditorInputFocused(v)) {
+            val mapped = HardwareInputBridge.mapKeyShortcut(event.keyCode, event.metaState, event.repeatCount)
+            if (mapped != null) {
+                v.postEvent(
+                    HardwareInputBridge.EVENT_CODE_HW_KEY,
+                    HardwareInputBridge.encodeHwKeyPayload(mapped.first, mapped.second),
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (handleHardwareKeyDown(event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
+        if (handleHardwareKeyDown(event)) return true
+        return super.onKeyShortcut(keyCode, event)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val v = bloodView
+        if (v != null) {
+            val action = ev.actionMasked
+            val isSecDown = action == MotionEvent.ACTION_DOWN &&
+                (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
+            if (isSecDown) {
+                secondaryPointerActive = true
+                postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                return true
+            }
+            if (secondaryPointerActive) {
+                when (action) {
+                    MotionEvent.ACTION_MOVE -> postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_MOVE, ev)
+                    MotionEvent.ACTION_UP -> {
+                        secondaryPointerActive = false
+                        postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev)
+                    }
+                    MotionEvent.ACTION_CANCEL -> cancelSecondaryPointerGesture(v)
+                }
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val v = bloodView
+        if (v != null) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_BUTTON_PRESS -> {
+                    if (ev.actionButton == MotionEvent.BUTTON_SECONDARY) {
+                        secondaryPointerActive = true
+                        postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    if (ev.actionButton == MotionEvent.BUTTON_SECONDARY && secondaryPointerActive) {
+                        secondaryPointerActive = false
+                        postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev)
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            cancelSecondaryPointerGesture(bloodView)
+        }
+    }
+
+    override fun onProvideKeyboardShortcuts(
+        data: MutableList<KeyboardShortcutGroup>,
+        menu: Menu?,
+        deviceId: Int,
+    ) {
+        data.addAll(HardwareInputBridge.buildShortcutGroups())
     }
 }

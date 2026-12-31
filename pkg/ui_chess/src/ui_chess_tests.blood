@@ -4260,3 +4260,31 @@ test "slice6_desktop_compact_ux_palette_play_guard_and_refdb_requery" {
     }
     assert queried_db
 }
+
+test "slice7_touch_mobile_modality_firewall_and_right_click_annotations" {
+    // 1. TouchMobile (even on unfolded tablet 1400dp viewport) blocks Desktop-only sheets & sidebar
+    let mob = BoardApp.new()
+    mob.input_modality = InputModality.TouchMobile
+    mob.viewport_w = 1400.0
+    mob.viewport_h = 900.0
+    mob.open_sheet_root(SheetKind.CommandPalette)
+    assert mob.sheet == SheetState.Closed
+    mob.open_sheet_root(SheetKind.GameDatabase)
+    assert mob.sheet == SheetState.Closed
+    mob.open_sheet_root(SheetKind.RepertoireTrainer)
+    assert mob.sheet == SheetState.Closed
+    mob.open_sheet_root(SheetKind.BroadcastBrowser)
+    assert mob.sheet == SheetState.Closed
+    mob.open_desktop_sidebar_tab(0u8)
+    assert !mob.desktop_sidebar_open && mob.sheet == SheetState.Closed
+
+    // 2. TouchMobile still allows right-click board annotations (mouse on tablet/DeX)
+    if chess.Square.from_coords(4i64, 3i64) is .Some(e4) {
+        if chess.Square.from_coords(4i64, 4i64) is .Some(e5) {
+            mob.update(Msg.BoardRightDown { sq: e4, x: 100.0, y: 100.0, color: chess.AnnotColor.Green })
+            mob.update(Msg.BoardRightMove { sq: e5, x: 100.0, y: 60.0 })
+            mob.update(Msg.BoardRightUp { sq: e5 })
+        }
+    }
+    assert mob.tree.nodes[mob.tree.cursor].arrows.len() == 1u64
+}

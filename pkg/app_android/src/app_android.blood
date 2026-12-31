@@ -1572,6 +1572,36 @@ pub fn blood_android_event(
                     s.last_logged_vrt_key = ""
                     s.dirty = true
                 }
+            } else if a == 4i32 && text.len() >= 8u64 {
+                // Hardware keyboard shortcut bridged from MainActivity (TouchMobile firewall enforced)
+                let ui_key = read_u32_le(text, 0u64).to_i32()
+                let ui_mods = read_u32_le(text, 4u64)
+                let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: ui_mods, a: ui_key, b: 0i32, t_ns: now_ns }
+                ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+                s.dirty = true
+            } else if a == 5i32 && text.len() >= 16u64 {
+                // Secondary pointer (mouse right-click) bridged from MainActivity for board annotations
+                let phase = read_u32_le(text, 0u64)
+                let ui_mods = read_u32_le(text, 4u64)
+                let x_dp16 = read_u32_le(text, 8u64).to_i32()
+                let y_dp16 = read_u32_le(text, 12u64).to_i32()
+                let right_mods = ui_mods | 0x0001_0000u32
+                if phase == 0u32 {
+                    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: right_mods, a: x_dp16, b: y_dp16, t_ns: now_ns }
+                    ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+                    s.dirty = true
+                } else if phase == 1u32 {
+                    let ev = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: right_mods, a: x_dp16, b: y_dp16, t_ns: now_ns }
+                    ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+                    s.dirty = true
+                } else if phase == 2u32 {
+                    let ev = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: right_mods, a: x_dp16, b: y_dp16, t_ns: now_ns }
+                    ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+                    s.dirty = true
+                } else if phase == 3u32 {
+                    s.app.update(ui_chess.Msg.BoardRightCancel)
+                    s.dirty = true
+                }
             }
         } else if kind == ui.engine.EV_RESIZE {
             // EV_RESIZE: update viewport & layout_mode BEFORE route() so the first rotated frame never renders stale orientation!

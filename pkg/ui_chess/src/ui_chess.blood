@@ -1037,6 +1037,9 @@ pub fn BoardApp.reconcile_desktop_sidebar_for_viewport(mut s: BoardApp) {
 /// Centralized Desktop sidebar opener shared by left rail, `Ctrl+B`, Command Palette, and fallback sheets.
 /// Derives inline drawer (`>= 1280dp`) vs fallback compact sheet (`< 1280dp`) from one logical state.
 pub fn BoardApp.open_desktop_sidebar_tab(mut s: BoardApp, tab: u8) {
+    if s.input_modality != InputModality.PointerDesktop {
+        return
+    }
     s.desktop_sidebar_tab = tab
     s.desktop_sidebar_open = true
     if s.viewport_w >= 1280.0 {
@@ -1079,6 +1082,15 @@ pub fn BoardApp.close_desktop_sidebar(mut s: BoardApp) {
 
 /// Opens a root-level sheet, clearing any previous back-stack.
 pub fn BoardApp.open_sheet_root(mut s: BoardApp, kind: SheetKind) {
+    if s.input_modality != InputModality.PointerDesktop {
+        if kind == SheetKind.CommandPalette
+            || kind == SheetKind.GameDatabase
+            || kind == SheetKind.RepertoireTrainer
+            || kind == SheetKind.BroadcastBrowser
+        {
+            return
+        }
+    }
     if !s.is_sheet_kind_valid(kind) {
         s.close_all_sheets()
         return
@@ -11380,10 +11392,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     v.stack("viewport", ui.Box { w: .Fill, h: .Fill, style: if budget.desktop_chrome { kit.desk_canvas } else { bg_style } }) { mut v =>
         v.describe_locale(s.active_locale().bcp47())
         if s.confirm_dialog == ConfirmDialogState.None {
+            let is_desktop_mod = s.input_modality == InputModality.PointerDesktop
             let pal_open = s.sheet == SheetState.Open { kind: SheetKind.CommandPalette }
             let set_open = s.sheet == SheetState.Open { kind: SheetKind.Settings }
             let keys_open = s.sheet == SheetState.Open { kind: SheetKind.BoardActions }
-            v.key(.Char('k'), ui.Mods { cmd: true }, if pal_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.CommandPalette } })
+            if is_desktop_mod {
+                v.key(.Char('k'), ui.Mods { cmd: true }, if pal_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.CommandPalette } })
+            }
             v.key(.Char(','), ui.Mods { cmd: true }, if set_open { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.Settings } })
             let can_q_shortcut = match s.sheet {
                 SheetState.Closed => true,
@@ -11408,9 +11423,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
             v.key(.Space, ui.Mods {}, Msg.ToggleEnginePause)
             v.key(.Char('a'), ui.Mods {}, Msg.ToggleAnnotDrawMode)
             v.key(.Char('n'), ui.Mods {}, Msg.OpenMoveNote { node_id: s.tree.cursor })
-            v.key(.Char('b'), ui.Mods { cmd: true }, Msg.ToggleDesktopSidebar)
+            if s.input_modality == InputModality.PointerDesktop {
+                v.key(.Char('b'), ui.Mods { cmd: true }, Msg.ToggleDesktopSidebar)
+            }
             v.key(.Char('r'), ui.Mods { cmd: true }, Msg.RunGameReview)
-            if s.tree.cursor != 0u64 {
+            if s.input_modality == InputModality.PointerDesktop && s.tree.cursor != 0u64 {
                 v.key(.F { n: 10u8 }, ui.Mods { shift: true }, Msg.OpenContextMenu {
                     target: ContextTarget.MoveNode { node_id: s.tree.cursor },
                     x: vp_w * 0.65,
@@ -11590,13 +11607,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 row_i = row_i + 1u64
                             }
                         }
-                        if s.input_modality == InputModality.PointerDesktop {
-                            let rg_active = s.board_right_gesture.is_some()
-                            let lg_active = s.desk_left_pointer_down
-                            let fl_cap = s.flipped
-                            v.on_input(|move ev| -> ui.Reply<Msg> {
-                                match ev.kind {
-                                    ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                        let is_desk_ptr = s.input_modality == InputModality.PointerDesktop
+                        let rg_active = s.board_right_gesture.is_some()
+                        let lg_active = is_desk_ptr && s.desk_left_pointer_down
+                        let fl_cap = s.flipped
+                        v.on_input(|move ev| -> ui.Reply<Msg> {
+                            match ev.kind {
+                                ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                                    if is_desk_ptr {
                                         if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
                                             return ui.Reply.Send(Msg.BoardLeftDown {
                                                 sq,
@@ -11605,77 +11623,77 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 rect: ev.rect,
                                             })
                                         }
-                                        ui.Reply.Pass
-                                    },
-                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
-                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
-                                            if ev.mods.cmd && ev.mods.shift {
-                                                return ui.Reply.Send(Msg.OpenContextMenu {
-                                                    target: ContextTarget.Square { sq },
-                                                    x: ev.rect.x + ev.x,
-                                                    y: ev.rect.y + ev.y,
-                                                    by_keyboard: false,
-                                                })
-                                            }
-                                            return ui.Reply.Send(Msg.BoardRightDown {
-                                                sq,
-                                                x: ev.x,
-                                                y: ev.y,
-                                                color: annot_color_from_mods(ev.mods),
-                                            })
-                                        }
-                                        ui.Reply.Pass
-                                    },
-                                    ui.InputKind.Move => {
-                                        if lg_active {
-                                            return ui.Reply.Send(Msg.BoardLeftMove {
+                                    }
+                                    ui.Reply.Pass
+                                },
+                                ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                    if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                        if is_desk_ptr && ev.mods.cmd && ev.mods.shift {
+                                            return ui.Reply.Send(Msg.OpenContextMenu {
+                                                target: ContextTarget.Square { sq },
                                                 x: ev.rect.x + ev.x,
                                                 y: ev.rect.y + ev.y,
+                                                by_keyboard: false,
                                             })
                                         }
-                                        if !rg_active {
-                                            return ui.Reply.Pass
-                                        }
-                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
-                                            return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
-                                        }
-                                        ui.Reply.Take
-                                    },
-                                    ui.InputKind.Up { button: ui.Button.Left } => {
-                                        if !lg_active {
-                                            return ui.Reply.Pass
-                                        }
-                                        let sq_opt = board_local_to_square(ev.x, ev.y, board_px, fl_cap)
-                                        ui.Reply.Send(Msg.BoardLeftUp {
-                                            sq: sq_opt,
+                                        return ui.Reply.Send(Msg.BoardRightDown {
+                                            sq,
+                                            x: ev.x,
+                                            y: ev.y,
+                                            color: annot_color_from_mods(ev.mods),
+                                        })
+                                    }
+                                    ui.Reply.Pass
+                                },
+                                ui.InputKind.Move => {
+                                    if lg_active {
+                                        return ui.Reply.Send(Msg.BoardLeftMove {
                                             x: ev.rect.x + ev.x,
                                             y: ev.rect.y + ev.y,
-                                            rect: ev.rect,
-                                            shift: ev.mods.shift,
                                         })
-                                    },
-                                    ui.InputKind.Up { button: ui.Button.Right } => {
-                                        if !rg_active {
-                                            return ui.Reply.Pass
-                                        }
-                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
-                                            return ui.Reply.Send(Msg.BoardRightUp { sq })
-                                        }
+                                    }
+                                    if !rg_active {
+                                        return ui.Reply.Pass
+                                    }
+                                    if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                        return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
+                                    }
+                                    ui.Reply.Take
+                                },
+                                ui.InputKind.Up { button: ui.Button.Left } => {
+                                    if !lg_active {
+                                        return ui.Reply.Pass
+                                    }
+                                    let sq_opt = board_local_to_square(ev.x, ev.y, board_px, fl_cap)
+                                    ui.Reply.Send(Msg.BoardLeftUp {
+                                        sq: sq_opt,
+                                        x: ev.rect.x + ev.x,
+                                        y: ev.rect.y + ev.y,
+                                        rect: ev.rect,
+                                        shift: ev.mods.shift,
+                                    })
+                                },
+                                ui.InputKind.Up { button: ui.Button.Right } => {
+                                    if !rg_active {
+                                        return ui.Reply.Pass
+                                    }
+                                    if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                        return ui.Reply.Send(Msg.BoardRightUp { sq })
+                                    }
+                                    ui.Reply.Send(Msg.BoardRightCancel)
+                                },
+                                ui.InputKind.Cancel => {
+                                    if lg_active {
+                                        ui.Reply.Send(Msg.BoardLeftCancel)
+                                    } else if rg_active {
                                         ui.Reply.Send(Msg.BoardRightCancel)
-                                    },
-                                    ui.InputKind.Cancel => {
-                                        if lg_active {
-                                            ui.Reply.Send(Msg.BoardLeftCancel)
-                                        } else if rg_active {
-                                            ui.Reply.Send(Msg.BoardRightCancel)
-                                        } else {
-                                            ui.Reply.Pass
-                                        }
-                                    },
-                                    _ => ui.Reply.Pass,
-                                }
-                            })
-                        }
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
+                                },
+                                _ => ui.Reply.Pass,
+                            }
+                        })
                         if !hide_eval_now && s.board_right_gesture.is_none() {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
@@ -11990,13 +12008,14 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 row_i = row_i + 1u64
                             }
                         }
-                        if s.input_modality == InputModality.PointerDesktop {
-                            let rg_active = s.board_right_gesture.is_some()
-                            let lg_active = s.desk_left_pointer_down
-                            let fl_cap = s.flipped
-                            v.on_input(|move ev| -> ui.Reply<Msg> {
-                                match ev.kind {
-                                    ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                        let is_desk_ptr = s.input_modality == InputModality.PointerDesktop
+                        let rg_active = s.board_right_gesture.is_some()
+                        let lg_active = is_desk_ptr && s.desk_left_pointer_down
+                        let fl_cap = s.flipped
+                        v.on_input(|move ev| -> ui.Reply<Msg> {
+                            match ev.kind {
+                                ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                                    if is_desk_ptr {
                                         if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
                                             return ui.Reply.Send(Msg.BoardLeftDown {
                                                 sq,
@@ -12005,77 +12024,77 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 rect: ev.rect,
                                             })
                                         }
-                                        ui.Reply.Pass
-                                    },
-                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
-                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
-                                            if ev.mods.cmd && ev.mods.shift {
-                                                return ui.Reply.Send(Msg.OpenContextMenu {
-                                                    target: ContextTarget.Square { sq },
-                                                    x: ev.rect.x + ev.x,
-                                                    y: ev.rect.y + ev.y,
-                                                    by_keyboard: false,
-                                                })
-                                            }
-                                            return ui.Reply.Send(Msg.BoardRightDown {
-                                                sq,
-                                                x: ev.x,
-                                                y: ev.y,
-                                                color: annot_color_from_mods(ev.mods),
-                                            })
-                                        }
-                                        ui.Reply.Pass
-                                    },
-                                    ui.InputKind.Move => {
-                                        if lg_active {
-                                            return ui.Reply.Send(Msg.BoardLeftMove {
+                                    }
+                                    ui.Reply.Pass
+                                },
+                                ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                    if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                        if is_desk_ptr && ev.mods.cmd && ev.mods.shift {
+                                            return ui.Reply.Send(Msg.OpenContextMenu {
+                                                target: ContextTarget.Square { sq },
                                                 x: ev.rect.x + ev.x,
                                                 y: ev.rect.y + ev.y,
+                                                by_keyboard: false,
                                             })
                                         }
-                                        if !rg_active {
-                                            return ui.Reply.Pass
-                                        }
-                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
-                                            return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
-                                        }
-                                        ui.Reply.Take
-                                    },
-                                    ui.InputKind.Up { button: ui.Button.Left } => {
-                                        if !lg_active {
-                                            return ui.Reply.Pass
-                                        }
-                                        let sq_opt = board_local_to_square(ev.x, ev.y, board_px, fl_cap)
-                                        ui.Reply.Send(Msg.BoardLeftUp {
-                                            sq: sq_opt,
+                                        return ui.Reply.Send(Msg.BoardRightDown {
+                                            sq,
+                                            x: ev.x,
+                                            y: ev.y,
+                                            color: annot_color_from_mods(ev.mods),
+                                        })
+                                    }
+                                    ui.Reply.Pass
+                                },
+                                ui.InputKind.Move => {
+                                    if lg_active {
+                                        return ui.Reply.Send(Msg.BoardLeftMove {
                                             x: ev.rect.x + ev.x,
                                             y: ev.rect.y + ev.y,
-                                            rect: ev.rect,
-                                            shift: ev.mods.shift,
                                         })
-                                    },
-                                    ui.InputKind.Up { button: ui.Button.Right } => {
-                                        if !rg_active {
-                                            return ui.Reply.Pass
-                                        }
-                                        if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
-                                            return ui.Reply.Send(Msg.BoardRightUp { sq })
-                                        }
+                                    }
+                                    if !rg_active {
+                                        return ui.Reply.Pass
+                                    }
+                                    if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                        return ui.Reply.Send(Msg.BoardRightMove { sq, x: ev.x, y: ev.y })
+                                    }
+                                    ui.Reply.Take
+                                },
+                                ui.InputKind.Up { button: ui.Button.Left } => {
+                                    if !lg_active {
+                                        return ui.Reply.Pass
+                                    }
+                                    let sq_opt = board_local_to_square(ev.x, ev.y, board_px, fl_cap)
+                                    ui.Reply.Send(Msg.BoardLeftUp {
+                                        sq: sq_opt,
+                                        x: ev.rect.x + ev.x,
+                                        y: ev.rect.y + ev.y,
+                                        rect: ev.rect,
+                                        shift: ev.mods.shift,
+                                    })
+                                },
+                                ui.InputKind.Up { button: ui.Button.Right } => {
+                                    if !rg_active {
+                                        return ui.Reply.Pass
+                                    }
+                                    if board_local_to_square(ev.x, ev.y, board_px, fl_cap) is .Some(sq) {
+                                        return ui.Reply.Send(Msg.BoardRightUp { sq })
+                                    }
+                                    ui.Reply.Send(Msg.BoardRightCancel)
+                                },
+                                ui.InputKind.Cancel => {
+                                    if lg_active {
+                                        ui.Reply.Send(Msg.BoardLeftCancel)
+                                    } else if rg_active {
                                         ui.Reply.Send(Msg.BoardRightCancel)
-                                    },
-                                    ui.InputKind.Cancel => {
-                                        if lg_active {
-                                            ui.Reply.Send(Msg.BoardLeftCancel)
-                                        } else if rg_active {
-                                            ui.Reply.Send(Msg.BoardRightCancel)
-                                        } else {
-                                            ui.Reply.Pass
-                                        }
-                                    },
-                                    _ => ui.Reply.Pass,
-                                }
-                            })
-                        }
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
+                                },
+                                _ => ui.Reply.Pass,
+                            }
+                        })
                         if !hide_eval_now && s.board_right_gesture.is_none() {
                             if s.arrow_overlay_id is .Some(aid) {
                                 v.image("arrow_overlay", ui.Size { w: board_px, h: board_px }, aid)
@@ -12373,7 +12392,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 v.key(.Left, ui.Mods { opt: true }, Msg.SheetBack)
                 v.key(.Char('['), ui.Mods { cmd: true }, Msg.SheetBack)
                 if s.confirm_dialog == ConfirmDialogState.None {
-                    v.key(.Char('k'), ui.Mods { cmd: true }, if kind == SheetKind.CommandPalette { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.CommandPalette } })
+                    if s.input_modality == InputModality.PointerDesktop {
+                        v.key(.Char('k'), ui.Mods { cmd: true }, if kind == SheetKind.CommandPalette { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.CommandPalette } })
+                    }
                     v.key(.Char(','), ui.Mods { cmd: true }, if kind == SheetKind.Settings { Msg.CloseSheet } else { Msg.OpenSheet { kind: SheetKind.Settings } })
                     let allow_q = match kind {
                         SheetKind.BoardActions | SheetKind.CommandMenu | SheetKind.Settings | SheetKind.Engines | SheetKind.Appearance | SheetKind.SavedGames => true,
