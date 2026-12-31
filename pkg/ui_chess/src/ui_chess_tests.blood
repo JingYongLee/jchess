@@ -3692,3 +3692,58 @@ test "build_info_fail_closed_defaults_sha_sanitization_and_clipboard_redline" {
     assert restored.build_info.build_type == BuildType.Release
     assert !restored.build_info.show_indicator()
 }
+
+test "phase_b2_exact_document_recovery_corpus_and_save_status" {
+    // Scenario 1: Complex nested sideline + comments + NAGs + [%cal]/[%csl]/[%clk] exact cursor & PGN recovery
+    let app1 = BoardApp.new()
+    let rich_pgn = "[Event \"Corpus Study\"]\n[White \"Alice\"]\n[Black \"Bob\"]\n\n{Intro} 1. e4 $1 {Best [%cal Ge2e4] [%csl Ye4] [%clk 0:04:55]} e5 (1... c5 $5 2. Nf3 d6 3. d4) 2. Nf3 Nc6 *"
+    assert app1.import_pgn(rich_pgn)
+    // Navigate into the nested Sicilian sideline (1... c5 2. Nf3 d6)
+    let target_nid = 0u64
+    let ni = 0u64
+    while ni < app1.tree.nodes.len() {
+        if app1.tree.nodes[ni].san == "d6" {
+            target_nid = ni
+            break
+        }
+        ni = ni + 1u64
+    }
+    assert target_nid > 0u64
+    assert app1.tree.go_to(target_nid)
+    app1.storage_dirty = true
+    assert app1.effective_save_status() == SaveStatus.Pending
+    let expected_fen = app1.current_position().to_fen()
+    let expected_pgn = chess.export_pgn_with_headers(app1.tree, app1.pgn_headers, "*")
+    let snap1 = app1.to_storage_snapshot()
+
+    // Simulated cold kill & relaunch
+    let relaunched1 = BoardApp.new()
+    relaunched1.apply_storage_snapshot(snap1)
+    assert relaunched1.effective_save_status() == SaveStatus.Saved
+    assert !relaunched1.storage_dirty
+    assert relaunched1.current_position().to_fen() == expected_fen
+    assert relaunched1.tree.nodes[relaunched1.tree.cursor].san == "d6"
+    assert chess.export_pgn_with_headers(relaunched1.tree, relaunched1.pgn_headers, "*") == expected_pgn
+
+    // Scenario 2: Chess960 position with empty castling rights preserves chess960 & exact FEN across relaunch
+    let app2 = BoardApp.new()
+    let c960_pgn = "[Variant \"Chess960\"]\n[SetUp \"1\"]\n[FEN \"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1\"]\n\n1. e4 e5 *"
+    assert app2.import_pgn(c960_pgn)
+    assert app2.chess960
+    let fen960 = app2.current_position().to_fen()
+    let snap2 = app2.to_storage_snapshot()
+
+    let relaunched2 = BoardApp.new()
+    relaunched2.apply_storage_snapshot(snap2)
+    assert relaunched2.chess960
+    assert relaunched2.current_position().to_fen() == fen960
+
+    // Scenario 3: SaveStatus.Failed never hides pending dirty state and Msg.RetrySave transitions back to Pending
+    let app3 = BoardApp.new()
+    app3.storage_dirty = true
+    app3.save_status = SaveStatus.Failed { reason: "Local save failed" }
+    assert app3.effective_save_status() == SaveStatus.Failed { reason: "Local save failed" }
+    app3.update(Msg.RetrySave)
+    assert app3.storage_dirty
+    assert app3.effective_save_status() == SaveStatus.Pending
+}

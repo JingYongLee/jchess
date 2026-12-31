@@ -103,6 +103,13 @@ pub enum StatusBanner {
     MatchDisputed
 }
 
+@derive(Eq, Show)
+pub enum SaveStatus {
+    Saved
+    Pending
+    Failed { reason: str }
+}
+
 @derive(Copy, Eq, Show)
 pub enum SheetState {
     Closed
@@ -189,6 +196,7 @@ pub enum Msg {
     StepMaiaElo { delta: i32 }
     ToggleMastersOptIn
     DismissBanner
+    RetrySave
     RequestClipboardImport
     RequestClipboardCopyFen
     RequestCopyPgn
@@ -588,6 +596,7 @@ pub struct BoardApp {
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
     pub cursor_dirty: bool = false
+    pub save_status: SaveStatus = SaveStatus.Saved
     pub cached_pv_san_gen: u64 = 0u64
     pub cached_pv_san: Vec<str> = Vec.new<str>()
     pub cached_pv_san_notation: i18n.MoveNotation = i18n.MoveNotation.Fan
@@ -5930,6 +5939,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.DismissBanner => {
             s.banner = StatusBanner.None
         },
+        Msg.RetrySave => {
+            s.storage_dirty = true
+            s.save_status = SaveStatus.Pending
+        },
         Msg.RequestClipboardImport => {
             if s.tree.nodes.len() > 1u64 {
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.ReplaceImportClipboard }
@@ -9620,6 +9633,15 @@ priv fn draw_two_tab_workspace(
                     v.text("banner_text", banner_msg, kit.text_muted)
                 }
                 v.button_styled("banner_close", "Dismiss", kit.tape_chip, Msg.DismissBanner)
+            }
+        }
+
+        if s.effective_save_status() is SaveStatus.Failed { reason } {
+            v.row("save_fail_banner", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("sf_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("sf_t", reason, kit.text_destructive)
+                }
+                v.button_styled("sf_retry", "Retry", kit.tape_chip, Msg.RetrySave)
             }
         }
 

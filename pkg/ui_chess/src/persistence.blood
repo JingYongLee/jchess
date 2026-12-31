@@ -45,6 +45,7 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
         let game = chess.parse_pgn(snap.pgn)?
         s.pgn_headers = game.headers
         s.tree = game.tree
+        s.chess960 = s.tree.nodes[0u64].pos.chess960
         if !snap.cursor_path.is_empty() {
             if !s.tree.go_to_path_uci(snap.cursor_path) {
                 let _ = s.tree.go_to(snap.cursor_node)
@@ -90,6 +91,8 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.on_position_changed()
     s.refresh_pv_cache()
     s.storage_dirty = false
+    s.cursor_dirty = false
+    s.save_status = SaveStatus.Saved
 }
 
 /// Applies persisted user preferences from SQLite without overwriting the active
@@ -176,14 +179,30 @@ pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Derived persistence state for non-intrusive chrome indicators.
+pub fn BoardApp.effective_save_status(s: BoardApp) -> SaveStatus {
+    if s.save_status is SaveStatus.Failed { .. } {
+        return s.save_status.clone()
+    }
+    if s.storage_dirty || s.cursor_dirty {
+        return SaveStatus.Pending
+    }
+    SaveStatus.Saved
+}
+
 /// Flushes pending state mutations (`MoveTree`, appearance, engine prefs) or cursor-only
 /// navigation updates to SQLite. Safe to call on idle/quit: no-ops when clean.
+/// Never clears dirty flags on a failed SQLite write; surfaces `SaveStatus.Failed`.
 pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
     if s.storage_dirty {
         if s.save_to_db() {
             s.storage_dirty = false
             s.cursor_dirty = false
+            s.save_status = SaveStatus.Saved
             return true
+        }
+        if s.storage_db_path.is_some() {
+            s.save_status = SaveStatus.Failed { reason: "Local save failed" }
         }
         return false
     }
@@ -191,8 +210,10 @@ pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
         if s.storage_db_path is .Some(path) {
             if storage.try_update_session_cursor(path, s.tree.cursor) {
                 s.cursor_dirty = false
+                s.save_status = SaveStatus.Saved
                 return true
             }
+            s.save_status = SaveStatus.Failed { reason: "Local save failed" }
         }
     }
     false
