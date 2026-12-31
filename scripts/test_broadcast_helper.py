@@ -252,9 +252,31 @@ def test_localhost_streaming_and_endpoints() -> None:
         srv.server_close()
 
 
+def test_framer_crlf_split_every_byte_and_double_nl_boundary() -> None:
+    # Codex High reproduced counterexample 1: CRLF split 1 byte per call == whole chunk
+    crlf_bytes = (GAME1_PGN.replace("\n", "\r\n") + "\r\n\r\n\r\n").encode("utf-8")
+    f_whole = dhh.BroadcastPgnStreamFramer()
+    whole = f_whole.feed_bytes(crlf_bytes) + f_whole.finish()
+    assert len(whole) == 1, f"whole CRLF expected 1, got {len(whole)}"
+
+    f_byte = dhh.BroadcastPgnStreamFramer()
+    by_byte: list[str] = []
+    for i in range(len(crlf_bytes)):
+        by_byte.extend(f_byte.feed_bytes(crlf_bytes[i : i + 1]))
+    by_byte.extend(f_byte.finish())
+    assert by_byte == whole, f"byte-by-byte CRLF mismatch: {len(by_byte)} vs {len(whole)}"
+
+    # Codex High reproduced counterexample 2: GAME1 + \n\n + GAME2 + \n\n\n in one chunk == 2 games
+    two_games = (GAME1_PGN + "\n\n" + GAME2_PGN + "\n\n\n").encode("utf-8")
+    f_two = dhh.BroadcastPgnStreamFramer()
+    got_two = f_two.feed_bytes(two_games) + f_two.finish()
+    assert len(got_two) == 2, f"expected 2 games from \\n\\n boundary, got {len(got_two)}"
+
+
 def main() -> int:
     t0 = time.monotonic()
     test_framer_unit()
+    test_framer_crlf_split_every_byte_and_double_nl_boundary()
     test_localhost_streaming_and_endpoints()
     dt = (time.monotonic() - t0) * 1000.0
     print(f"OK: test_broadcast_helper passed ({dt:.0f} ms)")

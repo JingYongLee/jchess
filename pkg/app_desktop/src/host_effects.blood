@@ -288,6 +288,7 @@ priv struct DesktopBroadcastStream {
     pub stream_gen: u64
     pub round_id: str
     pub next_seq: u64
+    pub eof_reached: bool = false
 }
 
 /// Bounded non-blocking worker pool (one slot per network/OAuth lane) backed by `std.sys.spawn_io`.
@@ -863,9 +864,8 @@ priv fn poll_broadcast_stream(
     // 2. Non-blocking stdout drain with bounded per-frame budget (up to 8 frames per tick)
     let cur = std.mem.replace(mut jobs.broadcast_stream, .None)
     let .Some(st) = move cur else { return changed }
-    let eof = false
     let reads = 0u32
-    while reads < 8u32 {
+    while reads < 8u32 && !st.eof_reached {
         st.buf.clear()
         let n_opt: Option<u64> = try {
             .Some(st.child.read_stdout_within(mut st.buf, 0u64)?)
@@ -877,7 +877,7 @@ priv fn poll_broadcast_stream(
         match n_opt {
             .None => { break },
             .Some(0u64) => {
-                eof = true
+                st.eof_reached = true
                 break
             },
             .Some(_) => {
@@ -959,7 +959,9 @@ priv fn poll_broadcast_stream(
         }
     }
 
-    if eof || stream_closed_by_frame {
+    // Slice A: drain ALL complete buffered lines before tearing down on physical EOF (prevents burst-EOF loss)
+    let has_more_lines = st.acc.contains("\n")
+    if stream_closed_by_frame || (st.eof_reached && !has_more_lines) {
         let DesktopBroadcastStream { child, session_epoch, stream_gen, round_id, next_seq, .. } = move st
         child.abort()
         if !stream_closed_by_frame {
@@ -1082,7 +1084,23 @@ priv fn poll_raw_slot(mut slot: Option<AsyncHelperJob>, now_ns: u64) -> Option<s
 }
 
 priv fn pgn_is_ongoing(pgn: str) -> bool {
-    if pgn.contains("[Result \"1-0\"]") || pgn.contains("[Result \"0-1\"]") || pgn.contains("[Result \"1/2-1/2\"]") {
+    if pgn.contains("[Result \"1-0\"]")
+        || pgn.contains("[Result \"0-1\"]")
+        || pgn.contains("[Result \"1/2-1/2\"]")
+        || pgn.contains("[Result \"½-½\"]")
+    {
+        return false
+    }
+    let trimmed = pgn.trim()
+    if trimmed.ends_with(" 1-0")
+        || trimmed.ends_with(" 0-1")
+        || trimmed.ends_with(" 1/2-1/2")
+        || trimmed.ends_with(" ½-½")
+        || trimmed.ends_with("\n1-0")
+        || trimmed.ends_with("\n0-1")
+        || trimmed.ends_with("\n1/2-1/2")
+        || trimmed.ends_with("\n½-½")
+    {
         return false
     }
     true

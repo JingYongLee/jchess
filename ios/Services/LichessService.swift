@@ -530,8 +530,15 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
                 return
             }
             guard http.statusCode == 200,
-                  let data,
-                  let pgn = String(data: data, encoding: .utf8),
+                  let data else {
+                onResult("CLIP_ERR|FETCH")
+                return
+            }
+            if data.count > 2 * 1024 * 1024 {
+                onResult("CLIP_ERR|TOO_LARGE")
+                return
+            }
+            guard let pgn = String(data: data, encoding: .utf8),
                   ClipboardClassifier.isValidPgnBody(pgn) else {
                 onResult("CLIP_ERR|FETCH")
                 return

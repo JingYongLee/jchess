@@ -4623,3 +4623,55 @@ test "diagnostic_invariant_reporter_36000_frame_60hz_flood_and_session_cap" {
     app2.set_crash_consent_opted_out()
     assert app2.diag_budget.total_sent == 5u32
 }
+
+test "broadcast_slices_a_b_c_clocks_windows_and_compact_dismiss" {
+    // 1. Slice A: REST clock - thinkTime normalized ONCE (60,000 cs - 12s think - 5s elapsed = 58,300 cs)
+    let row = BroadcastBoardRow {
+        board_num: 1u32,
+        board_id: "b1",
+        white_name: "Carlsen",
+        black_name: "Gukesh",
+        white_clock_cs: 60_000i64,
+        black_clock_cs: 60_000i64,
+        status: "*",
+        white_to_move: true,
+        think_time_s: 12i64,
+        anchored_at_ns: 10_000_000_000u64,
+    }
+    let meta = BroadcastActiveMeta.from_row("r1", row)
+    assert meta.white_clock_cs == 58_800i64
+    assert meta.think_time_s == 0i64
+    assert meta.clock_state == BroadcastClockState.Running
+    assert meta.display_clock_cs(true, 15_000_000_000u64) == 58_300i64
+    assert meta.display_clock_cs(false, 15_000_000_000u64) == 60_000i64
+
+    // 2. Slice A: 2-part fractional clock `0:09.5` -> 950 cs (not 900 cs)
+    assert parse_pgn_clk_to_cs("0:09.5") == 950i64
+    assert parse_pgn_clk_to_cs("1:30:00.25") == 540_025i64
+
+    // 3. Slice C: 103-board Swiss window steps cleanly across pages 0 -> 20 -> 40 -> 100
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    app.viewport_w = 1150.0
+    app.sheet = SheetState.Open { kind: SheetKind.BroadcastBrowser }
+    app.broadcast.nav = BroadcastNav.RoundBoards { tour_id: "t1", tour_slug: "t1", tour_name: "Swiss", round_id: "r1", round_slug: "r1", round_name: "Round 1" }
+    let bi = 1u32
+    while bi <= 103u32 {
+        app.broadcast.boards.push(BroadcastBoardRow {
+            board_num: bi,
+            board_id: "b${bi}",
+            white_name: "W${bi}",
+            black_name: "B${bi}",
+        })
+        bi = bi + 1u32
+    }
+    app.update(Msg.BroadcastStepBoardPage { delta: 2i32 })
+    assert app.broadcast.board_page_offset == 40u64
+    app.update(Msg.BroadcastStepBoardPage { delta: 10i32 })
+    assert app.broadcast.board_page_offset == 100u64
+
+    // 4. Slice A: selecting a board in compact <1280dp mode auto-dismisses BroadcastBrowser sheet
+    app.update(Msg.BroadcastSelectBoard { index: 0u64 })
+    assert app.sheet == SheetState.Closed
+    assert app.broadcast.session is BroadcastSession.LoadingBoard { .. }
+}

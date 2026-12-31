@@ -569,9 +569,34 @@ class BroadcastPgnStreamFramer:
     per read, and rejects truncated EOF fragments.
     """
 
+    MAX_PGN_BYTES = 1_048_576
+
     def __init__(self) -> None:
         self._dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buf = ""
+        self._pending_cr = False
+
+    def _append_normalized(self, text: str) -> None:
+        if not text:
+            return
+        if self._pending_cr:
+            self._pending_cr = False
+            if text.startswith("\n"):
+                # Previous chunk ended in \r and this starts with \n -> single \n already emitted
+                text = text[1:]
+        if not text:
+            return
+        if text.endswith("\r"):
+            self._pending_cr = True
+            text = text[:-1]
+            norm = text.replace("\r\n", "\n").replace("\r", "\n") + "\n"
+        else:
+            norm = text.replace("\r\n", "\n").replace("\r", "\n")
+        self._buf += norm
+        if len(self._buf) > self.MAX_PGN_BYTES:
+            # Drop oversized corrupt prefix cleanly to next double newline
+            cut = self._buf.find("\n\n")
+            self._buf = self._buf[cut + 2 :] if cut != -1 else ""
 
     def feed_bytes(self, chunk: bytes) -> list[str]:
         if not chunk:
@@ -579,13 +604,14 @@ class BroadcastPgnStreamFramer:
         text = self._dec.decode(chunk, final=False)
         if not text:
             return []
-        self._buf += text.replace("\r\n", "\n").replace("\r", "\n")
+        self._append_normalized(text)
         return self._drain_complete()
 
     def finish(self) -> list[str]:
         tail = self._dec.decode(b"", final=True)
         if tail:
-            self._buf += tail.replace("\r\n", "\n").replace("\r", "\n")
+            self._append_normalized(tail)
+        self._pending_cr = False
         out = self._drain_complete()
         rem = self._buf.strip()
         self._buf = ""
@@ -603,23 +629,30 @@ class BroadcastPgnStreamFramer:
             if not self._buf:
                 break
             sep_idx = self._buf.find("\n\n\n")
-            if sep_idx != -1:
+            # Also detect a new game starting after `\n\n[` (when preceding text already has `\n\n`)
+            hdr_idx = -1
+            search_from = 0
+            while True:
+                cand_hdr = self._buf.find("\n\n[", search_from)
+                if cand_hdr == -1:
+                    break
+                if "\n\n" in self._buf[:cand_hdr]:
+                    hdr_idx = cand_hdr
+                    break
+                search_from = cand_hdr + 2
+            # Always consume the EARLIEST valid boundary so `\n\n`-separated games never merge!
+            if sep_idx != -1 and (hdr_idx == -1 or sep_idx <= hdr_idx):
                 cand = self._buf[:sep_idx].strip()
                 self._buf = self._buf[sep_idx + 3 :]
                 if cand and _is_complete_pgn_game(cand):
                     out.append(cand)
                 continue
-            # Also detect a new game starting after `\n\n[` (handles 2-newline game boundaries)
-            hdr_boundary = self._buf.find("\n\n[")
-            if hdr_boundary != -1:
-                # Only treat as next-game boundary if the preceding text already contains movetext
-                prefix = self._buf[:hdr_boundary]
-                if "\n\n" in prefix:
-                    cand = prefix.strip()
-                    self._buf = self._buf[hdr_boundary + 2 :]
-                    if cand and _is_complete_pgn_game(cand):
-                        out.append(cand)
-                    continue
+            if hdr_idx != -1:
+                cand = self._buf[:hdr_idx].strip()
+                self._buf = self._buf[hdr_idx + 2 :]
+                if cand and _is_complete_pgn_game(cand):
+                    out.append(cand)
+                continue
             # Emit immediately if the current single game already ends with a result + double newline
             if self._buf.endswith("\n\n") and _is_complete_pgn_game(self._buf):
                 cand = self._buf.strip()
@@ -909,6 +942,21 @@ def cmd_broadcast_round_pgn(round_id: str, board_id: str = "") -> str:
     safe_board = _safe_slug(board_id)
     if not safe_id:
         return ""
+    # Slice A: prefer bounded single-board study/chapter PGN read over downloading the entire round PGN
+    if safe_board:
+        s_code, s_body, s_retry = _bc_http_get_with_retry(
+            f"{_lichess_base_url()}/api/study/{safe_id}/{safe_board}.pgn?clocks=true&comments=true",
+            accept="application/x-chess-pgn",
+        )
+        if s_code == 429:
+            return f"BC_ERR|429|{s_retry}"
+        if s_code == -1:
+            return "BC_ERR|OFFLINE"
+        if s_code == 200 and s_body.strip():
+            s_games = _split_pgn_games(s_body)
+            if s_games:
+                return s_games[0]
+            return s_body.strip()
     code, body, retry_s = _bc_http_get_with_retry(
         f"{_lichess_base_url()}/api/broadcast/round/{safe_id}.pgn",
         accept="application/x-chess-pgn",

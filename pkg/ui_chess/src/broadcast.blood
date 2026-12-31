@@ -85,8 +85,18 @@ pub fn BroadcastLinkState.is_live_or_connecting(l: BroadcastLinkState) -> bool {
     l is BroadcastLinkState.Connecting | BroadcastLinkState.Live { .. }
 }
 
+/// Canonical clock state for the selected broadcast board (Unknown | Estimated | Running | Final).
+@derive(Copy, Eq, Hash, Show)
+pub enum BroadcastClockState {
+    Unknown
+    Estimated
+    Running
+    Final
+}
+
 /// Active-board player & clock metadata stored independently of `BroadcastState.boards`
 /// so browsing other rounds or tournaments never wipes the active board's player headers.
+/// REST `clock - thinkTime` is normalized ONCE at receipt so elapsed is subtracted cleanly.
 pub struct BroadcastActiveMeta {
     pub round_id: str
     pub board_id: str
@@ -102,24 +112,47 @@ pub struct BroadcastActiveMeta {
     pub white_to_move: bool = true
     pub think_time_s: i64 = 0i64
     pub anchored_at_ns: u64 = 0u64
+    pub clock_state: BroadcastClockState = BroadcastClockState.Unknown
 }
 
 pub fn BroadcastActiveMeta.from_row(round_id: str, row: BroadcastBoardRow) -> BroadcastActiveMeta {
+    // Normalize REST `clock - thinkTime` ONCE at receipt for the active mover (clamp at 0, preserve unknown -1)
+    let think_cs = if row.think_time_s > 0i64 { row.think_time_s * 100i64 } else { 0i64 }
+    let w_cs = if row.white_clock_cs >= 0i64 && row.status == "*" && row.white_to_move {
+        let adj = row.white_clock_cs - think_cs
+        if adj < 0i64 { 0i64 } else { adj }
+    } else {
+        row.white_clock_cs
+    }
+    let b_cs = if row.black_clock_cs >= 0i64 && row.status == "*" && !row.white_to_move {
+        let adj = row.black_clock_cs - think_cs
+        if adj < 0i64 { 0i64 } else { adj }
+    } else {
+        row.black_clock_cs
+    }
+    let cs_state = if row.status != "*" {
+        BroadcastClockState.Final
+    } else if w_cs < 0i64 && b_cs < 0i64 {
+        BroadcastClockState.Unknown
+    } else {
+        BroadcastClockState.Running
+    }
     BroadcastActiveMeta {
         round_id: round_id.clone(),
         board_id: row.board_id.clone(),
         white_name: row.white_name.clone(),
         white_title: row.white_title.clone(),
         white_elo: row.white_elo,
-        white_clock_cs: row.white_clock_cs,
+        white_clock_cs: w_cs,
         black_name: row.black_name.clone(),
         black_title: row.black_title.clone(),
         black_elo: row.black_elo,
-        black_clock_cs: row.black_clock_cs,
+        black_clock_cs: b_cs,
         status: row.status.clone(),
         white_to_move: row.white_to_move,
-        think_time_s: row.think_time_s,
+        think_time_s: 0i64,
         anchored_at_ns: row.anchored_at_ns,
+        clock_state: cs_state,
     }
 }
 
@@ -128,16 +161,19 @@ pub fn BroadcastActiveMeta.display_clock_cs(m: BroadcastActiveMeta, for_white: b
     if base_cs < 0i64 {
         return -1i64
     }
-    if m.status != "*" || m.white_to_move != for_white {
+    if m.status != "*"
+        || m.white_to_move != for_white
+        || m.clock_state == BroadcastClockState.Final
+        || m.clock_state == BroadcastClockState.Unknown
+    {
         return base_cs
     }
-    let think_cs = if m.think_time_s > 0i64 { m.think_time_s * 100i64 } else { 0i64 }
     let elapsed_cs: i64 = if m.anchored_at_ns > 0u64 && now_ns > m.anchored_at_ns {
         ((now_ns - m.anchored_at_ns) / 10_000_000u64).to_i64()
     } else {
         0i64
     }
-    let rem = base_cs - think_cs - elapsed_cs
+    let rem = base_cs - elapsed_cs
     if rem < 0i64 { 0i64 } else { rem }
 }
 
@@ -220,6 +256,7 @@ pub struct BroadcastState {
     pub round_gen: u64 = 0u64
     pub board_gen: u64 = 0u64
     pub live_gen: u64 = 0u64
+    pub board_page_offset: u64 = 0u64
     pub last_live_seq: u64 = 0u64
     pub stale_drops: u64 = 0u64
     pub link: BroadcastLinkState = BroadcastLinkState.Idle

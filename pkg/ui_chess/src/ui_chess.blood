@@ -287,6 +287,7 @@ pub enum Msg {
     BroadcastSearchChanged { query: str }
     BroadcastSearchEdit { value: str, rev: u64, anchor: u64, caret: u64 }
     BroadcastStepRoundWindow { delta: i32 }
+    BroadcastStepBoardPage { delta: i32 }
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
     EditorToggle960
@@ -1944,7 +1945,7 @@ pub fn BoardApp.apply_explorer_response(mut s: BoardApp, req_gen: u64, payload: 
                     pv_uci.push(tok.clone())
                 }
             }
-            if !pv_uci.is_empty() {
+            if !pv_uci.is_empty() && !s.broadcast.is_active() && !s.is_analysis_suppressed() {
                 let sc = engine.Score.Cp { white_cp: cp }
                 let pv_line = engine.PvLine {
                     rank: 1u32,
@@ -4356,7 +4357,17 @@ pub fn parse_pgn_clk_to_cs(clk_str: str) -> i64 {
         if m < 0i64 || s_val < 0i64 {
             return -1i64
         }
-        return (m * 60i64 + s_val) * 100i64
+        let frac_cs: i64 = if sec_f.len() >= 2u64 && !sec_f[1u64].is_empty() {
+            let f_raw = sec_f[1u64]
+            if f_raw.len() == 1u64 {
+                (std.num.parse_i64(f_raw) ?? 0i64) * 10i64
+            } else {
+                std.num.parse_i64(f_raw[0u64..2u64].clone()) ?? 0i64
+            }
+        } else {
+            0i64
+        }
+        return ((m * 60i64 + s_val) * 100i64) + frac_cs
     }
     -1i64
 }
@@ -4758,6 +4769,10 @@ pub fn BoardApp.apply_broadcast_stream_game(
     let is_ongoing = status_s == "*"
     s.sync_broadcast_board_row_from_game(req.round_id.clone(), req.board_id.clone(), game, now_ns)
 
+    // Slice A: never merge a live stream frame into the previous board's MoveTree while LoadingBoard is pending!
+    if s.broadcast.session is BroadcastSession.LoadingBoard { .. } {
+        return true
+    }
     let is_selected = match s.broadcast.active_board_key() {
         .Some((arid, abid)) => arid == req.round_id && abid == req.board_id,
         .None => false,
@@ -7723,6 +7738,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     _ => "",
                 }
                 if !rid.is_empty() && !bid.is_empty() {
+                    // Slice A: auto-dismiss compact <1280dp BroadcastBrowser sheet on selection
+                    if s.viewport_w < 1280.0 && s.sheet == (SheetState.Open { kind: SheetKind.BroadcastBrowser }) {
+                        s.close_all_sheets()
+                    }
                     let req = s.enter_broadcast_board(rid.clone(), bid.clone())
                     s.push_effect(HostEffect.FetchBroadcastBoardPgn {
                         round_id: rid,
@@ -7789,6 +7808,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.broadcast.round_page_offset = next.to_u64()
             } else {
                 s.broadcast.round_page_offset = 0u64
+            }
+        },
+        Msg.BroadcastStepBoardPage { delta } => {
+            let page_sz = 20i64
+            let total_b = s.broadcast.boards.len().to_i64()
+            if total_b > page_sz {
+                let max_off = ((total_b - 1i64) / page_sz) * page_sz
+                let next = std.num.clamp(s.broadcast.board_page_offset.to_i64() + (delta.to_i64() * page_sz), 0i64, max_off)
+                s.broadcast.board_page_offset = next.to_u64()
+            } else {
+                s.broadcast.board_page_offset = 0u64
             }
         },
         Msg.RequestTablebaseQuery => {
