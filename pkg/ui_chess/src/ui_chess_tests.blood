@@ -3822,3 +3822,51 @@ test "phase_b3_bounded_redacted_diagnostic_trace_export" {
     assert app.host_effects.len() == 1u64
     assert app.host_effects[0u64] is HostEffect.CopyBuildInfo { text } && text.contains("[fold]")
 }
+
+test "board_display_options_defaults_toggles_square_style_and_persistence" {
+    let app = BoardApp.new()
+    // 1. All 4 toggles default to true (zero VRT golden churn)
+    assert app.show_coords
+    assert app.show_last_move
+    assert app.show_legal_moves
+    assert app.show_move_badges
+
+    // 2. square_highlight_layer suppresses last-move tint when show_last_move == false while preserving selected & premove
+    assert app.import_pgn("1. e4 *")
+    app.update(Msg.StepForward)
+    let e2 = chess.Square { file: 4u8, rank: 1u8 }
+    let e4 = chess.Square { file: 4u8, rank: 3u8 }
+    assert square_highlight_layer(app, e4) == 1u8
+    assert square_highlight_layer(app, e2) == 1u8
+    app.update(Msg.ToggleShowLastMove)
+    assert !app.show_last_move
+    assert app.storage_dirty
+    assert square_highlight_layer(app, e4) == 0u8
+    assert square_highlight_layer(app, e2) == 0u8
+    // Selected & premove highlights MUST remain active even when show_last_move == false
+    app.interaction = BoardInteraction.Selected { sq: e4 }
+    assert square_highlight_layer(app, e4) == 2u8
+    app.play.premove = .Some(Premove { from: e2, to: e4 })
+    assert square_highlight_layer(app, e2) == 3u8
+
+    // 3. Flip all 4 toggles to false and verify both storage snapshot & AppSnapshot JSON round-trips
+    app.update(Msg.ToggleShowCoords)
+    app.update(Msg.ToggleShowLegalMoves)
+    app.update(Msg.ToggleShowMoveBadges)
+    assert !app.show_coords && !app.show_last_move && !app.show_legal_moves && !app.show_move_badges
+
+    let ssnap = app.to_storage_snapshot()
+    assert !ssnap.show_coords && !ssnap.show_last_move && !ssnap.show_legal_moves && !ssnap.show_move_badges
+    let from_db = BoardApp.new()
+    from_db.apply_storage_snapshot(ssnap)
+    assert !from_db.show_coords && !from_db.show_last_move && !from_db.show_legal_moves && !from_db.show_move_badges
+
+    let json_bytes = app.encode_snapshot()
+    let from_json = BoardApp.restore_snapshot(json_bytes.view_of())
+    assert !from_json.show_coords && !from_json.show_last_move && !from_json.show_legal_moves && !from_json.show_move_badges
+
+    // 4. Legacy AppSnapshot JSON missing the 4 keys MUST default all 4 to true
+    let legacy_json = std.bytes.of_str("{\"pgn\":\"1. e4 *\",\"cursor_node\":1}")
+    let from_legacy = BoardApp.restore_snapshot(legacy_json.view_of())
+    assert from_legacy.show_coords && from_legacy.show_last_move && from_legacy.show_legal_moves && from_legacy.show_move_badges
+}

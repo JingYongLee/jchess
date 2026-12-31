@@ -163,6 +163,10 @@ pub enum Msg {
     CyclePieceTheme
     ToggleReducedMotion
     ToggleSurfaceMode
+    ToggleShowCoords
+    ToggleShowLastMove
+    ToggleShowLegalMoves
+    ToggleShowMoveBadges
     SetSurfaceMode { mode: SurfaceMode }
     SelectSettingsCategory { cat: u8 }
     PaletteSetQuery { value: str, rev: u64, anchor: u64, caret: u64 }
@@ -523,6 +527,10 @@ pub struct BoardApp {
     pub analysis_inbox: AnalysisInbox = AnalysisInbox.new()
     pub live_analysis: LiveAnalysisState = LiveAnalysisState.empty()
     pub show_arrows: bool = true
+    pub show_coords: bool = true
+    pub show_last_move: bool = true
+    pub show_legal_moves: bool = true
+    pub show_move_badges: bool = true
     pub show_threat: bool = false
     pub engine_paused: bool = false
     pub active_engine_id: str = "stockfish"
@@ -5617,6 +5625,22 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             s.storage_dirty = true
         },
+        Msg.ToggleShowCoords => {
+            s.show_coords = !s.show_coords
+            s.storage_dirty = true
+        },
+        Msg.ToggleShowLastMove => {
+            s.show_last_move = !s.show_last_move
+            s.storage_dirty = true
+        },
+        Msg.ToggleShowLegalMoves => {
+            s.show_legal_moves = !s.show_legal_moves
+            s.storage_dirty = true
+        },
+        Msg.ToggleShowMoveBadges => {
+            s.show_move_badges = !s.show_move_badges
+            s.storage_dirty = true
+        },
         Msg.SetSurfaceMode { mode } => {
             s.surface_mode = mode
             s.storage_dirty = true
@@ -9088,24 +9112,37 @@ priv struct BoardSquareStyles {
     pub piece_black: ui.StyleId
 }
 
-priv fn square_style_id(st: BoardSquareStyles, s: BoardApp, sq: chess.Square) -> ui.StyleId {
-    let is_light = square_is_light(sq)
+/// Classifies the active square highlight layer (0=plain, 1=last-move, 2=selected, 3=premove).
+/// `show_last_move == false` suppresses only layer 1 while preserving selection and premoves.
+priv fn square_highlight_layer(s: BoardApp, sq: chess.Square) -> u8 {
     if s.play.premove is .Some(pm) {
         if pm.from == sq || pm.to == sq {
-            return if is_light { st.premove_light } else { st.premove_dark }
+            return 3u8
         }
     }
     if s.interaction.selected_square() is .Some(sel) {
         if sel == sq {
-            return st.selected
+            return 2u8
         }
     }
-    if s.tree.nodes[s.tree.cursor].mv is .Some(lm) {
-        if lm.from == sq || lm.to == sq {
-            return if is_light { st.last_light } else { st.last_dark }
+    if s.show_last_move {
+        if s.tree.nodes[s.tree.cursor].mv is .Some(lm) {
+            if lm.from == sq || lm.to == sq {
+                return 1u8
+            }
         }
     }
-    if is_light { st.light } else { st.dark }
+    0u8
+}
+
+priv fn square_style_id(st: BoardSquareStyles, s: BoardApp, sq: chess.Square) -> ui.StyleId {
+    let is_light = square_is_light(sq)
+    match square_highlight_layer(s, sq) {
+        3u8 => if is_light { st.premove_light } else { st.premove_dark },
+        2u8 => st.selected,
+        1u8 => if is_light { st.last_light } else { st.last_dark },
+        _ => if is_light { st.light } else { st.dark },
+    }
 }
 
 priv fn status_text(s: BoardApp, pos: chess.Position) -> str {
@@ -10549,15 +10586,19 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     } else {
         .None
     }
-    let legal_targets: Vec<chess.Square> = match s.interaction.selected_square() {
-        .Some(sel) => {
-            if !s.play.is_human_turn(pos.side) && play_capabilities(s).can_premove {
-                premove_targets(pos, sel, s.play.human_side)
-            } else {
-                s.legal_targets_for(sel)
-            }
-        },
-        .None => Vec.new<chess.Square>(),
+    let legal_targets: Vec<chess.Square> = if s.show_legal_moves {
+        match s.interaction.selected_square() {
+            .Some(sel) => {
+                if !s.play.is_human_turn(pos.side) && play_capabilities(s).can_premove {
+                    premove_targets(pos, sel, s.play.human_side)
+                } else {
+                    s.legal_targets_for(sel)
+                }
+            },
+            .None => Vec.new<chess.Square>(),
+        }
+    } else {
+        Vec.new<chess.Square>()
     }
 
     let bg_style = kit.bg
@@ -11073,12 +11114,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
                                                 }
                                             }
-                                            if sq_px >= 30.0 && col_i == 0u64 {
+                                            if s.show_coords && sq_px >= 30.0 && col_i == 0u64 {
                                                 v.row("rk_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
                                                     v.text("rk_t", rank_chars[rank.to_u64()], coord_st)
                                                 }
                                             }
-                                            if sq_px >= 30.0 && row_i == 7u64 {
+                                            if s.show_coords && sq_px >= 30.0 && row_i == 7u64 {
                                                 let fl_pad = if col_i == 7u64 {
                                                     ui.Insets { top: 2.0, right: 5.5, bottom: 3.5, left: 2.5 }
                                                 } else {
@@ -11115,7 +11156,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
                                                 }
                                             }
-                                            if !fx_badge_glyph.is_empty() && last_dest_sq == .Some(sq) {
+                                            if s.show_move_badges && !fx_badge_glyph.is_empty() && last_dest_sq == .Some(sq) {
                                                 v.row("mq_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(1.5) }) { mut v =>
                                                     v.row("mq_b", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: fx_badge_style }) { mut v =>
                                                         v.text("mq_t", fx_badge_glyph, fx_badge_tx)
@@ -11472,12 +11513,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("threat_tint", ui.Box { w: .Fill, h: .Fill, style: threat_tint_style })
                                                 }
                                             }
-                                            if sq_px >= 30.0 && col_i == 0u64 {
+                                            if s.show_coords && sq_px >= 30.0 && col_i == 0u64 {
                                                 v.row("rk_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.xy(2.5, 2.0) }) { mut v =>
                                                     v.text("rk_t", rank_chars[rank.to_u64()], coord_st)
                                                 }
                                             }
-                                            if sq_px >= 30.0 && row_i == 7u64 {
+                                            if s.show_coords && sq_px >= 30.0 && row_i == 7u64 {
                                                 let fl_pad = if col_i == 7u64 {
                                                     ui.Insets { top: 2.0, right: 5.5, bottom: 3.5, left: 2.5 }
                                                 } else {
@@ -11514,7 +11555,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     v.rect("hint", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot_style })
                                                 }
                                             }
-                                            if !fx_badge_glyph.is_empty() && last_dest_sq == .Some(sq) {
+                                            if s.show_move_badges && !fx_badge_glyph.is_empty() && last_dest_sq == .Some(sq) {
                                                 v.row("mq_c", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(1.5) }) { mut v =>
                                                     v.row("mq_b", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: fx_badge_style }) { mut v =>
                                                         v.text("mq_t", fx_badge_glyph, fx_badge_tx)
@@ -12341,6 +12382,17 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.button_styled("pt_regent", "Regent", if s.piece_theme == assets_svg.PieceTheme.Regent { kit.base.selected_card } else { kit.btn_default }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Regent })
                                 v.button_styled("pt_pebble", "Pebble", if s.piece_theme == assets_svg.PieceTheme.Pebble { kit.base.selected_card } else { kit.btn_default }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Pebble })
                                 v.button_styled("pt_vertex", "Vertex", if s.piece_theme == assets_svg.PieceTheme.Vertex { kit.base.selected_card } else { kit.btn_default }, Msg.SetPieceTheme { theme: assets_svg.PieceTheme.Vertex })
+                            }
+                            let app_loc = kit.base.locale
+                            v.text("bd_lbl", i18n.t_settings(app_loc, i18n.SettingsKey.BoardDisplay), kit.text_side_muted)
+                            v.col("app_disp_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
+                                draw_toggle_row(mut v, kit, "bd_coords", i18n.t_settings(app_loc, i18n.SettingsKey.ShowCoords), s.show_coords, Msg.ToggleShowCoords)
+                                v.rect("bd_s1", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                                draw_toggle_row(mut v, kit, "bd_last", i18n.t_settings(app_loc, i18n.SettingsKey.ShowLastMove), s.show_last_move, Msg.ToggleShowLastMove)
+                                v.rect("bd_s2", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                                draw_toggle_row(mut v, kit, "bd_legal", i18n.t_settings(app_loc, i18n.SettingsKey.ShowLegalMoves), s.show_legal_moves, Msg.ToggleShowLegalMoves)
+                                v.rect("bd_s3", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_sep })
+                                draw_toggle_row(mut v, kit, "bd_badges", i18n.t_settings(app_loc, i18n.SettingsKey.ShowMoveBadges), s.show_move_badges, Msg.ToggleShowMoveBadges)
                             }
                         },
                         SheetKind.Variations => {
