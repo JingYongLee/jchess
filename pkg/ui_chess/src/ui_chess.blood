@@ -603,6 +603,12 @@ pub struct BoardApp {
     pub cached_pv_san_locale: i18n.Locale = i18n.Locale.En
     pub cached_maia_san_gen: u64 = 0u64
     pub cached_maia_san: Vec<str> = Vec.new<str>()
+    pub move_list_content_rev: u64 = 0u64
+    pub cached_move_labels_rev: u64 = 0u64
+    pub cached_move_labels_locale: i18n.Locale = i18n.Locale.En
+    pub cached_move_labels_notation: i18n.MoveNotation = i18n.MoveNotation.Fan
+    pub cached_move_display: Vec<str> = Vec.new<str>()
+    pub cached_move_spoken: Vec<str> = Vec.new<str>()
     pub locale_override: Option<i18n.Locale> = .None
     pub system_locale: i18n.Locale = i18n.Locale.En
     pub move_notation: i18n.MoveNotation = i18n.MoveNotation.Fan
@@ -2080,7 +2086,8 @@ priv fn on_cursor_navigated(mut s: BoardApp) {
         s.tablebase = TablebaseState.Idle
     }
     if !s.broadcast.is_active() {
-        s.cursor_dirty = true
+        s.refresh_move_label_cache()
+    s.cursor_dirty = true
     } else {
         s.sync_broadcast_cursor_mode()
     }
@@ -2103,6 +2110,7 @@ priv fn BoardApp.clear_node_evals(mut s: BoardApp) {
     s.node_eval_wdl.clear()
     s.node_eval_bound.clear()
     s.node_eval_depth.clear()
+    s.move_list_content_rev = s.move_list_content_rev + 1u64
 }
 
 pub fn BoardApp.record_node_eval_meta(
@@ -3082,8 +3090,88 @@ pub fn BoardApp.fmt_move_spoken(s: BoardApp, san: str) -> str {
     i18n.format_san_spoken(san, s.active_locale())
 }
 
-/// Rebuilds cached PV and Maia-2 display SANs after a locale or notation-mode change.
+/// Returns true iff the per-node localized display & spoken move-label cache matches
+/// the current tree revision, node count, active locale, and move notation mode.
+pub fn BoardApp.move_label_cache_is_warm(s: BoardApp) -> bool {
+    s.cached_move_display.len() == s.tree.nodes.len()
+        && s.cached_move_spoken.len() == s.tree.nodes.len()
+        && s.cached_move_labels_rev == s.move_list_content_rev
+        && s.cached_move_labels_locale == s.active_locale()
+        && s.cached_move_labels_notation == s.move_notation
+}
+
+/// Rebuilds the per-node localized display & spoken move-label cache only when
+/// `(move_list_content_rev, nodes.len(), active_locale(), move_notation)` changes.
+pub fn BoardApp.refresh_move_label_cache(mut s: BoardApp) {
+    if s.move_label_cache_is_warm() {
+        return
+    }
+    let n = s.tree.nodes.len()
+    let loc = s.active_locale()
+    let mode = s.move_notation
+    let disp = Vec.with_capacity<str>(n)
+    let spok = Vec.with_capacity<str>(n)
+    let i = 0u64
+    while i < n {
+        let san = s.tree.nodes[i].san
+        if san.is_empty() {
+            disp.push("")
+            spok.push("")
+        } else {
+            disp.push(i18n.format_san_display(san, loc, mode))
+            spok.push(i18n.format_san_spoken(san, loc))
+        }
+        i = i + 1u64
+    }
+    s.cached_move_display = move disp
+    s.cached_move_spoken = move spok
+    s.cached_move_labels_rev = s.move_list_content_rev
+    s.cached_move_labels_locale = loc
+    s.cached_move_labels_notation = mode
+}
+
+/// O(1) cached localized display label for move node `nid` (falls back if cache is cold).
+pub fn BoardApp.cached_move_san(s: BoardApp, nid: u64) -> str {
+    if nid < s.cached_move_display.len() && s.move_label_cache_is_warm() {
+        return s.cached_move_display[nid].clone()
+    }
+    if nid < s.tree.nodes.len() {
+        return s.fmt_move(s.tree.nodes[nid].san)
+    }
+    ""
+}
+
+/// O(1) cached spoken screen-reader label for move node `nid` (falls back if cache is cold).
+pub fn BoardApp.cached_move_spoken_label(s: BoardApp, nid: u64) -> str {
+    if nid < s.cached_move_spoken.len() && s.move_label_cache_is_warm() {
+        return s.cached_move_spoken[nid].clone()
+    }
+    if nid < s.tree.nodes.len() {
+        return s.fmt_move_spoken(s.tree.nodes[nid].san)
+    }
+    ""
+}
+
+/// Computes a bounded `[start, end)` visible row window centered around `active_row`
+/// for long move lists while keeping short games (`total_rows <= max_visible`) unwindowed.
+pub fn compute_virtual_row_window(total_rows: u64, active_row: u64, max_visible: u64) -> (u64, u64) {
+    if max_visible == 0u64 || total_rows <= max_visible {
+        return (0u64, total_rows)
+    }
+    let clamped_active = if active_row >= total_rows { total_rows - 1u64 } else { active_row }
+    let half = max_visible / 2u64
+    let start = if clamped_active > half { clamped_active - half } else { 0u64 }
+    let end = start + max_visible
+    if end > total_rows {
+        end = total_rows
+        start = total_rows - max_visible
+    }
+    (start, end)
+}
+
+/// Rebuilds cached PV, Maia-2, and move-list display SANs after a locale or notation-mode change.
 pub fn BoardApp.refresh_pv_cache(mut s: BoardApp) {
+    s.refresh_move_label_cache()
     let pos = s.current_position()
     let pv_sans = Vec.with_capacity<str>(s.live_analysis.pvs.len())
     let psi = 0u64
@@ -4365,6 +4453,7 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
         s.active_game_tab = last
     }
     s.storage_dirty = true
+    s.refresh_move_label_cache()
     s.cursor_dirty = true
     true
 }
@@ -9173,7 +9262,7 @@ pub fn collect_tree_rows(tree: chess.MoveTree, s: BoardApp) -> Vec<TreeRow> {
                 }
             }
             let badge = if !nag_str.is_empty() { nag_str } else if depth == 0u32 { review_badge_for_ply(s, cur_p) } else { "" }
-            let base_lbl = format_ply_san(cur_p, s.fmt_move(tree.nodes[cur_n].san), first_in_row && force_first)
+            let base_lbl = format_ply_san(cur_p, s.cached_move_san(cur_n), first_in_row && force_first)
             let lbl = if badge.is_empty() { base_lbl } else { "${base_lbl}${badge}" }
             row_ids.push(cur_n)
             row_lbls.push(lbl)
@@ -9755,8 +9844,28 @@ priv fn draw_two_tab_workspace(
                             v.text("mv_np_t", note_preview, kit.text_side_muted)
                         }
                     }
-                    let r_idx = 0u64
-                    while r_idx < tree_rows.len() {
+                    let active_row = 0u64
+                    let ar_i = 0u64
+                    while ar_i < tree_rows.len() {
+                        let found_cur = for nid_c in tree_rows[ar_i].node_ids {
+                            if nid_c == s.tree.cursor {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if found_cur {
+                            active_row = ar_i
+                            break
+                        }
+                        ar_i = ar_i + 1u64
+                    }
+                    let (win_start, win_end) = compute_virtual_row_window(tree_rows.len(), active_row, 80u64)
+                    if win_start > 0u64 {
+                        v.rect("mv_vtop", ui.Box { w: .Fill, h: .Fixed(win_start.to_f32() * 30.0) })
+                    }
+                    let r_idx = win_start
+                    while r_idx < win_end {
                         let tr = tree_rows[r_idx]
                         let indent_px = (tr.depth.to_f32()) * 14.0
                         let row_pad = ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: indent_px }
@@ -9778,11 +9887,14 @@ priv fn draw_two_tab_workspace(
                                     Msg.SelectNode { node_id: nid }
                                 }
                                 v.button_styled("mv_${nid}", lbl, st, tap_msg)
-                                v.describe(0u8, s.fmt_move_spoken(s.tree.nodes[nid].san))
+                                v.describe(0u8, s.cached_move_spoken_label(nid))
                                 c = c + 1u64
                             }
                         }
                         r_idx = r_idx + 1u64
+                    }
+                    if win_end < tree_rows.len() {
+                        v.rect("mv_vbot", ui.Box { w: .Fill, h: .Fixed((tree_rows.len() - win_end).to_f32() * 30.0) })
                     }
                 }
             }

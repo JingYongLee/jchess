@@ -1480,12 +1480,26 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     }
 
     let active_branch = s.tree.branch_path()
-    let idx = 0u64
-    let row_i = 0u64
-    while idx < main_ids.len() {
+    let total_rows = (main_ids.len() + 1u64) / 2u64
+    let active_row = 0u64
+    let mi = 0u64
+    while mi < main_ids.len() {
+        if main_ids[mi] == cur_id {
+            active_row = mi / 2u64
+            break
+        }
+        mi = mi + 1u64
+    }
+    let (win_start, win_end) = compute_virtual_row_window(total_rows, active_row, 80u64)
+    if win_start > 0u64 {
+        v.rect("mt_vtop", ui.Box { w: .Fill, h: .Fixed(win_start.to_f32() * 30.0) })
+    }
+    let row_i = win_start
+    while row_i < win_end {
+        let idx = row_i * 2u64
         let wid = main_ids[idx]
         let w_nd = s.tree.nodes[wid]
-        let move_num = (idx / 2u64) + 1u64
+        let move_num = row_i + 1u64
         let has_b = idx + 1u64 < main_ids.len()
         let bid = if has_b { main_ids[idx + 1u64] } else { 0u64 }
 
@@ -1494,12 +1508,12 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
                 v.text("mt_nt", "${move_num}.", kit.desk_move_num)
             }
             let w_cur = wid == cur_id
-            let w_lbl = "${s.fmt_move(w_nd.san)}${format_nags_inline(w_nd.nags.view_of())}"
+            let w_lbl = "${s.cached_move_san(wid)}${format_nags_inline(w_nd.nags.view_of())}"
             v.row("mt_w", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: if w_cur { kit.desk_move_cur } else { kit.desk_move_san } }) { mut v =>
                 v.on_click(Msg.SelectNode { node_id: wid })
                 v.text("mt_wt", w_lbl, if w_cur { kit.desk_move_cur } else { kit.desk_move_san })
             }
-            v.describe(0u8, s.fmt_move_spoken(w_nd.san))
+            v.describe(0u8, s.cached_move_spoken_label(wid))
             v.on_input(|move ev| -> ui.Reply<Msg> {
                 if ev.kind is ui.InputKind.Down { button: ui.Button.Right, .. } {
                     ui.Reply.Send(Msg.OpenContextMenu {
@@ -1515,12 +1529,12 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             if has_b {
                 let b_nd = s.tree.nodes[bid]
                 let b_cur = bid == cur_id
-                let b_lbl = "${s.fmt_move(b_nd.san)}${format_nags_inline(b_nd.nags.view_of())}"
+                let b_lbl = "${s.cached_move_san(bid)}${format_nags_inline(b_nd.nags.view_of())}"
                 v.row("mt_b", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: if b_cur { kit.desk_move_cur } else { kit.desk_move_san } }) { mut v =>
                     v.on_click(Msg.SelectNode { node_id: bid })
                     v.text("mt_bt", b_lbl, if b_cur { kit.desk_move_cur } else { kit.desk_move_san })
                 }
-                v.describe(0u8, s.fmt_move_spoken(b_nd.san))
+                v.describe(0u8, s.cached_move_spoken_label(bid))
                 v.on_input(|move ev| -> ui.Reply<Msg> {
                     if ev.kind is ui.InputKind.Down { button: ui.Button.Right, .. } {
                         ui.Reply.Send(Msg.OpenContextMenu {
@@ -1562,8 +1576,10 @@ pub fn draw_desktop_move_table(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
             }
         }
 
-        idx = idx + 2u64
         row_i = row_i + 1u64
+    }
+    if win_end < total_rows {
+        v.rect("mt_vbot", ui.Box { w: .Fill, h: .Fixed((total_rows - win_end).to_f32() * 30.0) })
     }
 }
 
@@ -1606,12 +1622,11 @@ priv fn draw_desktop_variation_recursive(
     let spine_len = count_variation_spine(s, start_id)
 
     if is_collapsed {
-        let nd0 = s.tree.nodes[start_id]
         let extra = if spine_len > 1u64 { " +${spine_len - 1u64}" } else { "" }
         v.row_at("mt_var_c", key_base, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 4.0, align: .Center, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 0.0, left: left_pad } }) { mut v =>
             v.rect("mv_gc", ui.Box { w: .Fixed(2.0), h: .Fixed(14.0), style: kit.desk_sep })
-            v.button_styled("mv_exp_${start_id}", "› ${s.fmt_move(nd0.san)}${extra}", kit.desk_move_var_btn, Msg.ToggleVariationCollapse { root_id: start_id })
-            v.describe(0u8, s.fmt_move_spoken(nd0.san))
+            v.button_styled("mv_exp_${start_id}", "› ${s.cached_move_san(start_id)}${extra}", kit.desk_move_var_btn, Msg.ToggleVariationCollapse { root_id: start_id })
+            v.describe(0u8, s.cached_move_spoken_label(start_id))
         }
         return
     }

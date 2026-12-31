@@ -3747,3 +3747,31 @@ test "phase_b2_exact_document_recovery_corpus_and_save_status" {
     assert app3.storage_dirty
     assert app3.effective_save_status() == SaveStatus.Pending
 }
+
+test "phase_b5_cached_localized_move_labels_and_virtual_window" {
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 *")
+    assert app.move_label_cache_is_warm()
+    assert app.cached_move_spoken_label(3u64) == "Knight f3"
+
+    // Pure cursor navigation keeps the localized move-label cache warm (zero recomputation)
+    app.update(Msg.StepBack)
+    assert app.move_label_cache_is_warm()
+
+    // Switching locale & notation invalidates and rebuilds cached localized display + spoken labels
+    app.update(Msg.SetLocaleOverride { loc: .Some(i18n.Locale.Fr) })
+    app.update(Msg.SetMoveNotation { mode: i18n.MoveNotation.LocalizedSan })
+    assert app.move_label_cache_is_warm()
+    assert app.cached_move_san(3u64) == "Cf3"
+    assert app.cached_move_spoken_label(3u64) == "Cavalier f3"
+
+    // Virtualization windowing: short games unwindowed; long games strictly bounded to max_visible
+    let (s0, e0) = compute_virtual_row_window(45u64, 20u64, 80u64)
+    assert s0 == 0u64 && e0 == 45u64
+    let (s1, e1) = compute_virtual_row_window(200u64, 10u64, 80u64)
+    assert s1 == 0u64 && e1 == 80u64
+    let (s2, e2) = compute_virtual_row_window(200u64, 100u64, 80u64)
+    assert s2 == 60u64 && e2 == 140u64
+    let (s3, e3) = compute_virtual_row_window(200u64, 195u64, 80u64)
+    assert s3 == 120u64 && e3 == 200u64
+}
