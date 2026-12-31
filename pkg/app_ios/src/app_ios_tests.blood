@@ -13,3 +13,31 @@ test "ios_build_flavors_enforce_app_store_mit_vs_sideload_full" {
     assert jchess_ios_local_engine_count(0u8) == 2u64
     assert jchess_ios_local_engine_count(1u8) == 8u64
 }
+
+test "ios_maia2_scheduler_gen_guard_and_play_opponent_routing" {
+    let app = ui_chess.BoardApp.new()
+    app.maia2 = ui_chess.Maia2State.Ready { pred: .None }
+    let last_key = ""
+
+    // 1. Live analysis schedules MAIA2_INFER once per (gen, elo, fen)
+    let _ = app.drain_host_effects()
+    assert maybe_schedule_ios_maia2_on(mut app, mut last_key)
+    let effs1 = app.drain_host_effects()
+    assert effs1.len() == 1u64 && effs1[0u64] is ui_chess.HostEffect.Maia2Infer { .. }
+    assert !maybe_schedule_ios_maia2_on(mut app, mut last_key)
+    assert app.drain_host_effects().is_empty()
+
+    // 2. Stale generation reply is rejected
+    let cur_gen = app.analysis_inbox.focus_gen
+    let stale_gen = cur_gen + 99u64
+    assert !apply_maia2_inbound_on(mut app, "${stale_gen}|MAIA2_OK|1500|52|e2e4:450")
+
+    // 3. During Play vs Maia-2 (analysis suppressed), MAIA2_OK routes to apply_maia2_opponent_payload
+    app.play.mode = ui_chess.AppMode.Playing
+    app.play.opponent = ui_chess.PlayOpponent.Maia2
+    app.play.human_side = chess.Side.Black
+    app.play.result = ui_chess.GameResult.Ongoing
+    assert app.is_analysis_suppressed()
+    assert apply_maia2_inbound_on(mut app, "${cur_gen}|MAIA2_OK|1500|55|e2e4:450,d2d4:300")
+    assert app.play.pending_ai_move is .Some(_)
+}

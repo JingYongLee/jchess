@@ -32,6 +32,7 @@ pub struct IosSession {
     pub outbound_effects: Vec<str> = Vec.new<str>()
     pub inbound_queue: Vec<str> = Vec.new<str>()
     pub build_info_locked: bool = false
+    pub maia2_last_key: str = ""
 }
 
 priv fn push_outbound_effect(mut s: IosSession, line: str) {
@@ -115,8 +116,7 @@ priv fn apply_inbound_message(mut s: IosSession, raw: str) -> bool {
     }
     if trimmed.starts_with("MAIA2|") {
         let body = trimmed[6u64..trimmed.len()].clone()
-        s.app.apply_maia2_payload(body)
-        return true
+        return apply_maia2_inbound_on(mut s.app, body)
     }
     if trimmed.starts_with("BLE|") {
         let body = trimmed[4u64..trimmed.len()].clone()
@@ -180,7 +180,62 @@ priv fn drain_ios_inbound(mut s: IosSession) {
     }
 }
 
+priv fn apply_maia2_inbound_on(mut app: ui_chess.BoardApp, body: str) -> bool {
+    let payload = body.clone()
+    let parts = body.split("|")
+    if parts.len() >= 2u64 {
+        let gen_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(parts[0u64])?)
+        } catch {
+            std.Overflow { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if gen_opt is .Some(gen) {
+            if gen != app.analysis_inbox.focus_gen {
+                return false
+            }
+            let p_start = parts[0u64].len() + 1u64
+            payload = if p_start <= body.len() { body[p_start..body.len()].clone() } else { "" }
+        }
+    }
+    if app.is_analysis_suppressed() && payload.starts_with("MAIA2_OK|") {
+        return app.apply_maia2_opponent_payload(payload)
+    }
+    app.apply_maia2_payload(payload)
+    true
+}
+
+priv fn maybe_schedule_ios_maia2_on(mut app: ui_chess.BoardApp, mut last_key: str) -> bool {
+    if !app.maia2.is_ready() || app.broadcast.is_active() {
+        return false
+    }
+    let pos = app.current_position()
+    if pos.chess960 {
+        return false
+    }
+    let is_maia_turn = app.play.is_active()
+        && app.play.opponent == ui_chess.PlayOpponent.Maia2
+        && app.play.is_ai_turn(pos.side)
+        && app.play.pending_ai_move.is_none()
+    let want_analysis = !app.is_analysis_suppressed()
+    if !is_maia_turn && !want_analysis {
+        return false
+    }
+    let gen = app.analysis_inbox.focus_gen
+    let fen = pos.to_fen()
+    let elo_self = std.num.clamp(app.maia_elo.to_i64(), 1100i64, 1900i64).to_u16()
+    let elo_oppo = std.num.clamp(app.maia_elo_oppo.to_i64(), 1100i64, 1900i64).to_u16()
+    let key = "${gen}|${elo_self}|${elo_oppo}|${fen}"
+    if last_key == key {
+        return false
+    }
+    last_key = key
+    app.push_effect(ui_chess.HostEffect.Maia2Infer { fen, elo_self, elo_oppo, gen })
+    true
+}
+
 priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
+    let _ = maybe_schedule_ios_maia2_on(mut s.app, mut s.maia2_last_key)
     let _ = s.app.flush_crash_consent()
     let effects = s.app.drain_host_effects()
     if effects.is_empty() && !s.app.storage_dirty {
