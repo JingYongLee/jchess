@@ -119,8 +119,8 @@ class MainActivity : ComponentActivity() {
                 dispatchBleCmd(action)
             }
         } else {
-            EngineProcessHost.nativeFeedClipText("BLE_PREFLIGHT|PERM".toByteArray(StandardCharsets.UTF_8))
-            EngineProcessHost.nativeFeedClipText("BLE_STATUS|Bluetooth permission denied".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("BLE_PREFLIGHT|PERM".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("BLE_STATUS|Bluetooth permission denied".toByteArray(StandardCharsets.UTF_8))
         }
     }
 
@@ -264,11 +264,11 @@ class MainActivity : ComponentActivity() {
         maia2WeightManager = wm
         maia2Engine = Maia2InferenceEngine(wm.weightFile())
         if (wm.isInstalled()) {
-            EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
         }
         val lc0Net = File(File(filesDir, "lc0"), "t1-256x10-distilled-swa-2432500.pb.gz")
         if (lc0Net.exists() && lc0Net.length() > 100_000L) {
-            EngineProcessHost.nativeFeedClipText("LC0_READY|${lc0Net.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("LC0_READY|${lc0Net.absolutePath}".toByteArray(StandardCharsets.UTF_8))
         }
         val lPrefs = getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
         val savedTok = lPrefs.getString("access_token", null)
@@ -276,36 +276,41 @@ class MainActivity : ComponentActivity() {
         if (!savedTok.isNullOrEmpty()) {
             val uname = lPrefs.getString("username", "").orEmpty().trim()
             val disp = uname.ifEmpty { "Connected" }
-            EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$disp".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("LICHESS_AUTH|$disp".toByteArray(StandardCharsets.UTF_8))
             if (uname.isEmpty() || uname.equals("Connected", ignoreCase = true)) {
                 maia2Executor.execute {
                     val realUser = LichessOAuthHelper.fetchUsername(savedTok).trim()
                     if (realUser.isNotEmpty() && !realUser.equals("Connected", ignoreCase = true)) {
                         lPrefs.edit().putString("username", realUser).apply()
-                        EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
+                        feedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
                     }
                 }
             }
         }
         bleTransport = BleChessTransport(this) { ev ->
-            EngineProcessHost.nativeFeedClipText(ev.toByteArray(StandardCharsets.UTF_8))
+            feedClipText(ev.toByteArray(StandardCharsets.UTF_8))
         }
         chessComClient = ChessComPubApiClient(cacheDir)
+    }
+
+    private fun feedClipText(bytes: ByteArray) {
+        EngineProcessHost.nativeFeedClipText(bytes)
+        runOnUiThread { bloodView?.requestFrame() }
     }
 
     private fun feedClipTextUnbounded(text: String) {
         val bytes = text.toByteArray(StandardCharsets.UTF_8)
         if (bytes.size < 1800) {
-            EngineProcessHost.nativeFeedClipText(bytes)
+            feedClipText(bytes)
             return
         }
         try {
             val ipcDir = File(cacheDir, "ipc").apply { mkdirs() }
             val file = File(ipcDir, "p_${ipcPayloadSeq.incrementAndGet()}.txt")
             file.writeBytes(bytes)
-            EngineProcessHost.nativeFeedClipText("FILE_PAYLOAD|${file.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("FILE_PAYLOAD|${file.absolutePath}".toByteArray(StandardCharsets.UTF_8))
         } catch (_: Exception) {
-            EngineProcessHost.nativeFeedClipText(bytes)
+            feedClipText(bytes)
         }
     }
 
@@ -459,7 +464,7 @@ class MainActivity : ComponentActivity() {
             lichessToken = null
             synchronized(mastersCache) { mastersCache.clear() }
             getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE).edit().clear().apply()
-            EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
             Toast.makeText(this, "Disconnected from Lichess", Toast.LENGTH_SHORT).show()
         } else if (req.startsWith("THEME:")) {
             val key = req.removePrefix("THEME:")
@@ -476,12 +481,12 @@ class MainActivity : ComponentActivity() {
             if (id == "maia2") {
                 maia2DownloadFuture?.cancel(true)
                 maia2DownloadFuture = null
-                EngineProcessHost.nativeFeedClipText("MAIA2_ERR|Download cancelled".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("MAIA2_ERR|Download cancelled".toByteArray(StandardCharsets.UTF_8))
             } else if (id == "lc0") {
                 lc0DownloadCancelled.set(true)
                 try { lc0DownloadConn?.disconnect() } catch (_: Exception) {}
                 lc0DownloadConn = null
-                EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         } else if (req.startsWith("MAIA2_PRED|")) {
             val parts = req.split("|")
@@ -553,7 +558,7 @@ class MainActivity : ComponentActivity() {
             adapter == null || !adapter.isEnabled -> "BLE_PREFLIGHT|BT_OFF"
             else -> "BLE_PREFLIGHT|READY"
         }
-        EngineProcessHost.nativeFeedClipText(status.toByteArray(StandardCharsets.UTF_8))
+        feedClipText(status.toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun ensureBlePermissionsThen(cmd: String) {
@@ -627,13 +632,13 @@ class MainActivity : ComponentActivity() {
                 return@submit
             }
             if (res.isSuccess) {
-                EngineProcessHost.nativeFeedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("MAIA2_READY".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Maia-2 ONNX ready", Toast.LENGTH_SHORT).show()
                 }
             } else {
                 val errMsg = res.exceptionOrNull()?.message?.take(80) ?: "Weight download failed"
-                EngineProcessHost.nativeFeedClipText("MAIA2_ERR|$errMsg".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("MAIA2_ERR|$errMsg".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Maia-2 download failed", Toast.LENGTH_SHORT).show()
                 }
@@ -677,7 +682,7 @@ class MainActivity : ComponentActivity() {
                     setRequestProperty("Accept", "application/json")
                 }
                 if (conn.responseCode != 200) {
-                    EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nTB_ERR".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("FEN_TAG|$fen\nTB_ERR".toByteArray(StandardCharsets.UTF_8))
                     return@execute
                 }
                 val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
@@ -700,9 +705,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val payload = "FEN_TAG|$fen\nTB_OK|$cat|$dtz|${rows.joinToString(",")}"
-                EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                feedClipText(payload.toByteArray(StandardCharsets.UTF_8))
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("FEN_TAG|$fen\nTB_ERR".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("FEN_TAG|$fen\nTB_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }
@@ -711,7 +716,7 @@ class MainActivity : ComponentActivity() {
         val dir = File(filesDir, "lc0").apply { mkdirs() }
         val dst = File(dir, "t1-256x10-distilled-swa-2432500.pb.gz")
         if (dst.exists() && dst.length() > 100_000L) {
-            EngineProcessHost.nativeFeedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
             return
         }
         Toast.makeText(this, "Downloading Lc0 network (~35 MB)...", Toast.LENGTH_SHORT).show()
@@ -745,21 +750,21 @@ class MainActivity : ComponentActivity() {
                 if (digest == "bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406") {
                     if (dst.exists()) dst.delete()
                     if (tmp.renameTo(dst)) {
-                        EngineProcessHost.nativeFeedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
+                        feedClipText("LC0_READY|${dst.absolutePath}".toByteArray(StandardCharsets.UTF_8))
                         runOnUiThread { Toast.makeText(this, "Lc0 network ready", Toast.LENGTH_SHORT).show() }
                     } else {
                         tmp.delete()
-                        EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                        feedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
                         runOnUiThread { Toast.makeText(this, "Lc0 network install failed", Toast.LENGTH_SHORT).show() }
                     }
                 } else {
                     tmp.delete()
-                    EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
                     runOnUiThread { Toast.makeText(this, "Lc0 network SHA-256 mismatch", Toast.LENGTH_SHORT).show() }
                 }
             } catch (_: Exception) {
                 tmp.delete()
-                EngineProcessHost.nativeFeedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("LC0_ERR".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread { Toast.makeText(this, "Lc0 network download failed", Toast.LENGTH_SHORT).show() }
             } finally {
                 lc0DownloadConn = null
@@ -772,7 +777,7 @@ class MainActivity : ComponentActivity() {
         val eng = maia2Engine ?: return
         maia2Executor.execute {
             val payloadBytes = eng.predictPayload(fen, eloSelf, eloOppo, legals) ?: return@execute
-            EngineProcessHost.nativeFeedClipText(payloadBytes)
+            feedClipText(payloadBytes)
         }
     }
 
@@ -787,7 +792,7 @@ class MainActivity : ComponentActivity() {
         // Reconcile abandoned OAuth browser flows when user returns without a callback URI
         if (activePkce != null && intent?.data == null) {
             activePkce = null
-            EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
         }
         pushNetworkStatus(force = false)
     }
@@ -837,7 +842,7 @@ class MainActivity : ComponentActivity() {
         }
         if (force || status != lastPushedNetStatus) {
             lastPushedNetStatus = status
-            EngineProcessHost.nativeFeedClipText("NET_STATUS|$status".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("NET_STATUS|$status".toByteArray(StandardCharsets.UTF_8))
         }
     }
 
@@ -899,7 +904,7 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val localeTag = newConfig.locales.get(0)?.toLanguageTag() ?: "en"
-        EngineProcessHost.nativeFeedClipText("LOCALE|$localeTag".toByteArray(StandardCharsets.UTF_8))
+        feedClipText("LOCALE|$localeTag".toByteArray(StandardCharsets.UTF_8))
         bloodView?.let { v ->
             val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
                 .getString("active_launcher_icon", "green")
@@ -945,12 +950,12 @@ class MainActivity : ComponentActivity() {
                     .putString("access_token", token)
                     .putString("username", username)
                     .apply()
-                EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$username".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("LICHESS_AUTH|$username".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Connected as $username", Toast.LENGTH_SHORT).show()
                 }
             } else {
-                EngineProcessHost.nativeFeedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("LICHESS_SIGNED_OUT".toByteArray(StandardCharsets.UTF_8))
                 runOnUiThread {
                     Toast.makeText(this, "Lichess sign-in failed", Toast.LENGTH_SHORT).show()
                 }
@@ -997,14 +1002,14 @@ class MainActivity : ComponentActivity() {
                     if (realUser.isNotEmpty() && !realUser.equals("Connected", ignoreCase = true)) {
                         getSharedPreferences("jchess_lichess", Context.MODE_PRIVATE)
                             .edit().putString("username", realUser).apply()
-                        EngineProcessHost.nativeFeedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
+                        feedClipText("LICHESS_AUTH|$realUser".toByteArray(StandardCharsets.UTF_8))
                         fetchPlayerExplorerAsync(realUser, color, fen, gen)
                     } else {
-                        EngineProcessHost.nativeFeedClipText("${tagPrefix}USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
+                        feedClipText("${tagPrefix}USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
                     }
                 }
             } else {
-                EngineProcessHost.nativeFeedClipText("${tagPrefix}USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("${tagPrefix}USER_GAMES_OK\n".toByteArray(StandardCharsets.UTF_8))
             }
             return
         }
@@ -1012,7 +1017,7 @@ class MainActivity : ComponentActivity() {
         val cacheKey = "player|${username.lowercase()}|$safeColor|$fen"
         val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
         if (cached != null) {
-            EngineProcessHost.nativeFeedClipText("$tagPrefix$cached".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("$tagPrefix$cached".toByteArray(StandardCharsets.UTF_8))
             return
         }
         maia2Executor.execute {
@@ -1030,11 +1035,11 @@ class MainActivity : ComponentActivity() {
                 }
                 val code = conn.responseCode
                 if (code == 429) {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_429".toByteArray(StandardCharsets.UTF_8))
                 } else if (code == 401) {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_401".toByteArray(StandardCharsets.UTF_8))
                 } else if (code == 403) {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_403".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_403".toByteArray(StandardCharsets.UTF_8))
                 } else if (code in 200..299) {
                     // Player Explorer streams NDJSON; the last non-empty JSON line is the final aggregated response.
                     var lastLine = ""
@@ -1094,15 +1099,15 @@ class MainActivity : ComponentActivity() {
                     }
                     val payload = sb.toString()
                     synchronized(mastersCache) { mastersCache[cacheKey] = payload }
-                    EngineProcessHost.nativeFeedClipText("$tagPrefix$payload".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("$tagPrefix$payload".toByteArray(StandardCharsets.UTF_8))
                 } else {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
             } catch (_: java.net.UnknownHostException) {
-                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_OFFLINE".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("${tagPrefix}MASTERS_OFFLINE".toByteArray(StandardCharsets.UTF_8))
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }
     }
@@ -1129,7 +1134,7 @@ class MainActivity : ComponentActivity() {
                         val moves = pv0.optString("moves", "")
                         if (moves.isNotEmpty()) {
                             val payload = "FEN_TAG|$fen\nCLOUD_EVAL_OK|$depth|$cp|$moves"
-                            EngineProcessHost.nativeFeedClipText(payload.toByteArray(StandardCharsets.UTF_8))
+                            feedClipText(payload.toByteArray(StandardCharsets.UTF_8))
                         }
                     }
                 }
@@ -1145,7 +1150,7 @@ class MainActivity : ComponentActivity() {
         val cacheKey = "$endpoint|$fen"
         val cached = synchronized(mastersCache) { mastersCache[cacheKey] }
         if (cached != null) {
-            EngineProcessHost.nativeFeedClipText("$tagPrefix$cached".toByteArray(StandardCharsets.UTF_8))
+            feedClipText("$tagPrefix$cached".toByteArray(StandardCharsets.UTF_8))
             return
         }
         Thread({
@@ -1161,11 +1166,11 @@ class MainActivity : ComponentActivity() {
                 }
                 val code = conn.responseCode
                 if (code == 429) {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_429".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_429".toByteArray(StandardCharsets.UTF_8))
                 } else if (code == 401) {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_401".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_401".toByteArray(StandardCharsets.UTF_8))
                 } else if (code == 403) {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_403".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_403".toByteArray(StandardCharsets.UTF_8))
                 } else if (code in 200..299) {
                     val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
                     val json = JSONObject(body)
@@ -1214,15 +1219,15 @@ class MainActivity : ComponentActivity() {
                     }
                     val payload = sb.toString()
                     synchronized(mastersCache) { mastersCache[cacheKey] = payload }
-                    EngineProcessHost.nativeFeedClipText("$tagPrefix$payload".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("$tagPrefix$payload".toByteArray(StandardCharsets.UTF_8))
                 } else {
-                    EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                    feedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
                 }
                 conn.disconnect()
             } catch (_: java.net.UnknownHostException) {
-                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_OFFLINE".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("${tagPrefix}MASTERS_OFFLINE".toByteArray(StandardCharsets.UTF_8))
             } catch (_: Exception) {
-                EngineProcessHost.nativeFeedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
+                feedClipText("${tagPrefix}MASTERS_ERR".toByteArray(StandardCharsets.UTF_8))
             }
         }, "jchess-masters-http").apply {
             isDaemon = true

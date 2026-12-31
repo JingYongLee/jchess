@@ -75,6 +75,8 @@ pub struct Session {
     pub reader_enabled: bool = false
     pub reader_tree: Vec<u8> = Vec.new<u8>()
     pub editor_buf: Vec<u8> = Vec.new<u8>()
+    pub ipc_scratch: Vec<u8> = Vec.new<u8>()
+    pub uci_scratch: Vec<u8> = Vec.new<u8>()
     pub cc_editor: ui.android.Editor = ui.android.Editor {
         placeholder: "Chess.com username",
         hint_rgb: 0x94A3B8u32,
@@ -604,7 +606,9 @@ priv fn parse_epoch_prefixed_line(raw: str) -> (u64, str) {
 }
 
 priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
-    let scratch = Vec.filled<u8>(2048u64, 0u8)
+    if s.uci_scratch.len() < 2048u64 {
+        s.uci_scratch = Vec.filled<u8>(2048u64, 0u8)
+    }
 
     // 0. Drain typed epoch-tagged lifecycle events FIRST (never dropped by stdout info flood)
     if s.engine_session.state != s.engine_last_state {
@@ -631,11 +635,11 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
     }
     let lc_count = 0u64
     while lc_count < 16u64 {
-        let ln = Bridge.pop_lifecycle(mut scratch.view_of_mut())
+        let ln = Bridge.pop_lifecycle(mut s.uci_scratch.view_of_mut())
         if ln == 0u64 {
             break
         }
-        let ev = try { std.text.from_utf8_slice(scratch.view_of()[0u64..ln])? } catch { std.Malformed { .. } => { lc_count = lc_count + 1u64; continue } }
+        let ev = try { std.text.from_utf8_slice(s.uci_scratch.view_of()[0u64..ln])? } catch { std.Malformed { .. } => { lc_count = lc_count + 1u64; continue } }
         if !ev.is_empty() {
             handle_android_lifecycle_event(mut s, ev)
         }
@@ -645,14 +649,14 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
     // 1. Drain lossless critical control lines first, then up to 24 stdout info lines
     let count = 0u64
     while count < 24u64 {
-        let n = Bridge.pop_ctrl_line(mut scratch.view_of_mut())
+        let n = Bridge.pop_ctrl_line(mut s.uci_scratch.view_of_mut())
         if n == 0u64 {
-            n = Bridge.pop_line(mut scratch.view_of_mut())
+            n = Bridge.pop_line(mut s.uci_scratch.view_of_mut())
         }
         if n == 0u64 {
             break
         }
-        let raw_line = try { std.text.from_utf8_slice(scratch.view_of()[0u64..n])? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
+        let raw_line = try { std.text.from_utf8_slice(s.uci_scratch.view_of()[0u64..n])? } catch { std.Malformed { .. } => { count = count + 1u64; continue } }
         if !raw_line.is_empty() {
             let (line_epoch, line) = parse_epoch_prefixed_line(raw_line)
             if line_epoch > 0u64 && line_epoch != s.active_engine_epoch {
@@ -991,21 +995,18 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
 /// Drains queued Android host IPC events (BLE moves/packets, OAuth, Explorer, Maia-2, clipboard)
 /// so incoming BLE moves and RESUME/SYNC packets are ALWAYS applied BEFORE chess clocks tick!
 priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
-    let scratch = Vec.with_capacity<u8>(65536u64)
-    let k = 0u64
-    while k < 65536u64 {
-        scratch.push(0u8)
-        k = k + 1u64
+    if s.ipc_scratch.len() < 65536u64 {
+        s.ipc_scratch = Vec.filled<u8>(65536u64, 0u8)
     }
     let clip_drained = 0u64
     while clip_drained < 8u64 {
-        let clip_n = Bridge.clip_pop_in(mut scratch.view_of_mut())
+        let clip_n = Bridge.clip_pop_in(mut s.ipc_scratch.view_of_mut())
         if clip_n == 0u64 {
             break
         }
         clip_drained = clip_drained + 1u64
         let raw_clip_text = try {
-            std.text.from_utf8_slice(scratch.view_of()[0u64..clip_n])?
+            std.text.from_utf8_slice(s.ipc_scratch.view_of()[0u64..clip_n])?
         } catch {
             std.Malformed { .. } => {
                 s.app.banner = ui_chess.StatusBanner.ImportError
@@ -1190,6 +1191,8 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
         pending_uci_cmds: Vec.new<str>(),
         is_release_build: is_release,
         vrt_preset_applied: if !is_release { vrt_state_raw } else { "" },
+        ipc_scratch: Vec.filled<u8>(65536u64, 0u8),
+        uci_scratch: Vec.filled<u8>(2048u64, 0u8),
     }
     std.hot.box_new<Session>(move session)
 }

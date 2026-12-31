@@ -23,6 +23,10 @@ interface EngineHostBridge {
     fun feedLifecycle(epoch: Long, kind: Int, code: Int, detail: ByteArray): Boolean
     fun popCmd(): ByteArray?
     fun popHostEffect(): ByteArray?
+    fun supportsBlockingWait(): Boolean = false
+    fun popCmdWait(timeoutMs: Int): ByteArray? = popCmd()
+    fun popHostEffectWait(timeoutMs: Int): ByteArray? = popHostEffect()
+    fun wakeWaiters() {}
 }
 
 object JniEngineHostBridge : EngineHostBridge {
@@ -34,6 +38,10 @@ object JniEngineHostBridge : EngineHostBridge {
 
     override fun popCmd(): ByteArray? = EngineProcessHost.nativePopCmd()
     override fun popHostEffect(): ByteArray? = EngineProcessHost.nativePopClipReq()
+    override fun supportsBlockingWait(): Boolean = true
+    override fun popCmdWait(timeoutMs: Int): ByteArray? = EngineProcessHost.nativePopCmdWait(timeoutMs)
+    override fun popHostEffectWait(timeoutMs: Int): ByteArray? = EngineProcessHost.nativePopClipReqWait(timeoutMs)
+    override fun wakeWaiters() = EngineProcessHost.nativeWakeWaiters()
 }
 
 /**
@@ -54,10 +62,14 @@ class HostEffectDispatcher(
         worker = Thread({
             try {
                 while (running.get()) {
-                    val reqBytes = bridge.popHostEffect()
+                    val reqBytes = if (bridge.supportsBlockingWait()) {
+                        bridge.popHostEffectWait(250)
+                    } else {
+                        bridge.popHostEffect()
+                    }
                     if (reqBytes != null && reqBytes.isNotEmpty()) {
                         onHostEffect(String(reqBytes, StandardCharsets.UTF_8))
-                    } else {
+                    } else if (!bridge.supportsBlockingWait()) {
                         Thread.sleep(10L)
                     }
                 }
@@ -74,6 +86,7 @@ class HostEffectDispatcher(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        bridge.wakeWaiters()
         worker?.interrupt()
         worker = null
     }
@@ -123,13 +136,24 @@ class EngineProcessHost(
         }
         supervisor = sup
         sup.execute { spawnEngineLocked(initialEngineId, isRespawn = false) }
+        // Low-power 1 Hz heartbeat while an engine process is alive so Blood's watchdog
+        // still fires on a silently hung engine without 120 Hz Choreographer pinning.
+        sup.scheduleWithFixedDelay({
+            if (running.get() && activeProcess != null) {
+                onLifecycleWake?.invoke()
+            }
+        }, 1000L, 1000L, TimeUnit.MILLISECONDS)
         stdinThread = Thread({
             try {
                 while (running.get()) {
-                    val cmdBytes = bridge.popCmd()
+                    val cmdBytes = if (bridge.supportsBlockingWait()) {
+                        bridge.popCmdWait(250)
+                    } else {
+                        bridge.popCmd()
+                    }
                     if (cmdBytes != null && cmdBytes.isNotEmpty()) {
                         handleOutboundCmd(String(cmdBytes, StandardCharsets.UTF_8))
-                    } else {
+                    } else if (!bridge.supportsBlockingWait()) {
                         Thread.sleep(8L)
                     }
                 }
@@ -242,6 +266,7 @@ class EngineProcessHost(
         val stderrLock = Any()
 
         val stdoutWorker = Thread({
+            var lastInfoWakeNs = 0L
             try {
                 BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { br ->
                     while (running.get() && activeEpoch.get() == epoch) {
@@ -249,7 +274,14 @@ class EngineProcessHost(
                         if (line.isNotEmpty()) {
                             bridge.feedEpochLine(epoch, line.toByteArray(StandardCharsets.UTF_8))
                             if (line == "uciok" || line == "readyok" || line.startsWith("bestmove ") || line.startsWith("info string CRITICAL ERROR:")) {
+                                lastInfoWakeNs = System.nanoTime()
                                 onLifecycleWake?.invoke()
+                            } else if (line.startsWith("info ") || line.contains("evaluation")) {
+                                val nowNs = System.nanoTime()
+                                if (nowNs - lastInfoWakeNs >= INFO_WAKE_COALESCE_NS) {
+                                    lastInfoWakeNs = nowNs
+                                    onLifecycleWake?.invoke()
+                                }
                             }
                         }
                     }
@@ -375,6 +407,7 @@ class EngineProcessHost(
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         activeEpoch.set(0L)
+        bridge.wakeWaiters()
         stdinThread?.interrupt()
         stdinThread = null
         val sup = supervisor
@@ -400,6 +433,7 @@ class EngineProcessHost(
         private const val STDERR_RING_CAP: Int = 16_384
         private const val RESTART_WINDOW_MS: Long = 60_000L
         private const val HEALTHY_RESET_MS: Long = 15_000L
+        private const val INFO_WAKE_COALESCE_NS: Long = 125_000_000L
 
         @JvmStatic
         external fun nativeFeedLine(line: ByteArray): Boolean
@@ -414,7 +448,16 @@ class EngineProcessHost(
         external fun nativePopCmd(): ByteArray?
 
         @JvmStatic
+        external fun nativePopCmdWait(timeoutMs: Int): ByteArray?
+
+        @JvmStatic
         external fun nativePopClipReq(): ByteArray?
+
+        @JvmStatic
+        external fun nativePopClipReqWait(timeoutMs: Int): ByteArray?
+
+        @JvmStatic
+        external fun nativeWakeWaiters()
 
         @JvmStatic
         external fun nativeFeedClipText(text: ByteArray): Boolean

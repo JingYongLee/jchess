@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -133,6 +136,25 @@ int main(void) {
     assert(saw_uciok_at == 0);
     assert(saw_last_info_at > saw_uciok_at);
     assert(saw_bestmv_at == popped_cnt - 1);
+
+    // 7. Phase B.4: Blocking condvar pop waits return 0 on timeout and wake immediately on push
+    uint8_t wait_buf[64];
+    assert(queue_pop_wait(&g_stdin_q, wait_buf, sizeof(wait_buf), 10u) == 0);
+    size_t blob_wait_len = 0;
+    assert(blob_queue_pop_wait(&g_clip_req_q, &blob_wait_len, 10u) == NULL);
+    assert(blob_wait_len == 0);
+
+    const char *wcmd = "go movetime 50";
+    assert(jchess_engine_push_cmd((const uint8_t *)wcmd, strlen(wcmd)));
+    size_t wn = queue_pop_wait(&g_stdin_q, wait_buf, sizeof(wait_buf), 500u);
+    assert(wn == strlen(wcmd) && memcmp(wait_buf, wcmd, wn) == 0);
+
+    const char *wblob = "OAUTH";
+    assert(jchess_clip_push_req((const uint8_t *)wblob, strlen(wblob)));
+    uint8_t *wb = blob_queue_pop_wait(&g_clip_req_q, &blob_wait_len, 500u);
+    assert(wb != NULL && blob_wait_len == strlen(wblob) && memcmp(wb, wblob, blob_wait_len) == 0);
+    free(wb);
+    jchess_engine_wake_waiters();
 
     puts("engine_jni_test: ok");
     return 0;

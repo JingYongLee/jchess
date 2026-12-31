@@ -1,9 +1,14 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <errno.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -21,6 +26,7 @@ typedef struct {
     size_t tail;
     size_t count;
     pthread_mutex_t mu;
+    pthread_cond_t cv;
 } LineQueue;
 
 typedef struct {
@@ -30,14 +36,25 @@ typedef struct {
     size_t tail;
     size_t count;
     pthread_mutex_t mu;
+    pthread_cond_t cv;
 } BlobQueue;
 
-static LineQueue g_stdout_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
-static LineQueue g_ctrl_q   = { .mu = PTHREAD_MUTEX_INITIALIZER };
-static LineQueue g_lifecycle_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
-static LineQueue g_stdin_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
-static BlobQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER };
-static LineQueue g_clip_in_q  = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static LineQueue g_stdout_q = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static LineQueue g_ctrl_q   = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static LineQueue g_lifecycle_q = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static LineQueue g_stdin_q  = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static BlobQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static LineQueue g_clip_in_q  = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+
+static void compute_abs_timeout(struct timespec *ts, uint32_t timeout_ms) {
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += (time_t)(timeout_ms / 1000u);
+    ts->tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
 
 static bool blob_queue_push(BlobQueue *q, const uint8_t *ptr, size_t len) {
     if (!ptr || len == 0 || len > JCHESS_BLOB_MAX) return false;
@@ -54,12 +71,21 @@ static bool blob_queue_push(BlobQueue *q, const uint8_t *ptr, size_t len) {
     q->lens[q->tail] = len;
     q->tail = (q->tail + 1) % JCHESS_BLOB_QUEUE_CAP;
     q->count++;
+    pthread_cond_signal(&q->cv);
     pthread_mutex_unlock(&q->mu);
     return true;
 }
 
-static uint8_t *blob_queue_pop(BlobQueue *q, size_t *out_len) {
+static uint8_t *blob_queue_pop_wait(BlobQueue *q, size_t *out_len, uint32_t timeout_ms) {
     pthread_mutex_lock(&q->mu);
+    if (q->count == 0 && timeout_ms > 0u) {
+        struct timespec ts;
+        compute_abs_timeout(&ts, timeout_ms);
+        while (q->count == 0) {
+            int rc = pthread_cond_timedwait(&q->cv, &q->mu, &ts);
+            if (rc == ETIMEDOUT || rc != 0) break;
+        }
+    }
     if (q->count == 0) {
         pthread_mutex_unlock(&q->mu);
         *out_len = 0;
@@ -73,6 +99,10 @@ static uint8_t *blob_queue_pop(BlobQueue *q, size_t *out_len) {
     q->count--;
     pthread_mutex_unlock(&q->mu);
     return ptr;
+}
+
+static uint8_t *blob_queue_pop(BlobQueue *q, size_t *out_len) {
+    return blob_queue_pop_wait(q, out_len, 0u);
 }
 
 static bool queue_push_priority(LineQueue *q, const uint8_t *ptr, size_t len, bool is_critical) {
@@ -114,6 +144,7 @@ static bool queue_push_priority(LineQueue *q, const uint8_t *ptr, size_t len, bo
     q->critical[q->tail] = is_critical;
     q->tail = (q->tail + 1) % JCHESS_QUEUE_CAP;
     q->count++;
+    pthread_cond_signal(&q->cv);
     pthread_mutex_unlock(&q->mu);
     return true;
 }
@@ -122,9 +153,17 @@ static bool queue_push(LineQueue *q, const uint8_t *ptr, size_t len) {
     return queue_push_priority(q, ptr, len, false);
 }
 
-static size_t queue_pop(LineQueue *q, uint8_t *out, size_t cap) {
+static size_t queue_pop_wait(LineQueue *q, uint8_t *out, size_t cap, uint32_t timeout_ms) {
     if (!out || cap == 0) return 0;
     pthread_mutex_lock(&q->mu);
+    if (q->count == 0 && timeout_ms > 0u) {
+        struct timespec ts;
+        compute_abs_timeout(&ts, timeout_ms);
+        while (q->count == 0) {
+            int rc = pthread_cond_timedwait(&q->cv, &q->mu, &ts);
+            if (rc == ETIMEDOUT || rc != 0) break;
+        }
+    }
     if (q->count == 0) {
         pthread_mutex_unlock(&q->mu);
         return 0;
@@ -136,6 +175,19 @@ static size_t queue_pop(LineQueue *q, uint8_t *out, size_t cap) {
     q->count--;
     pthread_mutex_unlock(&q->mu);
     return n;
+}
+
+static size_t queue_pop(LineQueue *q, uint8_t *out, size_t cap) {
+    return queue_pop_wait(q, out, cap, 0u);
+}
+
+static void jchess_engine_wake_waiters(void) {
+    pthread_mutex_lock(&g_stdin_q.mu);
+    pthread_cond_broadcast(&g_stdin_q.cv);
+    pthread_mutex_unlock(&g_stdin_q.mu);
+    pthread_mutex_lock(&g_clip_req_q.mu);
+    pthread_cond_broadcast(&g_clip_req_q.cv);
+    pthread_mutex_unlock(&g_clip_req_q.mu);
 }
 
 // Called by Blood render thread (app_android.blood) to enqueue a UCI command to Stockfish stdin.
@@ -175,6 +227,28 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq(
     (void)cls;
     size_t n = 0;
     uint8_t *buf = blob_queue_pop(&g_clip_req_q, &n);
+    if (!buf || n == 0) {
+        free(buf);
+        return NULL;
+    }
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
+    if (arr) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)buf);
+    }
+    free(buf);
+    return arr;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReqWait(
+    JNIEnv *env,
+    jclass cls,
+    jint timeoutMs
+) {
+    (void)cls;
+    uint32_t ms = timeoutMs > 0 ? (uint32_t)timeoutMs : 0u;
+    size_t n = 0;
+    uint8_t *buf = blob_queue_pop_wait(&g_clip_req_q, &n, ms);
     if (!buf || n == 0) {
         free(buf);
         return NULL;
@@ -347,6 +421,33 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmd(
     if (!arr) return NULL;
     (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)buf);
     return arr;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmdWait(
+    JNIEnv *env,
+    jclass cls,
+    jint timeoutMs
+) {
+    (void)cls;
+    uint32_t ms = timeoutMs > 0 ? (uint32_t)timeoutMs : 0u;
+    uint8_t buf[JCHESS_LINE_MAX];
+    size_t n = queue_pop_wait(&g_stdin_q, buf, sizeof(buf), ms);
+    if (n == 0) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
+    if (!arr) return NULL;
+    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)buf);
+    return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeWakeWaiters(
+    JNIEnv *env,
+    jclass cls
+) {
+    (void)env;
+    (void)cls;
+    jchess_engine_wake_waiters();
 }
 
 extern int32_t blood_thread_enter(void);
@@ -559,7 +660,10 @@ void jchess_register_engine_jni(uint64_t vm_raw) {
         { "nativeFeedEpochLine", "(J[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedEpochLine },
         { "nativeFeedLifecycle", "(JII[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedLifecycle },
         { "nativePopCmd", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmd },
+        { "nativePopCmdWait", "(I)[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopCmdWait },
         { "nativePopClipReq", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq },
+        { "nativePopClipReqWait", "(I)[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReqWait },
+        { "nativeWakeWaiters", "()V", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeWakeWaiters },
         { "nativeFeedClipText", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedClipText },
         { "nativeExportPng", "([B[B[BZ[B[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportPng },
         { "nativeExportGif", "([B[B[BZ[B[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportGif },

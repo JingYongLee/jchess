@@ -63,7 +63,7 @@ class JchessUnitTests {
         private val exitLatch: CountDownLatch = CountDownLatch(0),
     ) : Process() {
         val stdinCapture = ByteArrayOutputStream()
-        private val outPipeIn = PipedInputStream()
+        private val outPipeIn = PipedInputStream(16384)
         private val outPipeOut = PipedOutputStream(outPipeIn)
         private val errStream = ByteArrayInputStream(stderrData.toByteArray(StandardCharsets.UTF_8))
 
@@ -187,6 +187,47 @@ class JchessUnitTests {
             assertEquals(listOf("OAUTH", "BLE_CMD:SCAN", "COPY:rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"), received.toList())
         } finally {
             dispatcher.stop()
+        }
+    }
+
+    @Test
+    fun engineStdoutCoalescesInfoBurstsAndWakesImmediatelyOnBestmove() {
+        val wakes = AtomicInteger(0)
+        val bestmoveLatch = CountDownLatch(1)
+        val lines = buildString {
+            for (d in 1..40) {
+                append("info depth ").append(d).append(" score cp ").append(d * 2).append(" pv e2e4 e7e5\n")
+            }
+            append("bestmove e2e4\n")
+        }
+        val bridge = object : EngineHostBridge {
+            override fun feedEpochLine(epoch: Long, line: ByteArray): Boolean {
+                if (String(line, StandardCharsets.UTF_8).startsWith("bestmove ")) {
+                    bestmoveLatch.countDown()
+                }
+                return true
+            }
+            override fun feedLifecycle(epoch: Long, kind: Int, code: Int, detail: ByteArray): Boolean = true
+            override fun popCmd(): ByteArray? = null
+            override fun popHostEffect(): ByteArray? = null
+        }
+        val exitLatch = CountDownLatch(1)
+        val host = EngineProcessHost(
+            enginePaths = mapOf("stockfish" to "/fake/sf"),
+            initialEngineId = "stockfish",
+            bridge = bridge,
+            onLifecycleWake = { wakes.incrementAndGet() },
+            processFactory = { FakeProcess(stdoutData = lines, exitCode = 0, exitLatch = exitLatch) },
+        )
+        try {
+            host.start()
+            assertTrue("Expected bestmove to be delivered", bestmoveLatch.await(3, TimeUnit.SECONDS))
+            Thread.sleep(40L)
+            // Started + at most 1-2 coalesced info wakes + immediate bestmove wake (never 40+ wakes!)
+            assertTrue("Expected coalesced wakes <= 10, got ${wakes.get()}", wakes.get() in 2..10)
+        } finally {
+            exitLatch.countDown()
+            host.stop()
         }
     }
 }
