@@ -369,53 +369,54 @@ pub fn UiKit.build_with_faces_and_notation(
     }
 }
 
-/// Borderless floating header directly on L0 canvas: Opening title (auto 2-line split on `: `) + Engine status capsule + 40dp Gear target.
+/// Borderless floating header directly on L0 canvas:
+/// Row 1: Opening title + Build badge + Engine status capsule (`32dp`)
+/// Row 2: Full-width variation subtitle (`~15dp`, spans underneath pills for ~2x horizontal room, fixed 50dp total height so the board never shifts).
 pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.Position) {
-    v.row("opening_bar", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-        let raw_label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
-        let colon_parts = raw_label.split(": ")
-        v.col("opening_grow", ui.Box { w: .Fill, h: .Hug, gap: 2.0, justify: .Center }) { mut v =>
-            if colon_parts.len() >= 2u64 {
-                v.text("opening_label", colon_parts[0u64], kit.text_heading)
-                v.text("opening_sub", colon_parts[1u64], kit.text_side_muted)
+    let raw_label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
+    let colon_parts = raw_label.split(": ")
+    let title_txt = if colon_parts.len() >= 2u64 { colon_parts[0u64].clone() } else { raw_label.clone() }
+    v.col("opening_bar", ui.Box { w: .Fill, h: .Fixed(50.0), gap: 2.0, justify: .Center }) { mut v =>
+        v.row("opening_top", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("opening_label", title_txt, .Fill, .Hug, kit.text_heading)
+            if s.build_info.show_indicator() {
+                let badge_txt = s.build_info.build_type.badge_text()
+                let badge_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x451A03u32, 0.92)),
+                    border_w: 1.0,
+                    border: .Some(ui.Color.from_rgb(0xF59E0Bu32, 0.95)),
+                    corners: ui.CornerShape.Capsule,
+                    pad: ui.Insets.xy(7.0, 2.0),
+                })
+                let badge_tx_st = v.style(ui.Style {
+                    color: .Some(ui.Color.from_rgb(0xFEF3C7u32, 1.0)),
+                    font: ui.Font { face: kit.faces.bold, size_pt: 10.0, explicit_face: true },
+                    text_trim: ui.TextTrim.Cap,
+                })
+                v.row("build_badge_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, style: badge_st }) { mut v =>
+                    v.text("build_badge_t", badge_txt, badge_tx_st)
+                }
+                v.describe(0u8, "Build type: ${s.build_info.build_type.display_label()}")
+            }
+            if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer {
+                let presence = derive_peer_presence(s)
+                let ble_lbl = presence.label(s.play.ble_peer_name)
+                let tone = match presence {
+                    PeerPresence.Online => ui_kit.BadgeTone.Online,
+                    PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => ui_kit.BadgeTone.Reconnecting,
+                    _ => ui_kit.BadgeTone.Offline,
+                }
+                ui_kit.status_pill(mut v, kit.base, "btn_eng_pill", ble_lbl, tone, .Some(Msg.OpenSheet { kind: SheetKind.BluetoothPlay }))
+            } else if s.play.is_active() && s.play.opponent == PlayOpponent.PassAndPlay {
+                ui_kit.status_pill(mut v, kit.base, "btn_eng_pill", "Pass & Play", ui_kit.BadgeTone.Online, .None)
             } else {
-                v.text("opening_label", raw_label, kit.text_heading)
+                let eng_lbl = s.running_engine_label()
+                let tone = if s.engine_paused { ui_kit.BadgeTone.Neutral } else { ui_kit.BadgeTone.Accent }
+                ui_kit.status_pill(mut v, kit.base, "btn_eng_pill", eng_lbl, tone, .Some(Msg.OpenSheet { kind: SheetKind.Engines }))
             }
         }
-        if s.build_info.show_indicator() {
-            let badge_txt = s.build_info.build_type.badge_text()
-            let badge_st = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(0x451A03u32, 0.92)),
-                border_w: 1.0,
-                border: .Some(ui.Color.from_rgb(0xF59E0Bu32, 0.95)),
-                corners: ui.CornerShape.Capsule,
-                pad: ui.Insets.xy(7.0, 2.0),
-            })
-            let badge_tx_st = v.style(ui.Style {
-                color: .Some(ui.Color.from_rgb(0xFEF3C7u32, 1.0)),
-                font: ui.Font { face: kit.faces.bold, size_pt: 10.0, explicit_face: true },
-                text_trim: ui.TextTrim.Cap,
-            })
-            v.row("build_badge_pill", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, justify: .Center, style: badge_st }) { mut v =>
-                v.text("build_badge_t", badge_txt, badge_tx_st)
-            }
-            v.describe(0u8, "Build type: ${s.build_info.build_type.display_label()}")
-        }
-        if s.play.is_active() && s.play.opponent == PlayOpponent.BluetoothPeer {
-            let presence = derive_peer_presence(s)
-            let ble_lbl = presence.label(s.play.ble_peer_name)
-            let tone = match presence {
-                PeerPresence.Online => ui_kit.BadgeTone.Online,
-                PeerPresence.Reconnecting { .. } | PeerPresence.Synchronizing { .. } => ui_kit.BadgeTone.Reconnecting,
-                _ => ui_kit.BadgeTone.Offline,
-            }
-            ui_kit.status_pill(mut v, kit.base, "btn_eng_pill", ble_lbl, tone, .Some(Msg.OpenSheet { kind: SheetKind.BluetoothPlay }))
-        } else if s.play.is_active() && s.play.opponent == PlayOpponent.PassAndPlay {
-            ui_kit.status_pill(mut v, kit.base, "btn_eng_pill", "Pass & Play", ui_kit.BadgeTone.Online, .None)
-        } else {
-            let eng_lbl = s.running_engine_label()
-            let tone = if s.engine_paused { ui_kit.BadgeTone.Neutral } else { ui_kit.BadgeTone.Accent }
-            ui_kit.status_pill(mut v, kit.base, "btn_eng_pill", eng_lbl, tone, .Some(Msg.OpenSheet { kind: SheetKind.Engines }))
+        if colon_parts.len() >= 2u64 {
+            v.text_box("opening_sub", colon_parts[1u64], .Fill, .Hug, kit.text_side_muted)
         }
     }
 }
@@ -1758,7 +1759,7 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
     // Bounded scrollable container prevents Explorer content from ever overflowing into the engine strip below.
     v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         // Offline ECO header is always visible above all Explorer sources (including Chess.com).
-        v.text("ms_eco", eco_lbl, kit.text_primary)
+        v.text_box("ms_eco", eco_lbl, .Fill, .Hug, kit.text_primary_wrap)
 
         // Tonal 3-way Explorer source switcher (Masters | Lichess | My Games)
         v.row("ex_src", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
