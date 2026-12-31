@@ -4131,3 +4131,76 @@ test "slice2_stable_uci_cursor_and_promote_persistence" {
     assert tab_app.current_position().to_fen() == target_fen
     assert tab_app.tree.cursor_path_uci() == "e2e4,c7c5,g1f3,d7d6"
 }
+
+test "slice4_uci_underpromotion_move_table_and_inactive_tab_export" {
+    // 1. Exact 5th-char UCI underpromotion (knight) in PlayTablebaseMove, PlayPvLine, PlayMastersMove, ChessComPlayPosMove
+    let promo_fen = "8/4P3/8/8/8/8/k7/4K3 w - - 0 1"
+    let tb_app = BoardApp.new()
+    assert tb_app.import_fen(promo_fen)
+    tb_app.tablebase = TablebaseState.Ready {
+        fen: promo_fen.clone(),
+        category: "win",
+        dtz: 1i32,
+        moves: [TablebaseMoveRow { uci: "e7e8n", san: "e8=N", category: "win", dtz: 1i32 }],
+    }
+    tb_app.update(Msg.PlayTablebaseMove { index: 0u64 })
+    assert tb_app.tree.nodes[tb_app.tree.cursor].san == "e8=N"
+
+    let pv_app = BoardApp.new()
+    assert pv_app.import_fen(promo_fen)
+    pv_app.live_analysis.pvs = [engine.PvLine {
+        rank: 1u32,
+        depth: 12u32,
+        score: engine.Score.Cp { white_cp: 400i32 },
+        pv_uci: ["e7e8n"],
+    }]
+    pv_app.update(Msg.PlayPvLine { index: 0u64 })
+    assert pv_app.tree.nodes[pv_app.tree.cursor].san == "e8=N"
+
+    let m_app = BoardApp.new()
+    assert m_app.import_fen(promo_fen)
+    m_app.masters_moves = [MastersMoveRow { uci: "e7e8r", san: "e8=R", games: "10", wdb: "100/0/0" }]
+    m_app.update(Msg.PlayMastersMove { index: 0u64 })
+    assert m_app.tree.nodes[m_app.tree.cursor].san == "e8=R"
+
+    let cc_app = BoardApp.new()
+    assert cc_app.import_fen(promo_fen)
+    cc_app.chesscom_pos_moves = [ChessComMoveStat { uci: "e7e8b", san: "e8=B", white_wins: 5u64, draws: 0u64, black_wins: 0u64, total: 5u64, w_pct: 100u32, d_pct: 0u32, b_pct: 0u32 }]
+    cc_app.update(Msg.ChessComPlayPosMove { index: 0u64 })
+    assert cc_app.tree.nodes[cc_app.tree.cursor].san == "e8=B"
+
+    // 2. Move Table numbering for Black-to-move custom FEN starting at fullmove 12
+    assert desktop_move_table_row_count(3u64, true) == 2u64
+    assert desktop_move_table_active_row(0u64, true) == 0u64
+    assert desktop_move_table_active_row(1u64, true) == 1u64
+    assert desktop_move_table_active_row(2u64, true) == 1u64
+    let (n0, w0, b0) = desktop_move_table_row_slots(3u64, 12u64, true, 0u64)
+    assert n0 == 12u64 && w0.is_none() && b0 == .Some(0u64)
+    let (n1, w1, b1) = desktop_move_table_row_slots(3u64, 12u64, true, 1u64)
+    assert n1 == 13u64 && w1 == .Some(1u64) && b1 == .Some(2u64)
+
+    // 3. Inactive tab CopyGameTabPgn and SaveGameTab export target tab, NOT active tab
+    let tab_app = BoardApp.new()
+    assert tab_app.import_pgn("1. e4 e5 *")
+    tab_app.game_tabs.clear()
+    tab_app.game_tabs.push(GameTab { title: "Active Tab", pgn: "1. e4 e5 *", cursor: 2u64 })
+    tab_app.game_tabs.push(GameTab { title: "Inactive French", pgn: "1. e4 e6 2. d4 d5 *", cursor: 4u64 })
+    tab_app.active_game_tab = 0u64
+    let _ = tab_app.drain_host_effects()
+    tab_app.update(Msg.CopyGameTabPgn { index: 1u64 })
+    let copied_inactive = false
+    for ef in tab_app.drain_host_effects() {
+        if ef is HostEffect.CopyPgn { pgn } {
+            if pgn.contains("e6") && !pgn.contains("e5") {
+                copied_inactive = true
+            }
+        }
+    }
+    assert copied_inactive
+
+    tab_app.update(Msg.SaveGameTab { index: 1u64 })
+    assert !tab_app.saved_games.is_empty()
+    assert tab_app.saved_games[0u64].title == "Inactive French"
+    assert tab_app.saved_games[0u64].pgn.contains("e6")
+    assert tab_app.saved_games[0u64].ply_count == 4u32
+}

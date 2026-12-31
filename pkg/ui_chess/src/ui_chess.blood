@@ -157,6 +157,8 @@ pub enum Msg {
     PlayPvMoves { moves_uci: Vec<str> }
     CopyText { text: str }
     TogglePinGameTab { index: u64 }
+    SaveGameTab { index: u64 }
+    CopyGameTabPgn { index: u64 }
     CloseOtherGameTabs { index: u64 }
     CloseRightGameTabs { index: u64 }
     FlipBoard
@@ -4684,6 +4686,60 @@ pub fn BoardApp.detach_srs_drill(mut s: BoardApp, restore: bool) {
     }
 }
 
+/// Plays a UCI move string (including exact 5th-character promotion piece) on the current position.
+priv fn try_play_uci_move(mut s: BoardApp, uci: str) -> bool {
+    let cur_p = s.current_position()
+    let mv_opt: Option<chess.Move> = try {
+        .Some(chess.parse_uci_move(cur_p, uci)?)
+    } catch {
+        chess.NotationError { .. } => .None
+    }
+    if mv_opt is .Some(mv) {
+        let ok = try { let _ = s.tree.play_move(mv)?; true } catch { chess.NotationError { .. } => false }
+        if ok {
+            s.interaction = BoardInteraction.Idle
+            s.on_position_changed()
+            s.push_effect(HostEffect.PlaySfx { name: "move" })
+            return true
+        }
+    }
+    false
+}
+
+priv fn BoardApp.save_current_game_record(mut s: BoardApp) {
+    let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+    let ply_count = (s.tree.branch_path().len() - 1u64).to_u32()
+    let title = if !s.opening_name.is_empty() {
+        s.opening_name.clone()
+    } else {
+        "Saved Game"
+    }
+    let max_id: i64 = 0i64
+    for g in s.saved_games {
+        if g.id > max_id {
+            max_id = g.id
+        }
+    }
+    let next_id: i64 = max_id + 1i64
+    let save_row = storage.SavedGameRow {
+        id: next_id,
+        title,
+        pgn,
+        ply_count,
+        mode: if s.play.is_active() { play_mode_tag(s.play.opponent) } else { "analysis" },
+        result: s.play.result.pgn_tag(),
+        variant: if s.chess960 { "chess960" } else { "standard" },
+        chess960_num: if s.chess960 { s.new_game_960_num } else { 518u32 },
+    }
+    let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+    next_list.push(clone_saved_game_row(save_row))
+    for g in s.saved_games {
+        next_list.push(clone_saved_game_row(g))
+    }
+    s.saved_games = next_list
+    s.push_effect(HostEffect.SaveGameRecord { row: save_row, clear_active: false })
+}
+
 /// Detaches any transient document overlay (Live Broadcast or Repertoire SRS drill) before
 /// durable document transitions (tab switch/new/close, Play start, Ref DB load).
 priv fn BoardApp.detach_transient_sessions(mut s: BoardApp, restore: bool) {
@@ -7058,8 +7114,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 _ => .None,
             }
             if uci_opt is .Some(u) {
-                if parse_uci_squares(u) is .Some((from, to)) {
-                    let _ = try_move_squares(mut s, from, to)
+                if try_play_uci_move(mut s, u) {
                     s.close_all_sheets()
                 }
             }
@@ -7545,6 +7600,77 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.game_tabs[index].pinned = !s.game_tabs[index].pinned
             }
         },
+        Msg.CopyGameTabPgn { index } => {
+            s.context_menu = .None
+            if index < s.game_tabs.len() {
+                let is_live_active = index == s.active_game_tab && !s.broadcast.is_active() && s.srs_stashed_doc.is_none()
+                let pgn = if is_live_active {
+                    chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                } else {
+                    let raw = s.game_tabs[index].pgn.clone()
+                    if raw.is_empty() { "*" } else { raw }
+                }
+                s.push_effect(HostEffect.CopyPgn { pgn })
+            }
+        },
+        Msg.SaveGameTab { index } => {
+            s.context_menu = .None
+            if index < s.game_tabs.len() {
+                let is_live_active = index == s.active_game_tab && !s.broadcast.is_active() && s.srs_stashed_doc.is_none()
+                if is_live_active {
+                    s.save_current_game_record()
+                } else {
+                    let tab = s.game_tabs[index]
+                    let pgn = if tab.pgn.is_empty() { "*" } else { tab.pgn.clone() }
+                    let title = if tab.title.is_empty() { "Game ${index + 1u64}" } else { tab.title.clone() }
+                    let ply_count = 0u32
+                    let res_tag = "*"
+                    let is_960 = false
+                    let parsed_opt: Option<chess.PgnGame> = try {
+                        .Some(chess.parse_pgn(pgn)?)
+                    } catch {
+                        chess.FenError { .. } => .None,
+                        chess.NotationError { .. } => .None,
+                    }
+                    if parsed_opt is .Some(parsed) {
+                        let cur = 0u64
+                        let guard = 0u32
+                        while guard < 1000u32 && cur < parsed.tree.nodes.len() && !parsed.tree.nodes[cur].children.is_empty() {
+                            cur = parsed.tree.nodes[cur].children[0u64]
+                            ply_count = ply_count + 1u32
+                            guard = guard + 1u32
+                        }
+                        if !parsed.tree.nodes.is_empty() {
+                            is_960 = parsed.tree.nodes[0u64].pos.chess960
+                        }
+                        res_tag = map_get_or(parsed.headers, "Result", "*")
+                    }
+                    let max_id: i64 = 0i64
+                    for g in s.saved_games {
+                        if g.id > max_id {
+                            max_id = g.id
+                        }
+                    }
+                    let save_row = storage.SavedGameRow {
+                        id: max_id + 1i64,
+                        title,
+                        pgn,
+                        ply_count,
+                        mode: "analysis",
+                        result: res_tag,
+                        variant: if is_960 { "chess960" } else { "standard" },
+                        chess960_num: 518u32,
+                    }
+                    let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
+                    next_list.push(clone_saved_game_row(save_row))
+                    for g in s.saved_games {
+                        next_list.push(clone_saved_game_row(g))
+                    }
+                    s.saved_games = next_list
+                    s.push_effect(HostEffect.SaveGameRecord { row: save_row, clear_active: false })
+                }
+            }
+        },
         Msg.CloseOtherGameTabs { index } => {
             s.context_menu = .None
             if s.play.is_active() {
@@ -7658,13 +7784,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.is_analysis_suppressed() {
                 return
             }
-            if index < s.live_analysis.pvs.len() {
-                let pv = s.live_analysis.pvs[index]
-                if !pv.pv_uci.is_empty() {
-                    if parse_uci_squares(pv.pv_uci[0u64]) is .Some((from, to)) {
-                        let _ = try_move_squares(mut s, from, to)
-                    }
-                }
+            if index < s.live_analysis.pvs.len() && !s.live_analysis.pvs[index].pv_uci.is_empty() {
+                let u = s.live_analysis.pvs[index].pv_uci[0u64].clone()
+                let _ = try_play_uci_move(mut s, u)
             }
         },
         Msg.RequestMastersQuery => {
@@ -7849,9 +7971,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if index < s.chesscom_pos_moves.len() {
-                if parse_uci_squares(s.chesscom_pos_moves[index].uci) is .Some((from, to)) {
-                    let _ = try_move_squares(mut s, from, to)
-                }
+                let u = s.chesscom_pos_moves[index].uci.clone()
+                let _ = try_play_uci_move(mut s, u)
             }
         },
         Msg.ChessComClearFilters => {
@@ -8011,14 +8132,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             if s.explorer_source == 2u8 {
                 if index < s.player_moves.len() {
-                    if parse_uci_squares(s.player_moves[index].uci) is .Some((from, to)) {
-                        let _ = try_move_squares(mut s, from, to)
-                    }
+                    let u = s.player_moves[index].uci.clone()
+                    let _ = try_play_uci_move(mut s, u)
                 }
             } else if index < s.masters_moves.len() {
-                if parse_uci_squares(s.masters_moves[index].uci) is .Some((from, to)) {
-                    let _ = try_move_squares(mut s, from, to)
-                }
+                let u = s.masters_moves[index].uci.clone()
+                let _ = try_play_uci_move(mut s, u)
             }
         },
         Msg.RequestMaia2Download => {
@@ -8103,37 +8222,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.SaveCurrentGame => {
-            let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-            let ply_count = (s.tree.branch_path().len() - 1u64).to_u32()
-            let title = if !s.opening_name.is_empty() {
-                s.opening_name.clone()
-            } else {
-                "Saved Game"
-            }
-            let max_id: i64 = 0i64
-            for g in s.saved_games {
-                if g.id > max_id {
-                    max_id = g.id
-                }
-            }
-            let next_id: i64 = max_id + 1i64
-            let save_row = storage.SavedGameRow {
-                id: next_id,
-                title,
-                pgn,
-                ply_count,
-                mode: if s.play.is_active() { play_mode_tag(s.play.opponent) } else { "analysis" },
-                result: s.play.result.pgn_tag(),
-                variant: if s.chess960 { "chess960" } else { "standard" },
-                chess960_num: if s.chess960 { s.new_game_960_num } else { 518u32 },
-            }
-            let next_list = Vec.with_capacity<storage.SavedGameRow>(s.saved_games.len() + 1u64)
-            next_list.push(clone_saved_game_row(save_row))
-            for g in s.saved_games {
-                next_list.push(clone_saved_game_row(g))
-            }
-            s.saved_games = next_list
-            s.push_effect(HostEffect.SaveGameRecord { row: save_row, clear_active: false })
+            s.save_current_game_record()
         },
         Msg.LoadSavedGame { index } => {
             if s.play.is_active() && s.play.result == GameResult.Ongoing {
