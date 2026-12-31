@@ -54,6 +54,7 @@ pub struct Session {
     pub review_multipv_overridden: bool = false
     pub review_active_gen: u64 = 0u64
     pub review_sent_ns: u64 = 0u64
+    pub review_node_retries: u32 = 0u32
     pub threat_requested_gen: Option<u64> = .None
     pub threat_active_gen: u64 = 0u64
     pub threat_focus_gen: u64 = 0u64
@@ -287,20 +288,33 @@ priv fn sync_android_engine_focus(mut s: Session) {
                 let stop_cmds = s.engine_session.request_stop()
                 enqueue_uci_cmds(mut s, move stop_cmds)
                 s.pending_uci_cmds.push("setoption name MultiPV value 1")
+                if s.synced_skill_level < 20u32 {
+                    s.pending_uci_cmds.push("setoption name Skill Level value 20")
+                }
+                if s.synced_uci_elo_enabled {
+                    s.pending_uci_cmds.push("setoption name UCI_LimitStrength value false")
+                }
             }
-            // Skip any nodes that already have a cached live engine eval!
+            // Skip any nodes already completed in the isolated review pass
             let cur_idx = idx
-            while cur_idx < queue.len() && s.app.has_node_eval(queue[cur_idx]) {
+            while cur_idx < queue.len() && s.app.has_review_result(queue[cur_idx]) {
                 cur_idx = cur_idx + 1u64
             }
             if cur_idx >= queue.len() {
                 if s.review_multipv_overridden {
                     s.review_multipv_overridden = false
                     s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                    if s.synced_skill_level < 20u32 {
+                        s.pending_uci_cmds.push("setoption name Skill Level value ${s.synced_skill_level}")
+                    }
+                    if s.synced_uci_elo_enabled {
+                        s.pending_uci_cmds.push("setoption name UCI_LimitStrength value true")
+                    }
                 }
                 s.review_active_gen = 0u64
                 s.review_sent_ns = 0u64
-                s.app.run_game_review()
+                s.review_node_retries = 0u32
+                s.app.run_game_review_on_path(move queue)
                 s.last_engine_gen = .None
                 s.dirty = true
             } else {
@@ -316,19 +330,19 @@ priv fn sync_android_engine_focus(mut s: Session) {
                 } else if sent_idx != .Some(cur_idx) {
                     let nid = queue[cur_idx]
                     if nid < s.app.tree.nodes.len() {
-                        let node_pos = s.app.tree.nodes[nid].pos
-                        let fen = node_pos.to_fen()
+                        let (hist_fen, hist_moves, hist_side) = s.app.review_position_with_history(nid)
                         let next_gen = s.engine_session.focus_gen + 1u64
                         s.review_active_gen = next_gen
                         s.review_sent_ns = s.last_tick_ns
                         let is_mcts = s.synced_engine_id == "lc0"
+                        let review_nodes = if s.app.review_deep_mode { 150_000u64 } else { 50_000u64 }
                         let req = engine.SearchRequest {
                             gen: next_gen,
-                            root_fen: fen,
-                            moves_uci: Vec.new<str>(),
-                            side_to_move: node_pos.side,
-                            movetime_ms: if is_mcts { .Some(350u64) } else { .None },
-                            nodes: if is_mcts { .None } else { .Some(15000u64) },
+                            root_fen: hist_fen,
+                            moves_uci: move hist_moves,
+                            side_to_move: hist_side,
+                            movetime_ms: if is_mcts { .Some(500u64) } else { .None },
+                            nodes: if is_mcts { .None } else { .Some(review_nodes) },
                         }
                         match s.engine_session.request_search(move req) {
                             engine.RequestOutcome.Emit { cmds } => {
@@ -339,6 +353,8 @@ priv fn sync_android_engine_focus(mut s: Session) {
                                 s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
                             },
                             engine.RequestOutcome.Rejected { .. } => {
+                                s.app.record_review_unavailable(nid)
+                                s.review_node_retries = 0u32
                                 s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx + 1u64, sent_idx: .None }
                             },
                         }
@@ -347,10 +363,17 @@ priv fn sync_android_engine_focus(mut s: Session) {
                         if s.review_multipv_overridden {
                             s.review_multipv_overridden = false
                             s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                            if s.synced_skill_level < 20u32 {
+                                s.pending_uci_cmds.push("setoption name Skill Level value ${s.synced_skill_level}")
+                            }
+                            if s.synced_uci_elo_enabled {
+                                s.pending_uci_cmds.push("setoption name UCI_LimitStrength value true")
+                            }
                         }
                         s.review_active_gen = 0u64
                         s.review_sent_ns = 0u64
-                        s.app.run_game_review()
+                        s.review_node_retries = 0u32
+                        s.app.run_game_review_on_path(move queue)
                     }
                 } else {
                     s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
@@ -365,8 +388,15 @@ priv fn sync_android_engine_focus(mut s: Session) {
                 let stop_cmds = s.engine_session.request_stop()
                 enqueue_uci_cmds(mut s, move stop_cmds)
                 s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                if s.synced_skill_level < 20u32 {
+                    s.pending_uci_cmds.push("setoption name Skill Level value ${s.synced_skill_level}")
+                }
+                if s.synced_uci_elo_enabled {
+                    s.pending_uci_cmds.push("setoption name UCI_LimitStrength value true")
+                }
                 s.review_active_gen = 0u64
                 s.review_sent_ns = 0u64
+                s.review_node_retries = 0u32
                 s.last_engine_gen = .None
             }
         },
@@ -710,32 +740,71 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                     s.last_engine_gen = .None
                 }
             } else if was_review_gen && s.app.review_state is ui_chess.ReviewState.Running { .. } && line.starts_with("bestmove ") {
+                s.review_active_gen = 0u64
+                s.review_sent_ns = 0u64
                 match std.mem.replace(mut s.app.review_state, ui_chess.ReviewState.Idle) {
-                    ui_chess.ReviewState.Running { queue, idx, sent_idx } => {
+                    ui_chess.ReviewState.Running { queue, idx, .. } => {
                         if idx < queue.len() {
                             let nid = queue[idx]
                             let parts = line.split(" ")
                             let bm = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+                            let advance = true
                             if !s.engine_session.snapshot.pvs.is_empty() {
                                 let p0 = s.engine_session.snapshot.pvs[0u64]
-                                s.app.record_node_eval_meta(nid, p0.score, bm, p0.wdl, p0.bound, p0.depth)
-                            }
-                            let next_idx = idx + 1u64
-                            if next_idx >= queue.len() {
-                                if s.review_multipv_overridden {
-                                    s.review_multipv_overridden = false
-                                    s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                                if p0.bound != engine.ScoreBound.Exact && s.review_node_retries == 0u32 {
+                                    s.review_node_retries = 1u32
+                                    advance = false
+                                } else {
+                                    let paired_best = if !p0.pv_uci.is_empty() {
+                                        p0.pv_uci[0u64].clone()
+                                    } else if bm != "(none)" {
+                                        bm.clone()
+                                    } else {
+                                        ""
+                                    }
+                                    let sec_sc: Option<engine.Score> = if s.engine_session.snapshot.pvs.len() >= 2u64 {
+                                        .Some(s.engine_session.snapshot.pvs[1u64].score)
+                                    } else {
+                                        .None
+                                    }
+                                    let sec_u = if s.engine_session.snapshot.pvs.len() >= 2u64 && !s.engine_session.snapshot.pvs[1u64].pv_uci.is_empty() {
+                                        s.engine_session.snapshot.pvs[1u64].pv_uci[0u64].clone()
+                                    } else {
+                                        ""
+                                    }
+                                    s.app.record_review_eval(nid, p0.score, paired_best, p0.wdl, p0.bound, p0.depth, sec_sc, sec_u)
                                 }
-                                s.review_active_gen = 0u64
-                                s.review_sent_ns = 0u64
-                                s.app.run_game_review()
-                                s.last_engine_gen = .None
+                            } else if s.review_node_retries == 0u32 {
+                                s.review_node_retries = 1u32
+                                advance = false
                             } else {
-                                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: next_idx, sent_idx }
+                                s.app.record_review_unavailable(nid)
+                            }
+                            if !advance {
+                                s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx: .None }
+                            } else {
+                                s.review_node_retries = 0u32
+                                let next_idx = idx + 1u64
+                                if next_idx >= queue.len() {
+                                    if s.review_multipv_overridden {
+                                        s.review_multipv_overridden = false
+                                        s.pending_uci_cmds.push("setoption name MultiPV value ${s.synced_multipv}")
+                                        if s.synced_skill_level < 20u32 {
+                                            s.pending_uci_cmds.push("setoption name Skill Level value ${s.synced_skill_level}")
+                                        }
+                                        if s.synced_uci_elo_enabled {
+                                            s.pending_uci_cmds.push("setoption name UCI_LimitStrength value true")
+                                        }
+                                    }
+                                    s.app.run_game_review_on_path(move queue)
+                                    s.last_engine_gen = .None
+                                } else {
+                                    s.app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: next_idx, sent_idx: .None }
+                                }
                             }
                             s.dirty = true
                         } else {
-                            s.app.run_game_review()
+                            s.app.run_game_review_on_path(move queue)
                         }
                     },
                     other => {

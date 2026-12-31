@@ -373,7 +373,25 @@ pub fn UiKit.build_with_faces_and_notation(
 /// Row 1: Opening title + Build badge + Engine status capsule (`32dp`)
 /// Row 2: Full-width variation subtitle (`~15dp`, spans underneath pills for ~2x horizontal room, fixed 50dp total height so the board never shifts).
 pub fn draw_header_bar(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, pos: chess.Position) {
-    let raw_label = if !s.opening_name.is_empty() { s.opening_name } else { status_text(s, pos) }
+    // Hard opening-name gate during Play sessions (ongoing AND game over): never leak theory names while playing.
+    let raw_label = if s.play.is_active() {
+        if s.play.result != GameResult.Ongoing {
+            s.play.result.label()
+        } else {
+            match s.play.opponent {
+                PlayOpponent.PassAndPlay => "Pass & Play",
+                PlayOpponent.BluetoothPeer => {
+                    let pn = if s.play.ble_peer_name.is_empty() { "Nearby Opponent" } else { s.play.ble_peer_name }
+                    "vs ${pn}"
+                },
+                _ => "vs ${s.play.opponent.display_name()}",
+            }
+        }
+    } else if !s.opening_name.is_empty() {
+        s.opening_name
+    } else {
+        status_text(s, pos)
+    }
     let colon_parts = raw_label.split(": ")
     let title_txt = if colon_parts.len() >= 2u64 { colon_parts[0u64].clone() } else { raw_label.clone() }
     v.col("opening_bar", ui.Box { w: .Fill, h: .Fixed(50.0), gap: 2.0, justify: .Center }) { mut v =>
@@ -1573,15 +1591,15 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 let ti = 0u64
                 while ti < max_tp {
                     let km = rev.key_moments[ti]
-                    let mv_no = (km.ply.to_u64() + 1u64) / 2u64
-                    let dots = if (km.ply % 2u32) == 1u32 { "." } else { "..." }
+                    let mv_no = if km.fullmove > 0u32 { km.fullmove.to_u64() } else { (km.ply.to_u64() + 1u64) / 2u64 }
+                    let dots = if km.mover == chess.Side.White { "." } else { "..." }
                     let is_sel_km = ti == active_key_moment
                     let dot_st = v.style(ui.Style {
                         bg: .Some(ui.Color.from_rgb(km.color_rgb, 1.0)),
                         corners: ui.CornerShape.Circle,
                     })
-                    let best_hint = if !km.best_uci.is_empty() && km.label != "Brilliant" && km.label != "Great" && km.label != "Checkmate" {
-                        "Best: ${km.best_uci}"
+                    let best_hint = if !km.best_san.is_empty() && km.label != "Brilliant" && km.label != "Great" && km.label != "Checkmate" {
+                        "Best: ${s.fmt_move(km.best_san)}"
                     } else {
                         km.label.clone()
                     }
@@ -1613,6 +1631,8 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             let frac = idx.to_f32() / total.to_f32()
             v.text_box("rp_int_t", "Review paused (${idx}/${total}) · ${reason}", .Fill, .Hug, kit.text_destructive_wrap)
             draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
+        } else if !s.has_any_local_uci_engine() {
+            v.text_box("rp_empty", "Requires a local UCI engine. Add one in Settings → Engines to run Game Reports.", .Fill, .Hug, kit.text_muted_wrap)
         } else {
             v.text_box("rp_empty", "Analyze your game for accuracy and key moments.", .Fill, .Hug, kit.text_muted_wrap)
         }

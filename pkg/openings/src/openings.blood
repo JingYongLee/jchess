@@ -7,10 +7,19 @@ pub struct OpeningEntry {
 
 pub struct OpeningBook {
     pub by_epd: Map<str, OpeningEntry>
+    pub edges: Map<str, bool> = Map.new<str, bool>()
 }
 
 pub fn OpeningBook.len(book: OpeningBook) -> u64 {
     book.by_epd.len()
+}
+
+pub fn OpeningBook.edge_len(book: OpeningBook) -> u64 {
+    book.edges.len()
+}
+
+pub fn OpeningBook.has_edge(book: OpeningBook, parent_epd: str, uci: str) -> bool {
+    book.edges.get_view("${parent_epd}|${uci}").is_some()
 }
 
 /// Parses a Lichess `names.tsv` snapshot (`epd\teco\tname`, optional header line).
@@ -30,13 +39,41 @@ pub fn OpeningBook.from_tsv(tsv: str) -> OpeningBook {
             by_epd.insert(move epd, OpeningEntry { eco, name })
         }
     }
-    OpeningBook { by_epd }
+    OpeningBook { by_epd, edges: Map.new<str, bool>() }
 }
 
-/// Loads an `OpeningBook` from a TSV file on disk.
+/// Loads `edges.tsv` (`parent_epd\tuci`) into `book.edges`.
+pub fn OpeningBook.load_edges_tsv(mut book: OpeningBook, tsv: str) {
+    let lines = tsv.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("parent_epd\t") {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        if cols.len() >= 2u64 {
+            let key = "${cols[0u64]}|${cols[1u64]}"
+            book.edges.insert(move key, true)
+        }
+    }
+}
+
+/// Loads an `OpeningBook` from a TSV file on disk, automatically loading sibling `edges.tsv` if present.
 pub fn OpeningBook.load_file(path: str) -> OpeningBook needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
-    OpeningBook.from_tsv(text)
+    let book = OpeningBook.from_tsv(text)
+    if path.ends_with("names.tsv") {
+        let edges_path = "${path[0u64..path.len() - 9u64]}edges.tsv"
+        let edges_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(edges_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        if edges_opt is .Some(et) {
+            book.load_edges_tsv(et)
+        }
+    }
+    book
 }
 
 /// Walks lazily backward from `tree.cursor` via parent links, computing EPD one node at a time

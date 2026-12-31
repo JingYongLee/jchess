@@ -685,12 +685,22 @@ pub fn board_theme_from_id(id: str) -> BoardTheme {
 }
 
 pub fn BoardApp.encode_snapshot(s: BoardApp) -> Vec<u8> {
+    let (doc_pgn, doc_cursor, doc_flipped, doc_cursor_path) = match s.broadcast.stashed_doc {
+        .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
+        .None => match s.srs_stashed_doc {
+            .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
+            .None => match s.play_stashed_doc {
+                .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
+                .None => (chess.export_pgn(s.tree, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci()),
+            },
+        },
+    }
     let snap = AppSnapshot {
-        pgn: chess.export_pgn(s.tree, "*"),
-        cursor_node: s.tree.cursor,
+        pgn: doc_pgn,
+        cursor_node: doc_cursor,
         board_theme_id: s.board_theme.id(),
         piece_theme_id: s.piece_theme.id(),
-        flipped: s.flipped,
+        flipped: doc_flipped,
         reduced_motion: s.reduced_motion,
         portrait_board_scale: s.portrait_board_scale,
         landscape_board_scale: s.landscape_board_scale,
@@ -701,7 +711,7 @@ pub fn BoardApp.encode_snapshot(s: BoardApp) -> Vec<u8> {
             .None => "system",
         },
         move_notation: s.move_notation.to_pref_str(),
-        cursor_path: s.tree.cursor_path_uci(),
+        cursor_path: doc_cursor_path,
         show_coords: s.show_coords,
         show_last_move: s.show_last_move,
         show_legal_moves: s.show_legal_moves,

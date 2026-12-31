@@ -1392,19 +1392,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractAssetIfMissing(assetPath: String, target: File): File? {
-        if (target.exists() && target.length() > 0L) {
-            return target
-        }
         return try {
-            target.parentFile?.mkdirs()
-            assets.open(assetPath).use { input ->
-                target.outputStream().use { output ->
-                    input.copyTo(output)
-                }
+            val expectedBytes = assets.open(assetPath).use { it.readBytes() }
+            if (target.exists() && target.length() == expectedBytes.size.toLong()) {
+                return target
             }
+            target.parentFile?.mkdirs()
+            target.writeBytes(expectedBytes)
             target
         } catch (_: Exception) {
-            null
+            if (target.exists() && target.length() > 0L) target else null
         }
     }
 

@@ -28,7 +28,7 @@ pub fn parse_host_caps(raw: str) -> engine.HostCaps {
     engine.HostCaps { cpus, ram_mb, vram_mb }
 }
 
-priv fn probe_engine_bin(name: str) -> str needs { std.sys.Fs } {
+priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let candidates = [
         "/usr/games/${name}",
         "/opt/homebrew/bin/${name}",
@@ -38,42 +38,84 @@ priv fn probe_engine_bin(name: str) -> str needs { std.sys.Fs } {
     for path in candidates {
         let ok = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
         if ok {
-            return path.clone()
+            return .Some(path.clone())
         }
     }
-    name.clone()
+    if std.sys.Env.var("PATH") is .Some(path_env) && !path_env.is_empty() {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let full = "${dir}/${name}"
+            let ok = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+            if ok {
+                return .Some(full)
+            }
+        }
+    }
+    .None
 }
 
-/// Closed resolution of built-in engine IDs (P0.1: never falls through to arbitrary PATH lookup,
-/// and never reuses a custom initial primary binary under the `"stockfish"` identity).
+/// Closed resolution of built-in engine IDs (never returns a bare command name when missing;
+/// keeps `Not installed` strictly separate from launch faults).
 priv fn resolve_builtin_bin(engine_id: str, initial_primary_id: str, fallback_primary_bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if engine_id == "stockfish" {
         let env_bin = env_or_default("JCHESS_ENGINE_STOCKFISH", "")
         if !env_bin.is_empty() {
-            return .Some(env_bin)
+            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(env_bin) }
         }
         if initial_primary_id == "stockfish" && !fallback_primary_bin.is_empty() && fallback_primary_bin != "stockfish" {
-            return .Some(fallback_primary_bin.clone())
+            let ok = try { std.sys.Fs.exists(fallback_primary_bin)? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(fallback_primary_bin.clone()) }
         }
-        return .Some(probe_engine_bin("stockfish"))
+        return probe_engine_bin("stockfish")
     }
     if engine_id == "lc0" {
         let env_bin = env_or_default("JCHESS_ENGINE_LC0", "")
-        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("lc0") })
+        if !env_bin.is_empty() {
+            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(env_bin) }
+        }
+        return probe_engine_bin("lc0")
     }
     if engine_id == "patricia" {
         let env_bin = env_or_default("JCHESS_ENGINE_PATRICIA", "")
-        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("patricia") })
+        if !env_bin.is_empty() {
+            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(env_bin) }
+        }
+        return probe_engine_bin("patricia")
     }
     if engine_id == "berserk" {
         let env_bin = env_or_default("JCHESS_ENGINE_BERSERK", "")
-        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("berserk") })
+        if !env_bin.is_empty() {
+            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(env_bin) }
+        }
+        return probe_engine_bin("berserk")
     }
     if engine_id == "plentychess" {
         let env_bin = env_or_default("JCHESS_ENGINE_PLENTYCHESS", "")
-        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("plentychess") })
+        if !env_bin.is_empty() {
+            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(env_bin) }
+        }
+        return probe_engine_bin("plentychess")
     }
     .None
+}
+
+/// Cheap upfront discovery of installed built-in UCI engines on Desktop (zero startup subprocesses).
+pub fn discover_installed_desktop_builtins(initial_primary_id: str, fallback_primary_bin: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let ids: [str; 5] = ["stockfish", "lc0", "patricia", "berserk", "plentychess"]
+    let found = Vec.new<str>()
+    let i = 0u64
+    while i < 5u64 {
+        if resolve_builtin_bin(ids[i], initial_primary_id, fallback_primary_bin).is_some() {
+            found.push(ids[i].clone())
+        }
+        i = i + 1u64
+    }
+    found
 }
 
 priv fn shutdown_eng_opt(move opt: Option<engine.SubprocessEngine>) needs { std.sys.Process } {
@@ -168,6 +210,11 @@ pub struct DesktopEngineHost {
     pub review_multipv_overridden: bool = false
     pub review_active_gen: u64 = 0u64
     pub review_node_started_ns: u64 = 0u64
+    pub review_node_retries: u32 = 0u32
+    pub review_recheck_queue: Vec<u64> = Vec.new<u64>()
+    pub review_recheck_idx: u64 = 0u64
+    pub review_recheck_active: bool = false
+    pub review_recheck_sent: bool = false
     pub rr_cursor: u64 = 0u64
 }
 
@@ -365,6 +412,7 @@ priv fn handle_desktop_slot_fault(
             app.engine_recovering = false
         }
     } else if idx - 1u64 < app.kibitzers.len() {
+        app.kibitzers[idx - 1u64].status = ui_chess.KibitzerStatus.Faulted
         app.kibitzers[idx - 1u64].status_note = reason.clone()
         app.kibitzers[idx - 1u64].depth = 0u32
         app.kibitzers[idx - 1u64].pv_san = ""
@@ -1109,11 +1157,29 @@ pub fn DesktopEngineHost.step(
             let ki = si - 1u64
             if ki < app.kibitzers.len() {
                 app.kibitzers[ki].paused_by_lease = plan.status == engine.SlotStatus.PausedByLease
-                if plan.status is engine.SlotStatus.Queued { reason } {
+                if !app.kibitzers[ki].enabled {
+                    app.kibitzers[ki].status = ui_chess.KibitzerStatus.Off
+                    app.kibitzers[ki].status_note = ""
+                } else if plan.status == engine.SlotStatus.PausedByLease {
+                    app.kibitzers[ki].status = ui_chess.KibitzerStatus.Paused
+                    app.kibitzers[ki].status_note = ""
+                } else if plan.status is engine.SlotStatus.Queued { reason } {
+                    app.kibitzers[ki].status = ui_chess.KibitzerStatus.Queued
                     app.kibitzers[ki].status_note = reason.clone()
                 } else if !host.slots[si].status_note.is_empty() {
-                    app.kibitzers[ki].status_note = host.slots[si].status_note.clone()
+                    let note = host.slots[si].status_note
+                    app.kibitzers[ki].status = if note.contains("Not installed") || note.contains("not found") || note.contains("unavailable") || note.contains("VRAM") {
+                        ui_chess.KibitzerStatus.Unavailable
+                    } else {
+                        ui_chess.KibitzerStatus.Faulted
+                    }
+                    app.kibitzers[ki].status_note = note.clone()
                 } else {
+                    app.kibitzers[ki].status = if app.kibitzers[ki].depth > 0u32 || !app.kibitzers[ki].pv_san.is_empty() {
+                        ui_chess.KibitzerStatus.Running
+                    } else {
+                        ui_chess.KibitzerStatus.Starting
+                    }
                     app.kibitzers[ki].status_note = ""
                 }
             }
@@ -1130,7 +1196,7 @@ pub fn DesktopEngineHost.step(
                 || host.slots[si].want_normalize != app.engine_normalize
                 || host.slots[si].want_minimal != app.engine_minimal
                 || host.slots[si].want_lc0_verbose != app.lc0_verbose_move_stats
-                || (si == 0u64 && (host.slots[si].want_skill != app.engine_skill_level
+                || (si == 0u64 && !host.review_multipv_overridden && (host.slots[si].want_skill != app.engine_skill_level
                     || host.slots[si].want_elo_en != app.uci_elo_enabled
                     || host.slots[si].want_elo != app.uci_elo))
             {
@@ -1141,7 +1207,7 @@ pub fn DesktopEngineHost.step(
                 host.slots[si].want_normalize = app.engine_normalize
                 host.slots[si].want_minimal = app.engine_minimal
                 host.slots[si].want_lc0_verbose = app.lc0_verbose_move_stats
-                if si == 0u64 {
+                if si == 0u64 && !host.review_multipv_overridden {
                     host.slots[si].want_skill = app.engine_skill_level
                     host.slots[si].want_elo_en = app.uci_elo_enabled
                     host.slots[si].want_elo = app.uci_elo
@@ -1207,24 +1273,93 @@ pub fn DesktopEngineHost.step(
                     if !host.review_multipv_overridden {
                         host.review_multipv_overridden = true
                         host.slots[0u64].want_multipv = 1u32
+                        host.slots[0u64].want_skill = 20u32
+                        host.slots[0u64].want_elo_en = false
                         host.slots[0u64].pending_opts_sync = true
                         let _ = flush_ready_options(mut host.slots[0u64], mut eng, app)
                     }
                     let cur_idx = idx
-                    while cur_idx < queue.len() && app.has_node_eval(queue[cur_idx]) {
+                    while cur_idx < queue.len() && app.has_review_result(queue[cur_idx]) {
                         cur_idx = cur_idx + 1u64
                     }
                     if cur_idx >= queue.len() {
-                        if host.review_multipv_overridden {
-                            host.review_multipv_overridden = false
-                            host.slots[0u64].want_multipv = app.multipv
-                            host.slots[0u64].pending_opts_sync = true
+                        // Stage 2: selective 600k-node MultiPV-2 recheck on up to 4 (Standard) / 8 (Deep) candidates
+                        if !host.review_recheck_active {
+                            let cands = app.select_review_multipv2_candidates(queue.view_of())
+                            if !cands.is_empty() {
+                                host.review_recheck_active = true
+                                host.review_recheck_queue = move cands
+                                host.review_recheck_idx = 0u64
+                                host.review_recheck_sent = false
+                                host.slots[0u64].want_multipv = 2u32
+                                host.slots[0u64].pending_opts_sync = true
+                                let _ = flush_ready_options(mut host.slots[0u64], mut eng, app)
+                                app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .None }
+                                dirty = true
+                            } else {
+                                if host.review_multipv_overridden {
+                                    host.review_multipv_overridden = false
+                                    host.slots[0u64].want_multipv = app.multipv
+                                    host.slots[0u64].want_skill = app.engine_skill_level
+                                    host.slots[0u64].want_elo_en = app.uci_elo_enabled
+                                    host.slots[0u64].pending_opts_sync = true
+                                }
+                                host.review_active_gen = 0u64
+                                host.review_node_started_ns = 0u64
+                                host.review_node_retries = 0u32
+                                app.run_game_review_on_path(move queue)
+                                host.slots[0u64].last_gen = .None
+                                dirty = true
+                            }
+                        } else if host.review_recheck_idx >= host.review_recheck_queue.len() {
+                            host.review_recheck_active = false
+                            host.review_recheck_queue.clear()
+                            host.review_recheck_idx = 0u64
+                            host.review_recheck_sent = false
+                            if host.review_multipv_overridden {
+                                host.review_multipv_overridden = false
+                                host.slots[0u64].want_multipv = app.multipv
+                                host.slots[0u64].want_skill = app.engine_skill_level
+                                host.slots[0u64].want_elo_en = app.uci_elo_enabled
+                                host.slots[0u64].pending_opts_sync = true
+                            }
+                            host.review_active_gen = 0u64
+                            host.review_node_started_ns = 0u64
+                            host.review_node_retries = 0u32
+                            app.run_game_review_on_path(move queue)
+                            host.slots[0u64].last_gen = .None
+                            dirty = true
+                        } else if !host.review_recheck_sent && !host.slots[0u64].pending_opts_sync {
+                            let rnid = host.review_recheck_queue[host.review_recheck_idx]
+                            let (hist_fen, hist_moves, hist_side) = app.review_position_with_history(rnid)
+                            let next_gen = eng.session.focus_gen + 1u64
+                            host.review_active_gen = next_gen
+                            let req = engine.SearchRequest {
+                                gen: next_gen,
+                                root_fen: hist_fen,
+                                moves_uci: move hist_moves,
+                                side_to_move: hist_side,
+                                movetime_ms: .None,
+                                nodes: .Some(600_000u64),
+                            }
+                            let ok = try {
+                                eng.request_search(move req)?
+                                true
+                            } catch {
+                                engine.TransportError { .. } => false
+                            }
+                            if ok {
+                                host.slots[0u64].is_bounded_search = true
+                                host.review_recheck_sent = true
+                            } else {
+                                host.review_recheck_idx = host.review_recheck_idx + 1u64
+                                host.review_recheck_sent = false
+                            }
+                            app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .None }
+                            dirty = true
+                        } else {
+                            app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .None }
                         }
-                        host.review_active_gen = 0u64
-                        host.review_node_started_ns = 0u64
-                        app.run_game_review()
-                        host.slots[0u64].last_gen = .None
-                        dirty = true
                     } else {
                         // P0 #3: start per-node progress deadline on node entry (not only after dispatch succeeds)
                         if host.review_node_started_ns == 0u64 && now_ns > 0u64 {
@@ -1238,10 +1373,13 @@ pub fn DesktopEngineHost.step(
                             if host.review_multipv_overridden {
                                 host.review_multipv_overridden = false
                                 host.slots[0u64].want_multipv = app.multipv
+                                host.slots[0u64].want_skill = app.engine_skill_level
+                                host.slots[0u64].want_elo_en = app.uci_elo_enabled
                                 host.slots[0u64].pending_opts_sync = true
                             }
                             host.review_active_gen = 0u64
                             host.review_node_started_ns = 0u64
+                            host.review_node_retries = 0u32
                             app.review_state = ui_chess.ReviewState.Interrupted {
                                 queue: move queue,
                                 idx: cur_idx,
@@ -1256,15 +1394,17 @@ pub fn DesktopEngineHost.step(
                                 for cc in c960_r {
                                     send_raw_safe(mut eng, cc)
                                 }
+                                let (hist_fen, hist_moves, hist_side) = app.review_position_with_history(nid)
                                 let next_gen = eng.session.focus_gen + 1u64
                                 host.review_active_gen = next_gen
+                                let review_nodes = if app.review_deep_mode { 250_000u64 } else { 65_000u64 }
                                 let req = engine.SearchRequest {
                                     gen: next_gen,
-                                    root_fen: node_pos.to_fen(),
-                                    moves_uci: Vec.new<str>(),
-                                    side_to_move: node_pos.side,
+                                    root_fen: hist_fen,
+                                    moves_uci: move hist_moves,
+                                    side_to_move: hist_side,
                                     movetime_ms: .None,
-                                    nodes: .Some(15000u64),
+                                    nodes: .Some(review_nodes),
                                 }
                                 let req_err = ""
                                 let ok = try {
@@ -1285,10 +1425,13 @@ pub fn DesktopEngineHost.step(
                                     if host.review_multipv_overridden {
                                         host.review_multipv_overridden = false
                                         host.slots[0u64].want_multipv = app.multipv
+                                        host.slots[0u64].want_skill = app.engine_skill_level
+                                        host.slots[0u64].want_elo_en = app.uci_elo_enabled
                                         host.slots[0u64].pending_opts_sync = true
                                     }
                                     host.review_active_gen = 0u64
                                     host.review_node_started_ns = 0u64
+                                    host.review_node_retries = 0u32
                                     let why = if !req_err.is_empty() { req_err } else { "Engine rejected review position" }
                                     app.review_state = ui_chess.ReviewState.Interrupted {
                                         queue: move queue,
@@ -1299,9 +1442,14 @@ pub fn DesktopEngineHost.step(
                                 }
                             } else {
                                 host.review_multipv_overridden = false
+                                host.slots[0u64].want_multipv = app.multipv
+                                host.slots[0u64].want_skill = app.engine_skill_level
+                                host.slots[0u64].want_elo_en = app.uci_elo_enabled
+                                host.slots[0u64].pending_opts_sync = true
                                 host.review_active_gen = 0u64
                                 host.review_node_started_ns = 0u64
-                                app.run_game_review()
+                                host.review_node_retries = 0u32
+                                app.run_game_review_on_path(move queue)
                                 host.slots[0u64].last_gen = .None
                                 dirty = true
                             }
@@ -1315,8 +1463,15 @@ pub fn DesktopEngineHost.step(
                     if host.review_multipv_overridden {
                         host.review_multipv_overridden = false
                         host.slots[0u64].want_multipv = app.multipv
+                        host.slots[0u64].want_skill = app.engine_skill_level
+                        host.slots[0u64].want_elo_en = app.uci_elo_enabled
                         host.slots[0u64].pending_opts_sync = true
                         host.review_active_gen = 0u64
+                        host.review_node_retries = 0u32
+                        host.review_recheck_active = false
+                        host.review_recheck_queue.clear()
+                        host.review_recheck_idx = 0u64
+                        host.review_recheck_sent = false
                         host.slots[0u64].last_gen = .None
                     }
                 },
@@ -1478,33 +1633,94 @@ pub fn DesktopEngineHost.step(
                                 if host.review_active_gen > 0u64 && eng.session.snapshot.gen == host.review_active_gen {
                                     if eng.session.snapshot.bestmove is .Some(bm) {
                                         host.review_node_started_ns = 0u64
-                                        if !eng.session.snapshot.pvs.is_empty() {
-                                            let p0 = eng.session.snapshot.pvs[0u64]
-                                            if app.review_state is ui_chess.ReviewState.Running { queue, idx: ridx, .. } {
-                                                if ridx < queue.len() {
-                                                    app.record_node_eval_meta(queue[ridx], p0.score, bm, p0.wdl, p0.bound, p0.depth)
-                                                    dirty = true
+                                        host.review_active_gen = 0u64
+                                        if host.review_recheck_active && host.review_recheck_idx < host.review_recheck_queue.len() {
+                                            let rnid = host.review_recheck_queue[host.review_recheck_idx]
+                                            if !eng.session.snapshot.pvs.is_empty() {
+                                                let p0 = eng.session.snapshot.pvs[0u64]
+                                                let paired_best = if !p0.pv_uci.is_empty() {
+                                                    p0.pv_uci[0u64].clone()
+                                                } else if bm != "(none)" {
+                                                    bm.clone()
+                                                } else {
+                                                    ""
                                                 }
+                                                let sec_sc: Option<engine.Score> = if eng.session.snapshot.pvs.len() >= 2u64 {
+                                                    .Some(eng.session.snapshot.pvs[1u64].score)
+                                                } else {
+                                                    .None
+                                                }
+                                                let sec_u = if eng.session.snapshot.pvs.len() >= 2u64 && !eng.session.snapshot.pvs[1u64].pv_uci.is_empty() {
+                                                    eng.session.snapshot.pvs[1u64].pv_uci[0u64].clone()
+                                                } else {
+                                                    ""
+                                                }
+                                                app.record_review_eval(rnid, p0.score, paired_best, p0.wdl, p0.bound, p0.depth, sec_sc, sec_u)
                                             }
+                                            host.review_recheck_idx = host.review_recheck_idx + 1u64
+                                            host.review_recheck_sent = false
+                                            dirty = true
                                         } else {
-                                            // P0.6: engine returned `bestmove` with empty PVs (terminal/minimal engine).
-                                            // Advance past this node instead of stalling in `State.Ready` forever.
-                                            let prev_r = std.mem.replace(mut app.review_state, ui_chess.ReviewState.Idle)
-                                            match move prev_r {
-                                                ui_chess.ReviewState.Running { queue, idx: ridx, .. } => {
+                                        let prev_r = std.mem.replace(mut app.review_state, ui_chess.ReviewState.Idle)
+                                        match move prev_r {
+                                            ui_chess.ReviewState.Running { queue, idx: ridx, .. } => {
+                                                let advance = true
+                                                if ridx < queue.len() {
+                                                    let nid = queue[ridx]
+                                                    if !eng.session.snapshot.pvs.is_empty() {
+                                                        let p0 = eng.session.snapshot.pvs[0u64]
+                                                        let bounded_only = p0.bound != engine.ScoreBound.Exact
+                                                        if bounded_only && host.review_node_retries == 0u32 {
+                                                            host.review_node_retries = 1u32
+                                                            advance = false
+                                                        } else {
+                                                            let paired_best = if !p0.pv_uci.is_empty() {
+                                                                p0.pv_uci[0u64].clone()
+                                                            } else if bm != "(none)" {
+                                                                bm.clone()
+                                                            } else {
+                                                                ""
+                                                            }
+                                                            let sec_sc: Option<engine.Score> = if eng.session.snapshot.pvs.len() >= 2u64 {
+                                                                .Some(eng.session.snapshot.pvs[1u64].score)
+                                                            } else {
+                                                                .None
+                                                            }
+                                                            let sec_u = if eng.session.snapshot.pvs.len() >= 2u64 && !eng.session.snapshot.pvs[1u64].pv_uci.is_empty() {
+                                                                eng.session.snapshot.pvs[1u64].pv_uci[0u64].clone()
+                                                            } else {
+                                                                ""
+                                                            }
+                                                            app.record_review_eval(nid, p0.score, paired_best, p0.wdl, p0.bound, p0.depth, sec_sc, sec_u)
+                                                        }
+                                                    } else if host.review_node_retries == 0u32 {
+                                                        host.review_node_retries = 1u32
+                                                        advance = false
+                                                    } else {
+                                                        app.record_review_unavailable(nid)
+                                                    }
+                                                }
+                                                if advance {
+                                                    host.review_node_retries = 0u32
                                                     app.review_state = ui_chess.ReviewState.Running {
                                                         queue: move queue,
                                                         idx: ridx + 1u64,
                                                         sent_idx: .None,
                                                     }
-                                                },
-                                                other => {
-                                                    app.review_state = move other
-                                                },
-                                            }
-                                            host.review_active_gen = 0u64
-                                            dirty = true
+                                                } else {
+                                                    app.review_state = ui_chess.ReviewState.Running {
+                                                        queue: move queue,
+                                                        idx: ridx,
+                                                        sent_idx: .None,
+                                                    }
+                                                }
+                                            },
+                                            other => {
+                                                app.review_state = move other
+                                            },
                                         }
+                                        }
+                                        dirty = true
                                     }
                                 } else if !eng.session.snapshot.pvs.is_empty() {
                                     if now_ns > 0u64 {

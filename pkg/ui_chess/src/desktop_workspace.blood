@@ -132,6 +132,18 @@ pub struct GameTab {
     pub pinned: bool = false
 }
 
+/// Typed 7-state lifecycle for secondary/tertiary Desktop engine kibitzers.
+@derive(Copy, Eq, Hash, Show)
+pub enum KibitzerStatus {
+    Off
+    Starting
+    Running
+    Paused
+    Queued
+    Unavailable
+    Faulted
+}
+
 /// Concurrent secondary/tertiary engine kibitzer slot on Desktop (ChessBase / Nibbler-inspired).
 pub struct KibitzerSlot {
     pub engine_id: str
@@ -142,6 +154,7 @@ pub struct KibitzerSlot {
     pub pv_san: str = ""
     pub wdl_text: str = ""
     pub enabled: bool = false
+    pub status: KibitzerStatus = KibitzerStatus.Off
     pub status_note: str = ""
     pub paused_by_lease: bool = false
 }
@@ -741,48 +754,58 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
         let ki = 0u64
         while ki < s.kibitzers.len() {
             let k = s.kibitzers[ki]
+            let eff_st = if !k.enabled {
+                KibitzerStatus.Off
+            } else if k.paused_by_lease {
+                KibitzerStatus.Paused
+            } else if k.status != KibitzerStatus.Off {
+                k.status
+            } else if k.depth > 0u32 || !k.pv_san.is_empty() {
+                KibitzerStatus.Running
+            } else {
+                KibitzerStatus.Starting
+            }
+            let is_running = eff_st == KibitzerStatus.Running
+            let is_faulted = eff_st == KibitzerStatus.Faulted
             let accent_st = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(engine_accent_rgb(k.engine_id), if k.enabled && !k.paused_by_lease { 1.0 } else { 0.35 })),
+                bg: .Some(ui.Color.from_rgb(engine_accent_rgb(k.engine_id), if is_running { 1.0 } else { 0.35 })),
                 radius: 2.0,
             })
-            let badge: Option<str> = if k.enabled && !k.paused_by_lease && !s.live_analysis.pvs.is_empty() {
+            let badge: Option<str> = if is_running && !s.live_analysis.pvs.is_empty() {
                 disagreement_badge(primary_uci, primary_cp, k.best_uci, k.eval_cp, k.depth)
             } else {
                 .None
             }
             v.row_at("kib_r", ki, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
                 v.rect("k_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0), style: accent_st })
-                let k_faulted = !k.status_note.is_empty()
-                let meta_lbl = if !k.enabled {
-                    "${k.label} · Off"
-                } else if k.paused_by_lease {
-                    "${k.label} · Paused"
-                } else if k_faulted {
-                    "${k.label} · Faulted"
-                } else {
-                    "${k.label} · d${k.depth}"
+                let meta_lbl = match eff_st {
+                    KibitzerStatus.Off => "${k.label} · Off",
+                    KibitzerStatus.Starting => "${k.label} · Starting…",
+                    KibitzerStatus.Running => "${k.label} · d${k.depth}",
+                    KibitzerStatus.Paused => "${k.label} · Paused",
+                    KibitzerStatus.Queued => "${k.label} · Queued",
+                    KibitzerStatus.Unavailable => "${k.label} · Not installed",
+                    KibitzerStatus.Faulted => "${k.label} · Faulted",
                 }
-                v.text("k_nm", meta_lbl, if k_faulted && k.enabled { kit.text_destructive } else { kit.desk_move_num })
-                if k.enabled && !k.paused_by_lease && !k_faulted && k.depth > 0u32 {
+                v.text("k_nm", meta_lbl, if is_faulted { kit.text_destructive } else { kit.desk_move_num })
+                if is_running && k.depth > 0u32 {
                     let ev_s = format_desktop_eval_2dp(engine.Score.Cp { white_cp: k.eval_cp })
                     v.text("k_ev", ev_s, kit.desk_eval_col)
                 }
                 v.row("k_pv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    let pv_t = if !k.enabled {
-                        "Click to enable"
-                    } else if k.paused_by_lease {
-                        "Paused for primary lease"
-                    } else if k_faulted {
-                        k.status_note
-                    } else if !k.pv_san.is_empty() {
-                        k.pv_san
-                    } else {
-                        "Analyzing..."
+                    let pv_t = match eff_st {
+                        KibitzerStatus.Off => "Click to enable",
+                        KibitzerStatus.Starting => "Analyzing…",
+                        KibitzerStatus.Running => if !k.pv_san.is_empty() { k.pv_san } else { "Analyzing…" },
+                        KibitzerStatus.Paused => "Paused for primary lease",
+                        KibitzerStatus.Queued => if !k.status_note.is_empty() { k.status_note } else { "Queued for slot" },
+                        KibitzerStatus.Unavailable => if !k.status_note.is_empty() { k.status_note } else { "Install engine binary to enable" },
+                        KibitzerStatus.Faulted => if !k.status_note.is_empty() { k.status_note } else { "Engine stopped unexpectedly" },
                     }
-                    let pv_st = if k_faulted && k.enabled {
+                    let pv_st = if is_faulted {
                         kit.text_destructive
-                    } else if k.enabled && !k.paused_by_lease {
-                        kit.text_primary
+                    } else if is_running {
+                        kit.move_text
                     } else {
                         kit.text_side_muted
                     }
@@ -802,53 +825,95 @@ pub fn draw_desktop_kibitzer_dock(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) 
     }
 }
 
-/// Inline `+ Add engine` selector strip with 3 one-click multi-engine presets
-/// (`Objective + Human`, `Classical + Neural`, `Sharp & Practical`).
+/// Inline `+ Engine` selector strip showing active slot count (`N / 3 active`),
+/// built-in UCI engines, trusted BYO UCI profiles, and `Manage engines…` link.
 pub fn draw_desktop_add_engine_popover(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp) {
     if !s.add_engine_popover_open {
         return
     }
-    let ids: [str; 6] = ["stockfish", "lc0", "patricia", "berserk", "plentychess", "maia2"]
-    let lbls: [str; 6] = ["Stockfish", "Lc0", "Patricia", "Berserk", "PlentyChess", "Maia-2"]
+    let ids: [str; 5] = ["stockfish", "lc0", "patricia", "berserk", "plentychess"]
+    let lbls: [str; 5] = ["Stockfish", "Lc0", "Patricia", "Berserk", "PlentyChess"]
+    let active_kibs = 0u64
+    for k in s.kibitzers {
+        if k.enabled && k.status != KibitzerStatus.Unavailable {
+            active_kibs = active_kibs + 1u64
+        }
+    }
+    let total_active = 1u64 + active_kibs
+    let at_cap = total_active >= 3u64
+
+    // Collect installed, addable built-ins (excluding active primary & already-added kibitzers)
+    let addable_ids = Vec.new<str>()
+    let addable_lbls = Vec.new<str>()
+    let i = 0u64
+    while i < 5u64 {
+        let eid = ids[i]
+        let installed = !s.desktop_engine_discovery_done || s.desktop_installed_builtins.contains(eid)
+        let already_kib = for k in s.kibitzers {
+            if k.engine_id == eid {
+                break true
+            }
+        } else {
+            false
+        }
+        if installed && eid != s.active_engine_id && !already_kib {
+            addable_ids.push(eid.clone())
+            addable_lbls.push(lbls[i].clone())
+        }
+        i = i + 1u64
+    }
+    let addable_custom_idxs = Vec.new<u64>()
+    if s.input_modality == InputModality.PointerDesktop {
+        let cj = 0u64
+        while cj < s.custom_engines.len() {
+            let ce = s.custom_engines[cj]
+            let already_kib = for k in s.kibitzers {
+                if k.engine_id == ce.id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if ce.trusted && !ce.resolved_path.is_empty() && ce.id != s.active_engine_id && !already_kib {
+                addable_custom_idxs.push(cj)
+            }
+            cj = cj + 1u64
+        }
+    }
+
     v.col("add_eng_pop", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(8.0, 6.0), style: kit.desk_pv_best }) { mut v =>
-        v.row("aep_pre", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.text("aep_ph", "Presets:", kit.desk_move_num)
-            v.button_styled("aep_p1", "Objective + Human", kit.desk_tab_idle, Msg.ApplyEnginePreset { preset: 1u8 })
-            v.button_styled("aep_p2", "Classical + Neural", kit.desk_tab_idle, Msg.ApplyEnginePreset { preset: 2u8 })
-            v.button_styled("aep_p3", "Sharp & Practical", kit.desk_tab_idle, Msg.ApplyEnginePreset { preset: 3u8 })
+        v.row("aep_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let cnt_lbl = if at_cap { "3 / 3 active — Pause or remove an engine to add another" } else { "${total_active} / 3 active" }
+            v.text("aep_cnt", cnt_lbl, kit.desk_move_num)
+            v.row("aep_sp", ui.Box { w: .Fill, h: .Fixed(1.0) }) { _ => {} }
+            v.button_styled("aep_mgr", "Manage engines…", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
         }
-        v.row("aep_add", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.text("aep_h", "Add:", kit.desk_move_num)
-            let i = 0u64
-            while i < 6u64 {
-                let eid = ids[i].clone()
-                if eid != s.active_engine_id {
-                    v.button_styled("aep_${eid}", "+ ${lbls[i]}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: eid.clone() })
+        if !at_cap {
+            if addable_ids.is_empty() && addable_custom_idxs.is_empty() {
+                v.row("aep_none", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("aep_nt", "No other engines installed", kit.text_side_muted)
+                    v.button_styled("aep_add_byo", "Add Local UCI Engine…", kit.desk_tab_active, Msg.OpenSheet { kind: SheetKind.Engines })
                 }
-                i = i + 1u64
-            }
-        }
-        if s.input_modality == InputModality.PointerDesktop && !s.custom_engines.is_empty() {
-            let has_avail_custom = false
-            let cj = 0u64
-            while cj < s.custom_engines.len() {
-                let ce = s.custom_engines[cj]
-                if ce.trusted && !ce.resolved_path.is_empty() && ce.id != s.active_engine_id {
-                    has_avail_custom = true
-                    break
-                }
-                cj = cj + 1u64
-            }
-            if has_avail_custom {
-                v.row("aep_cust", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    v.text("aep_ch", "Custom:", kit.desk_move_num)
-                    let ci = 0u64
-                    while ci < s.custom_engines.len() {
-                        let ce = s.custom_engines[ci]
-                        if ce.trusted && !ce.resolved_path.is_empty() && ce.id != s.active_engine_id {
-                            v.button_styled("aep_c_${ce.id}", "+ ${ce.display_name}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: ce.id.clone() })
+            } else {
+                if !addable_ids.is_empty() {
+                    v.row("aep_add", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("aep_h", "Add:", kit.desk_move_num)
+                        let ai = 0u64
+                        while ai < addable_ids.len() {
+                            v.button_styled("aep_${addable_ids[ai]}", "+ ${addable_lbls[ai]}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: addable_ids[ai].clone() })
+                            ai = ai + 1u64
                         }
-                        ci = ci + 1u64
+                    }
+                }
+                if !addable_custom_idxs.is_empty() {
+                    v.row("aep_cust", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("aep_ch", "Custom:", kit.desk_move_num)
+                        let ci = 0u64
+                        while ci < addable_custom_idxs.len() {
+                            let ce = s.custom_engines[addable_custom_idxs[ci]]
+                            v.button_styled("aep_c_${ce.id}", "+ ${ce.display_name}", kit.desk_tab_idle, Msg.AddKibitzer { engine_id: ce.id.clone() })
+                            ci = ci + 1u64
+                        }
                     }
                 }
             }
@@ -884,9 +949,16 @@ pub fn draw_desktop_lc0_visit_bars(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp)
                 let st = s.live_analysis.lc0_stats[bi]
                 let pct = (st.visits * 100u64) / denom
                 let bar_w: f32 = std.num.max(4.0f32, (pct.to_f32() / 100.0) * 110.0)
+                let cur_pos = s.current_position()
+                let lc0_san: str = try {
+                    let lm = chess.parse_uci_move(cur_pos, st.uci_move)?
+                    s.fmt_move(chess.move_to_san(cur_pos, lm))
+                } catch {
+                    chess.NotationError { .. } => st.uci_move.clone()
+                }
                 v.row_at("lc0_vb", bi, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
                     v.row("lvb_m", ui.Box { w: .Fixed(46.0), h: .Hug, align: .Center }) { mut v =>
-                        v.text("lvb_mt", st.uci_move, kit.text_primary)
+                        v.text("lvb_mt", lc0_san, kit.move_text)
                     }
                     v.row("lvb_trk", ui.Box { w: .Fixed(110.0), h: .Fixed(6.0), style: kit.bar_track }) { mut v =>
                         v.rect("lvb_fill", ui.Box { w: .Fixed(bar_w), h: .Fixed(6.0), style: bar_st })
@@ -921,7 +993,8 @@ pub fn draw_desktop_human_lens_card(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
         v.col("hl_body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             v.row("hl_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
                 v.row("hl_tg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("hl_t", "Human Lens · Maia-2 (${s.maia_elo})", kit.text_side_active)
+                    v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
+                    v.text("hl_t", "Human Lens · Maia-2 (${s.maia_elo}) ›", kit.text_side_active)
                 }
                 draw_icon_btn(mut v, kit, s.icon_atlas, "hl_em", IconId.Minus, 22.0, 22.0, 12.0, kit.desk_dense_btn, "Decrease Maia Elo", "-", true, Msg.StepMaiaElo { delta: -100i32 })
                 draw_icon_btn(mut v, kit, s.icon_atlas, "hl_ep", IconId.Plus, 22.0, 22.0, 12.0, kit.desk_dense_btn, "Increase Maia Elo", "+", true, Msg.StepMaiaElo { delta: 100i32 })
@@ -995,7 +1068,7 @@ pub fn has_desktop_arrow_legend(s: BoardApp) -> bool {
     let ki = 0u64
     while ki < s.kibitzers.len() {
         let k = s.kibitzers[ki]
-        if k.enabled && !k.paused_by_lease && !k.best_uci.is_empty() {
+        if k.enabled && !k.paused_by_lease && k.status == KibitzerStatus.Running && !k.best_uci.is_empty() {
             cnt = cnt + 1u64
         }
         ki = ki + 1u64
@@ -1016,7 +1089,7 @@ pub fn draw_desktop_arrow_legend(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp, w
         let ki = 0u64
         while ki < s.kibitzers.len() {
             let k = s.kibitzers[ki]
-            if k.enabled && !k.paused_by_lease && !k.best_uci.is_empty() {
+            if k.enabled && !k.paused_by_lease && k.status == KibitzerStatus.Running && !k.best_uci.is_empty() {
                 active_ids.push(k.engine_id.clone())
                 active_lbls.push(engine_short_tag(k.engine_id))
             }

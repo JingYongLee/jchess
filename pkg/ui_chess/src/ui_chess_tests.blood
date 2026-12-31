@@ -1463,22 +1463,19 @@ test "phase_e_hover_pv_preview_splitter_presets_and_maia2_payload" {
     app.update(Msg.ResetInspectorWidth)
     assert app.desk_inspector_w == 420.0
 
-    // 3. Presets + Lc0 toggles + Maia-2 desktop payload (diagnostics + 3-field + 4-field canonical)
-    app.update(Msg.ApplyEnginePreset { preset: 1u8 })
-    assert app.kibitzers.len() == 1u64 && app.kibitzers[0u64].engine_id == "maia2"
+    // 3. Kibitzer cap (2 secondary UCI engines), Maia-2 single home, Lc0 toggles & Maia-2 desktop payload
+    app.update(Msg.AddKibitzer { engine_id: "maia2" })
+    assert app.kibitzers.is_empty()
     app.apply_maia2_desktop_payload("MAIA2_MISSING_DEPS|numpy & onnxruntime")
     assert app.maia2_runtime_note.contains("onnxruntime")
-    assert app.kibitzers[0u64].status_note.contains("onnxruntime")
     app.apply_maia2_desktop_payload("MAIA2_OK|1500|54|e2e4:480,d2d4:320,g1f3:120")
     assert app.maia2_runtime_note.is_empty()
     assert app.maia2.is_ready()
-    assert app.kibitzers[0u64].best_uci == "e2e4"
-    assert app.kibitzers[0u64].status_note.is_empty()
-    app.apply_maia2_desktop_payload("MAIA2_OK|54|d2d4:48,e2e4:32")
-    assert app.kibitzers[0u64].best_uci == "d2d4"
 
-    app.update(Msg.ApplyEnginePreset { preset: 2u8 })
-    assert app.kibitzers.len() == 1u64 && app.kibitzers[0u64].engine_id == "lc0"
+    app.update(Msg.AddKibitzer { engine_id: "lc0" })
+    app.update(Msg.AddKibitzer { engine_id: "patricia" })
+    app.update(Msg.AddKibitzer { engine_id: "berserk" })
+    assert app.kibitzers.len() == 2u64 && app.kibitzers[0u64].engine_id == "lc0" && app.kibitzers[1u64].engine_id == "patricia"
     app.update(Msg.ToggleLc0CpuFallback)
     assert app.allow_lc0_cpu_fallback
     app.update(Msg.ToggleLc0StatsExpanded)
@@ -2272,17 +2269,14 @@ test "android_back_in_play_mode_confirms_and_returns_to_analysis" {
     assert app.confirm_dialog == ConfirmDialogState.None
     assert app.play.is_active()
 
-    // 3. After game finishes (Game Over overlay visible), Back STILL intercepts & prompts confirmation
+    // 3. After game finishes (Game Over overlay visible), Back intercepts & returns cleanly to Analysis
+    //    without a destructive dialog (finished game is already archived), disconnecting BLE and clearing active match.
     app.play.opponent = PlayOpponent.BluetoothPeer
     app.play.result = GameResult.WhiteWins { reason: 1u8 }
     app.ble = BleSessionState.Playing { role: BleRole.Host, peer_name: "Alex", seq: 4u32, pending_offer: false }
+    let _ = app.drain_host_effects()
     assert compute_android_host_flags(app, idle_inputs).wants_back
     assert android_handle_back(mut app)
-    assert app.confirm_dialog == ConfirmDialogState.Pending { action: ConfirmAction.LeavePlayMode }
-
-    // Confirming returns cleanly to Analysis, disconnects BLE, clears active match, and releases Back
-    let _ = app.drain_host_effects()
-    app.update(Msg.ConfirmProceed)
     assert !app.play.is_active()
     assert app.confirm_dialog == ConfirmDialogState.None
     assert app.ble is BleSessionState.Idle

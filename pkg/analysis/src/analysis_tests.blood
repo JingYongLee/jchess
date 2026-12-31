@@ -382,8 +382,9 @@ test "null_move_threat_significance_and_lichess_divider_and_brilliant_gate" {
         uci: "d1h5",
         mover: chess.Side.White,
         best_uci: "g1f3",
-        best_score: engine.Score.Cp { white_cp: 400i32 },
-        played_score: engine.Score.Cp { white_cp: 0i32 },
+        best_score: engine.Score.Cp { white_cp: 320i32 },
+        played_score: engine.Score.Cp { white_cp: 150i32 },
+        is_only_move: true,
     })
     let rep_dist = compute_game_review(distinct.view_of())
     assert rep_dist.white.book_count == 1u32
@@ -392,6 +393,22 @@ test "null_move_threat_significance_and_lichess_divider_and_brilliant_gate" {
     assert rep_dist.black.best_count == 0u32
     assert rep_dist.white.miss_count == 1u32
     assert rep_dist.white.mistake_count == 0u32
+    // Single-phase game accuracy must equal overall accuracy identically
+    assert rep_dist.white.opening_accuracy_pct == rep_dist.white.overall_accuracy_pct
+    assert rep_dist.black.opening_accuracy_pct == rep_dist.black.overall_accuracy_pct
+
+    // Albin Countergambit parity: 3...d4 is Book (not Blunder), 4. e3 is Inaccuracy (not Miss), 6. Bxb4 is Blunder
+    let albin = Vec.new<ReviewMoveInput>()
+    albin.push(ReviewMoveInput { ply: 6u32, san: "d4", uci: "d5d4", mover: chess.Side.Black, best_uci: "d5d4", best_score: engine.Score.Cp { white_cp: 40i32 }, played_score: engine.Score.Cp { white_cp: 40i32 }, is_book: true })
+    albin.push(ReviewMoveInput { ply: 7u32, san: "e3", uci: "e2e3", mover: chess.Side.White, best_uci: "g1f3", best_score: engine.Score.Cp { white_cp: 40i32 }, played_score: engine.Score.Cp { white_cp: -35i32 }, is_book: true })
+    albin.push(ReviewMoveInput { ply: 11u32, san: "Bxb4", uci: "d2b4", mover: chess.Side.White, best_uci: "f2e3", best_score: engine.Score.Cp { white_cp: -60i32 }, played_score: engine.Score.Cp { white_cp: -550i32 }, is_book: false })
+    let rep_alb = compute_game_review(albin.view_of())
+    assert rep_alb.black.book_count == 1u32
+    assert rep_alb.black.blunder_count == 0u32
+    assert rep_alb.white.inaccuracy_count == 1u32
+    assert rep_alb.white.miss_count == 0u32
+    assert rep_alb.white.blunder_count == 1u32
+    assert rep_alb.white.opening_accuracy_pct == rep_alb.white.overall_accuracy_pct
 
     // Option A SEE sacrifice check:
     // 1) Defended equal trade (Nf4 defended by Bc1, attacked by Black Knight on e6) -> SEE == 0 -> NOT a sacrifice!
