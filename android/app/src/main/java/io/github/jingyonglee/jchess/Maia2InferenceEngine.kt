@@ -64,21 +64,22 @@ class Maia2InferenceEngine(
         val eloOppoTensor = OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(eloOppoBin)), longArrayOf(1))
 
         return try {
+            val requestedOutputs = selectOutputNames(s.outputNames) ?: return null
             val inputs = mapOf(
                 "boards" to boardTensor,
                 "elo_self" to eloSelfTensor,
                 "elo_oppo" to eloOppoTensor,
             )
-            s.run(inputs).use { result ->
-                val logitsRaw = extractFloat1D(result[0].value) ?: return null
+            s.run(inputs, requestedOutputs).use { result ->
+                val logitsRaw = extractFloat1D(result.get("logits_maia").orElse(null)?.value) ?: return null
+                if (logitsRaw.size != EXPECTED_LOGITS_LEN) return null
                 var hasValue = false
                 var valueRaw = 0f
-                if (result.size() >= 2) {
-                    val vArr = extractFloat1D(result[1].value)
-                    if (vArr != null && vArr.isNotEmpty()) {
-                        valueRaw = vArr[0]
-                        hasValue = true
-                    }
+                val vArr = extractFloat1D(result.get("logits_value").orElse(null)?.value)
+                val scalar = extractScalarValue(vArr)
+                if (scalar != null) {
+                    valueRaw = scalar
+                    hasValue = true
                 }
                 val legalCsv = legalMovesUci.joinToString(",").toByteArray(StandardCharsets.UTF_8)
                 EngineProcessHost.nativeMaia2DecodeLogits(
@@ -107,6 +108,24 @@ class Maia2InferenceEngine(
                 if (first is FloatArray) first else null
             }
             else -> null
+        }
+    }
+
+    companion object {
+        const val EXPECTED_LOGITS_LEN = 1880
+
+        internal fun selectOutputNames(available: Set<String>): Set<String>? {
+            if ("logits_maia" !in available) return null
+            val req = LinkedHashSet<String>(2)
+            req.add("logits_maia")
+            if ("logits_value" in available) {
+                req.add("logits_value")
+            }
+            return req
+        }
+
+        internal fun extractScalarValue(vArr: FloatArray?): Float? {
+            return if (vArr != null && vArr.size == 1) vArr[0] else null
         }
     }
 }

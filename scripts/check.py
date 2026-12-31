@@ -169,6 +169,7 @@ def main(argv: list[str]) -> int:
     run([sys.executable, str(ROOT / "scripts/test_broadcast_helper.py")])
     run([sys.executable, str(ROOT / "scripts/test_sentry_helper.py")])
     run([sys.executable, str(ROOT / "scripts/test_clipboard_import.py")])
+    run([sys.executable, str(ROOT / "scripts/test_maia2_helper.py")])
     print("=== C23 Android host unit tests (ASan + UBSan) ===", flush=True)
     run([str(ROOT / "scripts/run_c_host_tests.sh")])
     if args.profile == "pre-push":

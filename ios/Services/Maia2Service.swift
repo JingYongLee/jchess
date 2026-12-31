@@ -94,16 +94,19 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
 
             let outputs = try session.run(
                 withInputs: ["boards": boardVal, "elo_self": selfVal, "elo_oppo": oppVal],
-                outputNames: Set(["logits_maia", "value"]),
+                outputNames: Set(["logits_maia", "logits_value"]),
                 runOptions: nil
             )
             guard let logitsData = try outputs["logits_maia"]?.tensorData() as Data? else {
                 return "MAIA2|MAIA2_ERR|missing_logits"
             }
             let logits = logitsData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            guard logits.count == 1880 else {
+                return "MAIA2|MAIA2_ERR|unexpected_logits_len"
+            }
             var valRaw: Float = 0.0
             var hasVal = false
-            if let vData = try outputs["value"]?.tensorData() as Data?, vData.count >= 4 {
+            if let vData = try outputs["logits_value"]?.tensorData() as Data?, vData.count == 4 {
                 valRaw = vData.withUnsafeBytes { $0.load(as: Float.self) }
                 hasVal = true
             }

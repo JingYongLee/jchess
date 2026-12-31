@@ -548,13 +548,17 @@ priv fn poll_async_slot(
                 return false
             }
             let decoded = decode_maia2_helper_output(maia2_fen, maia2_elo, maia2_legal, payload)
-            if app.is_analysis_suppressed() {
-                return app.apply_maia2_opponent_payload(decoded)
-            }
-            app.apply_maia2_desktop_payload(decoded)
-            true
+            apply_maia2_decoded_for_mode(mut app, decoded)
         },
     }
+}
+
+priv fn apply_maia2_decoded_for_mode(mut app: ui_chess.BoardApp, decoded: str) -> bool {
+    if app.is_analysis_suppressed() {
+        return app.apply_maia2_opponent_payload(decoded)
+    }
+    app.apply_maia2_desktop_payload(decoded)
+    true
 }
 
 priv fn maia2_cache_lookup(jobs: DesktopAsyncJobs, key: str) -> Option<str> {
@@ -1147,8 +1151,9 @@ pub fn DesktopAsyncJobs.poll(
         if !app.broadcast.is_active() && gen == app.analysis_inbox.focus_gen {
             let key = "${fen}|${es}|${eo}"
             if maia2_cache_lookup(jobs, key) is .Some(cached) {
-                app.apply_maia2_desktop_payload(cached)
-                changed = true
+                if apply_maia2_decoded_for_mode(mut app, cached) {
+                    changed = true
+                }
             } else {
                 let bits = encode_maia2_bits(fen)
                 let es_bin = analysis.maia2_elo_category(es.to_u32())
@@ -1339,8 +1344,9 @@ pub fn drain_desktop_host_effects(
             ui_chess.HostEffect.Maia2Infer { fen, elo_self, elo_oppo, gen } => {
                 let key = "${fen}|${elo_self}|${elo_oppo}"
                 if maia2_cache_lookup(jobs, key) is .Some(cached) {
-                    app.apply_maia2_desktop_payload(cached)
-                    changed = true
+                    if apply_maia2_decoded_for_mode(mut app, cached) {
+                        changed = true
+                    }
                 } else {
                     jobs.maia2_pending_fen = fen
                     jobs.maia2_pending_elo_self = elo_self

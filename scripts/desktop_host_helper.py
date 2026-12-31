@@ -1481,19 +1481,43 @@ def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str) -> str
         opts = ort_mod.SessionOptions()
         opts.intra_op_num_threads = 2
         sess = ort_mod.InferenceSession(str(target), sess_options=opts, providers=["CPUExecutionProvider"])
-        outputs = sess.run(None, {"boards": boards, "elo_self": elo_self, "elo_oppo": elo_oppo})
-        logits = outputs[0].reshape(-1)
-        has_val = "0"
-        val_str = "0.0"
-        if len(outputs) >= 2:
-            v_arr = outputs[1].reshape(-1)
-            if len(v_arr) > 0:
-                has_val = "1"
-                val_str = f"{float(v_arr[0]):.6f}"
-        logits_csv = ",".join(f"{float(x):.5f}" for x in logits)
-        return f"MAIA2_LOGITS|{has_val}|{val_str}|{logits_csv}"
+        available_names = [o.name for o in sess.get_outputs()]
+        req_names = _select_maia2_output_names(available_names)
+        if req_names is None:
+            return "MAIA2_ERROR|missing logits_maia output"
+        outputs = sess.run(req_names, {"boards": boards, "elo_self": elo_self, "elo_oppo": elo_oppo})
+        return _format_maia2_logits_output(req_names, outputs)
     except Exception as exc:
         return f"MAIA2_ERROR|{str(exc).replace('|', ' ')[:120]}"
+
+
+def _select_maia2_output_names(available_names: list[str]) -> list[str] | None:
+    if "logits_maia" not in available_names:
+        return None
+    req = ["logits_maia"]
+    if "logits_value" in available_names:
+        req.append("logits_value")
+    return req
+
+
+def _format_maia2_logits_output(req_names: list[str], outputs: list[Any]) -> str:
+    by_name = dict(zip(req_names, outputs, strict=False))
+    raw_logits = by_name.get("logits_maia")
+    if raw_logits is None:
+        return "MAIA2_ERROR|missing logits_maia output"
+    logits = raw_logits.reshape(-1) if hasattr(raw_logits, "reshape") else list(raw_logits)
+    if len(logits) != 1880:
+        return f"MAIA2_ERROR|unexpected logits_maia length {len(logits)}"
+    has_val = "0"
+    val_str = "0.0"
+    raw_val = by_name.get("logits_value")
+    if raw_val is not None:
+        v_arr = raw_val.reshape(-1) if hasattr(raw_val, "reshape") else list(raw_val)
+        if len(v_arr) == 1:
+            has_val = "1"
+            val_str = f"{float(v_arr[0]):.6f}"
+    logits_csv = ",".join(f"{float(x):.5f}" for x in logits)
+    return f"MAIA2_LOGITS|{has_val}|{val_str}|{logits_csv}"
 
 
 def cmd_sys_caps() -> str:
