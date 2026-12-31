@@ -810,6 +810,17 @@ def main(argv: list[str]) -> int:
     if blank_pngs:
         print(f"FAIL: blank/solid PNG(s) detected: {blank_pngs[:8]}", file=sys.stderr)
         return 1
+    contrast_bad = [
+        str(r.get("id", "?"))
+        for r in cat.get("screens", [])
+        if int(r.get("contrast_findings", 0)) > 0
+    ]
+    if args.fail_on_diff and not args.approved and contrast_bad:
+        print(
+            f"FAIL: contrast_findings > 0 on {len(contrast_bad)} screen(s): {contrast_bad[:8]}",
+            file=sys.stderr,
+        )
+        return 1
     if args.fail_on_diff and not args.approved and (comp_diff["changed"] or screens_diff["changed"]):
         print(
             f"FAIL: perceptual visual diff detected {len(comp_diff['changed'])} changed component(s) and "

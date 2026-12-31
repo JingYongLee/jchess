@@ -84,6 +84,13 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
 
+        var stateBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, stateBytes.count, &stateBytes)
+        let oauthState = Data(stateBytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+
         var comps = URLComponents(string: "https://lichess.org/oauth")!
         comps.queryItems = [
             URLQueryItem(name: "response_type", value: "code"),
@@ -91,14 +98,17 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
             URLQueryItem(name: "redirect_uri", value: Self.redirectURI),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "state", value: oauthState),
             URLQueryItem(name: "scope", value: "study:read"),
         ]
         guard let url = comps.url else { return }
 
         let auth = ASWebAuthenticationSession(url: url, callbackURLScheme: Self.callbackScheme) { [weak self] cbURL, _ in
             guard let self, let cbURL,
-                  let code = URLComponents(url: cbURL, resolvingAgainstBaseURL: false)?
-                      .queryItems?.first(where: { $0.name == "code" })?.value else {
+                  let items = URLComponents(url: cbURL, resolvingAgainstBaseURL: false)?.queryItems,
+                  let cbState = items.first(where: { $0.name == "state" })?.value,
+                  cbState == oauthState,
+                  let code = items.first(where: { $0.name == "code" })?.value else {
                 onResult("LICHESS_SIGNED_OUT")
                 return
             }
