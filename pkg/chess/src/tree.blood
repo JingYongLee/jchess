@@ -184,6 +184,59 @@ pub fn MoveTree.go_to(mut t: MoveTree, node_id: u64) -> bool {
     true
 }
 
+/// Returns the stable move-path identity from root to `t.cursor` as comma-separated UCI moves
+/// (e.g. `"e2e4,e7e5,g1f3"`). Survives PGN reparse even when numeric node IDs shift.
+pub fn MoveTree.cursor_path_uci(t: MoveTree) -> str {
+    let path = t.branch_path()
+    if path.len() <= 1u64 {
+        return ""
+    }
+    let parts = Vec.with_capacity<str>(path.len() - 1u64)
+    let i = 1u64
+    while i < path.len() {
+        let nid = path[i]
+        let pid = path[i - 1u64]
+        if t.nodes[nid].mv is .Some(mv) {
+            parts.push(mv.to_uci(t.nodes[pid].pos.chess960))
+        }
+        i = i + 1u64
+    }
+    std.text.join(parts, ",")
+}
+
+/// Navigates `t.cursor` along a comma-separated UCI move path from root (`0u64`).
+/// Returns `true` iff every move in `path_uci` matched an attached child node.
+pub fn MoveTree.go_to_path_uci(mut t: MoveTree, path_uci: str) -> bool {
+    let trimmed = path_uci.trim()
+    if trimmed.is_empty() {
+        t.cursor = 0u64
+        return true
+    }
+    let cur = 0u64
+    for tok in trimmed.split(",") {
+        let uci = tok.trim()
+        if uci.is_empty() {
+            continue
+        }
+        let is960 = t.nodes[cur].pos.chess960
+        let found: Option<u64> = for cid in t.nodes[cur].children {
+            if t.nodes[cid].mv is .Some(mv) {
+                if mv.to_uci(is960) == uci {
+                    break .Some(cid)
+                }
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(next_id) => { cur = next_id },
+            .None => return false,
+        }
+    }
+    t.cursor = cur
+    true
+}
+
 /// Toggles a NAG on `node_id`. Replaces any existing NAG in the same group (1..=6 move quality or 10..=19 positional).
 pub fn MoveTree.toggle_nag(mut t: MoveTree, node_id: u64, nag: u8) {
     if node_id >= t.nodes.len() || nag == 0u8 {
@@ -924,8 +977,11 @@ priv fn is_result_token(tok: str) -> bool {
 }
 
 pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
-    let headers = Map.new<str, str>()
     let len = pgn.len()
+    if len > 2_097_152u64 {
+        fail NotationError { msg: "PGN exceeds maximum size (2 MiB)" }
+    }
+    let headers = Map.new<str, str>()
     let i = 0u64
 
     // Parse header tags `[Key "Value"]`
@@ -996,6 +1052,9 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
             while i < len && pgn.byte(i) != 10u8 { i = i + 1u64 }
         } else if b == 40u8 { // '(' start variation
             i = i + 1u64
+            if stack.len() >= 64u64 {
+                fail NotationError { msg: "PGN variation nesting depth exceeds limit (64)" }
+            }
             stack.push(tree.cursor)
             tree.cursor = last_parent
         } else if b == 41u8 { // ')' end variation
@@ -1031,6 +1090,9 @@ pub fn parse_pgn(pgn: str) -> PgnGame fails { FenError, NotationError } {
                     san_tok = dot_parts[dot_parts.len() - 1u64].clone()
                 }
                 if !san_tok.is_empty() {
+                    if tree.nodes.len() >= 32_768u64 {
+                        fail NotationError { msg: "PGN move count exceeds limit (32768)" }
+                    }
                     let (clean_san, suffix_nag) = strip_san_suffix_nag(san_tok)
                     let cur_pos = tree.current_position()
                     let mv = parse_san_move(cur_pos, clean_san)?

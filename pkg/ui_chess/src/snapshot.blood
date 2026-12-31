@@ -666,6 +666,7 @@ pub struct AppSnapshot {
     pub auto_queen_mode_id: str = "off"
     pub locale_pref: str = "system"
     pub move_notation: str = "fan"
+    pub cursor_path: str = ""
 }
 
 pub fn board_theme_from_id(id: str) -> BoardTheme {
@@ -696,6 +697,7 @@ pub fn BoardApp.encode_snapshot(s: BoardApp) -> Vec<u8> {
             .None => "system",
         },
         move_notation: s.move_notation.to_pref_str(),
+        cursor_path: s.tree.cursor_path_uci(),
     }
     std.bytes.of_str(std.json.encode<AppSnapshot>(snap))
 }
@@ -710,7 +712,13 @@ pub fn BoardApp.restore_snapshot(bytes: [u8]) -> BoardApp {
     let parsed_ok = try {
         let game = chess.parse_pgn(snap.pgn)?
         app.tree = game.tree
-        let _ = app.tree.go_to(snap.cursor_node)
+        if !snap.cursor_path.is_empty() {
+            if !app.tree.go_to_path_uci(snap.cursor_path) {
+                let _ = app.tree.go_to(snap.cursor_node)
+            }
+        } else {
+            let _ = app.tree.go_to(snap.cursor_node)
+        }
         true
     } catch {
         chess.FenError { .. } | chess.NotationError { .. } => false

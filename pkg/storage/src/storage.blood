@@ -21,6 +21,7 @@ pub struct SessionSnapshot {
     pub auto_queen_mode: str = "off"
     pub locale_pref: str = "system"
     pub move_notation: str = "fan"
+    pub cursor_path: str = ""
 }
 
 pub struct NetManifestRow {
@@ -144,6 +145,11 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
         mi = mi + 1u64
     }
     let _ = db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_games_match_id ON saved_games(match_id) WHERE match_id <> ''")?
+    let uv_rows = db.query("PRAGMA user_version")?
+    let cur_uv = if uv_rows.is_empty() { 0i64 } else { cell_i64(uv_rows, 0u64, 0u64) }
+    if cur_uv < 1i64 {
+        let _ = db.exec("PRAGMA user_version = 1")?
+    }
 }
 
 pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -169,7 +175,7 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     p_hdl.push(text_param("player_handle"))
     p_hdl.push(text_param(snap.player_handle))
     let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_hdl.view_of())?
-    let extra_prefs: [(str, str); 10] = [
+    let extra_prefs: [(str, str); 11] = [
         ("cloud_eval_enabled", if snap.cloud_eval_enabled { "1" } else { "0" }),
         ("show_threat", if snap.show_threat { "1" } else { "0" }),
         ("surface_mode", snap.surface_mode.clone()),
@@ -180,9 +186,10 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
         ("auto_queen_mode", snap.auto_queen_mode.clone()),
         ("locale_pref", snap.locale_pref.clone()),
         ("move_notation", snap.move_notation.clone()),
+        ("cursor_path", snap.cursor_path.clone()),
     ]
     let ep = 0u64
-    while ep < 10u64 {
+    while ep < 11u64 {
         let (ek, ev) = extra_prefs[ep]
         let p_ex = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
         p_ex.push(text_param(ek))
@@ -231,6 +238,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     let auto_queen_mode = "off"
     let locale_pref = "system"
     let move_notation = "fan"
+    let cursor_path = ""
     let pref_rows = db.query("SELECT k, v FROM app_prefs")?
     let pr = 0u64
     while pr < pref_rows.len() {
@@ -270,6 +278,8 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             locale_pref = pv
         } else if pk == "move_notation" && !pv.is_empty() {
             move_notation = pv
+        } else if pk == "cursor_path" {
+            cursor_path = pv
         }
         pr = pr + 1u64
     }
@@ -294,6 +304,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         auto_queen_mode,
         locale_pref,
         move_notation,
+        cursor_path,
     })
 }
 

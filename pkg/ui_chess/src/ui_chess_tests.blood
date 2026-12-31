@@ -3529,3 +3529,23 @@ test "p0_3_timeout_adjudication_fide_art69_bare_king_draws_on_opponent_flag" {
     let _ = app.advance_play_time(1_200_000_000u64, 200i64)
     assert app.play.result == GameResult.Draw { reason: 6u8 }
 }
+
+test "p0_7_snapshot_and_storage_restore_exact_sideline_under_localized_san" {
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 e5 (1... c5 2. Nf3 Nc6) 2. Nf3 *")
+    assert app.tree.go_to_path_uci("e2e4,c7c5,g1f3,b8c6")
+    app.update(Msg.SetLocaleOverride { loc: .Some(i18n.Locale.De) })
+    app.update(Msg.SetMoveNotation { mode: i18n.MoveNotation.LocalizedSan })
+    // Save & reopen via storage snapshot: exported PGN stays canonical and sideline cursor restores identically
+    let ssnap = app.to_storage_snapshot()
+    assert ssnap.cursor_path == "e2e4,c7c5,g1f3,b8c6"
+    assert ssnap.pgn.contains("Nc6") && !ssnap.pgn.contains("Sc6")
+    let restored_db = BoardApp.new()
+    restored_db.apply_storage_snapshot(ssnap)
+    assert restored_db.tree.cursor_path_uci() == "e2e4,c7c5,g1f3,b8c6"
+    assert restored_db.tree.nodes[restored_db.tree.cursor].san == "Nc6"
+    // Also verify AppSnapshot (Android rotation) round-trip
+    let rot_bytes = app.encode_snapshot()
+    let restored_rot = BoardApp.restore_snapshot(rot_bytes.view_of())
+    assert restored_rot.tree.cursor_path_uci() == "e2e4,c7c5,g1f3,b8c6"
+}

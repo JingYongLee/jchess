@@ -639,3 +639,33 @@ test "p0_3_engine_fen_castling_ep_50_75_move_and_fide_art69" {
     let kb_vs_kb_opp = Position.from_fen("4kb2/8/8/8/8/8/8/4KB2 b - - 0 1")?
     assert side_has_mating_material(kb_vs_kb_opp, Side.White)
 }
+
+test "p0_7_stable_cursor_path_and_bounded_pgn_nesting" {
+    // 1. Stable UCI move-path survives reparse even when earlier sidelines are deleted (shifting numeric node IDs)
+    let g1 = parse_pgn("1. e4 e5 (1... c5 2. Nf3) (1... e6 2. d4 d5) 2. Nf3 *")?
+    // Navigate to 1. e4 e6 2. d4 d5
+    assert g1.tree.go_to_path_uci("e2e4,e7e6,d2d4,d7d5")
+    let path_str = g1.tree.cursor_path_uci()
+    assert path_str == "e2e4,e7e6,d2d4,d7d5"
+    assert g1.tree.nodes[g1.tree.cursor].san == "d5"
+
+    // Reparse a PGN where the earlier Sicilian sideline was removed (so numeric IDs shifted!)
+    let g2 = parse_pgn("1. e4 e5 (1... e6 2. d4 d5) 2. Nf3 *")?
+    assert g2.tree.go_to_path_uci(path_str)
+    assert g2.tree.nodes[g2.tree.cursor].san == "d5"
+
+    // 2. Bounded PGN import rejects excessive variation nesting depth (> 64)
+    let deep = ""
+    let d = 0u64
+    while d < 70u64 {
+        deep = "${deep}("
+        d = d + 1u64
+    }
+    let rejected = try {
+        let _ = parse_pgn("${deep}1. e4 *")?
+        false
+    } catch {
+        NotationError { .. } | FenError { .. } => true
+    }
+    assert rejected
+}
