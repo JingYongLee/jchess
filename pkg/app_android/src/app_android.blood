@@ -1092,6 +1092,26 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
                 } else if !s.app.is_analysis_suppressed() || !clip_text.starts_with("MAIA2_OK|") {
                     s.app.apply_maia2_payload(clip_text)
                 }
+            } else if clip_text.starts_with("CRASH_CONSENT_ACK|") {
+                let body = clip_text.replace("CRASH_CONSENT_ACK|", "")
+                let parts = body.split("|")
+                let enabled = parts.len() >= 1u64 && parts[0u64] == "1"
+                let gen: u64 = if parts.len() >= 2u64 {
+                    let acc = 0u64
+                    let bs = std.bytes.of_str(parts[1u64])
+                    let bi = 0u64
+                    while bi < bs.len() {
+                        let ch = bs[bi]
+                        if ch >= 48u8 && ch <= 57u8 {
+                            acc = acc * 10u64 + (ch - 48u8).to_u64()
+                        }
+                        bi = bi + 1u64
+                    }
+                    acc
+                } else {
+                    0u64
+                }
+                s.app.update(ui_chess.Msg.CrashReportingAck { enabled, gen })
             } else if clip_text.starts_with("LC0_READY|") {
                 s.app.lc0_weight_path = clip_text.replace("LC0_READY|", "")
                 s.app.lc0_downloading = false

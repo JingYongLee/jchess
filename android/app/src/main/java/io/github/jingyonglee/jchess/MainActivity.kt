@@ -586,6 +586,24 @@ class MainActivity : ComponentActivity() {
             ensureBlePermissionsThen(cmd)
         } else if (req.startsWith("BLE_MOVE:")) {
             bleTransport?.sendPacket("BLE_MOVE|${req.removePrefix("BLE_MOVE:")}")
+        } else if (req.startsWith("CRASH_CONSENT:")) {
+            val parts = req.removePrefix("CRASH_CONSENT:").split(":", limit = 2)
+            val enabled = parts.getOrNull(0) == "1"
+            val gen = parts.getOrNull(1) ?: "0"
+            val active = SentryController.setConsent(applicationContext, enabled)
+            feedClipText("CRASH_CONSENT_ACK|${if (active) "1" else "0"}|$gen".toByteArray(Charsets.UTF_8))
+        } else if (req.startsWith("DIAG_EVENT:")) {
+            val parts = req.removePrefix("DIAG_EVENT:").split(":")
+            if (parts.size >= 7) {
+                SentryController.emitStructuredDiagnostic(
+                    faultCode = parts[0],
+                    engineId = parts[1],
+                    appVersion = parts[3],
+                    buildType = parts[4],
+                    moveCount = parts[5].toIntOrNull() ?: 0,
+                    errorCode = parts[6].toIntOrNull() ?: 0,
+                )
+            }
         }
     }
 

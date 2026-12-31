@@ -66,6 +66,9 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
 - **GitHub Octicons / Invertocat Mark**
   - Source: <https://github.com/primer/octicons>
   - License: **MIT License**; used solely to link to the JChess repository on GitHub in accordance with GitHub's logo & brand guidelines.
+- **Sentry Android Core (`io.sentry:sentry-android-core:8.69.1`) & Sentry Cocoa (`getsentry/sentry-cocoa:9.38.0`)**
+  - Source: <https://github.com/getsentry/sentry-java> · <https://github.com/getsentry/sentry-cocoa>
+  - License: **MIT License** (strictly opt-in crash & anonymous diagnostic reporting; disabled by default).
 
 ---
 

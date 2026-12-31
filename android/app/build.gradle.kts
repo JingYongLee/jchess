@@ -39,6 +39,13 @@ android {
         buildConfigField("String", "BUILD_COMMIT_SHA", "\"$commitShaRaw\"")
         buildConfigField("String", "BUILD_TIMESTAMP_UTC", "\"$buildTsRaw\"")
 
+        val sentryDsnRaw = (
+            providers.gradleProperty("jchessSentryDsn").orNull
+                ?: providers.environmentVariable("JCHESS_SENTRY_DSN").orNull
+                ?: ""
+            ).trim().replace("\"", "")
+        buildConfigField("String", "SENTRY_DSN", "\"$sentryDsnRaw\"")
+
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -99,6 +106,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.window:window:1.4.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("io.sentry:sentry-android-core:8.69.1")
 
     testImplementation("junit:junit:4.13.2")
 
