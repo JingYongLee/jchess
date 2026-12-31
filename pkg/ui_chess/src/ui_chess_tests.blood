@@ -3381,3 +3381,64 @@ test "open_github_repo_emits_effect_and_preserves_state" {
     }
     assert non_zero > 50u64
 }
+
+test "i18n_fan_localized_san_isolation_pgn_fallback_persistence_and_language_settings" {
+    // 1. Canonical SAN isolation: switching notation/locale NEVER mutates MoveNode.san or exported PGN
+    let app = BoardApp.new()
+    assert app.move_notation == i18n.MoveNotation.Fan
+    assert app.import_pgn("1. Nf3 d5 2. c4 e6 3. Nc3 Bb4 *")
+    assert app.tree.nodes[1u64].san == "Nf3"
+    assert app.fmt_move("Nf3") == "♘f3"
+    assert app.fmt_move_spoken("Nf3") == "Knight f3"
+
+    app.update(Msg.SetLocaleOverride { loc: .Some(i18n.Locale.De) })
+    app.update(Msg.SetMoveNotation { mode: i18n.MoveNotation.LocalizedSan })
+    assert app.active_locale() == i18n.Locale.De
+    assert app.fmt_move("Nf3") == "Sf3"
+    assert app.fmt_move("Bb4") == "Lb4"
+    assert app.fmt_move("e8=Q+") == "e8=D+"
+    assert app.tree.nodes[1u64].san == "Nf3"
+    let exported = chess.export_pgn(app.tree, "*")
+    assert exported.contains("Nf3")
+    assert exported.contains("Bb4")
+    assert !exported.contains("Sf3")
+
+    // 2. Localized & Figurine PGN import fallback normalizes back to canonical English SAN
+    let app_de = BoardApp.new()
+    app_de.update(Msg.SetLocaleOverride { loc: .Some(i18n.Locale.De) })
+    assert app_de.import_pgn("1. Sf3 d5 2. c4 e6 3. Sc3 Lb4 *")
+    assert app_de.tree.nodes[1u64].san == "Nf3"
+    assert app_de.tree.nodes[5u64].san == "Nc3"
+    assert app_de.tree.nodes[6u64].san == "Bb4"
+
+    let app_fan = BoardApp.new()
+    assert app_fan.import_pgn("1. ♘f3 d5 2. c4 e6 3. ♘c3 ♗b4 *")
+    assert app_fan.tree.nodes[1u64].san == "Nf3"
+    assert app_fan.tree.nodes[6u64].san == "Bb4"
+
+    // 3. Storage snapshot & AppSnapshot (Android rotation) round-trip
+    let stor_snap = app.to_storage_snapshot()
+    assert stor_snap.locale_pref == "de"
+    assert stor_snap.move_notation == "localized_san"
+    let app_restored_db = BoardApp.new()
+    app_restored_db.apply_storage_snapshot(stor_snap)
+    assert app_restored_db.locale_override == .Some(i18n.Locale.De)
+    assert app_restored_db.move_notation == i18n.MoveNotation.LocalizedSan
+
+    let bytes = app.encode_snapshot()
+    let app_restored_rot = BoardApp.restore_snapshot(bytes.view_of())
+    assert app_restored_rot.locale_override == .Some(i18n.Locale.De)
+    assert app_restored_rot.move_notation == i18n.MoveNotation.LocalizedSan
+
+    // 4. SheetKind.Language, Desktop Category 8, Command Palette ID 18 & OS locale tag parsing
+    app.update(Msg.PushSheet { kind: SheetKind.Language })
+    assert app.sheet == SheetState.Open { kind: SheetKind.Language }
+    assert SheetKind.Language.scroll_key() == "sheet_scroll_language"
+    app.update(Msg.PaletteRunId { id: 18u8 })
+    assert app.settings_category == 8u8
+    assert app.sheet == SheetState.Open { kind: SheetKind.Settings }
+    app.set_system_locale_bcp47("pt_BR.UTF-8")
+    assert app.system_locale == i18n.Locale.PtBr
+    app.update(Msg.SetLocaleOverride { loc: .None })
+    assert app.active_locale() == i18n.Locale.PtBr
+}
