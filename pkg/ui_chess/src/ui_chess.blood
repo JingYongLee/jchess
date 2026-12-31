@@ -594,6 +594,7 @@ pub struct BoardApp {
     pub explorer_debounce_due_ns: u64 = 0u64
     pub explorer_debounce_key: Option<ExplorerKey> = .None
     pub host_supports_lc0_download: bool = true
+    pub ios_appstore_mit_only: bool = false
     pub chesscom_sync_interrupted: bool = false
     pub masters_moves: Vec<MastersMoveRow> = Vec.new<MastersMoveRow>()
     pub masters_games: Vec<MastersGameRow> = Vec.new<MastersGameRow>()
@@ -6381,7 +6382,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.SelectEngineIndex { idx } => {
             let ids: [str; 6] = ["stockfish", "lc0", "patricia", "maia2", "berserk", "plentychess"]
             if idx < 6u64 {
-                s.active_engine_id = ids[idx].clone()
+                let target_id = ids[idx]
+                if s.ios_appstore_mit_only && target_id != "patricia" && target_id != "maia2" {
+                    return
+                }
+                s.active_engine_id = target_id.clone()
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
                 }
@@ -12914,8 +12919,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     v.col("eng_rail", ui.Box { w: .Fixed(214.0), h: .Hug, gap: 2.0 }) { mut v =>
                                         let ri = 0u64
                                         while ri < 6u64 {
-                                            let active_e = ri == active_pos
                                             let eid = all_ids[ri]
+                                            if s.ios_appstore_mit_only && eid != "patricia" && eid != "maia2" {
+                                                ri = ri + 1u64
+                                                continue
+                                            }
+                                            let active_e = ri == active_pos
                                             v.row_at("er", ri, ui.Box { w: .Fill, h: .Fixed(48.0), gap: 8.0, align: .Center, style: if active_e { if is_desktop_modal { kit.desk_nav_active } else { kit.base.selected_card } } else { if is_desktop_modal { kit.desk_nav_item } else { kit.metric_tile } } }) { mut v =>
                                                 v.on_click(Msg.SelectEngineIndex { idx: all_idxs[ri] })
                                                 if is_desktop_modal {
@@ -13034,8 +13043,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 v.text("eng_sel_lbl", "Active engine", kit.text_side_muted)
                                 let pi = 0u64
                                 while pi < 6u64 {
-                                    let active_e = pi == active_pos
                                     let eid = all_ids[pi]
+                                    if s.ios_appstore_mit_only && eid != "patricia" && eid != "maia2" {
+                                        pi = pi + 1u64
+                                        continue
+                                    }
+                                    let active_e = pi == active_pos
                                     v.col_at("ec", pi, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: if active_e { kit.base.selected_card } else { kit.metric_tile } }) { mut v =>
                                         v.on_click(Msg.SelectEngineIndex { idx: all_idxs[pi] })
                                         v.row("ec_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
