@@ -156,6 +156,19 @@ int main(void) {
     free(wb);
     jchess_engine_wake_waiters();
 
+    // 8. One-shot build info defaults fail-closed to Release and latches immutably on first set
+    assert(jchess_android_is_release_build() == true);
+    assert(jchess_android_include_build_info() == false);
+    set_build_info_once(false, true, (const uint8_t *)"d2e280f", 7u, (const uint8_t *)"2026-12-31T00:00:00Z", 20u);
+    assert(jchess_android_is_release_build() == false);
+    assert(jchess_android_include_build_info() == true);
+    // Second call must be ignored (immutable session identity)
+    set_build_info_once(true, false, (const uint8_t *)"bad", 3u, (const uint8_t *)"bad", 3u);
+    assert(jchess_android_is_release_build() == false);
+    uint8_t sha_out[32];
+    uint64_t sha_n = jchess_android_build_commit_sha(sha_out, sizeof(sha_out));
+    assert(sha_n == 7uLL && memcmp(sha_out, "d2e280f", 7u) == 0);
+
     puts("engine_jni_test: ok");
     return 0;
 }

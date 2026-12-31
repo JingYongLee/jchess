@@ -460,6 +460,14 @@ class EngineProcessHost(
         external fun nativeWakeWaiters()
 
         @JvmStatic
+        external fun nativeSetBuildInfo(
+            isRelease: Boolean,
+            includeDetails: Boolean,
+            commitSha: ByteArray,
+            buildTimestampUtc: ByteArray,
+        )
+
+        @JvmStatic
         external fun nativeFeedClipText(text: ByteArray): Boolean
 
         @JvmStatic

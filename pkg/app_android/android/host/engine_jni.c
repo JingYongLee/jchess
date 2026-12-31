@@ -46,6 +46,78 @@ static LineQueue g_stdin_q  = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_C
 static BlobQueue g_clip_req_q = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 static LineQueue g_clip_in_q  = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
+// One-shot immutable build identity latched by MainActivity.onCreate before BloodView opens
+// (immune to libndk_translation Os.setenv loss; fail-closed to Release if never called).
+static pthread_mutex_t g_bi_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_bi_locked = false;
+static bool g_bi_is_release = true;
+static bool g_bi_include_details = false;
+static char g_bi_sha[64] = "";
+static size_t g_bi_sha_len = 0;
+static char g_bi_ts[64] = "";
+static size_t g_bi_ts_len = 0;
+
+static void set_build_info_once(
+    bool is_release,
+    bool include_details,
+    const uint8_t *sha_ptr,
+    size_t sha_len,
+    const uint8_t *ts_ptr,
+    size_t ts_len
+) {
+    pthread_mutex_lock(&g_bi_mu);
+    if (!g_bi_locked) {
+        g_bi_locked = true;
+        g_bi_is_release = is_release;
+        g_bi_include_details = include_details;
+        if (sha_ptr && sha_len > 0) {
+            size_t n = sha_len < (sizeof(g_bi_sha) - 1) ? sha_len : (sizeof(g_bi_sha) - 1);
+            memcpy(g_bi_sha, sha_ptr, n);
+            g_bi_sha[n] = '\0';
+            g_bi_sha_len = n;
+        }
+        if (ts_ptr && ts_len > 0) {
+            size_t n = ts_len < (sizeof(g_bi_ts) - 1) ? ts_len : (sizeof(g_bi_ts) - 1);
+            memcpy(g_bi_ts, ts_ptr, n);
+            g_bi_ts[n] = '\0';
+            g_bi_ts_len = n;
+        }
+    }
+    pthread_mutex_unlock(&g_bi_mu);
+}
+
+bool jchess_android_is_release_build(void) {
+    pthread_mutex_lock(&g_bi_mu);
+    bool v = g_bi_is_release;
+    pthread_mutex_unlock(&g_bi_mu);
+    return v;
+}
+
+bool jchess_android_include_build_info(void) {
+    pthread_mutex_lock(&g_bi_mu);
+    bool v = g_bi_include_details;
+    pthread_mutex_unlock(&g_bi_mu);
+    return v;
+}
+
+uint64_t jchess_android_build_commit_sha(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0uLL;
+    pthread_mutex_lock(&g_bi_mu);
+    size_t n = g_bi_sha_len < cap ? g_bi_sha_len : cap;
+    if (n > 0) memcpy(out, g_bi_sha, n);
+    pthread_mutex_unlock(&g_bi_mu);
+    return (uint64_t)n;
+}
+
+uint64_t jchess_android_build_timestamp_utc(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0uLL;
+    pthread_mutex_lock(&g_bi_mu);
+    size_t n = g_bi_ts_len < cap ? g_bi_ts_len : cap;
+    if (n > 0) memcpy(out, g_bi_ts, n);
+    pthread_mutex_unlock(&g_bi_mu);
+    return (uint64_t)n;
+}
+
 static void compute_abs_timeout(struct timespec *ts, uint32_t timeout_ms) {
     clock_gettime(CLOCK_REALTIME, ts);
     ts->tv_sec += (time_t)(timeout_ms / 1000u);
@@ -450,6 +522,40 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeWakeWaiters(
     jchess_engine_wake_waiters();
 }
 
+JNIEXPORT void JNICALL
+Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeSetBuildInfo(
+    JNIEnv *env,
+    jclass cls,
+    jboolean isRelease,
+    jboolean includeDetails,
+    jbyteArray commitSha,
+    jbyteArray buildTimestampUtc
+) {
+    (void)cls;
+    jbyte *sha_b = NULL;
+    jsize sha_len = 0;
+    if (commitSha) {
+        sha_len = (*env)->GetArrayLength(env, commitSha);
+        if (sha_len > 0) sha_b = (*env)->GetByteArrayElements(env, commitSha, NULL);
+    }
+    jbyte *ts_b = NULL;
+    jsize ts_len = 0;
+    if (buildTimestampUtc) {
+        ts_len = (*env)->GetArrayLength(env, buildTimestampUtc);
+        if (ts_len > 0) ts_b = (*env)->GetByteArrayElements(env, buildTimestampUtc, NULL);
+    }
+    set_build_info_once(
+        isRelease == JNI_TRUE,
+        includeDetails == JNI_TRUE,
+        (const uint8_t *)sha_b,
+        sha_len > 0 ? (size_t)sha_len : 0u,
+        (const uint8_t *)ts_b,
+        ts_len > 0 ? (size_t)ts_len : 0u
+    );
+    if (sha_b) (*env)->ReleaseByteArrayElements(env, commitSha, sha_b, JNI_ABORT);
+    if (ts_b) (*env)->ReleaseByteArrayElements(env, buildTimestampUtc, ts_b, JNI_ABORT);
+}
+
 extern int32_t blood_thread_enter(void);
 extern bool jchess_export_png_file(
     const uint8_t *fen_ptr, size_t fen_len,
@@ -664,6 +770,7 @@ void jchess_register_engine_jni(uint64_t vm_raw) {
         { "nativePopClipReq", "()[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReq },
         { "nativePopClipReqWait", "(I)[B", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativePopClipReqWait },
         { "nativeWakeWaiters", "()V", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeWakeWaiters },
+        { "nativeSetBuildInfo", "(ZZ[B[B)V", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeSetBuildInfo },
         { "nativeFeedClipText", "([B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedClipText },
         { "nativeExportPng", "([B[B[BZ[B[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportPng },
         { "nativeExportGif", "([B[B[BZ[B[B)Z", (void *)Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeExportGif },

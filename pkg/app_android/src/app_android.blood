@@ -10,6 +10,10 @@ pub extern service Bridge {
     fn clip_push_req(req: [u8]) -> bool = "jchess_clip_push_req";
     fn clip_pop_in(mut out: [u8]) -> u64 = "jchess_clip_pop_in";
     fn log_warn(msg: [u8]) = "jchess_android_log_warn";
+    fn is_release_build() -> bool = "jchess_android_is_release_build";
+    fn include_build_info() -> bool = "jchess_android_include_build_info";
+    fn build_commit_sha(mut out: [u8]) -> u64 = "jchess_android_build_commit_sha";
+    fn build_timestamp_utc(mut out: [u8]) -> u64 = "jchess_android_build_timestamp_utc";
 }
 
 @export("JNI_OnLoad")
@@ -1149,20 +1153,42 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
     app.can_import_pgn_file = true
     app.can_share_pgn = true
     app.use_platform_editor = true
-    let is_release = rel_raw != "0"
-    let include_details = inc_bi_raw == "1"
+    let (is_release, include_details, sha_final, ts_final) = provide { Bridge } {
+        let jni_rel = Bridge.is_release_build()
+        let jni_inc = Bridge.include_build_info()
+        let sha_buf = Vec.filled<u8>(64u64, 0u8)
+        let sha_n = Bridge.build_commit_sha(mut sha_buf.view_of_mut())
+        let jni_sha = if sha_n > 0u64 {
+            std.text.from_utf8_lossy(sha_buf.view_of()[0u64..sha_n])
+        } else {
+            ""
+        }
+        let ts_buf = Vec.filled<u8>(64u64, 0u8)
+        let ts_n = Bridge.build_timestamp_utc(mut ts_buf.view_of_mut())
+        let jni_ts = if ts_n > 0u64 {
+            std.text.from_utf8_lossy(ts_buf.view_of()[0u64..ts_n])
+        } else {
+            ""
+        }
+        // Prefer one-shot JNI latch (immune to libndk_translation Os.setenv loss); fall back to env only if unset.
+        let eff_rel = jni_rel && rel_raw != "0"
+        let eff_inc = jni_inc || inc_bi_raw == "1"
+        let eff_sha = if !jni_sha.is_empty() { jni_sha } else { sha_raw.clone() }
+        let eff_ts = if !jni_ts.is_empty() { jni_ts } else { ts_raw.clone() }
+        (eff_rel, eff_inc, eff_sha, eff_ts)
+    }
     app.build_info = ui_chess.BuildInfo {
         version: ui_chess.APP_VERSION,
         build_number: ui_chess.APP_VERSION_CODE,
         build_type: if is_release { ui_chess.BuildType.Release } else { ui_chess.BuildType.Debug },
         platform_arch: "Android arm64-v8a",
         include_details,
-        commit_sha: if include_details { ui_chess.sanitize_commit_sha(sha_raw, !is_release) } else { "" },
+        commit_sha: if include_details { ui_chess.sanitize_commit_sha(sha_final, !is_release) } else { "" },
         blood_version: ui_chess.BLOOD_VERSION,
         target_abi: if include_details { "arm64-v8a" } else { "" },
         graphics_backend: if include_details { "Vulkan" } else { "" },
         app_flavor: "",
-        build_timestamp_utc: if include_details { ts_raw.clone() } else { "" },
+        build_timestamp_utc: if include_details { ts_final } else { "" },
     }
     let (inv_mode, alert_mode) = ui_chess.resolve_dev_modes(is_release, inv_raw, alerts_raw)
     app.invariant_mode = inv_mode

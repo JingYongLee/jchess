@@ -77,14 +77,16 @@ if [ -n "$SMOKE_OUT_DIR" ]; then
   mkdir -p "$SMOKE_OUT_DIR"
   SMOKE_OUT_ABS="$(cd "$SMOKE_OUT_DIR" && pwd)"
   cp "$SMOKE_PNG" "$SMOKE_OUT_ABS/smoke.png"
-  echo "=== 4. Capture 6 curated macOS Desktop L2 golden PNGs ==="
+  echo "=== 4. Capture 6 curated macOS Desktop L2 golden PNGs (via temporary Dev binary) ==="
+  VRT_BIN="$VERIFY_DIR/jchess-desktop-vrt"
+  blood build app_desktop.dev.main -o "$VRT_BIN"
   for preset in analysis_dark analysis_light menu_sheet settings_dark play_setup engines_sheet; do
     JCHESS_VRT_STATE="$preset" \
     JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
     JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
     JCHESS_DB_PATH="$VERIFY_DIR/vrt_${preset}.db" \
     JCHESS_ENGINE_PATH="" \
-    "$BIN" --headless-render "$SMOKE_OUT_ABS/${preset}.png" --frames 3
+    "$VRT_BIN" --headless-render "$SMOKE_OUT_ABS/${preset}.png" --frames 3
   done
   python3 "$REPO_ROOT/scripts/diff_ios_vrt.py" "$SMOKE_OUT_ABS" --platform macos-desktop --min-screens 7
 fi

@@ -208,6 +208,12 @@ class MainActivity : ComponentActivity() {
         verifyExtractedPieceAssets(File(filesDir, "pieces/regent"))
 
         System.loadLibrary("jchess")
+        EngineProcessHost.nativeSetBuildInfo(
+            !isDebuggable,
+            BuildConfig.INCLUDE_BUILD_INFO,
+            (if (BuildConfig.INCLUDE_BUILD_INFO) BuildConfig.BUILD_COMMIT_SHA else "").toByteArray(StandardCharsets.UTF_8),
+            (if (BuildConfig.INCLUDE_BUILD_INFO) BuildConfig.BUILD_TIMESTAMP_UTC else "").toByteArray(StandardCharsets.UTF_8),
+        )
         val view = BloodView(this, BloodView.Blending.SRGB)
         view.id = R.id.blood_surface
         val savedIcon = getSharedPreferences("jchess_brand", Context.MODE_PRIVATE)
