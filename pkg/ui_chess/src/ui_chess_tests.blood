@@ -3579,3 +3579,59 @@ test "p0_9_tabletop_flex_tight_height_no_hinge_overflow_and_keepout_preserved" {
     // Tight top pane (210dp - 40dp = 170dp) MUST NOT force 192dp board overflow into hinge!
     assert plan.board_px <= plan.board_pane.h - 40.0
 }
+
+test "build_info_fail_closed_defaults_sha_sanitization_and_clipboard_redline" {
+    // 1. Default BoardApp fails closed to Release with indicator hidden and details off
+    let app = BoardApp.new()
+    assert app.build_info.build_type == BuildType.Release
+    assert !app.build_info.show_indicator()
+    assert !app.build_info.include_details
+    assert app.build_info.version == APP_VERSION
+    assert app.build_info.build_number == APP_VERSION_CODE
+    assert BuildType.from_wire("debug") == BuildType.Debug
+    assert BuildType.from_wire("dev") == BuildType.Dev
+    assert BuildType.from_wire("bogus") == BuildType.Release
+    assert BuildType.from_wire("") == BuildType.Release
+    assert BuildType.Release.badge_text() == ""
+    assert BuildType.Debug.badge_text() == "DEBUG"
+    assert BuildType.Dev.badge_text() == "DEV"
+
+    // 2. Commit SHA sanitization rejects raw branch names/paths and rejects +dirty on release
+    assert sanitize_commit_sha("fdcaf28", false) == "fdcaf28"
+    assert sanitize_commit_sha("fdcaf28+dirty", true) == "fdcaf28+dirty"
+    assert sanitize_commit_sha("fdcaf28+dirty", false) == ""
+    assert sanitize_commit_sha("main", true) == ""
+    assert sanitize_commit_sha("/home/user/repo", true) == ""
+
+    // 3. Clipboard text omits Tier 1 fields when include_details == false
+    let bi_off = BuildInfo {
+        build_type: BuildType.Dev,
+        platform_arch: "Linux x86_64",
+        include_details: false,
+        commit_sha: "fdcaf28",
+        graphics_backend: "Vulkan",
+    }
+    assert bi_off.show_indicator()
+    let txt_off = bi_off.format_clipboard_text()
+    assert txt_off.contains("Build: Dev")
+    assert txt_off.contains("Platform: Linux x86_64")
+    assert !txt_off.contains("fdcaf28")
+    assert !txt_off.contains("Vulkan")
+
+    // 4. Clipboard text includes allowlisted Tier 1 fields ONLY when include_details == true
+    let bi_on = BuildInfo {
+        build_type: BuildType.Dev,
+        platform_arch: "Linux x86_64",
+        include_details: true,
+        commit_sha: "fdcaf28",
+        target_abi: "x86_64-linux",
+        graphics_backend: "Vulkan",
+        app_flavor: "Desktop",
+        build_timestamp_utc: "2026-12-31T00:00:00Z",
+    }
+    let txt_on = bi_on.format_clipboard_text()
+    assert txt_on.contains("Commit: fdcaf28")
+    assert txt_on.contains("Blood: ${BLOOD_VERSION}")
+    assert txt_on.contains("Graphics: Vulkan")
+    assert txt_on.contains("Built: 2026-12-31T00:00:00Z")
+}

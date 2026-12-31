@@ -1,0 +1,140 @@
+namespace ui_chess
+
+/// Authoritative build channel identity. Indicator visibility is strictly derived from this enum
+/// (`Release` is always hidden; no independent mutable `show_indicator` boolean).
+@derive(Copy, Eq, Hash, Show)
+pub enum BuildType {
+    Release
+    Debug
+    Dev
+}
+
+/// Fail-closed parser: unknown or empty values always resolve to `BuildType.Release`.
+pub fn BuildType.from_wire(raw: str) -> BuildType {
+    let low = raw.trim().lower()
+    if low == "debug" {
+        return BuildType.Debug
+    }
+    if low == "dev" {
+        return BuildType.Dev
+    }
+    BuildType.Release
+}
+
+/// Compact uppercase indicator pill label (empty for `Release`).
+pub fn BuildType.badge_text(bt: BuildType) -> str {
+    match bt {
+        BuildType.Release => "",
+        BuildType.Debug => "DEBUG",
+        BuildType.Dev => "DEV",
+    }
+}
+
+/// Human-readable build type label.
+pub fn BuildType.display_label(bt: BuildType) -> str {
+    match bt {
+        BuildType.Release => "Release",
+        BuildType.Debug => "Debug",
+        BuildType.Dev => "Dev",
+    }
+}
+
+/// Immutable host-supplied build metadata (strictly excluded from SQLite persistence and `AppSnapshot`).
+/// - Tier 0 (always-on): `version`, `build_number`, `build_type`, `platform_arch`
+/// - Tier 1 (strictly opt-in via `include_details`): `commit_sha`, `blood_version`, `target_abi`,
+///   `graphics_backend`, `app_flavor`, `build_timestamp_utc`.
+pub struct BuildInfo {
+    pub version: str = APP_VERSION
+    pub build_number: u32 = APP_VERSION_CODE
+    pub build_type: BuildType = BuildType.Release
+    pub platform_arch: str = ""
+    pub include_details: bool = false
+    pub commit_sha: str = ""
+    pub blood_version: str = BLOOD_VERSION
+    pub target_abi: str = ""
+    pub graphics_backend: str = ""
+    pub app_flavor: str = ""
+    pub build_timestamp_utc: str = ""
+}
+
+/// Fail-closed default: `BuildType.Release` with `include_details = false` and zero Tier 1 metadata.
+pub fn BuildInfo.release_default() -> BuildInfo {
+    BuildInfo {
+        version: APP_VERSION,
+        build_number: APP_VERSION_CODE,
+        build_type: BuildType.Release,
+        platform_arch: "",
+        include_details: false,
+        commit_sha: "",
+        blood_version: BLOOD_VERSION,
+        target_abi: "",
+        graphics_backend: "",
+        app_flavor: "",
+        build_timestamp_utc: "",
+    }
+}
+
+/// Derived indicator visibility — strictly hidden on `BuildType.Release`.
+pub fn BuildInfo.show_indicator(b: BuildInfo) -> bool {
+    b.build_type != BuildType.Release
+}
+
+/// Validates a short commit SHA (7..=16 lowercase hex chars, optionally suffixed with `+dirty`
+/// on non-release builds). Rejects raw branch names, paths, or arbitrary strings.
+pub fn sanitize_commit_sha(raw: str, allow_dirty: bool) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let dirty = t.ends_with("+dirty")
+    if dirty && !allow_dirty {
+        return ""
+    }
+    let core = if dirty { t[0u64..(t.len() - 6u64)].clone() } else { t.clone() }
+    if core.len() < 7u64 || core.len() > 16u64 {
+        return ""
+    }
+    let i = 0u64
+    while i < core.len() {
+        let ch = core.byte(i)
+        let is_hex = (ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 102u8)
+        if !is_hex {
+            return ""
+        }
+        i = i + 1u64
+    }
+    if dirty { "${core}+dirty" } else { core }
+}
+
+/// Formats strictly allowlisted build metadata for clipboard copy.
+/// Never includes local usernames, hostnames, paths, raw branch names, or unverified fields.
+/// Omits all Tier 1 fields whenever `b.include_details == false`.
+pub fn BuildInfo.format_clipboard_text(b: BuildInfo) -> str {
+    let lines = Vec.new<str>()
+    lines.push("JChess ${b.version} (${b.build_number})")
+    lines.push("Build: ${b.build_type.display_label()}")
+    if !b.platform_arch.is_empty() {
+        lines.push("Platform: ${b.platform_arch}")
+    }
+    if b.include_details {
+        if !b.commit_sha.is_empty() {
+            lines.push("Commit: ${b.commit_sha}")
+        }
+        if !b.blood_version.is_empty() {
+            lines.push("Blood: ${b.blood_version}")
+        }
+        if !b.target_abi.is_empty() {
+            lines.push("Target: ${b.target_abi}")
+        }
+        if !b.graphics_backend.is_empty() {
+            lines.push("Graphics: ${b.graphics_backend}")
+        }
+        if !b.app_flavor.is_empty() {
+            lines.push("Flavor: ${b.app_flavor}")
+        }
+        if !b.build_timestamp_utc.is_empty() {
+            lines.push("Built: ${b.build_timestamp_utc}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
