@@ -7,16 +7,25 @@
 | Layer | File | Responsibility |
 |---|---|---|
 | **Tokens** | [`tokens.blood`](../pkg/ui_kit/src/tokens.blood) | `SizeClass`, `PointerDensity`, `Metrics` (`Touch 48dp` / `Pointer 36dp`), `ButtonKind`, 5 `ChromeTheme` presets (`Green`, `Ruby`, `Slate`, `Walnut`, `Indigo`), `ThemeTokens` (Dark + Porcelain Light semantic, presence, focus, border, scrim & desktop tokens), WCAG 2.1 (`0.04045`) AA & AAA luminance/contrast proofs |
-| **Style Kit** | [`kit.blood`](../pkg/ui_kit/src/kit.blood) | Frame-local `Kit.build_with_metrics(mut v, tok, metrics)` compiling all `ui.StyleId` tokens once per frame (`btn_disabled`, `dot_online`/`warning`/`offline`, `pressed_border` focus cues, flat graphite `desk_*` & `desk_overlay*` tokens) |
+| **Style Kit** | [`kit.blood`](../pkg/ui_kit/src/kit.blood) | Frame-local `Kit.build_with_metrics_and_faces` / `Kit.build_with_locale` compiling all `ui.StyleId` tokens once per frame (`btn_disabled`, `dot_online`/`warning`/`offline`, `pressed_border` focus cues, `*_wrap` `TextTrim.None` styles, OKLCH-derived `desk_*` & `desk_overlay*` tokens) |
 | **Atoms** | [`atoms.blood`](../pkg/ui_kit/src/atoms.blood) | `hairline`, `fill_button`, `fill_button_opt` (first-class `ui.DISABLED` support), `info_button`, `loading_spinner` (`reduced_motion`-aware), `progress_bar` |
 | **Molecules** | [`molecules.blood`](../pkg/ui_kit/src/molecules.blood) | `ButtonSpec` + `action_pair_spec` / `action_pair`, `menu_row`, `toggle_row`, `toggle_row_sub`, `stepper_row`, `stepper_row_disabled`, `disclosure_box`, `metric_tile_sub`, `preflight_card` |
 | **6 Extracted Primitives** | [`primitives.blood`](../pkg/ui_kit/src/primitives.blood) | `TextField` (`text_field_scaffold`), `IconSlot` + `icon_button`, `SegmentedControl` (`segmented_tabs`), `Badge`/`StatusPill` (`BadgeTone` 9 tones, `status_pill`, `status_badge`, `presence_row`), `EmptyState` (`empty_state`), `OverlayShell`/`AlertDialog` (`overlay_card_style`, `alert_dialog`) |
 | **Organisms** | [`organisms.blood`](../pkg/ui_kit/src/organisms.blood), [`download.blood`](../pkg/ui_kit/src/download.blood) | `sheet_header` (`40 × 4.5dp` swipe-down grab handle inside `22dp` touch zone on mobile; hidden on centered Desktop modals) & `DownloadPhase` / `download_progress_row` |
 | **Overlays & Surfaces** | [`overlays.blood`](../pkg/ui_kit/src/overlays.blood), [`surfaces.blood`](../pkg/ui_kit/src/surfaces.blood) | `sheet_scrim_dismiss`, `confirm_dialog`, `SurfaceTier` (`Popover`, `Palette`, `TwoPane`, `Compact`, `MobileSheet`), `place_popover`, `fuzzy_score` |
-| **i18n** | [`i18n.blood`](../pkg/ui_kit/src/i18n.blood) | Zero-allocation compile-time `Locale` (`EnUs`, `Pseudo`) + `UiText` keys |
+| **i18n** | [`pkg/i18n`](../pkg/i18n/src/i18n.blood) + [`ui_kit/src/i18n.blood`](../pkg/ui_kit/src/i18n.blood) | Pure `pkg/i18n` localization & chess notation crate (6 locales + `Pseudo`; FAN/SAN/LocalizedSAN) with `ui_kit/src/i18n.blood` legacy bridge |
 | **Shared Story Registry** | [`ui_stories.blood`](../pkg/ui_stories/src/ui_stories.blood) | Platform-agnostic 9-story component registry (`caps: []`, zero chess/engine/storage deps) + `jchess-storybook://<story_id>` deep-link resolver |
 
-## Launching Storybook & Reviewing the 4-Section Static Site
+## Canonical Surface Taxonomy (`S0–S4`)
+
+Shared across [`ui_kit.SurfaceTier`](../pkg/ui_kit/src/surfaces.blood) and [`desktop_surfaces.blood`](../pkg/ui_chess/src/desktop_surfaces.blood):
+- **`S0` Popover (`SurfaceTier.Popover`):** Lightweight anchored overlay (e.g. Desktop `CommandMenu`).
+- **`S1` Palette (`SurfaceTier.Palette`):** Top-weighted keyboard command runner (`CommandPalette`, `Ctrl/Cmd+K`).
+- **`S2` Two-Pane Modal (`SurfaceTier.TwoPane`):** Multi-category split dialog (`Settings` 9-category view, `Engines`).
+- **`S3` Compact Modal (`SurfaceTier.Compact`):** Centered single-column modal dialog (`PlaySetup`, `Appearance`, `ImportExport`, `BoardEditor`, `About`, `Language`, `Shortcuts`, confirm dialogs).
+- **`S4` Mobile Sheet (`SurfaceTier.MobileSheet`):** Full-width bottom/side sheet with swipe-down grab handle on `TouchMobile` (never rendered on `PointerDesktop`).
+
+## Launching Storybook & Reviewing the 5-Section Static Site
 
 ### 1. Native Interactive Desktop Storybook (`pkg/app_storybook`)
 Provides live 1:1 hover, press, focus, touch/pointer density, theme, Dark/Light, `EnUs`/`Pseudo` locale, and reduced-motion toggles:
@@ -28,8 +37,8 @@ JCHESS_STORYBOOK_URL=jchess-storybook://comp_overlay_game_over blood run pkg/app
 ```
 *(On NixOS without system `/usr/include/webgpu`, use the `BLOOD_CC` wrapper from `./scripts/package_linux_desktop.sh` or open the CI `ui-review-site` artifact.)*
 
-### 2. 4-Section Static HTML Review Site (`vrt-out/review/index.html`)
-Generated from real 1:1 `SurfaceMode.Headless` GPU PNGs + same-scene `manifest.jsonl` (`Foundations`, `Components`, `Screens`, `Visual Diff` + `api/catalog.json` + `llms.txt`):
+### 2. 5-Section Static HTML Review Site (`vrt-out/review/index.html`)
+Generated from real 1:1 `SurfaceMode.Headless` GPU PNGs + same-scene `manifest.jsonl` (`Foundations`, `Components`, `Screens`, `Platform Goldens`, `Visual Diff` + `api/catalog.json` + `llms.txt`):
 ```bash
 ./scripts/verify.sh --visual
 # Open vrt-out/review/index.html in any browser

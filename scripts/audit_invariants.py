@@ -390,11 +390,25 @@ def check_doc_catalog_sync() -> None:
     from gen_ui_catalog import parse_states
 
     states_src = (ROOT / "pkg/ui_harness/src/states.blood").read_text(encoding="utf-8")
-    expected_count = len(parse_states(states_src))
+    catalog_entries = parse_states(states_src)
+    expected_count = len(catalog_entries)
+    count_re = re.compile(rf"(?:\({expected_count}\)|\b{expected_count}(?:[- ]state|\s+(?:GPU|deterministic|headless|states)))", re.IGNORECASE)
     for doc_rel in ("README.md", "pkg/ui_harness/README.md"):
         doc_text = (ROOT / doc_rel).read_text(encoding="utf-8")
-        if str(expected_count) not in doc_text:
-            fail(f"{doc_rel} does not reference current VRT state count ({expected_count})")
+        if not count_re.search(doc_text):
+            fail(f"{doc_rel} does not reference current VRT state count ({expected_count}) in a state-count phrase")
+    manifest_path = ROOT / "vrt-out/harness/manifest.jsonl"
+    if manifest_path.is_file():
+        expected_ids = {e.state_id for e in catalog_entries}
+        rendered_ids: set[str] = set()
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                obj = json.loads(line)
+                if "id" in obj:
+                    rendered_ids.add(str(obj["id"]))
+        missing_ids = sorted(expected_ids - rendered_ids)
+        if missing_ids:
+            fail(f"vrt-out/harness/manifest.jsonl missing {len(missing_ids)} catalog state(s): {missing_ids[:5]}")
 
     link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
     broken: list[str] = []

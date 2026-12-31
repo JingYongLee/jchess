@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Deterministic, stdlib-only Radix-style 4-Section Design System Review Site Generator.
+"""Deterministic, stdlib-only Radix-style 5-Section Design System Review Site Generator.
 
 Generates `vrt-out/review/`:
-  - index.html      (4 sections: Foundations, Components, Screens, Visual Diff)
+  - index.html      (5 sections: Foundations, Components, Screens, Platform Goldens, Visual Diff)
   - api/catalog.json (machine-readable design system, renderer env & component catalog)
   - llms.txt        (concise AI-agent design system summary)
   - diff.json / diff.html / diff/*.png (perceptual pixel diff when --baseline is supplied)

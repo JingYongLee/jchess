@@ -44,6 +44,10 @@ def validate_markdown_links(errors: list[str]) -> int:
             ROOT / "AGENTS.md",
             ROOT / "CLAUDE.md",
             ROOT / "README.md",
+            ROOT / "SECURITY.md",
+            ROOT / "THIRD_PARTY_NOTICES.md",
+            ROOT / "ios/README.md",
+            ROOT / "pkg/ui_harness/README.md",
             *(ROOT / "docs").glob("*.md"),
             *SKILLS_DIR.glob("*/SKILL.md"),
         ]
@@ -151,6 +155,12 @@ def main() -> int:
     claude_md = ROOT / "CLAUDE.md"
     if not claude_md.is_file() or "@AGENTS.md" not in claude_md.read_text(encoding="utf-8"):
         errors.append("CLAUDE.md must exist and include @AGENTS.md")
+    root_notices = ROOT / "THIRD_PARTY_NOTICES.md"
+    asset_notices = ROOT / "assets/licenses/THIRD_PARTY_NOTICES.md"
+    if not root_notices.is_file() or not asset_notices.is_file():
+        errors.append("missing THIRD_PARTY_NOTICES.md or assets/licenses/THIRD_PARTY_NOTICES.md")
+    elif root_notices.read_bytes() != asset_notices.read_bytes():
+        errors.append("assets/licenses/THIRD_PARTY_NOTICES.md differs from THIRD_PARTY_NOTICES.md")
 
     n_skills = validate_skills(errors)
     n_links = validate_markdown_links(errors)

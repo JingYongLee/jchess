@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest commit on the `main` branch and the most recent tagged release of JChess across Linux Desktop, macOS Desktop, Android, and iOS.
+Security fixes are applied to the latest commit on the `main` branch and the most recent tagged release (when available) of JChess across Linux Desktop, macOS Desktop, Android, and iOS.
 
 ## Reporting a Vulnerability
 

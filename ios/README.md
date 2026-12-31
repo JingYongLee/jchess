@@ -1,15 +1,24 @@
-# jchess iOS Host (SwiftUI + MetalKit)
+# jchess iOS Host (SwiftUI + `CAMetalLayer`)
 
-This directory contains the thin SwiftUI/Metal host linking the Blood static library `build/ios/arm64/libjchess_ios.a`.
+This directory contains the thin SwiftUI + Objective-C (`JChessSurfaceHost.m`) host generated via **XcodeGen** from [`ios/project.yml`](project.yml) linking the Blood static libraries `build/ios/sim-arm64/libjchess_ios.a` (Simulator) and `build/ios/device-arm64/libjchess_ios.a` (Device).
 
-## Building `libjchess_ios.a` (macOS + Xcode)
+## Building Static Libraries & Generating the Xcode Project (macOS + Xcode)
+
 ```bash
-./scripts/build_ios_staticlib.sh
-```
-This produces `build/ios/arm64/libjchess_ios.a` and `build/ios/jchess_ios.h` (verified automatically on every push by the `ios-staticlib` GitHub Actions job on `macos-15`).
+# Build arm64 simulator and device Blood staticlibs + libblood_metal_ios.a
+IOS_TARGET=ios-sim-arm64 ./scripts/build_ios_staticlib.sh
+IOS_TARGET=ios-arm64 ./scripts/build_ios_staticlib.sh
 
-## Linking in Xcode
-1. Create an iOS App target (SwiftUI) and include `ios/JChessApp.swift`, `ios/JChessBridge.h` (Objective-C bridging header), and `ios/Info.plist`.
-2. Add `build/ios/arm64/libjchess_ios.a` under **Link Binary With Libraries**, plus `Metal.framework`, `MetalKit.framework`, `CoreText.framework`, and `QuartzCore.framework`.
-3. Copy `assets/pieces/`, `assets/fonts/`, `assets/brand/jchess_mark.svg`, and `assets/openings/names.tsv` into the app bundle resources.
-4. Generate the `AppIcon` (Tournament Green default) and `CFBundleAlternateIcons` (`AppIconRuby`, `AppIconSlate`, `AppIconWalnut`, `AppIconIndigo`, `AppIconPorcelain`) 1024×1024 PNGs from `assets/brand/jchess_mark.svg` using the 3-token palette in `assets/brand/README.md`, plus `LaunchBackground` (`#0F1112` dark / `#F7F6F2` light) and `LaunchMark` in `Assets.xcassets`.
+# Generate iOS AppIcon + Launch assets
+python3 scripts/gen_ios_assets.py
+
+# Generate JChess.xcodeproj from ios/project.yml
+(cd ios && xcodegen generate)
+```
+
+## Project Configuration (`ios/project.yml`)
+
+- **Targets & Flavors:** `JChess-AppStoreMit` (MIT-only, `io.github.jingyonglee.jchess`), `JChess-SideloadFull` (`io.github.jingyonglee.jchess.sideload`), and `JChessUITests`.
+- **Resources:** Mounts `../assets` as a folder reference plus `Assets.xcassets` and `PrivacyInfo.xcprivacy`.
+- **Bridging & Metal Surface:** `JChessBridge.h` exposes all 20 `jchess_ios_*` Blood FFI symbols; `JChessSurfaceHost.m` hosts a `CAMetalLayer`-backed `UIView`.
+- **Linked Frameworks & Packages:** `Metal`, `QuartzCore`, `CoreText`, `CoreGraphics`, `ImageIO`, `UniformTypeIdentifiers`, `CoreVideo`, `IOSurface`, `AuthenticationServices`, `Security`, `AVFoundation`, `CoreBluetooth`, plus `getsentry/sentry-cocoa` (`9.38.0`, strictly opt-in).

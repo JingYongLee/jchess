@@ -23,9 +23,9 @@ Blood `0.0.28` multi-platform chess workbench (Linux/macOS Desktop, Android Vulk
 - Fast check + lint + dead gate: `blood check --frozen --all-errors && blood lint && blood lint --dead`
 - Full local verify: `./scripts/verify.sh` (or `python3 scripts/check.py --profile ci` on Ubuntu CI)
 - Regression invariants: `python3 scripts/audit_invariants.py`
-- Python tooling (strict, stdlib-only): `uvx ruff check scripts/*.py && uvx mypy scripts/*.py`
+- Python tooling (strict, stdlib-only): `uv run --frozen ruff check scripts/*.py && uv run --frozen mypy scripts/*.py`
 - C23 Android host tests (ASan/UBSan): `./scripts/run_c_host_tests.sh`
-- Android Gradle gate: `(cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest)`
+- Android Gradle gate: `(cd android && ./gradlew verifyAppAssetsAndIcons :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest)`
 - Skills & docs validation: `python3 scripts/validate_skills_and_docs.py`
 - Swarm + Audit preflight: `python3 scripts/swarm_preflight.py`
 
@@ -33,4 +33,4 @@ Blood `0.0.28` multi-platform chess workbench (Linux/macOS Desktop, Android Vulk
 
 - UI/layout/visual design brief before coding → `.agents/skills/visual-reference-brief/SKILL.md`
 - Manual visual & motion evidence audit (explicit invocation only) → `.agents/skills/visual-evidence-audit/SKILL.md`
-- State machines, `pkg/verify` proofs, resize/lifecycle invariants → `.agents/skills/state-invariant-seams/SKILL.md`
+- State machines, upstream Blood `verify` proofs, resize/lifecycle invariants → `.agents/skills/state-invariant-seams/SKILL.md`

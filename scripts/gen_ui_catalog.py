@@ -85,8 +85,7 @@ def render_doc(entries: list[StateEntry]) -> str:
             f"[`pkg/ui_harness`](../pkg/ui_harness/src/states.blood) (**{total} GPU-rendered states** "
             f"across **{len(VIEWPORT_META)} viewport presets**: **{len(by_group['portrait'])} Portrait**, "
             f"**{len(by_group['compact'])} Compact**, **{len(by_group['landscape'])} Landscape**, and "
-            f"**{len(by_group['desktop'])} Desktop**), plus live Linux Hyprland desktop and dual-phone "
-            f"physical hardware captures (**Pixel 11** + **Nothing Phone (2a)**)."
+            f"**{len(by_group['desktop'])} Desktop**)."
         ),
         "",
         f"## Viewport Presets ({len(VIEWPORT_META)} Presets · {total} States)",
@@ -100,18 +99,11 @@ def render_doc(entries: list[StateEntry]) -> str:
     lines.extend(
         [
             "",
-            "## Committed Visual Gallery & Live Review Site",
+            "## Live 5-Section Review Site & CI Artifacts",
             "",
-            "- **Live 4-Platform Design System & VRT Gallery (GitHub Pages):** [`https://jingyonglee.github.io/jchess/`](https://jingyonglee.github.io/jchess/) (updated automatically on `main`)",
-            f"- **GPU VRT Contact Sheets ({total} states):**",
-            "  - [`docs/ui_states/vrt/grid_portrait.png`](ui_states/vrt/grid_portrait.png) — Portrait (`412 × 915`), Compact (`320 × 568`), and Tiled (`780 × 950`) aspect-preserving contact sheet",
-            "  - [`docs/ui_states/vrt/grid_wide.png`](ui_states/vrt/grid_wide.png) — Landscape (`915 × 412`) & Desktop (`1120 × 720` / `960 × 640` / `1280 × 800` / `1576 × 950`) aspect-preserving contact sheet",
-            "- **Desktop Live Capture:** [`docs/ui_states/desktop/01_live_hyprland_1576x950.png`](ui_states/desktop/01_live_hyprland_1576x950.png) — Live Hyprland Wayland cold launch",
-            "- **Motion Evidence GIF:** [`docs/ui_states/motion/workspace_tabs_and_report.gif`](ui_states/motion/workspace_tabs_and_report.gif)",
-            "- **Live Physical Hardware Captures (System UI Demo Mode — zero notification icons):**",
-            "  - **Google Pixel 11 (`1080 × 2424`):** [`docs/ui_states/hardware/pixel11/`](ui_states/hardware/pixel11/)",
-            "  - **Nothing Phone (2a) (`1084 × 2412`):** [`docs/ui_states/hardware/nothing2a/`](ui_states/hardware/nothing2a/)",
-            "- **Full-Res Individual PNGs & 4-Platform L2 Goldens:** Fetch from CI via `./scripts/fetch_ci_vrt.sh` or browse the live Pages gallery above (individual per-state PNGs are not committed to Git to keep repository size lean).",
+            "- **Live Design System & VRT Review Site (GitHub Pages):** [`https://jingyonglee.github.io/jchess/`](https://jingyonglee.github.io/jchess/) (updated automatically on `main` from CI `ui-review-site`)",
+            "  - **Sections:** [`Foundations`](https://jingyonglee.github.io/jchess/#foundations) · [`Components`](https://jingyonglee.github.io/jchess/#components) (60 specimens) · [`Screens`](https://jingyonglee.github.io/jchess/#screens) (163 GPU states) · [`Platform Goldens`](https://jingyonglee.github.io/jchess/#platforms) (62 gallery entries across Linux, macOS, Android, iOS, foldable & motion strips) · [`Visual Diff`](https://jingyonglee.github.io/jchess/#diff)",
+            "- **Full-Res Individual PNGs & Contact Sheets:** Fetch the latest CI run artifacts locally via `./scripts/fetch_ci_vrt.sh` (bulky per-state PNGs and contact sheets are not committed to Git to keep repository size lean).",
             "",
             "## How to Regenerate & Verify",
             "",
@@ -138,18 +130,26 @@ def render_doc(entries: list[StateEntry]) -> str:
         ]
     )
 
-    sections = [
-        ("1. Mobile Portrait (`412 × 915`)", "portrait"),
-        ("2. Mobile Compact Stress Test (`320 × 568`)", "compact"),
-        ("3. Mobile Landscape (`915 × 412`)", "landscape"),
-        ("4. Desktop Workbench (`780 × 950` / `960 × 640` / `1120 × 720` / `1280 × 800` / `1576 × 950`)", "desktop"),
+    group_titles: list[tuple[str, str]] = [
+        ("1. Mobile Portrait", "portrait"),
+        ("2. Mobile Compact Stress Test", "compact"),
+        ("3. Mobile Landscape", "landscape"),
+        ("4. Desktop Workbench", "desktop"),
     ]
-    for title, grp in sections:
+    for base_title, grp in group_titles:
         grp_entries = by_group.get(grp, [])
+        seen_dims: list[str] = []
+        for e in grp_entries:
+            d = VIEWPORT_META[e.viewport][0]
+            if d not in seen_dims:
+                seen_dims.append(d)
+        dims_hdr = " / ".join(f"`{d}`" for d in seen_dims)
         lines.extend(
             [
                 "",
-                f"### {title} — {len(grp_entries)} States",
+                f"### {base_title} ({dims_hdr}) — {len(grp_entries)} States",
+                "",
+                "Browse rendered frames in the [Screens gallery](https://jingyonglee.github.io/jchess/#screens).",
                 "",
                 "| # | State ID | Viewport | Theme / Surface | Description |",
                 "|---:|---|---|---|---|",
@@ -158,13 +158,8 @@ def render_doc(entries: list[StateEntry]) -> str:
         for e in grp_entries:
             num_prefix = e.state_id.split("_", 1)[0]
             dims = VIEWPORT_META[e.viewport][0]
-            grid_ref = (
-                "ui_states/vrt/grid_portrait.png"
-                if e.viewport in ("Portrait", "Compact", "DesktopTiled")
-                else "ui_states/vrt/grid_wide.png"
-            )
             lines.append(
-                f"| {num_prefix} | [`{e.state_id}`]({grid_ref}) | "
+                f"| {num_prefix} | `{e.state_id}` | "
                 f"`{e.viewport}` ({dims}) | {e.board_theme} ({e.ui_theme}) | {e.label} |"
             )
 

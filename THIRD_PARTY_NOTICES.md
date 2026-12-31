@@ -2,7 +2,7 @@
 
 JChess's original first-party source code and piece artwork are licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
 
-Any binary build or package that bundles GPL-licensed chess engines (**Stockfish**, **Berserk**, **PlentyChess**, **Lc0**, including Android builds and the iOS `SideloadFull` flavor) is additionally subject to **GNU General Public License v3.0 or later (GPL-3.0-or-later)** redistribution terms for those bundled components. The iOS `AppStoreMit` flavor excludes all GPL/AGPL engines and ships only permissive-licensed local engines (**Patricia 5.1** and **Maia-2**).
+Any binary build or package that bundles GPL-licensed chess engines (**Stockfish**, **Berserk**, **PlentyChess**, **Lc0**, including Android builds and the iOS `SideloadFull` flavor) is additionally subject to **GNU General Public License v3.0 or later (GPL-3.0-or-later)** redistribution terms for those bundled components. The iOS `AppStoreMit` flavor excludes all GPL/AGPL engines and targets permissive-licensed local engines (**Patricia 5.1** and optional ONNX Runtime **Maia-2**).
 
 ---
 
@@ -32,20 +32,20 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
   - Source: <https://github.com/LeelaChessZero/lc0> (`fd71a2d921b689c5f479d3227c3806c8e272d9c5`)
   - License: **GPL-3.0-or-later**
   - Optional downloadable network (`t1-256x10-distilled-swa-2432500.pb.gz`): created by `masterkni6`, redistributed with explicit author permission (<https://github.com/orgs/LeelaChessZero/discussions/2430>).
-- **Berserk 14**
+- **Berserk 14** (`14`, `berserk-9b84c340af7e.nn`)
   - Source: <https://github.com/jhonnold/berserk>
   - License: **GPL-3.0-or-later**
-- **PlentyChess 8**
+- **PlentyChess 8** (`b-v8.0.0`, network `0178r`)
   - Source: <https://github.com/Yoshie2000/PlentyChess>
-  - License: **GPL-3.0**
-- **Patricia 5.1**
-  - Source: <https://github.com/adamkulju/Patricia>
+  - License: **GPL-3.0-or-later** (per `native/plentychess.json`)
+- **Patricia 5.1** (`5.1`)
+  - Source: <https://github.com/Adam-Kulju/Patricia>
   - License: **MIT License**
-- **Maia-2** (optional downloadable human-like neural network `maia2_rapid.onnx`)
+- **Maia-2** (optional downloadable human-like neural network `maia2_rapid.onnx`, `~89 MiB` / `93,353,873` bytes)
   - Source: <https://github.com/CSSLab/maia2>
   - Citation: Tang et al., *"Maia-2: A Unified Model for Human-AI Alignment in Chess"*, NeurIPS 2024.
   - License: **MIT License**
-- **Fathom / Pyrrhic** (Syzygy endgame tablebase probing code compiled into bundled engines such as Stockfish / Berserk / PlentyChess)
+- **Fathom / Pyrrhic** (Syzygy endgame tablebase probing code compiled into bundled engines such as Stockfish / Berserk / PlentyChess / Patricia)
   - License: **MIT License**
 - **Optional External Desktop / Remote UCI Engines** (not bundled; user-supplied):
   - **Toby 2** (<https://github.com/Yosha87/Toby>): **AGPL-3.0**

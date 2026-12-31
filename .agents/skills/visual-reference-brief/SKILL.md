@@ -13,7 +13,7 @@ Use this skill **before** implementing any non-trivial UI, layout, theme, foldab
    - Read the exact Blood `0.0.28` UI source symbols under `~/.cache/blood/v1/pkgs/` before assuming behavior (`Style`, `View.on_input`, `gpu/encode.blood:resolve_quad_fill`, `layout_lint.blood`).
    - Match platform HIG constraints (Android Material 3 / Jetpack WindowManager fold postures, Apple iOS HIG safe-area / Dynamic Island, Desktop pointer density).
 2. **Intended Visual Hierarchy & Surface Taxonomy:**
-   - Name the surface tier (`S0` Canvas, `S1` Rail/Inspector, `S2` Popover/Sheet, `S3` Modal/Palette) and target theme matrix (all 5 `ChromeTheme` palettes × Dark & Porcelain Light).
+   - Name the surface tier (`S0` Popover, `S1` Palette, `S2` Two-Pane, `S3` Compact Modal, `S4` Mobile Sheet) and target theme matrix (all 5 `ChromeTheme` palettes × Dark & Porcelain Light).
    - Verify WCAG 2.1 AA contrast (`>= 4.5:1` normal text, `>= 3.0:1` UI components) and explicit `bg: .Some(ui.Color.clear())` on every ghost/idle `Kind.Button` style.
 3. **Layout & Modality Constraints:**
    - Enforce the hard modality firewall: `InputModality.PointerDesktop` drives desktop chrome; `TouchMobile` (including unfolded foldables) keeps mobile touch targets (`>= 48dp` grouped rows, `>= 44dp` dense touch rows) and hinge-safe keepouts.
