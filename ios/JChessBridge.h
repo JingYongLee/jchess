@@ -85,6 +85,23 @@ uint64_t jchess_ios_maia2_decode_logits(
     uint8_t *out, size_t out_len
 );
 
+// Maia-2 ONNX Runtime C-API bridge (Maia2OrtBridge.mm -> onnxruntime.xcframework)
+bool     jchess_ios_ort_available(void);
+void     jchess_ios_ort_close(void);
+bool     jchess_ios_ort_infer(
+    const char *model_path,
+    const float *board_tensor,
+    size_t board_len,
+    int64_t self_cat,
+    int64_t oppo_cat,
+    float *out_logits,
+    size_t out_logits_len,
+    float *out_value,
+    bool *out_has_value,
+    char *err_buf,
+    size_t err_cap
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,13 +1,10 @@
 import CryptoKit
 import Foundation
 import UIKit
-#if canImport(onnxruntime_objc)
-import onnxruntime_objc
-#endif
 
 /// On-device Maia-2 ONNX Runtime Mobile (CoreML EP with CPU fallback) companion service.
-/// Caches one ORTEnv + ORTSession on a dedicated serial queue, evicts on memory warning,
-/// enforces generation staleness cancellation, and stream-verifies model SHA-256 on download.
+/// Caches one OrtEnv + OrtSession via Maia2OrtBridge.mm on a dedicated serial queue, evicts on
+/// memory warning, enforces generation staleness cancellation, and stream-verifies model SHA-256.
 final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     static let modelFileName = "maia2_rapid.onnx"
     static let modelURL = URL(string: "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx")!
@@ -21,11 +18,6 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     private lazy var dlSession: URLSession = {
         URLSession(configuration: .default, delegate: self, delegateQueue: nil)
     }()
-
-    #if canImport(onnxruntime_objc)
-    private var cachedEnv: ORTEnv?
-    private var cachedSession: ORTSession?
-    #endif
 
     override init() {
         super.init()
@@ -46,11 +38,8 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     }
 
     func closeSession() {
-        ortQueue.async { [weak self] in
-            #if canImport(onnxruntime_objc)
-            self?.cachedSession = nil
-            self?.cachedEnv = nil
-            #endif
+        ortQueue.async {
+            jchess_ios_ort_close()
         }
     }
 
@@ -113,92 +102,63 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
                 guard encodedCount == 1152 else {
                     return "MAIA2|\(gen)|MAIA2_ERR|encode_failed"
                 }
-                #if canImport(onnxruntime_objc)
                 return self.runOrtSession(gen: gen, fen: fen, eloSelf: eloSelf, eloOppo: eloOppo, legalCsv: legalCsv, boardTensor: boardTensor)
-                #else
-                return "MAIA2|\(gen)|MAIA2_ERR|ONNX Runtime unavailable in this iOS build"
-                #endif
             }
             onInbound(result)
         }
     }
 
-    #if canImport(onnxruntime_objc)
-    private func ensureOrtSession() throws -> ORTSession {
-        if let s = cachedSession {
-            return s
-        }
-        let env = try cachedEnv ?? ORTEnv(loggingLevel: .warning)
-        cachedEnv = env
-        let opts = try ORTSessionOptions()
-        try? opts.setIntraOpNumThreads(2)
-        do {
-            let coreml = ORTCoreMLExecutionProviderOptions()
-            coreml.useCPUOnly = false
-            try opts.appendCoreMLExecutionProvider(with: coreml)
-            let session = try ORTSession(env: env, modelPath: modelFileURL.path, sessionOptions: opts)
-            cachedSession = session
-            return session
-        } catch {
-            // Automatic fallback to CPU EP if CoreML graph compilation fails
-            let cpuOpts = try ORTSessionOptions()
-            try? cpuOpts.setIntraOpNumThreads(2)
-            let session = try ORTSession(env: env, modelPath: modelFileURL.path, sessionOptions: cpuOpts)
-            cachedSession = session
-            return session
-        }
-    }
-
     private func runOrtSession(gen: String, fen: String, eloSelf: UInt32, eloOppo: UInt32, legalCsv: String, boardTensor: [Float]) -> String {
-        do {
-            let session = try ensureOrtSession()
+        let selfCat = jchess_ios_maia2_elo_category(eloSelf)
+        let oppCat = jchess_ios_maia2_elo_category(eloOppo)
+        var logits = [Float](repeating: 0.0, count: 1880)
+        var valRaw: Float = 0.0
+        var hasVal = false
+        var errBuf = [CChar](repeating: 0, count: 256)
 
-            let boardData = boardTensor.withUnsafeBufferPointer { Data(buffer: $0) }
-            let boardVal = try ORTValue(tensorData: NSMutableData(data: boardData), elementType: .float, shape: [1, 18, 8, 8])
-            var selfCat = jchess_ios_maia2_elo_category(eloSelf)
-            var oppCat = jchess_ios_maia2_elo_category(eloOppo)
-            let selfVal = try ORTValue(tensorData: NSMutableData(bytes: &selfCat, length: 8), elementType: .int64, shape: [1])
-            let oppVal = try ORTValue(tensorData: NSMutableData(bytes: &oppCat, length: 8), elementType: .int64, shape: [1])
-
-            let outputs = try session.run(
-                withInputs: ["boards": boardVal, "elo_self": selfVal, "elo_oppo": oppVal],
-                outputNames: Set(["logits_maia", "logits_value"]),
-                runOptions: nil
-            )
-            guard let logitsData = try outputs["logits_maia"]?.tensorData() as Data? else {
-                return "MAIA2|\(gen)|MAIA2_ERR|missing_logits"
-            }
-            let logits = logitsData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-            guard logits.count == 1880 else {
-                return "MAIA2|\(gen)|MAIA2_ERR|unexpected_logits_len"
-            }
-            var valRaw: Float = 0.0
-            var hasVal = false
-            if let vData = try outputs["logits_value"]?.tensorData() as Data?, vData.count == 4 {
-                valRaw = vData.withUnsafeBytes { $0.load(as: Float.self) }
-                hasVal = true
-            }
-            let fenBytes = Array(fen.utf8)
-            let legBytes = Array(legalCsv.utf8)
-            var outBuf = [UInt8](repeating: 0, count: 4096)
-            let written = fenBytes.withUnsafeBufferPointer { fp in
-                legBytes.withUnsafeBufferPointer { lp in
-                    logits.withUnsafeBufferPointer { lgp in
-                        outBuf.withUnsafeMutableBufferPointer { op in
-                            jchess_ios_maia2_decode_logits(fp.baseAddress, fp.count, eloSelf, lp.baseAddress, lp.count, lgp.baseAddress, lgp.count, valRaw, hasVal, op.baseAddress, op.count)
-                        }
+        let ok = modelFileURL.path.withCString { pathPtr in
+            boardTensor.withUnsafeBufferPointer { bp in
+                logits.withUnsafeMutableBufferPointer { lp in
+                    errBuf.withUnsafeMutableBufferPointer { ep in
+                        jchess_ios_ort_infer(
+                            pathPtr,
+                            bp.baseAddress,
+                            bp.count,
+                            selfCat,
+                            oppCat,
+                            lp.baseAddress,
+                            lp.count,
+                            &valRaw,
+                            &hasVal,
+                            ep.baseAddress,
+                            ep.count
+                        )
                     }
                 }
             }
-            if written > 0, let decoded = String(bytes: outBuf.prefix(Int(written)), encoding: .utf8) {
-                return "MAIA2|\(gen)|\(decoded)"
-            }
-            return "MAIA2|\(gen)|MAIA2_ERR|decode_failed"
-        } catch {
-            return "MAIA2|\(gen)|MAIA2_ERR|\(error.localizedDescription)"
         }
+        guard ok else {
+            let errMsg = String(cString: errBuf)
+            return "MAIA2|\(gen)|MAIA2_ERR|\(errMsg.isEmpty ? "ort_infer_failed" : errMsg)"
+        }
+
+        let fenBytes = Array(fen.utf8)
+        let legBytes = Array(legalCsv.utf8)
+        var outBuf = [UInt8](repeating: 0, count: 4096)
+        let written = fenBytes.withUnsafeBufferPointer { fp in
+            legBytes.withUnsafeBufferPointer { lp in
+                logits.withUnsafeBufferPointer { lgp in
+                    outBuf.withUnsafeMutableBufferPointer { op in
+                        jchess_ios_maia2_decode_logits(fp.baseAddress, fp.count, eloSelf, lp.baseAddress, lp.count, lgp.baseAddress, lgp.count, valRaw, hasVal, op.baseAddress, op.count)
+                    }
+                }
+            }
+        }
+        if written > 0, let decoded = String(bytes: outBuf.prefix(Int(written)), encoding: .utf8) {
+            return "MAIA2|\(gen)|\(decoded)"
+        }
+        return "MAIA2|\(gen)|MAIA2_ERR|decode_failed"
     }
-    #endif
 
     // MARK: - Streaming SHA-256 (avoids 89 MiB RAM spike)
 
