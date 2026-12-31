@@ -574,13 +574,17 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
     let db_path = env_or_default("JCHESS_DB_PATH", "jchess_state.db")
     let openings_path = env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv")
     let assets_dir = env_or_default("JCHESS_ASSETS_DIR", "assets")
+    let explicit_env_engine = match std.sys.Env.var("JCHESS_ENGINE_PATH") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
     let engine_bin = match std.sys.Env.var("JCHESS_ENGINE_PATH") {
         .Some(v) => v,
         .None => "stockfish",
     }
     let syzygy_path = env_or_default("JCHESS_SYZYGY_PATH", "")
     let e2e_smoke = env_or_default("JCHESS_E2E_SMOKE", "")
-    let app = ui_chess.BoardApp.bootstrap(db_path, openings_path)
+    let app = ui_chess.BoardApp.bootstrap_with_modality(db_path, openings_path, ui_chess.InputModality.PointerDesktop)
     app.viewport_w = 1280.0
     app.viewport_h = 800.0
     app.inset_top = 8.0
@@ -691,7 +695,10 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
         }
         if spawned.is_some() {
             app.running_engine_name = running_lbl.clone()
-            app.active_engine_id = running_id.clone()
+            // P1 #5: preserve restored custom/built-in selection unless user explicitly overrode via JCHESS_ENGINE_PATH
+            if explicit_env_engine || app.active_engine_id.is_empty() {
+                app.active_engine_id = running_id.clone()
+            }
         }
         let eng_host = DesktopEngineHost.new(
             host_caps,

@@ -138,6 +138,7 @@ pub struct DesktopEngineSlot {
     pub custom_opts_dirty: bool = false
     pub custom_opts_applied: bool = false
     pub reset_defaults_pending: bool = false
+    pub pending_reset_opt_names: Vec<str> = Vec.new<str>()
     pub pending_button_cmds: Vec<str> = Vec.new<str>()
     pub synced_paused: bool = false
     pub state_entered_ns: u64 = 0u64
@@ -465,6 +466,13 @@ priv fn sync_primary_slot(
             && !host.poison_breaker.is_blocked(cur_pkey)
             && host.slots[0u64].budget.can_retry_now(now_ns)
         {
+            // P0 #1: re-verify canonical path equality before respawning any custom engine
+            if host.slots[0u64].is_custom && validate_trusted_custom_executable(host.slots[0u64].bin_path).is_none() {
+                host.slots[0u64].budget.exhausted = true
+                app.engine_host_note = "${host.slots[0u64].label} binary changed or missing; re-test to trust."
+                app.engine_recovering = false
+                return true
+            }
             let bin_path = host.slots[0u64].bin_path.clone()
             let lc0_gpu = host.caps.vram_mb >= 2304u64
             let args = build_primary_args(host, host.slots[0u64].engine_id, app.lc0_weight_path, lc0_gpu)
@@ -502,6 +510,13 @@ priv fn sync_primary_slot(
                 host.slots[0u64].synced_elo_en = false
                 host.slots[0u64].synced_elo = 2000u32
                 host.slots[0u64].pending_opts_sync = true
+                host.slots[0u64].custom_opts_applied = false
+                host.slots[0u64].custom_opts_dirty = false
+                host.slots[0u64].reset_defaults_pending = false
+                host.slots[0u64].pending_reset_opt_names.clear()
+                host.slots[0u64].pending_button_cmds.clear()
+                app.live_uci_options.clear()
+                app.live_uci_options_engine_id = ""
                 host.slots[0u64].state_entered_ns = now_ns
                 host.slots[0u64].last_state = engine.State.Starting
                 host.slots[0u64].budget.record_start(now_ns)
@@ -526,6 +541,15 @@ priv fn sync_primary_slot(
         host.failed_primary_weights = ""
         return cleared
     }
+    // P0 #2: if the currently running custom profile was deleted, terminate it immediately
+    // even if fallback spawn fails so a deleted executable never keeps running.
+    if host.slots[0u64].is_custom && app.find_custom_engine(host.slots[0u64].engine_id).is_none() {
+        put_host_eng(mut host, 0u64, .None)
+        host.slots[0u64].faulted = true
+        host.slots[0u64].last_gen = .None
+        app.live_uci_options.clear()
+        app.live_uci_options_engine_id = ""
+    }
     if host.failed_primary_id == app.active_engine_id
         && (app.active_engine_id != "lc0" || host.failed_primary_weights == app.lc0_weight_path)
     {
@@ -536,13 +560,19 @@ priv fn sync_primary_slot(
     let custom_label = ""
     let spawn_cwd = ""
     let bin_path = ""
-    if app.find_custom_engine(want_id) is .Some(ce) {
+    // P0 #1: check built-ins first so a custom registry row can NEVER shadow a built-in engine ID
+    if resolve_builtin_bin(want_id, host.initial_primary_id, host.primary_bin) is .Some(bp) {
+        bin_path = bp
+    } else if app.find_custom_engine(want_id) is .Some(ce) {
         if !ce.trusted || ce.resolved_path.is_empty() {
             host.failed_primary_id = want_id.clone()
+            if has_host_eng(host, 0u64) {
+                app.active_engine_id = host.slots[0u64].engine_id.clone()
+            }
             app.engine_host_note = "${ce.display_name} requires Run & Test trust confirmation before running."
             return true
         }
-        match validate_local_executable(ce.resolved_path) {
+        match validate_trusted_custom_executable(ce.resolved_path) {
             .Some((res_p, def_cwd)) => {
                 bin_path = res_p
                 spawn_cwd = if ce.cwd.is_empty() { def_cwd } else { ce.cwd.clone() }
@@ -551,14 +581,18 @@ priv fn sync_primary_slot(
             },
             .None => {
                 host.failed_primary_id = want_id.clone()
-                app.engine_host_note = "${ce.display_name} executable is missing or not runnable. Keeping ${app.running_engine_label()}."
+                if has_host_eng(host, 0u64) {
+                    app.active_engine_id = host.slots[0u64].engine_id.clone()
+                }
+                app.engine_host_note = "${ce.display_name} binary changed or missing; re-test to trust. Keeping ${app.running_engine_label()}."
                 return true
             },
         }
-    } else if resolve_builtin_bin(want_id, host.initial_primary_id, host.primary_bin) is .Some(bp) {
-        bin_path = bp
     } else {
         host.failed_primary_id = want_id.clone()
+        if has_host_eng(host, 0u64) {
+            app.active_engine_id = host.slots[0u64].engine_id.clone()
+        }
         app.engine_host_note = "Unknown engine profile `${want_id}` rejected. Running ${app.running_engine_label()}."
         return true
     }
@@ -608,6 +642,13 @@ priv fn sync_primary_slot(
             host.slots[0u64].synced_weights_path = if want_id == "lc0" { app.lc0_weight_path.clone() } else { "" }
             host.slots[0u64].want_weights_path = host.slots[0u64].synced_weights_path.clone()
             host.slots[0u64].pending_opts_sync = true
+            host.slots[0u64].custom_opts_applied = false
+            host.slots[0u64].custom_opts_dirty = false
+            host.slots[0u64].reset_defaults_pending = false
+            host.slots[0u64].pending_reset_opt_names.clear()
+            host.slots[0u64].pending_button_cmds.clear()
+            app.live_uci_options.clear()
+            app.live_uci_options_engine_id = ""
             host.failed_primary_id = ""
             host.failed_primary_weights = ""
             app.running_engine_name = lbl
@@ -617,6 +658,10 @@ priv fn sync_primary_slot(
         .None => {
             host.failed_primary_id = want_id.clone()
             host.failed_primary_weights = app.lc0_weight_path.clone()
+            // P0 #2: keep active_engine_id aligned with the actually running subprocess on spawn failure
+            if has_host_eng(host, 0u64) {
+                app.active_engine_id = host.slots[0u64].engine_id.clone()
+            }
             let cur_lbl = app.running_engine_label()
             app.engine_host_note = if want_id == "lc0" && !app.lc0_weight_path.is_empty() {
                 "Lc0 weights installed, but `lc0` binary was not found on this host (install `lc0` or set JCHESS_ENGINE_LC0). Running ${cur_lbl}."
@@ -780,12 +825,12 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
             }
         }
     }
-    // Phase 2: apply validated dynamic UCI option overrides & one-shot button commands
-    if slot.role == engine.Role.Primary && slot.custom_opts_dirty {
+    // Phase 2: apply validated dynamic UCI option overrides (Primary + Kibitzers) & one-shot button commands
+    if slot.custom_opts_dirty {
         let oi = 0u64
         while oi < eng.session.options.len() {
             let opt = eng.session.options[oi]
-            if !engine.is_host_owned_uci_option(opt.name) {
+            if !engine.is_host_owned_uci_option_for(slot.engine_id, slot.is_custom, opt.name) {
                 match opt.kind {
                     engine.UciOptionKind.Button => {},
                     _ => {
@@ -796,7 +841,18 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
                                 }
                             },
                             .None => {
-                                if slot.reset_defaults_pending {
+                                let should_reset = slot.reset_defaults_pending
+                                if !should_reset {
+                                    let ri = 0u64
+                                    while ri < slot.pending_reset_opt_names.len() {
+                                        if slot.pending_reset_opt_names[ri] == opt.name {
+                                            should_reset = true
+                                            break
+                                        }
+                                        ri = ri + 1u64
+                                    }
+                                }
+                                if should_reset {
                                     let def_v = engine.uci_option_default_str(opt)
                                     if engine.build_validated_custom_option_cmd(opt, def_v) is .Some(cmd) {
                                         pending_cmds.push(cmd)
@@ -854,9 +910,22 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
     slot.pending_opts_sync = false
     slot.custom_opts_dirty = false
     slot.reset_defaults_pending = false
+    slot.pending_reset_opt_names.clear()
     slot.pending_button_cmds.clear()
     slot.last_gen = .None
     true
+}
+
+/// P0 #1: re-validates that a trusted custom executable still resolves to the exact canonical path
+/// confirmed during Run & Test (prevents post-trust symlink redirection).
+priv fn validate_trusted_custom_executable(expected_resolved: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if expected_resolved.is_empty() {
+        return .None
+    }
+    match validate_local_executable(expected_resolved) {
+        .Some((res, def_cwd)) => if res == expected_resolved { .Some((res, def_cwd)) } else { .None },
+        .None => .None,
+    }
 }
 
 priv fn resolve_kibitzer_spec(
@@ -869,7 +938,7 @@ priv fn resolve_kibitzer_spec(
     }
     if app.find_custom_engine(engine_id) is .Some(ce) {
         if ce.trusted && !ce.resolved_path.is_empty() {
-            if validate_local_executable(ce.resolved_path) is .Some((res, def_cwd)) {
+            if validate_trusted_custom_executable(ce.resolved_path) is .Some((res, def_cwd)) {
                 let cwd = if !ce.cwd.is_empty() { ce.cwd.clone() } else { def_cwd }
                 return (res, cwd, true)
             }
@@ -1084,16 +1153,17 @@ pub fn DesktopEngineHost.step(
         }
         let eng_opt = take_host_eng(mut host, si)
         if move eng_opt is .Some(eng) {
-            // Phase 2: publish discovered UCI options from primary engine into BoardApp once Ready
-            if si == 0u64 && eng.session.state == engine.State.Ready {
-                if app.live_uci_options_engine_id != host.slots[0u64].engine_id {
+            // Phase 2: publish discovered UCI options from primary engine into BoardApp once Ready,
+            // and apply persisted overrides for both primary and kibitzer slots.
+            if eng.session.state == engine.State.Ready {
+                if si == 0u64 && app.live_uci_options_engine_id != host.slots[0u64].engine_id {
                     app.set_live_uci_options(host.slots[0u64].engine_id, eng.session.options.view_of())
                     dirty = true
                 }
-                if !host.slots[0u64].custom_opts_applied && app.count_uci_option_overrides(host.slots[0u64].engine_id) > 0u64 {
-                    host.slots[0u64].custom_opts_applied = true
-                    host.slots[0u64].custom_opts_dirty = true
-                    host.slots[0u64].pending_opts_sync = true
+                if !host.slots[si].custom_opts_applied && app.count_uci_option_overrides(host.slots[si].engine_id) > 0u64 {
+                    host.slots[si].custom_opts_applied = true
+                    host.slots[si].custom_opts_dirty = true
+                    host.slots[si].pending_opts_sync = true
                 }
             }
             if plan.status != engine.SlotStatus.Active {
@@ -1157,57 +1227,89 @@ pub fn DesktopEngineHost.step(
                         app.run_game_review()
                         host.slots[0u64].last_gen = .None
                         dirty = true
-                    } else if sent_idx != .Some(cur_idx) && !host.slots[0u64].pending_opts_sync {
-                        let nid = queue[cur_idx]
-                        if nid < app.tree.nodes.len() {
-                            let node_pos = app.tree.nodes[nid].pos
-                            let next_gen = eng.session.focus_gen + 1u64
-                            host.review_active_gen = next_gen
-                            let req = engine.SearchRequest {
-                                gen: next_gen,
-                                root_fen: node_pos.to_fen(),
-                                moves_uci: Vec.new<str>(),
-                                side_to_move: node_pos.side,
-                                movetime_ms: .None,
-                                nodes: .Some(15000u64),
+                    } else {
+                        // P0 #3: start per-node progress deadline on node entry (not only after dispatch succeeds)
+                        if host.review_node_started_ns == 0u64 && now_ns > 0u64 {
+                            host.review_node_started_ns = now_ns
+                        }
+                        if now_ns > 0u64
+                            && host.review_node_started_ns > 0u64
+                            && now_ns >= host.review_node_started_ns + 15_000_000_000u64
+                        {
+                            stop_safe(mut eng)
+                            if host.review_multipv_overridden {
+                                host.review_multipv_overridden = false
+                                host.slots[0u64].want_multipv = app.multipv
+                                host.slots[0u64].pending_opts_sync = true
                             }
-                            let ok = try { eng.request_search(move req)?; true } catch { engine.TransportError { .. } => false }
-                            if ok {
-                                host.slots[0u64].is_bounded_search = true
-                                host.review_node_started_ns = now_ns
-                            }
-                            let next_sent: Option<u64> = if ok { .Some(cur_idx) } else { sent_idx }
-                            app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: next_sent }
-                            dirty = true
-                        } else {
-                            host.review_multipv_overridden = false
                             host.review_active_gen = 0u64
                             host.review_node_started_ns = 0u64
-                            app.run_game_review()
-                            host.slots[0u64].last_gen = .None
+                            app.review_state = ui_chess.ReviewState.Interrupted {
+                                queue: move queue,
+                                idx: cur_idx,
+                                reason: "Review timed out on position",
+                            }
                             dirty = true
+                        } else if sent_idx != .Some(cur_idx) && !host.slots[0u64].pending_opts_sync {
+                            let nid = queue[cur_idx]
+                            if nid < app.tree.nodes.len() {
+                                let node_pos = app.tree.nodes[nid].pos
+                                let c960_r = eng.session.set_chess960(node_pos.chess960)
+                                for cc in c960_r {
+                                    send_raw_safe(mut eng, cc)
+                                }
+                                let next_gen = eng.session.focus_gen + 1u64
+                                host.review_active_gen = next_gen
+                                let req = engine.SearchRequest {
+                                    gen: next_gen,
+                                    root_fen: node_pos.to_fen(),
+                                    moves_uci: Vec.new<str>(),
+                                    side_to_move: node_pos.side,
+                                    movetime_ms: .None,
+                                    nodes: .Some(15000u64),
+                                }
+                                let req_err = ""
+                                let ok = try {
+                                    eng.request_search(move req)?
+                                    true
+                                } catch {
+                                    engine.TransportError { msg, .. } => {
+                                        req_err = msg
+                                        false
+                                    }
+                                }
+                                if ok {
+                                    host.slots[0u64].is_bounded_search = true
+                                    app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx: .Some(cur_idx) }
+                                    dirty = true
+                                } else {
+                                    // P0 #3: surface search rejection (e.g. unsupported Chess960 / invalid FEN) instead of infinite retry
+                                    if host.review_multipv_overridden {
+                                        host.review_multipv_overridden = false
+                                        host.slots[0u64].want_multipv = app.multipv
+                                        host.slots[0u64].pending_opts_sync = true
+                                    }
+                                    host.review_active_gen = 0u64
+                                    host.review_node_started_ns = 0u64
+                                    let why = if !req_err.is_empty() { req_err } else { "Engine rejected review position" }
+                                    app.review_state = ui_chess.ReviewState.Interrupted {
+                                        queue: move queue,
+                                        idx: cur_idx,
+                                        reason: why,
+                                    }
+                                    dirty = true
+                                }
+                            } else {
+                                host.review_multipv_overridden = false
+                                host.review_active_gen = 0u64
+                                host.review_node_started_ns = 0u64
+                                app.run_game_review()
+                                host.slots[0u64].last_gen = .None
+                                dirty = true
+                            }
+                        } else {
+                            app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
                         }
-                    } else if sent_idx == .Some(cur_idx)
-                        && now_ns > 0u64
-                        && host.review_node_started_ns > 0u64
-                        && now_ns >= host.review_node_started_ns + 15_000_000_000u64
-                    {
-                        stop_safe(mut eng)
-                        if host.review_multipv_overridden {
-                            host.review_multipv_overridden = false
-                            host.slots[0u64].want_multipv = app.multipv
-                            host.slots[0u64].pending_opts_sync = true
-                        }
-                        host.review_active_gen = 0u64
-                        host.review_node_started_ns = 0u64
-                        app.review_state = ui_chess.ReviewState.Interrupted {
-                            queue: move queue,
-                            idx: cur_idx,
-                            reason: "Review timed out on position",
-                        }
-                        dirty = true
-                    } else {
-                        app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx: cur_idx, sent_idx }
                     }
                 },
                 other => {
@@ -1266,6 +1368,19 @@ pub fn DesktopEngineHost.step(
                 }
             }
             put_host_eng(mut host, 0u64, .Some(move eng))
+        } else if app.review_state is ui_chess.ReviewState.Running { .. } {
+            // P0 #3: missing primary handle never leaves Review hanging indefinitely
+            let prev_r = std.mem.replace(mut app.review_state, ui_chess.ReviewState.Idle)
+            if move prev_r is ui_chess.ReviewState.Running { queue, idx, .. } {
+                app.review_state = ui_chess.ReviewState.Interrupted {
+                    queue: move queue,
+                    idx,
+                    reason: "Engine unavailable",
+                }
+            }
+            host.review_active_gen = 0u64
+            host.review_node_started_ns = 0u64
+            dirty = true
         }
     }
 

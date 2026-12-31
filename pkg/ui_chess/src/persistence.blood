@@ -66,9 +66,13 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.flipped = snap.flipped
     if !snap.engine_id.is_empty() {
         let valid_builtin = engine.is_builtin_engine_id(snap.engine_id)
-        let valid_custom = match s.find_custom_engine(snap.engine_id) {
-            .Some(ce) => ce.trusted && !ce.resolved_path.is_empty(),
-            .None => false,
+        let valid_custom = if s.input_modality == InputModality.PointerDesktop {
+            match s.find_custom_engine(snap.engine_id) {
+                .Some(ce) => ce.trusted && !ce.resolved_path.is_empty(),
+                .None => false,
+            }
+        } else {
+            false
         }
         if valid_builtin || valid_custom {
             s.active_engine_id = snap.engine_id.clone()
@@ -183,8 +187,13 @@ pub fn BoardApp.auto_restore_from_db(
     s.load_crash_consent_from_db(db_path)
     s.saved_games = storage.try_list_saved_games_page(db_path, s.saved_games_limit, 0u64)
     s.resume_match_offer = storage.try_load_active_match(db_path)
-    s.custom_engines = storage.try_list_custom_engines(db_path)
-    s.custom_option_overrides = storage.try_list_custom_engine_options(db_path)
+    if s.input_modality == InputModality.PointerDesktop {
+        s.custom_engines = storage.try_list_custom_engines(db_path)
+        s.custom_option_overrides = storage.try_list_custom_engine_options(db_path)
+    } else {
+        s.custom_engines.clear()
+        s.custom_option_overrides.clear()
+    }
     let restored = match storage.try_load_session(db_path) {
         .Some(snap) => {
             s.apply_storage_snapshot(snap)
@@ -524,12 +533,21 @@ pub fn BoardApp.refresh_srs_cards(mut s: BoardApp) -> bool needs { std.sys.Fs } 
 
 /// Cold-launch bootstrap helper: creates `BoardApp`, restores persisted SQLite state
 /// (if `db_path` exists), and loads the offline opening book (`openings_path`).
+pub fn BoardApp.bootstrap_with_modality(
+    db_path: str,
+    openings_path: str,
+    modality: InputModality,
+) -> BoardApp needs { std.sys.Fs } {
+    let app = BoardApp.new()
+    app.input_modality = modality
+    let _ = app.load_openings_from_path(openings_path)
+    let _ = app.auto_restore_from_db(db_path)
+    app
+}
+
 pub fn BoardApp.bootstrap(
     db_path: str,
     openings_path: str,
 ) -> BoardApp needs { std.sys.Fs } {
-    let app = BoardApp.new()
-    let _ = app.load_openings_from_path(openings_path)
-    let _ = app.auto_restore_from_db(db_path)
-    app
+    BoardApp.bootstrap_with_modality(db_path, openings_path, InputModality.TouchMobile)
 }

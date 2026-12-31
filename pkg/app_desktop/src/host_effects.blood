@@ -1255,7 +1255,12 @@ priv fn poll_engine_probe(mut jobs: DesktopAsyncJobs, mut app: ui_chess.BoardApp
             },
             engine.LineOutcome.Line { text } => {
                 if dp.probe.on_line(text) is .Some(reply_cmd) {
-                    let _ = try { dp.transport.send_line(reply_cmd)?; true } catch { engine.TransportError { .. } => false }
+                    let sent = try { dp.transport.send_line(reply_cmd)?; true } catch { engine.TransportError { .. } => false }
+                    if !sent {
+                        err_msg = "Failed to send `${reply_cmd}` during UCI handshake."
+                        eof = true
+                        break
+                    }
                 }
                 if dp.probe.phase != engine.ProbePhase.AwaitUciOk && dp.probe.phase != engine.ProbePhase.AwaitReadyOk {
                     break
@@ -1732,12 +1737,17 @@ pub fn drain_desktop_host_effects(
                     },
                 }
             },
-            ui_chess.HostEffect.CancelCustomEngineProbe { gen: _ } => {
+            ui_chess.HostEffect.CancelCustomEngineProbe { gen } => {
                 let old = std.mem.replace(mut jobs.active_probe, .None)
                 if move old is .Some(dp) {
-                    dp.probe.cancel()
-                    let DesktopEngineProbe { transport, .. } = move dp
-                    transport.shutdown()
+                    if dp.probe.gen == gen {
+                        dp.probe.cancel()
+                        let DesktopEngineProbe { transport, .. } = move dp
+                        transport.shutdown()
+                    } else {
+                        let prev = std.mem.replace(mut jobs.active_probe, .Some(move dp))
+                        consume_probe_opt(move prev)
+                    }
                 }
             },
             ui_chess.HostEffect.SaveCustomEngine { row } => {
@@ -1762,7 +1772,7 @@ pub fn drain_desktop_host_effects(
                 let _ = app.persist_clear_custom_uci_option(engine_id, name)
                 if !host.slots.is_empty() && host.slots[0u64].engine_id == engine_id {
                     host.slots[0u64].custom_opts_dirty = true
-                    host.slots[0u64].reset_defaults_pending = true
+                    host.slots[0u64].pending_reset_opt_names.push(name)
                     host.slots[0u64].pending_opts_sync = true
                 }
                 changed = true

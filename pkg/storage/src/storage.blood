@@ -761,7 +761,21 @@ pub fn try_delete_saved_game(path: str, id: i64) -> bool needs { std.sys.Fs } {
 }
 
 /// Inserts or replaces a user-registered Desktop BYO UCI engine profile.
+priv fn is_reserved_engine_id(id: str) -> bool {
+    let low = id.trim().lower()
+    low.is_empty()
+        || low == "stockfish"
+        || low == "lc0"
+        || low == "patricia"
+        || low == "berserk"
+        || low == "plentychess"
+        || low == "maia2"
+}
+
 pub fn upsert_custom_engine(path: str, row: CustomEngineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if is_reserved_engine_id(row.id) {
+        fail bsqlite.Error.Constraint
+    }
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_schema(mut db)?
@@ -801,29 +815,32 @@ pub fn list_custom_engines(path: str) -> Vec<CustomEngineRow> needs { std.sys.Fs
     let out = Vec.with_capacity<CustomEngineRow>(rows.len())
     let i = 0u64
     while i < rows.len() {
-        out.push(CustomEngineRow {
-            id: cell_text(rows, i, 0u64),
-            display_name: cell_text(rows, i, 1u64),
-            executable_path: cell_text(rows, i, 2u64),
-            resolved_path: cell_text(rows, i, 3u64),
-            cwd: cell_text(rows, i, 4u64),
-            args_csv: cell_text(rows, i, 5u64),
-            id_name: cell_text(rows, i, 6u64),
-            id_author: cell_text(rows, i, 7u64),
-            trusted: cell_i64(rows, i, 8u64) != 0i64,
-            revision: std.num.max(cell_i64(rows, i, 9u64), 1i64).to_u64(),
-            has_threads: cell_i64(rows, i, 10u64) != 0i64,
-            threads_min: cell_i64(rows, i, 11u64),
-            threads_max: cell_i64(rows, i, 12u64),
-            has_hash: cell_i64(rows, i, 13u64) != 0i64,
-            hash_min: cell_i64(rows, i, 14u64),
-            hash_max: cell_i64(rows, i, 15u64),
-            has_multipv: cell_i64(rows, i, 16u64) != 0i64,
-            multipv_min: cell_i64(rows, i, 17u64),
-            multipv_max: cell_i64(rows, i, 18u64),
-            has_wdl: cell_i64(rows, i, 19u64) != 0i64,
-            has_chess960: cell_i64(rows, i, 20u64) != 0i64,
-        })
+        let rid = cell_text(rows, i, 0u64)
+        if !is_reserved_engine_id(rid) {
+            out.push(CustomEngineRow {
+                id: rid,
+                display_name: cell_text(rows, i, 1u64),
+                executable_path: cell_text(rows, i, 2u64),
+                resolved_path: cell_text(rows, i, 3u64),
+                cwd: cell_text(rows, i, 4u64),
+                args_csv: cell_text(rows, i, 5u64),
+                id_name: cell_text(rows, i, 6u64),
+                id_author: cell_text(rows, i, 7u64),
+                trusted: cell_i64(rows, i, 8u64) != 0i64,
+                revision: std.num.max(cell_i64(rows, i, 9u64), 1i64).to_u64(),
+                has_threads: cell_i64(rows, i, 10u64) != 0i64,
+                threads_min: cell_i64(rows, i, 11u64),
+                threads_max: cell_i64(rows, i, 12u64),
+                has_hash: cell_i64(rows, i, 13u64) != 0i64,
+                hash_min: cell_i64(rows, i, 14u64),
+                hash_max: cell_i64(rows, i, 15u64),
+                has_multipv: cell_i64(rows, i, 16u64) != 0i64,
+                multipv_min: cell_i64(rows, i, 17u64),
+                multipv_max: cell_i64(rows, i, 18u64),
+                has_wdl: cell_i64(rows, i, 19u64) != 0i64,
+                has_chess960: cell_i64(rows, i, 20u64) != 0i64,
+            })
+        }
         i = i + 1u64
     }
     out
@@ -833,12 +850,14 @@ pub fn delete_custom_engine(path: str, id: str) needs { std.sys.Fs } fails { bsq
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_schema(mut db)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
     let p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
     p.push(text_param(id))
     let _ = db.exec_params("DELETE FROM custom_engines WHERE id = ?1", p.view_of())?
     let p2 = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
     p2.push(text_param(id))
     let _ = db.exec_params("DELETE FROM custom_engine_options WHERE engine_id = ?1", p2.view_of())?
+    let _ = db.exec("COMMIT")?
 }
 
 pub struct CustomOptionOverrideRow {

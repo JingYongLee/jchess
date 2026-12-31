@@ -709,7 +709,7 @@ pub fn draw_desktop_engines_s2(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s:
                 v.row("ce_del_row", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v =>
                     v.button_box("ce_del_btn", "Remove Profile", .Hug, .Fixed(32.0), kit.desk_chip_idle, Msg.CustomEngineDeleteProfile { id: ce.id.clone() })
                 }
-                draw_desktop_dynamic_uci_options(mut v, kit, tok, s, ce.id, is_active)
+                draw_desktop_dynamic_uci_options(mut v, kit, tok, s, ce.id, true, is_active)
             } else {
                 // Built-in engine profile detail
                 let all_ids: [str; 6] = ["stockfish", "patricia", "berserk", "plentychess", "lc0", "maia2"]
@@ -814,7 +814,7 @@ pub fn draw_desktop_engines_s2(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s:
                         }
                     }
                 }
-                draw_desktop_dynamic_uci_options(mut v, kit, tok, s, sel_id, is_active)
+                draw_desktop_dynamic_uci_options(mut v, kit, tok, s, sel_id, false, is_active)
             }
         }
     }
@@ -841,6 +841,23 @@ priv fn parse_spin_i64(raw: str, fallback: i64) -> i64 {
     }
 }
 
+priv fn safe_spin_bounds(cur_i: i64, min_val: i64, max_val: i64) -> (i64, i64) {
+    if max_val <= min_val {
+        return (min_val, min_val)
+    }
+    let clamped = std.num.clamp(cur_i, min_val, max_val)
+    // Avoid checked-arithmetic overflow on extreme signed i64 ranges (P1 #8)
+    let step: i64 = if min_val < -1_000_000i64 || max_val > 1_000_000i64 {
+        50i64
+    } else {
+        let span = max_val - min_val
+        if span >= 1000i64 { 50i64 } else if span >= 100i64 { 10i64 } else { 1i64 }
+    }
+    let dec_v = if clamped - min_val <= step { min_val } else { clamped - step }
+    let inc_v = if max_val - clamped <= step { max_val } else { clamped + step }
+    (dec_v, inc_v)
+}
+
 /// Phase 2: Dynamic UCI Options Inspector for the active Desktop engine.
 /// Renders all non-host-owned discovered options (`check`, `spin`, `combo`, `button`, `string`)
 /// with live search filter, modified indicator badges, validated overrides, and Reset to Defaults.
@@ -850,6 +867,7 @@ priv fn draw_desktop_dynamic_uci_options(
     tok: ui_kit.ThemeTokens,
     s: BoardApp,
     sel_id: str,
+    is_custom: bool,
     is_active: bool,
 ) {
     if !is_active || s.live_uci_options_engine_id != sel_id || s.live_uci_options.is_empty() {
@@ -859,7 +877,7 @@ priv fn draw_desktop_dynamic_uci_options(
     let avail_count = 0u64
     let ci = 0u64
     while ci < s.live_uci_options.len() {
-        if !engine.is_host_owned_uci_option(s.live_uci_options[ci].name) {
+        if !engine.is_host_owned_uci_option_for(sel_id, is_custom, s.live_uci_options[ci].name) {
             avail_count = avail_count + 1u64
         }
         ci = ci + 1u64
@@ -903,7 +921,7 @@ priv fn draw_desktop_dynamic_uci_options(
         let oi = 0u64
         while oi < s.live_uci_options.len() && shown < 48u64 {
             let opt = s.live_uci_options[oi]
-            let show = !engine.is_host_owned_uci_option(opt.name)
+            let show = !engine.is_host_owned_uci_option_for(sel_id, is_custom, opt.name)
                 && (q_low.is_empty() || opt.name.lower().contains(q_low))
             if show {
                 if shown > 0u64 {
@@ -934,10 +952,7 @@ priv fn draw_desktop_dynamic_uci_options(
                             .Some(ov) => parse_spin_i64(ov, default_val),
                             .None => default_val,
                         }
-                        let span = max_val - min_val
-                        let step = if span >= 1000i64 { 50i64 } else if span >= 100i64 { 10i64 } else { 1i64 }
-                        let dec_v = std.num.clamp(cur_i - step, min_val, max_val)
-                        let inc_v = std.num.clamp(cur_i + step, min_val, max_val)
+                        let (dec_v, inc_v) = safe_spin_bounds(cur_i, min_val, max_val)
                         let lbl = if is_mod { "${oname} • (${min_val}–${max_val})" } else { "${oname} (${min_val}–${max_val})" }
                         draw_sheet_stepper_row(
                             mut v,
@@ -973,7 +988,7 @@ priv fn draw_desktop_dynamic_uci_options(
                             v.row("uo_cbl_${oi}", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                                 v.text("uo_cbt_${oi}", lbl, kit.text_primary)
                             }
-                            v.button_box("uo_cbb_${oi}", cur_s, .Hug, .Fixed(28.0), kit.desk_chip_idle, Msg.SetCustomUciOption { engine_id: sel_id.clone(), name: oname, value: next_s })
+                            v.button_box("uo_cbb_${oi}", shorten_path_middle(cur_s, 24u64), .Hug, .Fixed(28.0), kit.desk_chip_idle, Msg.SetCustomUciOption { engine_id: sel_id.clone(), name: oname, value: next_s })
                         }
                     },
                     engine.UciOptionKind.Button => {

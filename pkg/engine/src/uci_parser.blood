@@ -337,7 +337,9 @@ pub fn parse_uci_line(line: str, side_to_move: chess.Side) -> UciEvent {
                 let stype = tokens[i + 1u64]
                 let parsed_raw: Option<i64> = try { .Some(std.num.parse_i64(tokens[i + 2u64])?) } catch { std.Malformed { .. } | std.Overflow => .None }
                 if parsed_raw is .Some(raw64) {
-                    let raw = raw64.to_i32()
+                    // Clamp away from i32::MIN so checked negation `-raw` can never trap (P1 #8).
+                    let clamped64 = std.num.clamp(raw64, -100_000_000i64, 100_000_000i64)
+                    let raw = clamped64.to_i32()
                     let norm = if flip_sign { -raw } else { raw }
                     if stype == "cp" {
                         pv.score = Score.Cp { white_cp: norm }

@@ -2743,6 +2743,10 @@ pub fn BoardApp.apply_custom_engine_pick_result(mut s: BoardApp, raw: str) -> bo
     if t.starts_with("PICK_OK|") {
         let p = t[8u64..t.len()].trim()
         if !p.is_empty() {
+            if s.custom_engine_probe is CustomEngineProbeStatus.Probing { gen, .. } {
+                s.push_effect(HostEffect.CancelCustomEngineProbe { gen })
+            }
+            s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
             s.custom_engine_path_input = p.clone()
             s.custom_engine_path_rev = s.custom_engine_path_rev + 1u64
             s.custom_engine_path_anchor = p.len()
@@ -2754,16 +2758,28 @@ pub fn BoardApp.apply_custom_engine_pick_result(mut s: BoardApp, raw: str) -> bo
     false
 }
 
-/// Applies an asynchronous Desktop BYO UCI probe result (generation-gated against stale replies).
+/// Applies an asynchronous Desktop BYO UCI probe result (generation- & path-gated against stale replies).
 pub fn BoardApp.apply_custom_engine_probe_result(mut s: BoardApp, move status: CustomEngineProbeStatus) -> bool {
+    if s.input_modality != InputModality.PointerDesktop {
+        return false
+    }
+    let (cur_gen, cur_path) = match s.custom_engine_probe {
+        CustomEngineProbeStatus.Probing { gen, executable_path } => (gen, executable_path.clone()),
+        _ => return false,
+    }
     let incoming_gen: u64 = match status {
-        CustomEngineProbeStatus.Ready { gen, .. } => gen,
+        CustomEngineProbeStatus.Ready { gen, executable_path, .. } => {
+            if executable_path != cur_path {
+                return false
+            }
+            gen
+        },
         CustomEngineProbeStatus.Failed { gen, .. } => gen,
         CustomEngineProbeStatus.TimedOut { gen } => gen,
         CustomEngineProbeStatus.Probing { gen, .. } => gen,
         CustomEngineProbeStatus.Idle | CustomEngineProbeStatus.Cancelled => return false,
     }
-    if incoming_gen != s.custom_engine_probe_gen {
+    if incoming_gen != cur_gen || incoming_gen != s.custom_engine_probe_gen {
         return false
     }
     if status is CustomEngineProbeStatus.Ready { id_name, .. } {
@@ -6644,13 +6660,20 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.custom_engine_probe = CustomEngineProbeStatus.Idle
         },
         Msg.EnginesCancelAdd => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
             if s.custom_engine_probe is CustomEngineProbeStatus.Probing { gen, .. } {
                 s.push_effect(HostEffect.CancelCustomEngineProbe { gen })
             }
+            s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
             s.engines_adding = false
             s.custom_engine_probe = CustomEngineProbeStatus.Idle
         },
         Msg.EnginesBackToList => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
             s.engines_drill_detail = false
         },
         Msg.EnginesSearchChanged { value, anchor, caret } => {
@@ -6666,6 +6689,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.input_modality != InputModality.PointerDesktop {
                 return
             }
+            if s.custom_engine_probe is CustomEngineProbeStatus.Probing { gen, .. } {
+                s.push_effect(HostEffect.CancelCustomEngineProbe { gen })
+            }
+            s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
             s.custom_engine_path_input = value.clone()
             s.custom_engine_path_anchor = anchor
             s.custom_engine_path_caret = caret
@@ -6707,6 +6734,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.push_effect(HostEffect.ProbeCustomEngine { gen: g, executable_path: raw_p, cwd: "" })
         },
         Msg.CustomEngineCancelProbe => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
             if s.custom_engine_probe is CustomEngineProbeStatus.Probing { gen, .. } {
                 s.push_effect(HostEffect.CancelCustomEngineProbe { gen })
                 s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
@@ -6867,25 +6897,38 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.input_modality != InputModality.PointerDesktop {
                 return
             }
-            if engine.is_host_owned_uci_option(name) || !engine.is_valid_uci_command_line(name) || !engine.is_valid_uci_command_line(value) {
+            let is_custom = !engine.is_builtin_engine_id(engine_id)
+            if engine.is_host_owned_uci_option_for(engine_id, is_custom, name)
+                || !engine.is_valid_uci_command_line(name)
+                || !engine.is_valid_uci_command_line(value)
+            {
                 return
             }
-            // Check if value equals discovered default -> clear override instead of storing redundant default
+            // P1 #9: require a matching live discovered option schema (never bypass validation for unknown options)
+            if s.live_uci_options_engine_id != engine_id {
+                return
+            }
+            let matched = false
             let is_default = false
-            if s.live_uci_options_engine_id == engine_id {
-                let li = 0u64
-                while li < s.live_uci_options.len() {
-                    if s.live_uci_options[li].name == name {
-                        if engine.build_validated_custom_option_cmd(s.live_uci_options[li], value).is_none() {
-                            return
-                        }
-                        if engine.uci_option_default_str(s.live_uci_options[li]) == value {
-                            is_default = true
-                        }
-                        break
+            let li = 0u64
+            while li < s.live_uci_options.len() {
+                if s.live_uci_options[li].name == name {
+                    if s.live_uci_options[li].kind is engine.UciOptionKind.Button {
+                        return
                     }
-                    li = li + 1u64
+                    if engine.build_validated_custom_option_cmd(s.live_uci_options[li], value).is_none() {
+                        return
+                    }
+                    if engine.uci_option_default_str(s.live_uci_options[li]) == value {
+                        is_default = true
+                    }
+                    matched = true
+                    break
                 }
+                li = li + 1u64
+            }
+            if !matched {
+                return
             }
             let next_ov = Vec.new<storage.CustomOptionOverrideRow>()
             let oi = 0u64
