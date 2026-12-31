@@ -74,7 +74,8 @@ class JchessFoldableVrtTest {
                     parseGen(line) >= minGen
             }
             if (hit != null) {
-                Thread.sleep(850L)
+                // Allow SwiftShader software Vulkan (~4-4.5s Qsri fence on CI) + SurfaceFlinger to latch the posture buffer
+                Thread.sleep(5_000L)
                 return parseGen(hit)
             }
             Thread.sleep(250L)

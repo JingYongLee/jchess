@@ -75,8 +75,8 @@ class JchessGoldenVrtTest {
                     parseGen(line) >= minGen
             }
             if (hit != null) {
-                // Allow SwiftShader software Vulkan (~2-2.6s/frame on CI) + SurfaceFlinger to latch the buffer
-                Thread.sleep(3_000L)
+                // Allow SwiftShader software Vulkan (~4-4.5s Qsri fence on CI) + SurfaceFlinger to latch the buffer
+                Thread.sleep(5_000L)
                 return parseGen(hit)
             }
             Thread.sleep(250L)
