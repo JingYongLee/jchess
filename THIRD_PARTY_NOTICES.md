@@ -47,10 +47,6 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
   - License: **MIT License**
 - **Fathom / Pyrrhic** (Syzygy endgame tablebase probing code compiled into bundled engines such as Stockfish / Berserk / PlentyChess / Patricia)
   - License: **MIT License**
-- **Optional External Desktop / Remote UCI Engines** (not bundled; user-supplied):
-  - **Toby 2** (<https://github.com/Yosha87/Toby>): **AGPL-3.0**
-  - **Reckless**: **AGPL-3.0**
-  - **Obsidian**: **GPL-3.0-or-later**
 
 ---
 
