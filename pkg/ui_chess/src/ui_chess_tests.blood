@@ -4372,3 +4372,82 @@ test "remediation_srs_broadcast_mutual_exclusion_and_touch_firewall" {
     desk.detach_broadcast_session(true)
     assert desk.tree.nodes.len() == orig_len
 }
+
+test "byo_phase1_desktop_s2_firewall_trust_gate_and_path_shortening" {
+    // 1. TouchMobile rejects all Desktop BYO registration/selection/activation messages
+    let mob = BoardApp.new()
+    mob.input_modality = InputModality.TouchMobile
+    mob.update(Msg.EnginesStartAdd)
+    assert !mob.engines_adding
+    mob.update(Msg.CustomEnginePickBinary)
+    assert mob.drain_host_effects().is_empty()
+    mob.update(Msg.CustomEngineRunProbe)
+    assert mob.custom_engine_probe is CustomEngineProbeStatus.Idle
+
+    // 2. Desktop S2 separates browsing selection from active running engine
+    let desk = BoardApp.new()
+    desk.input_modality = InputModality.PointerDesktop
+    assert desk.active_engine_id == "stockfish"
+    desk.update(Msg.EnginesSelectProfile { id: "patricia" })
+    assert desk.engines_selected_id == "patricia"
+    assert desk.active_engine_id == "stockfish"
+    desk.update(Msg.EnginesActivateSelected)
+    assert desk.active_engine_id == "patricia"
+
+    // 3. Explicit trust gate: Pick never auto-probes; Run & Test emits ProbeCustomEngine; stale gen rejected
+    desk.update(Msg.EnginesStartAdd)
+    assert desk.engines_adding
+    assert desk.apply_custom_engine_pick_result("PICK_OK|/opt/chess engines/my_uci_engine")
+    assert desk.custom_engine_path_input == "/opt/chess engines/my_uci_engine"
+    assert desk.custom_engine_probe is CustomEngineProbeStatus.Idle
+    assert desk.drain_host_effects().is_empty()
+
+    desk.update(Msg.CustomEngineRunProbe)
+    let g1 = desk.custom_engine_probe_gen
+    let effs = desk.drain_host_effects()
+    assert effs.len() == 1u64
+    // Stale generation (g1 - 1) is rejected
+    assert !desk.apply_custom_engine_probe_result(CustomEngineProbeStatus.Failed { gen: g1 - 1u64, reason: "stale" })
+    // Matching generation Ready populates display name and allows Save
+    assert desk.apply_custom_engine_probe_result(CustomEngineProbeStatus.Ready {
+        gen: g1,
+        executable_path: "/opt/chess engines/my_uci_engine",
+        resolved_path: "/opt/chess engines/my_uci_engine",
+        cwd: "/opt/chess engines",
+        id_name: "MyUCI 2.0",
+        id_author: "Ada",
+        has_threads: true,
+        threads_min: 1i64,
+        threads_max: 8i64,
+        has_hash: true,
+        hash_min: 1i64,
+        hash_max: 512i64,
+        has_multipv: true,
+        multipv_min: 1i64,
+        multipv_max: 4i64,
+        has_wdl: true,
+        has_chess960: false,
+    })
+    assert desk.custom_engine_name_input == "MyUCI 2.0"
+    desk.update(Msg.CustomEngineSaveProfile)
+    assert desk.custom_engines.len() == 1u64
+    let cid = desk.custom_engines[0u64].id.clone()
+    assert cid == "custom_1"
+    // Saving selects the new profile without auto-activating
+    assert desk.engines_selected_id == cid
+    assert desk.active_engine_id == "patricia"
+    // Explicit activation switches active_engine_id
+    desk.update(Msg.EnginesActivateSelected)
+    assert desk.active_engine_id == cid
+    assert desk.running_engine_label() == "MyUCI 2.0"
+    assert !desk.active_engine_caps().static_eval
+    // Deleting active custom profile safely falls back to stockfish
+    desk.update(Msg.CustomEngineDeleteProfile { id: cid })
+    assert desk.custom_engines.is_empty()
+    assert desk.active_engine_id == "stockfish"
+
+    // 4. UTF-8 safe middle path shortening
+    let long_p = "/home/user/very/long/chess/engines/unicode_ÄÖÜ/stockfish_custom_build"
+    let short_p = shorten_path_middle(long_p, 36u64)
+    assert short_p.len() <= 38u64 && short_p.contains("…")
+}

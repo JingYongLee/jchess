@@ -44,34 +44,36 @@ priv fn probe_engine_bin(name: str) -> str needs { std.sys.Fs } {
     name.clone()
 }
 
-priv fn resolve_kibitzer_bin(engine_id: str, fallback_primary_bin: str) -> str needs { std.sys.Env, std.sys.Fs } {
+/// Closed resolution of built-in engine IDs (P0.1: never falls through to arbitrary PATH lookup,
+/// and never reuses a custom initial primary binary under the `"stockfish"` identity).
+priv fn resolve_builtin_bin(engine_id: str, initial_primary_id: str, fallback_primary_bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if engine_id == "stockfish" {
         let env_bin = env_or_default("JCHESS_ENGINE_STOCKFISH", "")
         if !env_bin.is_empty() {
-            return env_bin
+            return .Some(env_bin)
         }
-        if !fallback_primary_bin.is_empty() && fallback_primary_bin != "stockfish" {
-            return fallback_primary_bin.clone()
+        if initial_primary_id == "stockfish" && !fallback_primary_bin.is_empty() && fallback_primary_bin != "stockfish" {
+            return .Some(fallback_primary_bin.clone())
         }
-        return probe_engine_bin("stockfish")
+        return .Some(probe_engine_bin("stockfish"))
     }
     if engine_id == "lc0" {
         let env_bin = env_or_default("JCHESS_ENGINE_LC0", "")
-        return if !env_bin.is_empty() { env_bin } else { probe_engine_bin("lc0") }
+        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("lc0") })
     }
     if engine_id == "patricia" {
         let env_bin = env_or_default("JCHESS_ENGINE_PATRICIA", "")
-        return if !env_bin.is_empty() { env_bin } else { probe_engine_bin("patricia") }
+        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("patricia") })
     }
     if engine_id == "berserk" {
         let env_bin = env_or_default("JCHESS_ENGINE_BERSERK", "")
-        return if !env_bin.is_empty() { env_bin } else { probe_engine_bin("berserk") }
+        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("berserk") })
     }
     if engine_id == "plentychess" {
         let env_bin = env_or_default("JCHESS_ENGINE_PLENTYCHESS", "")
-        return if !env_bin.is_empty() { env_bin } else { probe_engine_bin("plentychess") }
+        return .Some(if !env_bin.is_empty() { env_bin } else { probe_engine_bin("plentychess") })
     }
-    probe_engine_bin(engine_id)
+    .None
 }
 
 priv fn shutdown_eng_opt(move opt: Option<engine.SubprocessEngine>) needs { std.sys.Process } {
@@ -103,6 +105,8 @@ pub struct DesktopEngineSlot {
     pub label: str
     pub role: engine.Role
     pub bin_path: str
+    pub cwd_path: str = ""
+    pub is_custom: bool = false
     pub args: Vec<str>
     pub spawn_attempted: bool = false
     pub faulted: bool = false
@@ -367,6 +371,10 @@ pub fn DesktopEngineHost.request_static_eval(
     mut host: DesktopEngineHost,
     mut app: ui_chess.BoardApp,
 ) -> bool needs { std.sys.Process } {
+    if !host.slots.is_empty() && host.slots[0u64].is_custom {
+        app.static_eval_summary = "Static eval disabled for local BYO engines"
+        return true
+    }
     let cur_pos = app.current_position()
     if chess.validate_standard_position(cur_pos) is .Some(err) {
         app.static_eval_summary = err
@@ -463,7 +471,8 @@ priv fn sync_primary_slot(
                 syzygy_path: host.syzygy_path.clone(),
             }
             let respawned: Option<engine.SubprocessEngine> = try {
-                let eng = engine.SubprocessEngine.spawn(bin_path, args.view_of(), "", move cfg)?
+                let eng = engine.SubprocessEngine.spawn(bin_path, args.view_of(), host.slots[0u64].cwd_path, move cfg)?
+                eng.session.is_custom_profile = host.slots[0u64].is_custom
                 let ok = try { eng.start()?; true } catch { engine.TransportError { .. } => false }
                 if ok {
                     .Some(move eng)
@@ -518,9 +527,38 @@ priv fn sync_primary_slot(
         return false
     }
     let want_id = app.active_engine_id.clone()
-    let bin_path = resolve_kibitzer_bin(want_id, host.primary_bin)
+    let is_custom_target = false
+    let custom_label = ""
+    let spawn_cwd = ""
+    let bin_path = ""
+    if app.find_custom_engine(want_id) is .Some(ce) {
+        if !ce.trusted || ce.resolved_path.is_empty() {
+            host.failed_primary_id = want_id.clone()
+            app.engine_host_note = "${ce.display_name} requires Run & Test trust confirmation before running."
+            return true
+        }
+        match validate_local_executable(ce.resolved_path) {
+            .Some((res_p, def_cwd)) => {
+                bin_path = res_p
+                spawn_cwd = if ce.cwd.is_empty() { def_cwd } else { ce.cwd.clone() }
+                is_custom_target = true
+                custom_label = ce.display_name.clone()
+            },
+            .None => {
+                host.failed_primary_id = want_id.clone()
+                app.engine_host_note = "${ce.display_name} executable is missing or not runnable. Keeping ${app.running_engine_label()}."
+                return true
+            },
+        }
+    } else if resolve_builtin_bin(want_id, host.initial_primary_id, host.primary_bin) is .Some(bp) {
+        bin_path = bp
+    } else {
+        host.failed_primary_id = want_id.clone()
+        app.engine_host_note = "Unknown engine profile `${want_id}` rejected. Running ${app.running_engine_label()}."
+        return true
+    }
     let lc0_gpu = host.caps.vram_mb >= 2304u64
-    let args = build_primary_args(host, want_id, app.lc0_weight_path, lc0_gpu)
+    let args = if is_custom_target { Vec.new<str>() } else { build_primary_args(host, want_id, app.lc0_weight_path, lc0_gpu) }
     let cfg = engine.Config {
         hash_mb: app.engine_hash_mb,
         threads: app.engine_threads,
@@ -529,7 +567,8 @@ priv fn sync_primary_slot(
         syzygy_path: host.syzygy_path.clone(),
     }
     let spawned: Option<engine.SubprocessEngine> = try {
-        let eng = engine.SubprocessEngine.spawn(bin_path, args.view_of(), "", move cfg)?
+        let eng = engine.SubprocessEngine.spawn(bin_path, args.view_of(), spawn_cwd, move cfg)?
+        eng.session.is_custom_profile = is_custom_target
         let ok = try { eng.start()?; true } catch { engine.TransportError { .. } => false }
         if ok {
             .Some(move eng)
@@ -543,10 +582,12 @@ priv fn sync_primary_slot(
     match move spawned {
         .Some(eng) => {
             put_host_eng(mut host, 0u64, .Some(move eng))
-            let lbl = engine.short_name_for_id(want_id)
+            let lbl = if is_custom_target { custom_label } else { engine.short_name_for_id(want_id) }
             host.slots[0u64].engine_id = want_id.clone()
             host.slots[0u64].label = lbl.clone()
             host.slots[0u64].bin_path = bin_path
+            host.slots[0u64].cwd_path = spawn_cwd
+            host.slots[0u64].is_custom = is_custom_target
             host.slots[0u64].args = move args
             host.slots[0u64].spawn_attempted = true
             host.slots[0u64].faulted = false
@@ -668,57 +709,90 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
         // Still draining `bestmove` in `State.Stopping`: wait for Ready!
         return false
     }
+    let pending_cmds = Vec.new<str>()
     if slot.want_threads != slot.synced_threads {
-        slot.synced_threads = slot.want_threads
-        send_raw_safe(mut eng, "setoption name Threads value ${slot.synced_threads}")
+        let clamped_t = match eng.session.caps.threads_range {
+            .Some(r) => std.num.clamp(slot.want_threads.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+            .None => slot.want_threads,
+        }
+        if !slot.is_custom || eng.session.caps.threads_range.is_some() {
+            pending_cmds.push("setoption name Threads value ${clamped_t}")
+        }
     }
     if slot.want_hash_mb != slot.synced_hash_mb {
-        slot.synced_hash_mb = slot.want_hash_mb
-        send_raw_safe(mut eng, "setoption name Hash value ${slot.synced_hash_mb}")
+        let clamped_h = match eng.session.caps.hash_range {
+            .Some(r) => std.num.clamp(slot.want_hash_mb.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+            .None => slot.want_hash_mb,
+        }
+        if !slot.is_custom || eng.session.caps.hash_range.is_some() {
+            pending_cmds.push("setoption name Hash value ${clamped_h}")
+        }
     }
     if slot.want_multipv != slot.synced_multipv {
-        slot.synced_multipv = slot.want_multipv
-        send_raw_safe(mut eng, "setoption name MultiPV value ${slot.synced_multipv}")
+        let clamped_m = match eng.session.caps.multipv_range {
+            .Some(r) => std.num.clamp(slot.want_multipv.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+            .None => slot.want_multipv,
+        }
+        if !slot.is_custom || eng.session.caps.multipv_range.is_some() {
+            pending_cmds.push("setoption name MultiPV value ${clamped_m}")
+        }
     }
-    if slot.engine_id == "lc0" && !slot.want_weights_path.is_empty() && slot.want_weights_path != slot.synced_weights_path {
-        slot.synced_weights_path = slot.want_weights_path.clone()
-        send_raw_safe(mut eng, "setoption name WeightsFile value ${slot.synced_weights_path}")
+    if !slot.is_custom && slot.engine_id == "lc0" && !slot.want_weights_path.is_empty() && slot.want_weights_path != slot.synced_weights_path {
+        pending_cmds.push("setoption name WeightsFile value ${slot.want_weights_path}")
     }
-    if slot.engine_id == "lc0" && slot.want_lc0_verbose != slot.synced_lc0_verbose {
-        slot.synced_lc0_verbose = slot.want_lc0_verbose
-        let v_str = if slot.synced_lc0_verbose { "true" } else { "false" }
-        send_raw_safe(mut eng, "setoption name VerboseMoveStats value ${v_str}")
+    if !slot.is_custom && slot.engine_id == "lc0" && slot.want_lc0_verbose != slot.synced_lc0_verbose {
+        let v_str = if slot.want_lc0_verbose { "true" } else { "false" }
+        pending_cmds.push("setoption name VerboseMoveStats value ${v_str}")
     }
-    if slot.engine_id == "berserk" && slot.want_contempt != slot.synced_contempt {
-        slot.synced_contempt = slot.want_contempt
-        send_raw_safe(mut eng, "setoption name Contempt value ${slot.synced_contempt}")
+    if !slot.is_custom && slot.engine_id == "berserk" && slot.want_contempt != slot.synced_contempt {
+        pending_cmds.push("setoption name Contempt value ${slot.want_contempt}")
     }
-    if slot.engine_id == "plentychess" && slot.want_minimal != slot.synced_minimal {
-        slot.synced_minimal = slot.want_minimal
-        let m_str = if slot.synced_minimal { "true" } else { "false" }
-        send_raw_safe(mut eng, "setoption name Minimal value ${m_str}")
+    if !slot.is_custom && slot.engine_id == "plentychess" && slot.want_minimal != slot.synced_minimal {
+        let m_str = if slot.want_minimal { "true" } else { "false" }
+        pending_cmds.push("setoption name Minimal value ${m_str}")
     }
-    if slot.role == engine.Role.Primary {
+    if !slot.is_custom && slot.role == engine.Role.Primary {
         if slot.want_skill != slot.synced_skill {
-            slot.synced_skill = slot.want_skill
             if slot.engine_id == "patricia" {
-                let pat_skill = std.num.clamp(slot.synced_skill.to_i64(), 1i64, 21i64).to_u32()
-                send_raw_safe(mut eng, "setoption name Skill_Level value ${pat_skill}")
+                let pat_skill = std.num.clamp(slot.want_skill.to_i64(), 1i64, 21i64).to_u32()
+                pending_cmds.push("setoption name Skill_Level value ${pat_skill}")
             } else {
-                let sf_skill = std.num.min(slot.synced_skill, 20u32)
-                send_raw_safe(mut eng, "setoption name Skill Level value ${sf_skill}")
+                let sf_skill = std.num.min(slot.want_skill, 20u32)
+                pending_cmds.push("setoption name Skill Level value ${sf_skill}")
             }
         }
         if slot.want_elo_en != slot.synced_elo_en || slot.want_elo != slot.synced_elo {
-            slot.synced_elo_en = slot.want_elo_en
-            slot.synced_elo = slot.want_elo
-            let lim = if slot.synced_elo_en { "true" } else { "false" }
-            send_raw_safe(mut eng, "setoption name UCI_LimitStrength value ${lim}")
-            if slot.synced_elo_en {
-                send_raw_safe(mut eng, "setoption name UCI_Elo value ${slot.synced_elo}")
+            let lim = if slot.want_elo_en { "true" } else { "false" }
+            pending_cmds.push("setoption name UCI_LimitStrength value ${lim}")
+            if slot.want_elo_en {
+                pending_cmds.push("setoption name UCI_Elo value ${slot.want_elo}")
             }
         }
     }
+    // P0.5: route all setoption commands through Session.queue_options (appends isready barrier),
+    // and commit synced_* only if every send succeeds.
+    let emitted = eng.session.queue_options(move pending_cmds)
+    let all_sent = for c in emitted {
+        let sent = try { eng.send_raw(c)?; true } catch { engine.TransportError { .. } => false }
+        if !sent {
+            break false
+        }
+    } else {
+        true
+    }
+    if !all_sent {
+        return false
+    }
+    slot.synced_threads = slot.want_threads
+    slot.synced_hash_mb = slot.want_hash_mb
+    slot.synced_multipv = slot.want_multipv
+    slot.synced_weights_path = slot.want_weights_path.clone()
+    slot.synced_lc0_verbose = slot.want_lc0_verbose
+    slot.synced_contempt = slot.want_contempt
+    slot.synced_minimal = slot.want_minimal
+    slot.synced_skill = slot.want_skill
+    slot.synced_elo_en = slot.want_elo_en
+    slot.synced_elo = slot.want_elo
     slot.pending_opts_sync = false
     slot.last_gen = .None
     true
@@ -740,12 +814,13 @@ priv fn sync_kibitzer_slots(
         let k = app.kibitzers[ki]
         let si = ki + 1u64
         if si >= host.slots.len() {
+            let k_bin = resolve_builtin_bin(k.engine_id, host.initial_primary_id, host.primary_bin) ?? ""
             let k_args = build_engine_args(k.engine_id, app.lc0_weight_path, lc0_gpu)
             host.slots.push(DesktopEngineSlot {
                 engine_id: k.engine_id.clone(),
                 label: k.label.clone(),
                 role: engine.Role.Kibitzer,
-                bin_path: resolve_kibitzer_bin(k.engine_id, host.primary_bin),
+                bin_path: k_bin,
                 args: move k_args,
                 synced_weights_path: if k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" },
                 want_weights_path: if k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" },
@@ -754,7 +829,7 @@ priv fn sync_kibitzer_slots(
             put_host_eng(mut host, si, .None)
             host.slots[si].engine_id = k.engine_id.clone()
             host.slots[si].label = k.label.clone()
-            host.slots[si].bin_path = resolve_kibitzer_bin(k.engine_id, host.primary_bin)
+            host.slots[si].bin_path = resolve_builtin_bin(k.engine_id, host.initial_primary_id, host.primary_bin) ?? ""
             host.slots[si].args = build_engine_args(k.engine_id, app.lc0_weight_path, lc0_gpu)
             host.slots[si].synced_weights_path = if k.engine_id == "lc0" { app.lc0_weight_path.clone() } else { "" }
             host.slots[si].want_weights_path = host.slots[si].synced_weights_path.clone()

@@ -706,3 +706,85 @@ test "p0_6_no_fabricated_uci_scores_for_pv_only_or_malformed_score" {
     let real_zero = parse_uci_line("info depth 12 score cp 0 pv e2e4", chess.Side.White)
     assert real_zero is UciEvent.InfoPv { pv } && pv.score == Score.Cp { white_cp: 0i32 }
 }
+
+test "byo_phase1_probe_handshake_bounds_options_and_chess960_guard" {
+    // 1. P0.1: closed built-in allowlist rejects arbitrary strings
+    assert is_builtin_engine_id("stockfish")
+    assert is_builtin_engine_id("patricia")
+    assert !is_builtin_engine_id("custom_1")
+    assert !is_builtin_engine_id("/usr/bin/sh")
+
+    // 2. P0.3: ProbeSession rejects premature readyok before uciok, captures id name/author & SpinRanges
+    let p = ProbeSession.new(42u64)
+    assert ProbeSession.start_cmd() == "uci"
+    assert p.phase == ProbePhase.AwaitUciOk
+    assert p.on_line("readyok").is_none()
+    assert p.phase == ProbePhase.AwaitUciOk
+    assert p.on_line("id name Crafty Custom 2.0").is_none()
+    assert p.on_line("id author Ada Lovelace").is_none()
+    assert p.on_line("option name Threads type spin default 1 min 1 max 8").is_none()
+    assert p.on_line("option name Hash type spin default 16 min 1 max 512").is_none()
+    assert p.on_line("option name MultiPV type spin default 1 min 1 max 4").is_none()
+    assert p.on_line("option name UnknownOpt type bogus default x").is_none()
+    assert p.options.len() == 3u64
+    let after_uci = p.on_line("uciok")
+    assert after_uci == .Some("isready")
+    assert p.phase == ProbePhase.AwaitReadyOk
+    assert p.id_name == "Crafty Custom 2.0"
+    assert p.id_author == "Ada Lovelace"
+    assert !p.caps.static_eval
+    assert !p.caps.chess960
+    assert p.caps.threads_range == .Some(SpinRange { default_val: 1i32, min_val: 1i32, max_val: 8i32 })
+    assert p.caps.hash_range == .Some(SpinRange { default_val: 16i32, min_val: 1i32, max_val: 512i32 })
+    assert p.caps.multipv_range == .Some(SpinRange { default_val: 1i32, min_val: 1i32, max_val: 4i32 })
+    assert p.on_line("readyok").is_none()
+    assert p.phase == ProbePhase.Ready
+
+    // 3. P0.3/P0.5: Session rejects premature readyok before uciok, queues options behind isready,
+    // rejects CR/LF/NUL commands, and rejects Chess960 when UCI_Chess960 is unadvertised
+    let s = Session.new(Config { threads: 32u32, hash_mb: 2048u32, multipv: 5u32, mobile_profile: false })
+    s.is_custom_profile = true
+    let _ = s.start()
+    assert s.on_line("readyok").is_empty()
+    assert s.state == State.Starting
+    let _ = s.on_line("id name CustomEng")
+    let _ = s.on_line("option name Threads type spin default 1 min 1 max 4")
+    let _ = s.on_line("option name Hash type spin default 16 min 1 max 128")
+    let _ = s.on_line("option name MultiPV type spin default 1 min 1 max 2")
+    let startup = s.on_line("uciok")
+    // Declared ranges clamped: Threads<=4, Hash<=128, MultiPV<=2
+    assert startup.len() == 4u64
+    assert startup[0u64] == "setoption name Threads value 4"
+    assert startup[1u64] == "setoption name Hash value 128"
+    assert startup[2u64] == "setoption name MultiPV value 2"
+    assert startup[3u64] == "isready"
+    let _ = s.on_line("readyok")
+    assert s.state == State.Ready
+
+    // P0.5: CR/LF rejected by is_valid_uci_command_line and queue_options
+    assert !is_valid_uci_command_line("setoption name Hash value 16\nquit")
+    assert !is_valid_uci_command_line("setoption name Hash value 16\r")
+    assert is_valid_uci_command_line("setoption name Hash value 64")
+    let q_cmds = s.queue_options(["setoption name Hash value 64", "bad\nline"])
+    assert q_cmds.len() == 2u64
+    assert q_cmds[0u64] == "setoption name Hash value 64"
+    assert q_cmds[1u64] == "isready"
+    assert s.state == State.SyncingOptions
+    let _ = s.on_line("readyok")
+    assert s.state == State.Ready
+
+    // Chess960 rejected when engine did not advertise UCI_Chess960
+    let _ = s.set_chess960(true)
+    let rej = s.request_search(SearchRequest {
+        gen: 1u64,
+        root_fen: chess.Position.startpos().to_fen(),
+        moves_uci: Vec.new<str>(),
+        side_to_move: chess.Side.White,
+    })
+    assert rej is RequestOutcome.Rejected { class: FaultClass.InvalidPosition, .. }
+
+    // 4. P0.4: UTF-8 boundary-safe truncation never splits multi-byte codepoints
+    let uni = "ÄÖÜé"
+    let trunc = truncate_utf8_safe(uni, 3u64)
+    assert trunc == "Ä"
+}

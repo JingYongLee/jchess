@@ -57,8 +57,12 @@ pub struct Session {
     pub state: State = State.Idle
     pub config: Config = Config {}
     pub engine_name: str = ""
+    pub engine_author: str = ""
     pub engine_kind: Kind = Kind.GenericUci
+    pub is_custom_profile: bool = false
+    pub uciok_received: bool = false
     pub options: Vec<UciOption> = Vec.new<UciOption>()
+    pub pending_options: Vec<str> = Vec.new<str>()
     pub caps: Capabilities = Capabilities {}
     pub focus_gen: u64 = 0u64
     pub active_req: Option<SearchRequest> = .None
@@ -115,10 +119,49 @@ pub fn Session.set_chess960(mut s: Session, enabled: bool) -> Vec<str> {
     }
 }
 
+/// Synchronizes arbitrary validated `setoption` commands behind a strict `isready` barrier (P0.5).
+/// If searching, stops and drains `bestmove` first before emitting `setoption ...` + `isready`.
+pub fn Session.queue_options(mut s: Session, move cmds: Vec<str>) -> Vec<str> {
+    let valid = Vec.new<str>()
+    for c in move cmds {
+        if is_valid_uci_command_line(c) {
+            valid.push(c)
+        }
+    }
+    if valid.is_empty() {
+        return Vec.new<str>()
+    }
+    match s.state {
+        State.Ready => {
+            valid.push("isready")
+            s.state = State.SyncingOptions
+            valid
+        },
+        State.Searching { gen } => {
+            for c in move valid {
+                s.pending_options.push(c)
+            }
+            s.state = State.Stopping { draining_gen: gen, pending_next_gen: .None }
+            let out = Vec.new<str>()
+            out.push("stop")
+            out
+        },
+        State.Stopping { .. } | State.SyncingOptions | State.Starting => {
+            for c in move valid {
+                s.pending_options.push(c)
+            }
+            Vec.new<str>()
+        },
+        _ => Vec.new<str>(),
+    }
+}
+
 /// Initiates UCI handshake (`uci`).
 pub fn Session.start(mut s: Session) -> Vec<str> {
     s.state = State.Starting
+    s.uciok_received = false
     s.options.clear()
+    s.pending_options.clear()
     s.in_flight_go = 0u64
     s.active_req = .None
     s.pending_req = .None
@@ -207,6 +250,12 @@ pub fn Session.request_search(mut s: Session, move req: SearchRequest) -> Reques
     if chess.validate_engine_fen(req.root_fen) is .Some(reason) {
         return RequestOutcome.Rejected { class: FaultClass.InvalidPosition, reason }
     }
+    if s.is_custom_profile && s.want_chess960 && s.uciok_received && !s.caps.chess960 {
+        return RequestOutcome.Rejected {
+            class: FaultClass.InvalidPosition,
+            reason: "Engine does not advertise UCI_Chess960",
+        }
+    }
     if s.state == State.Idle || s.state == State.Faulted {
         return RequestOutcome.Rejected {
             class: FaultClass.BrokenPipe,
@@ -285,7 +334,9 @@ priv fn upsert_pv(mut pvs: Vec<PvLine>, move line: PvLine) {
         }
         i = i + 1u64
     }
-    pvs.push(move line)
+    if pvs.len() < MAX_UCI_PV_RANKS {
+        pvs.push(move line)
+    }
 }
 
 priv fn upsert_lc0_stat(mut stats: Vec<Lc0MoveStat>, move st: Lc0MoveStat) {
@@ -297,7 +348,9 @@ priv fn upsert_lc0_stat(mut stats: Vec<Lc0MoveStat>, move st: Lc0MoveStat) {
         }
         i = i + 1u64
     }
-    stats.push(move st)
+    if stats.len() < 64u64 {
+        stats.push(move st)
+    }
 }
 
 /// Feeds one raw UCI stdout line into the session state machine.
@@ -314,17 +367,30 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
     let ev = parse_uci_line(line, side)
     match move ev {
         UciEvent.IdName { name } => {
-            s.engine_name = name
-            s.engine_kind = detect_engine_kind(s.engine_name)
+            s.engine_name = truncate_utf8_safe(name, 128u64)
+            s.engine_kind = if s.is_custom_profile { Kind.GenericUci } else { detect_engine_kind(s.engine_name) }
             Vec.new<str>()
         },
-        UciEvent.IdAuthor { author: _ } => Vec.new<str>(),
+        UciEvent.IdAuthor { author } => {
+            s.engine_author = truncate_utf8_safe(author, 128u64)
+            Vec.new<str>()
+        },
         UciEvent.OptionDef { opt } => {
-            s.options.push(move opt)
+            if s.options.len() < MAX_UCI_OPTIONS {
+                s.options.push(move opt)
+            }
             Vec.new<str>()
         },
         UciEvent.UciOk => {
-            s.caps = capabilities_for(s.engine_kind, s.options.view_of())
+            if s.state != State.Starting || s.uciok_received {
+                return Vec.new<str>()
+            }
+            s.uciok_received = true
+            s.caps = if s.is_custom_profile {
+                capabilities_for_custom(s.options.view_of())
+            } else {
+                capabilities_for(s.engine_kind, s.options.view_of())
+            }
             s.config.chess960 = s.want_chess960
             s.in_flight_chess960 = s.want_chess960
             let cmds = build_startup_options(s.engine_kind, s.config, s.options.view_of())
@@ -332,8 +398,15 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
             cmds
         },
         UciEvent.ReadyOk => {
-            if s.state == State.Starting || s.state == State.SyncingOptions {
+            let allow_ready = (s.state == State.Starting && s.uciok_received) || s.state == State.SyncingOptions
+            if allow_ready {
                 s.synced_chess960 = s.in_flight_chess960
+                if !s.pending_options.is_empty() {
+                    let queued = std.mem.replace(mut s.pending_options, Vec.new<str>())
+                    queued.push("isready")
+                    s.state = State.SyncingOptions
+                    return queued
+                }
                 if s.want_chess960 != s.synced_chess960 {
                     let sync_cmds = emit_chess960_sync(mut s)
                     if !sync_cmds.is_empty() {
@@ -342,6 +415,9 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
                 }
                 s.state = State.Ready
                 if std.mem.take(mut s.pending_req) is .Some(req) {
+                    if s.is_custom_profile && s.want_chess960 && !s.caps.chess960 {
+                        return Vec.new<str>()
+                    }
                     return dispatch_search(mut s, move req)
                 }
             }
@@ -378,9 +454,15 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
                     Vec.new<str>()
                 },
                 State.Stopping { draining_gen: _, pending_next_gen: _ } => {
-                    // Stale bestmove drained: sync pending UCI_Chess960 option before starting next search
+                    // Stale bestmove drained: flush queued options & UCI_Chess960 behind isready barrier
                     s.state = State.Ready
                     s.active_req = .None
+                    if !s.pending_options.is_empty() {
+                        let queued = std.mem.replace(mut s.pending_options, Vec.new<str>())
+                        queued.push("isready")
+                        s.state = State.SyncingOptions
+                        return queued
+                    }
                     if s.want_chess960 != s.synced_chess960 {
                         let sync_cmds = emit_chess960_sync(mut s)
                         if !sync_cmds.is_empty() {
@@ -388,6 +470,9 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
                         }
                     }
                     if std.mem.take(mut s.pending_req) is .Some(next_req) {
+                        if s.is_custom_profile && s.want_chess960 && !s.caps.chess960 {
+                            return Vec.new<str>()
+                        }
                         return dispatch_search(mut s, move next_req)
                     }
                     Vec.new<str>()
@@ -400,7 +485,9 @@ pub fn Session.on_line(mut s: Session, line: str) -> Vec<str> {
                 .Some(r) => r,
                 .None => StaticEvalReport {},
             }
-            rep.raw_lines.push(eline)
+            if rep.raw_lines.len() < MAX_STATIC_EVAL_LINES {
+                rep.raw_lines.push(truncate_utf8_safe(eline, 512u64))
+            }
             s.snapshot.static_eval = .Some(rep)
             Vec.new<str>()
         },

@@ -221,6 +221,45 @@ priv enum AsyncJobKind {
     BroadcastList
     BroadcastRound
     BroadcastLive
+    PickEngine
+}
+
+priv struct DesktopEngineProbe {
+    pub transport: engine.SubprocessTransport
+    pub probe: engine.ProbeSession
+    pub executable_path: str
+    pub resolved_path: str
+    pub cwd: str
+    pub deadline_ns: u64
+}
+
+priv fn consume_probe_opt(move opt: Option<DesktopEngineProbe>) needs { std.sys.Process } {
+    match move opt {
+        .Some(DesktopEngineProbe { transport, .. }) => transport.shutdown(),
+        .None => {},
+    }
+}
+
+priv fn abort_probe(mut slot: Option<DesktopEngineProbe>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .None)
+    consume_probe_opt(move old)
+}
+
+/// Resolves symlinks and validates that `raw_path` points to an existing regular executable file.
+priv fn validate_local_executable(raw_path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let t = raw_path.trim()
+    if t.is_empty() || !t.starts_with("/") || !engine.is_valid_uci_command_line(t) {
+        return .None
+    }
+    let resolved = try { std.sys.Fs.resolve(t)? } catch { std.sys.IoError { .. } => return .None }
+    let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != std.sys.FileKind.File {
+        return .None
+    }
+    if st.mode != 0u16 && (st.mode & 0x49u16) == 0u16 {
+        return .None
+    }
+    .Some((resolved.clone(), parent_dir_of(resolved)))
 }
 
 priv struct AsyncHelperJob {
@@ -287,6 +326,8 @@ pub struct DesktopAsyncJobs {
     priv maia2_inflight_legal: str = ""
     priv maia2_cache_keys: Vec<str> = Vec.new<str>()
     priv maia2_cache_vals: Vec<str> = Vec.new<str>()
+    priv pick_engine: Option<AsyncHelperJob> = .None
+    priv active_probe: Option<DesktopEngineProbe> = .None
 }
 
 priv fn consume_job_opt(move opt: Option<AsyncHelperJob>) needs { std.sys.Process } {
@@ -550,6 +591,7 @@ priv fn poll_async_slot(
             let decoded = decode_maia2_helper_output(maia2_fen, maia2_elo, maia2_legal, payload)
             apply_maia2_decoded_for_mode(mut app, decoded)
         },
+        AsyncJobKind.PickEngine => app.apply_custom_engine_pick_result(payload),
     }
 }
 
@@ -1135,6 +1177,8 @@ pub fn DesktopAsyncJobs.poll(
     }
     if poll_broadcast_stream(mut jobs, mut app, assets_dir, now_ns) { changed = true }
     if poll_ble_bridge(mut jobs, mut app) { changed = true }
+    if poll_async_slot(mut jobs.pick_engine, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
+    if poll_engine_probe(mut jobs, mut app, now_ns) { changed = true }
     if poll_async_slot(mut jobs.maia2, mut app, now_ns, jobs.maia2_inflight_fen, jobs.maia2_inflight_elo, jobs.maia2_inflight_legal, 0u64, "", "", 0u64) {
         if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(_) } {
             maia2_cache_store(mut jobs, jobs.maia2_inflight_key.clone(), app.last_maia2_raw)
@@ -1180,8 +1224,120 @@ pub fn DesktopAsyncJobs.poll(
     changed
 }
 
+priv fn poll_engine_probe(mut jobs: DesktopAsyncJobs, mut app: ui_chess.BoardApp, now_ns: u64) -> bool needs { std.sys.Process } {
+    let cur = std.mem.replace(mut jobs.active_probe, .None)
+    let .Some(dp) = move cur else { return false }
+    if now_ns > 0u64 && now_ns >= dp.deadline_ns {
+        dp.probe.on_timeout()
+        let gen = dp.probe.gen
+        let DesktopEngineProbe { transport, .. } = move dp
+        transport.shutdown()
+        return app.apply_custom_engine_probe_result(ui_chess.CustomEngineProbeStatus.TimedOut { gen })
+    }
+    let lines = 0u32
+    let eof = false
+    let err_msg = ""
+    while lines < 32u32 {
+        let lo = try {
+            dp.transport.poll_line(0u64)?
+        } catch {
+            engine.TransportError { msg, .. } => {
+                err_msg = msg
+                eof = true
+                engine.LineOutcome.Eof
+            }
+        }
+        match move lo {
+            engine.LineOutcome.Timeout => { break },
+            engine.LineOutcome.Eof => {
+                eof = true
+                break
+            },
+            engine.LineOutcome.Line { text } => {
+                if dp.probe.on_line(text) is .Some(reply_cmd) {
+                    let _ = try { dp.transport.send_line(reply_cmd)?; true } catch { engine.TransportError { .. } => false }
+                }
+                if dp.probe.phase != engine.ProbePhase.AwaitUciOk && dp.probe.phase != engine.ProbePhase.AwaitReadyOk {
+                    break
+                }
+            },
+        }
+        lines = lines + 1u32
+    }
+    if eof {
+        dp.probe.on_eof(err_msg)
+    }
+    match dp.probe.phase {
+        engine.ProbePhase.AwaitUciOk | engine.ProbePhase.AwaitReadyOk => {
+            let prev = std.mem.replace(mut jobs.active_probe, .Some(move dp))
+            consume_probe_opt(move prev)
+            false
+        },
+        engine.ProbePhase.Ready => {
+            let gen = dp.probe.gen
+            let ex_p = dp.executable_path.clone()
+            let res_p = dp.resolved_path.clone()
+            let cwd = dp.cwd.clone()
+            let id_n = dp.probe.id_name.clone()
+            let id_a = dp.probe.id_author.clone()
+            let caps = dp.probe.caps
+            let (has_t, t_min, t_max) = match caps.threads_range {
+                .Some(r) => (true, r.min_val.to_i64(), r.max_val.to_i64()),
+                .None => (false, 1i64, 16i64),
+            }
+            let (has_h, h_min, h_max) = match caps.hash_range {
+                .Some(r) => (true, r.min_val.to_i64(), r.max_val.to_i64()),
+                .None => (false, 1i64, 1024i64),
+            }
+            let (has_m, m_min, m_max) = match caps.multipv_range {
+                .Some(r) => (true, r.min_val.to_i64(), r.max_val.to_i64()),
+                .None => (false, 1i64, 5i64),
+            }
+            let DesktopEngineProbe { transport, .. } = move dp
+            transport.shutdown()
+            app.apply_custom_engine_probe_result(ui_chess.CustomEngineProbeStatus.Ready {
+                gen,
+                executable_path: ex_p,
+                resolved_path: res_p,
+                cwd,
+                id_name: id_n,
+                id_author: id_a,
+                has_threads: has_t,
+                threads_min: t_min,
+                threads_max: t_max,
+                has_hash: has_h,
+                hash_min: h_min,
+                hash_max: h_max,
+                has_multipv: has_m,
+                multipv_min: m_min,
+                multipv_max: m_max,
+                has_wdl: caps.wdl,
+                has_chess960: caps.chess960,
+            })
+        },
+        engine.ProbePhase.Failed { reason } => {
+            let gen = dp.probe.gen
+            let r = reason.clone()
+            let DesktopEngineProbe { transport, .. } = move dp
+            transport.shutdown()
+            app.apply_custom_engine_probe_result(ui_chess.CustomEngineProbeStatus.Failed { gen, reason: r })
+        },
+        engine.ProbePhase.TimedOut => {
+            let gen = dp.probe.gen
+            let DesktopEngineProbe { transport, .. } = move dp
+            transport.shutdown()
+            app.apply_custom_engine_probe_result(ui_chess.CustomEngineProbeStatus.TimedOut { gen })
+        },
+        engine.ProbePhase.Cancelled => {
+            let DesktopEngineProbe { transport, .. } = move dp
+            transport.shutdown()
+            false
+        },
+    }
+}
+
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, clip_paste, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, .. } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, clip_paste, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, pick_engine, active_probe, .. } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
@@ -1195,6 +1351,8 @@ pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Pr
     consume_bc_stream_opt(move broadcast_stream)
     consume_ble_bridge_opt(move ble_bridge)
     consume_job_opt(move maia2)
+    consume_job_opt(move pick_engine)
+    consume_probe_opt(move active_probe)
 }
 
 /// Drains all `ui_chess.HostEffect` variants on Desktop (Linux / macOS), dispatching
@@ -1516,6 +1674,79 @@ pub fn drain_desktop_host_effects(
                     if !is_live_poll {
                         app.detach_broadcast_session(true)
                     }
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.PickCustomEngineBinary => {
+                let _ = spawn_async_slot(mut jobs.pick_engine, assets_dir, AsyncJobKind.PickEngine, ["pick_executable"], now_ns, 120_000_000_000u64)
+            },
+            ui_chess.HostEffect.ProbeCustomEngine { gen, executable_path, cwd } => {
+                abort_probe(mut jobs.active_probe)
+                match validate_local_executable(executable_path) {
+                    .None => {
+                        if app.apply_custom_engine_probe_result(ui_chess.CustomEngineProbeStatus.Failed {
+                            gen,
+                            reason: "File not found or not an executable regular file.",
+                        }) {
+                            changed = true
+                        }
+                    },
+                    .Some((resolved, def_cwd)) => {
+                        let eff_cwd = if cwd.is_empty() { def_cwd } else { cwd }
+                        let spawned: Option<engine.SubprocessTransport> = try {
+                            let tr = engine.SubprocessTransport.spawn(resolved, [], eff_cwd)?
+                            let sent = try { tr.send_line(engine.ProbeSession.start_cmd())?; true } catch { engine.TransportError { .. } => false }
+                            if sent {
+                                .Some(move tr)
+                            } else {
+                                tr.shutdown()
+                                .None
+                            }
+                        } catch {
+                            engine.TransportError { .. } => .None
+                        }
+                        match move spawned {
+                            .Some(tr) => {
+                                let prev = std.mem.replace(
+                                    mut jobs.active_probe,
+                                    .Some(DesktopEngineProbe {
+                                        transport: move tr,
+                                        probe: engine.ProbeSession.new(gen),
+                                        executable_path,
+                                        resolved_path: resolved,
+                                        cwd: eff_cwd,
+                                        deadline_ns: now_ns + 4_000_000_000u64,
+                                    }),
+                                )
+                                consume_probe_opt(move prev)
+                            },
+                            .None => {
+                                if app.apply_custom_engine_probe_result(ui_chess.CustomEngineProbeStatus.Failed {
+                                    gen,
+                                    reason: "Failed to launch executable for UCI handshake.",
+                                }) {
+                                    changed = true
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            ui_chess.HostEffect.CancelCustomEngineProbe { gen: _ } => {
+                let old = std.mem.replace(mut jobs.active_probe, .None)
+                if move old is .Some(dp) {
+                    dp.probe.cancel()
+                    let DesktopEngineProbe { transport, .. } = move dp
+                    transport.shutdown()
+                }
+            },
+            ui_chess.HostEffect.SaveCustomEngine { row } => {
+                if app.persist_save_custom_engine(row) {
+                    changed = true
+                }
+            },
+            ui_chess.HostEffect.DeleteCustomEngine { id } => {
+                if app.persist_delete_custom_engine(id) {
                     changed = true
                 }
             },

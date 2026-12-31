@@ -1,5 +1,62 @@
 namespace engine
 
+pub const MAX_UCI_LINE_BYTES: u64 = 16_384u64
+pub const MAX_UCI_OPTIONS: u64 = 256u64
+pub const MAX_UCI_OPTION_NAME_BYTES: u64 = 128u64
+pub const MAX_UCI_COMBO_VARS: u64 = 64u64
+pub const MAX_UCI_PV_RANKS: u64 = 32u64
+pub const MAX_UCI_PV_MOVES: u64 = 64u64
+pub const MAX_STATIC_EVAL_LINES: u64 = 64u64
+
+/// Truncates `s` to at most `max_bytes` without splitting a UTF-8 codepoint.
+pub fn truncate_utf8_safe(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut = cut - 1u64
+    }
+    s[0u64..cut].clone()
+}
+
+/// Validates an outbound UCI command line: rejects CR, LF, NUL, and C0 control chars.
+pub fn is_valid_uci_command_line(line: str) -> bool {
+    if line.is_empty() || line.len() > MAX_UCI_LINE_BYTES {
+        return false
+    }
+    let i = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 || (b < 32u8 && b != 9u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Case-insensitive ASCII equality for UCI option names.
+pub fn eq_ascii_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    let n = a.len()
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 pub enum UciEvent {
     IdName { name: str }
     IdAuthor { author: str }
@@ -15,13 +72,29 @@ pub enum UciEvent {
 }
 
 priv fn split_ws(s: str) -> Vec<str> {
-    let raw = s.trim().split(" ")
-    let out = Vec.with_capacity<str>(raw.len())
-    for tok in raw {
-        let t = tok.trim()
-        if !t.is_empty() {
-            out.push(t)
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        while i < n {
+            let b = s.byte(i)
+            if b != 32u8 && b != 9u8 && b != 13u8 && b != 10u8 {
+                break
+            }
+            i = i + 1u64
         }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+                break
+            }
+            i = i + 1u64
+        }
+        out.push(s[start..i].clone())
     }
     out
 }
@@ -52,7 +125,7 @@ priv fn parse_option_line(tokens: [str]) -> UciEvent {
         name_parts.push(tokens[i].clone())
         i = i + 1u64
     }
-    let name = std.text.join(name_parts, " ")
+    let name = truncate_utf8_safe(std.text.join(name_parts, " "), MAX_UCI_OPTION_NAME_BYTES)
     if name.is_empty() || i + 1u64 >= n {
         return UciEvent.Ignored
     }
@@ -86,8 +159,8 @@ priv fn parse_option_line(tokens: [str]) -> UciEvent {
                 vp.push(tokens[i].clone())
                 i = i + 1u64
             }
-            if !vp.is_empty() {
-                vars.push(std.text.join(vp, " "))
+            if !vp.is_empty() && vars.len() < MAX_UCI_COMBO_VARS {
+                vars.push(truncate_utf8_safe(std.text.join(vp, " "), MAX_UCI_OPTION_NAME_BYTES))
             }
         } else {
             i = i + 1u64
@@ -107,8 +180,10 @@ priv fn parse_option_line(tokens: [str]) -> UciEvent {
         UciOptionKind.Combo { default_val: def_str, vars }
     } else if kind_str == "button" {
         UciOptionKind.Button
+    } else if kind_str == "string" {
+        UciOptionKind.Text { default_val: truncate_utf8_safe(def_str, 512u64) }
     } else {
-        UciOptionKind.Text { default_val: def_str }
+        return UciEvent.Ignored
     }
 
     UciEvent.OptionDef { opt: UciOption { name, kind } }
@@ -294,10 +369,11 @@ pub fn parse_uci_line(line: str, side_to_move: chess.Side) -> UciEvent {
                 i = i + 4u64
             } else if tok == "pv" {
                 i = i + 1u64
-                while i < n {
+                while i < n && pv.pv_uci.len() < MAX_UCI_PV_MOVES {
                     pv.pv_uci.push(tokens[i].clone())
                     i = i + 1u64
                 }
+                i = n
             } else {
                 i = i + 1u64
             }

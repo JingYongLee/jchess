@@ -198,6 +198,19 @@ pub enum Msg {
     SetLayoutMode { mode: LayoutMode }
     SelectPanelTab { tab: PanelTab }
     SelectEngineIndex { idx: u64 }
+    EnginesSelectProfile { id: str }
+    EnginesActivateSelected
+    EnginesStartAdd
+    EnginesCancelAdd
+    EnginesBackToList
+    EnginesSearchChanged { value: str, anchor: u64, caret: u64 }
+    CustomEnginePathChanged { value: str, anchor: u64, caret: u64 }
+    CustomEngineNameChanged { value: str, anchor: u64, caret: u64 }
+    CustomEnginePickBinary
+    CustomEngineRunProbe
+    CustomEngineCancelProbe
+    CustomEngineSaveProfile
+    CustomEngineDeleteProfile { id: str }
     StepThreads { delta: i32 }
     StepHashMb { delta: i32 }
     StepMultiPv { delta: i32 }
@@ -546,6 +559,26 @@ pub struct BoardApp {
     pub engine_host_note: str = ""
     pub engine_recovering: bool = false
     pub retry_engine_requested: bool = false
+    // Desktop-only BYO local UCI engine library state (PointerDesktop firewall)
+    pub custom_engines: Vec<storage.CustomEngineRow> = Vec.new<storage.CustomEngineRow>()
+    pub engines_selected_id: str = "stockfish"
+    pub engines_adding: bool = false
+    pub engines_drill_detail: bool = false
+    pub engines_search: str = ""
+    pub engines_search_rev: u64 = 0u64
+    pub engines_search_anchor: u64 = 0u64
+    pub engines_search_caret: u64 = 0u64
+    pub custom_engine_path_input: str = ""
+    pub custom_engine_path_rev: u64 = 0u64
+    pub custom_engine_path_anchor: u64 = 0u64
+    pub custom_engine_path_caret: u64 = 0u64
+    pub custom_engine_name_input: str = ""
+    pub custom_engine_name_rev: u64 = 0u64
+    pub custom_engine_name_anchor: u64 = 0u64
+    pub custom_engine_name_caret: u64 = 0u64
+    pub custom_engine_probe_gen: u64 = 0u64
+    pub custom_engine_probe: CustomEngineProbeStatus = CustomEngineProbeStatus.Idle
+    pub custom_engine_next_seq: u64 = 1u64
     pub maia2_runtime_note: str = ""
     pub maia2_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
     pub lc0_dl: ui_kit.DownloadPhase = ui_kit.DownloadPhase.NotInstalled
@@ -824,7 +857,58 @@ pub fn BoardApp.drain_host_effects(mut s: BoardApp) -> Vec<HostEffect> {
     std.mem.replace(mut s.host_effects, Vec.new<HostEffect>())
 }
 
+/// Explicitly shortens long filesystem paths in the middle (UTF-8 boundary-safe)
+/// since Blood `ui.Style` has no middle-ellipsis primitive.
+pub fn shorten_path_middle(path: str, max_bytes: u64) -> str {
+    if path.len() <= max_bytes || max_bytes < 12u64 {
+        return path.clone()
+    }
+    let head_cap = (max_bytes - 3u64) / 2u64
+    let tail_cap = max_bytes - 3u64 - head_cap
+    let head = engine.truncate_utf8_safe(path, head_cap)
+    let tail_start = path.len() - tail_cap
+    while tail_start < path.len() && (path.byte(tail_start) & 0xC0u8) == 0x80u8 {
+        tail_start = tail_start + 1u64
+    }
+    let tail = path[tail_start..path.len()].clone()
+    "${head}…${tail}"
+}
+
+pub fn BoardApp.find_custom_engine(s: BoardApp, id: str) -> Option<storage.CustomEngineRow> {
+    let i = 0u64
+    while i < s.custom_engines.len() {
+        if s.custom_engines[i].id == id {
+            return .Some(s.custom_engines[i].duplicate())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn custom_engine_caps(ce: storage.CustomEngineRow) -> engine.Capabilities {
+    engine.Capabilities {
+        wdl: ce.has_wdl,
+        static_eval: false,
+        chess960: ce.has_chess960,
+        threads_range: if ce.has_threads { .Some(engine.SpinRange { default_val: 1i32, min_val: ce.threads_min.to_i32(), max_val: ce.threads_max.to_i32() }) } else { .None },
+        hash_range: if ce.has_hash { .Some(engine.SpinRange { default_val: 64i32, min_val: ce.hash_min.to_i32(), max_val: ce.hash_max.to_i32() }) } else { .None },
+        multipv_range: if ce.has_multipv { .Some(engine.SpinRange { default_val: 3i32, min_val: ce.multipv_min.to_i32(), max_val: ce.multipv_max.to_i32() }) } else { .None },
+    }
+}
+
 pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
+    if s.find_custom_engine(s.active_engine_id) is .Some(ce) {
+        let base_c = custom_engine_caps(ce)
+        let live_c = s.live_analysis.caps
+        return engine.Capabilities {
+            wdl: base_c.wdl || live_c.wdl,
+            static_eval: false,
+            chess960: base_c.chess960 || live_c.chess960,
+            threads_range: if live_c.threads_range.is_some() { live_c.threads_range } else { base_c.threads_range },
+            hash_range: if live_c.hash_range.is_some() { live_c.hash_range } else { base_c.hash_range },
+            multipv_range: if live_c.multipv_range.is_some() { live_c.multipv_range } else { base_c.multipv_range },
+        }
+    }
     let base = engine.capabilities_for_id(s.active_engine_id)
     let live = s.live_analysis.caps
     engine.Capabilities {
@@ -2588,9 +2672,56 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
 pub fn BoardApp.running_engine_label(s: BoardApp) -> str {
     if !s.running_engine_name.is_empty() {
         s.running_engine_name.clone()
+    } else if s.find_custom_engine(s.active_engine_id) is .Some(ce) {
+        ce.display_name
     } else {
         engine.short_name_for_id(s.active_engine_id)
     }
+}
+
+/// Applies the result of the Desktop native file chooser (`PICK_OK|<path>`).
+/// Strictly inspects the path WITHOUT auto-probing or executing the binary (P0.2).
+pub fn BoardApp.apply_custom_engine_pick_result(mut s: BoardApp, raw: str) -> bool {
+    if s.input_modality != InputModality.PointerDesktop {
+        return false
+    }
+    let t = raw.trim()
+    if t.starts_with("PICK_OK|") {
+        let p = t[8u64..t.len()].trim()
+        if !p.is_empty() {
+            s.custom_engine_path_input = p.clone()
+            s.custom_engine_path_rev = s.custom_engine_path_rev + 1u64
+            s.custom_engine_path_anchor = p.len()
+            s.custom_engine_path_caret = p.len()
+            s.custom_engine_probe = CustomEngineProbeStatus.Idle
+            return true
+        }
+    }
+    false
+}
+
+/// Applies an asynchronous Desktop BYO UCI probe result (generation-gated against stale replies).
+pub fn BoardApp.apply_custom_engine_probe_result(mut s: BoardApp, move status: CustomEngineProbeStatus) -> bool {
+    let incoming_gen: u64 = match status {
+        CustomEngineProbeStatus.Ready { gen, .. } => gen,
+        CustomEngineProbeStatus.Failed { gen, .. } => gen,
+        CustomEngineProbeStatus.TimedOut { gen } => gen,
+        CustomEngineProbeStatus.Probing { gen, .. } => gen,
+        CustomEngineProbeStatus.Idle | CustomEngineProbeStatus.Cancelled => return false,
+    }
+    if incoming_gen != s.custom_engine_probe_gen {
+        return false
+    }
+    if status is CustomEngineProbeStatus.Ready { id_name, .. } {
+        if s.custom_engine_name_input.trim().is_empty() && !id_name.is_empty() {
+            s.custom_engine_name_input = id_name.clone()
+            s.custom_engine_name_rev = s.custom_engine_name_rev + 1u64
+            s.custom_engine_name_anchor = id_name.len()
+            s.custom_engine_name_caret = id_name.len()
+        }
+    }
+    s.custom_engine_probe = move status
+    true
 }
 
 /// Advances download shimmer/progress animation clocks by `dt_ms` (returns true when redraw needed).
@@ -6404,11 +6535,215 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     return
                 }
                 s.active_engine_id = target_id.clone()
+                s.engines_selected_id = target_id.clone()
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
                 }
                 s.storage_dirty = true
             }
+        },
+        Msg.EnginesSelectProfile { id } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            // Browsing only: never restarts the running engine or cancels Review!
+            s.engines_adding = false
+            s.engines_selected_id = id.clone()
+            s.engines_drill_detail = true
+        },
+        Msg.EnginesActivateSelected => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            let target_id = s.engines_selected_id.clone()
+            let ok_builtin = engine.is_builtin_engine_id(target_id)
+            let ok_custom = match s.find_custom_engine(target_id) {
+                .Some(ce) => ce.trusted && !ce.resolved_path.is_empty(),
+                .None => false,
+            }
+            if !ok_builtin && !ok_custom {
+                return
+            }
+            if s.active_engine_id != target_id {
+                s.active_engine_id = target_id
+                if s.review_state is ReviewState.Running { .. } {
+                    s.review_state = ReviewState.Idle
+                }
+                s.storage_dirty = true
+            }
+        },
+        Msg.EnginesStartAdd => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.engines_adding = true
+            s.engines_drill_detail = true
+            s.custom_engine_probe = CustomEngineProbeStatus.Idle
+        },
+        Msg.EnginesCancelAdd => {
+            if s.custom_engine_probe is CustomEngineProbeStatus.Probing { gen, .. } {
+                s.push_effect(HostEffect.CancelCustomEngineProbe { gen })
+            }
+            s.engines_adding = false
+            s.custom_engine_probe = CustomEngineProbeStatus.Idle
+        },
+        Msg.EnginesBackToList => {
+            s.engines_drill_detail = false
+        },
+        Msg.EnginesSearchChanged { value, anchor, caret } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.engines_search = value.clone()
+            s.engines_search_anchor = anchor
+            s.engines_search_caret = caret
+            s.engines_search_rev = s.engines_search_rev + 1u64
+        },
+        Msg.CustomEnginePathChanged { value, anchor, caret } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.custom_engine_path_input = value.clone()
+            s.custom_engine_path_anchor = anchor
+            s.custom_engine_path_caret = caret
+            s.custom_engine_path_rev = s.custom_engine_path_rev + 1u64
+            // Editing the path invalidates any prior handshake probe (P0.1/P0.2)
+            s.custom_engine_probe = CustomEngineProbeStatus.Idle
+        },
+        Msg.CustomEngineNameChanged { value, anchor, caret } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.custom_engine_name_input = value.clone()
+            s.custom_engine_name_anchor = anchor
+            s.custom_engine_name_caret = caret
+            s.custom_engine_name_rev = s.custom_engine_name_rev + 1u64
+        },
+        Msg.CustomEnginePickBinary => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            s.push_effect(HostEffect.PickCustomEngineBinary)
+        },
+        Msg.CustomEngineRunProbe => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            let raw_p = s.custom_engine_path_input.trim()
+            if raw_p.is_empty() || !raw_p.starts_with("/") {
+                s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
+                s.custom_engine_probe = CustomEngineProbeStatus.Failed {
+                    gen: s.custom_engine_probe_gen,
+                    reason: "Enter an absolute path to a local UCI executable.",
+                }
+                return
+            }
+            s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
+            let g = s.custom_engine_probe_gen
+            s.custom_engine_probe = CustomEngineProbeStatus.Probing { gen: g, executable_path: raw_p.clone() }
+            s.push_effect(HostEffect.ProbeCustomEngine { gen: g, executable_path: raw_p, cwd: "" })
+        },
+        Msg.CustomEngineCancelProbe => {
+            if s.custom_engine_probe is CustomEngineProbeStatus.Probing { gen, .. } {
+                s.push_effect(HostEffect.CancelCustomEngineProbe { gen })
+                s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
+                s.custom_engine_probe = CustomEngineProbeStatus.Cancelled
+            }
+        },
+        Msg.CustomEngineSaveProfile => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            let cur_path = s.custom_engine_path_input.trim()
+            if s.custom_engine_probe is CustomEngineProbeStatus.Ready {
+                gen: _,
+                executable_path,
+                resolved_path,
+                cwd,
+                id_name,
+                id_author,
+                has_threads,
+                threads_min,
+                threads_max,
+                has_hash,
+                hash_min,
+                hash_max,
+                has_multipv,
+                multipv_min,
+                multipv_max,
+                has_wdl,
+                has_chess960,
+            } {
+                if executable_path != cur_path || resolved_path.is_empty() {
+                    return
+                }
+                let disp = s.custom_engine_name_input.trim()
+                let final_name = if !disp.is_empty() {
+                    disp
+                } else if !id_name.is_empty() {
+                    id_name.clone()
+                } else {
+                    "Local UCI Engine"
+                }
+                // Generate unique opaque ID (never derived from executable basename/path — P0.1)
+                let seq = s.custom_engine_next_seq
+                while s.find_custom_engine("custom_${seq}").is_some() {
+                    seq = seq + 1u64
+                }
+                s.custom_engine_next_seq = seq + 1u64
+                let cid = "custom_${seq}"
+                let row = storage.CustomEngineRow {
+                    id: cid.clone(),
+                    display_name: final_name,
+                    executable_path: executable_path.clone(),
+                    resolved_path: resolved_path.clone(),
+                    cwd: cwd.clone(),
+                    id_name: id_name.clone(),
+                    id_author: id_author.clone(),
+                    trusted: true,
+                    revision: 1u64,
+                    has_threads,
+                    threads_min,
+                    threads_max,
+                    has_hash,
+                    hash_min,
+                    hash_max,
+                    has_multipv,
+                    multipv_min,
+                    multipv_max,
+                    has_wdl,
+                    has_chess960,
+                }
+                s.custom_engines.push(row.duplicate())
+                s.push_effect(HostEffect.SaveCustomEngine { row })
+                s.engines_adding = false
+                s.engines_selected_id = cid
+                s.custom_engine_path_input = ""
+                s.custom_engine_name_input = ""
+                s.custom_engine_probe = CustomEngineProbeStatus.Idle
+            }
+        },
+        Msg.CustomEngineDeleteProfile { id } => {
+            if s.input_modality != InputModality.PointerDesktop {
+                return
+            }
+            let kept = Vec.new<storage.CustomEngineRow>()
+            let i = 0u64
+            while i < s.custom_engines.len() {
+                if s.custom_engines[i].id != id {
+                    kept.push(s.custom_engines[i].duplicate())
+                }
+                i = i + 1u64
+            }
+            s.custom_engines = move kept
+            if s.active_engine_id == id {
+                s.active_engine_id = "stockfish"
+                s.storage_dirty = true
+            }
+            if s.engines_selected_id == id {
+                s.engines_selected_id = s.active_engine_id.clone()
+            }
+            s.push_effect(HostEffect.DeleteCustomEngine { id: id.clone() })
         },
         Msg.StepThreads { delta } => {
             let max_thr: i64 = if s.input_modality == InputModality.TouchMobile { 4i64 } else { 16i64 }
@@ -12924,6 +13259,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             draw_report_content(mut v, kit, pal, s, s.viewport_w - 32.0)
                         },
                         SheetKind.Engines => {
+                            if is_desktop_modal {
+                                draw_desktop_engines_s2(mut v, kit, pal, s)
+                            } else {
                             let caps = s.active_engine_caps()
                             let is_wide_sheet = ui_kit.size_class_for_width(s.viewport_w) == ui_kit.SizeClass.Expanded
                             let all_ids: [str; 6] = ["stockfish", "patricia", "berserk", "plentychess", "lc0", "maia2"]
@@ -13176,6 +13514,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         }
                                     }
                                 }
+                            }
                             }
                         },
                         SheetKind.ImportExport => {

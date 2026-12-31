@@ -1,0 +1,107 @@
+namespace engine
+
+/// Explicit phased state machine for testing/registering a local BYO UCI executable (P0.3).
+/// Strictly enforces `AwaitUciOk -> AwaitReadyOk -> Ready` with zero search commands emitted.
+@derive(Eq, Show)
+pub enum ProbePhase {
+    AwaitUciOk
+    AwaitReadyOk
+    Ready
+    Failed { reason: str }
+    Cancelled
+    TimedOut
+}
+
+/// Pure, generation-tagged UCI handshake probe session (no searches, bounded metadata).
+pub struct ProbeSession {
+    pub gen: u64
+    pub phase: ProbePhase = ProbePhase.AwaitUciOk
+    pub id_name: str = ""
+    pub id_author: str = ""
+    pub options: Vec<UciOption> = Vec.new<UciOption>()
+    pub caps: Capabilities = Capabilities {}
+}
+
+pub fn ProbeSession.new(gen: u64) -> ProbeSession {
+    ProbeSession { gen }
+}
+
+/// Returns the initial handshake command (`uci`).
+pub fn ProbeSession.start_cmd() -> str {
+    "uci"
+}
+
+/// Feeds one stdout line into the probe state machine.
+/// Returns `Some("isready")` exactly once when `uciok` is received during `AwaitUciOk`.
+pub fn ProbeSession.on_line(mut p: ProbeSession, line: str) -> Option<str> {
+    if p.phase != ProbePhase.AwaitUciOk && p.phase != ProbePhase.AwaitReadyOk {
+        return .None
+    }
+    let ev = parse_uci_line(line, chess.Side.White)
+    match move ev {
+        UciEvent.IdName { name } => {
+            if p.phase == ProbePhase.AwaitUciOk {
+                p.id_name = truncate_utf8_safe(name, 128u64)
+            }
+            .None
+        },
+        UciEvent.IdAuthor { author } => {
+            if p.phase == ProbePhase.AwaitUciOk {
+                p.id_author = truncate_utf8_safe(author, 128u64)
+            }
+            .None
+        },
+        UciEvent.OptionDef { opt } => {
+            if p.phase == ProbePhase.AwaitUciOk && p.options.len() < MAX_UCI_OPTIONS {
+                p.options.push(move opt)
+            }
+            .None
+        },
+        UciEvent.UciOk => {
+            if p.phase == ProbePhase.AwaitUciOk {
+                p.caps = capabilities_for_custom(p.options.view_of())
+                p.phase = ProbePhase.AwaitReadyOk
+                return .Some("isready")
+            }
+            .None
+        },
+        UciEvent.ReadyOk => {
+            if p.phase == ProbePhase.AwaitReadyOk {
+                p.phase = ProbePhase.Ready
+            }
+            .None
+        },
+        UciEvent.CriticalDiagnostic { msg } => {
+            p.phase = ProbePhase.Failed { reason: truncate_utf8_safe(msg, 256u64) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn ProbeSession.on_eof(mut p: ProbeSession, detail: str) {
+    if p.phase == ProbePhase.AwaitUciOk || p.phase == ProbePhase.AwaitReadyOk {
+        let msg = if detail.is_empty() {
+            if p.phase == ProbePhase.AwaitUciOk {
+                "Process exited before responding with uciok"
+            } else {
+                "Process exited before responding with readyok"
+            }
+        } else {
+            truncate_utf8_safe(detail, 256u64)
+        }
+        p.phase = ProbePhase.Failed { reason: msg }
+    }
+}
+
+pub fn ProbeSession.on_timeout(mut p: ProbeSession) {
+    if p.phase == ProbePhase.AwaitUciOk || p.phase == ProbePhase.AwaitReadyOk {
+        p.phase = ProbePhase.TimedOut
+    }
+}
+
+pub fn ProbeSession.cancel(mut p: ProbeSession) {
+    if p.phase == ProbePhase.AwaitUciOk || p.phase == ProbePhase.AwaitReadyOk {
+        p.phase = ProbePhase.Cancelled
+    }
+}

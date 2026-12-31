@@ -109,6 +109,7 @@ pub struct UiStateSpec {
     pub locale_tag: str = ""
     pub move_notation_pref: str = ""
     pub build_info_preset: u8 = 0u8
+    pub byo_preset: u8 = 0u8
 }
 
 priv fn sample_opening_book() -> openings.OpeningBook {
@@ -731,6 +732,114 @@ pub fn build_app(spec: UiStateSpec) -> ui_chess.BoardApp {
             target_abi: "arm64-v8a",
             graphics_backend: "Vulkan",
             app_flavor: "Release",
+        }
+    }
+
+    if spec.byo_preset > 0u8 {
+        app.custom_engines.push(storage.CustomEngineRow {
+            id: "custom_1",
+            display_name: "Crafty Local 2.0",
+            executable_path: "/opt/chess engines/unicode_ÄÖÜ/crafty-local",
+            resolved_path: "/opt/chess engines/unicode_ÄÖÜ/crafty-local",
+            cwd: "/opt/chess engines/unicode_ÄÖÜ",
+            id_name: "Crafty Local 2.0 AVX2",
+            id_author: "Ada Lovelace",
+            trusted: spec.byo_preset != 6u8,
+            revision: 1u64,
+            has_threads: true,
+            threads_min: 1i64,
+            threads_max: 8i64,
+            has_hash: true,
+            hash_min: 16i64,
+            hash_max: 1024i64,
+            has_multipv: true,
+            multipv_min: 1i64,
+            multipv_max: 4i64,
+            has_wdl: true,
+            has_chess960: false,
+        })
+        if spec.byo_preset == 1u8 {
+            // Active stockfish, selected custom_1 (Dark/Light)
+            app.active_engine_id = "stockfish"
+            app.engines_selected_id = "custom_1"
+        } else if spec.byo_preset == 2u8 {
+            // Inline Add form: trust confirmation before probe
+            app.engines_adding = true
+            app.custom_engine_path_input = "/opt/chess engines/local_uci_bin"
+            app.custom_engine_probe = ui_chess.CustomEngineProbeStatus.Idle
+        } else if spec.byo_preset == 3u8 {
+            // Inline Add form: Testing in progress
+            app.engines_adding = true
+            app.custom_engine_path_input = "/opt/chess engines/local_uci_bin"
+            app.custom_engine_probe_gen = 1u64
+            app.custom_engine_probe = ui_chess.CustomEngineProbeStatus.Probing {
+                gen: 1u64,
+                executable_path: "/opt/chess engines/local_uci_bin",
+            }
+        } else if spec.byo_preset == 4u8 {
+            // Inline Add form: UCI ready handshake success
+            app.engines_adding = true
+            app.custom_engine_path_input = "/opt/chess engines/local_uci_bin"
+            app.custom_engine_name_input = "LocalUCI 3.1"
+            app.custom_engine_probe_gen = 1u64
+            app.custom_engine_probe = ui_chess.CustomEngineProbeStatus.Ready {
+                gen: 1u64,
+                executable_path: "/opt/chess engines/local_uci_bin",
+                resolved_path: "/opt/chess engines/local_uci_bin",
+                cwd: "/opt/chess engines",
+                id_name: "LocalUCI 3.1",
+                id_author: "Grace Hopper",
+                has_threads: true,
+                threads_min: 1i64,
+                threads_max: 16i64,
+                has_hash: true,
+                hash_min: 16i64,
+                hash_max: 2048i64,
+                has_multipv: true,
+                multipv_min: 1i64,
+                multipv_max: 5i64,
+                has_wdl: true,
+                has_chess960: true,
+            }
+        } else if spec.byo_preset == 5u8 {
+            // Inline Add form: Timeout / error recovery
+            app.engines_adding = true
+            app.custom_engine_path_input = "/usr/bin/sleep"
+            app.custom_engine_probe_gen = 1u64
+            app.custom_engine_probe = ui_chess.CustomEngineProbeStatus.TimedOut { gen: 1u64 }
+        } else if spec.byo_preset == 6u8 {
+            // Untrusted / missing executable recovery on saved profile
+            app.active_engine_id = "custom_1"
+            app.engines_selected_id = "custom_1"
+            app.engine_host_note = "Crafty Local 2.0 executable is missing or not runnable. Keeping Stockfish 19."
+        } else if spec.byo_preset == 7u8 {
+            // Narrow drill-in detail with long Unicode path
+            app.engines_selected_id = "custom_1"
+            app.engines_drill_detail = true
+        } else if spec.byo_preset == 8u8 {
+            // Large scrollable library (10 local engines)
+            let li = 2u64
+            while li <= 10u64 {
+                app.custom_engines.push(storage.CustomEngineRow {
+                    id: "custom_${li}",
+                    display_name: "Local Engine #${li}",
+                    executable_path: "/opt/engines/bin_${li}",
+                    resolved_path: "/opt/engines/bin_${li}",
+                    cwd: "/opt/engines",
+                    id_name: "Local Engine #${li}",
+                    trusted: true,
+                    has_threads: true,
+                    has_hash: true,
+                    has_multipv: true,
+                })
+                li = li + 1u64
+            }
+            app.engines_selected_id = "custom_10"
+        } else if spec.byo_preset == 9u8 {
+            // Running custom analysis on main workbench with custom profile identity
+            app.active_engine_id = "custom_1"
+            app.engines_selected_id = "custom_1"
+            app.running_engine_name = "Crafty Local 2.0"
         }
     }
     app
@@ -2342,6 +2451,128 @@ pub fn build_state_catalog() -> Vec<UiStateSpec> {
         position: PositionPreset.SicilianLive,
         break_long_names: true,
         build_info_preset: 1u8,
+    })
+
+    // --- Group 18: Desktop BYO Local UCI Engines Library & Registration (164-175) ---
+    out.push(UiStateSpec {
+        id: "164_desktop_byo_engines_dark",
+        label: "Desktop S2 Local Engines Library (Active vs Selected, Dark)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "165_desktop_byo_engines_light",
+        label: "Desktop S2 Local Engines Library (Active vs Selected, Porcelain Light)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Light,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "166_desktop_byo_add_trust_confirm",
+        label: "Desktop S2 Inline Add Local Engine (Explicit Trust Gate)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 2u8,
+    })
+    out.push(UiStateSpec {
+        id: "167_desktop_byo_add_probing",
+        label: "Desktop S2 Inline Add Local Engine (UCI Handshake Testing)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 3u8,
+    })
+    out.push(UiStateSpec {
+        id: "168_desktop_byo_add_uci_ready",
+        label: "Desktop S2 Inline Add Local Engine (UCI Ready Identification)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 4u8,
+    })
+    out.push(UiStateSpec {
+        id: "169_desktop_byo_add_timeout",
+        label: "Desktop S2 Inline Add Local Engine (Handshake Timeout Recovery)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 5u8,
+    })
+    out.push(UiStateSpec {
+        id: "170_desktop_byo_missing_untrusted",
+        label: "Desktop S2 Local Engine Missing or Untrusted Recovery",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 6u8,
+    })
+    out.push(UiStateSpec {
+        id: "171_desktop_byo_tiled_780dp",
+        label: "Desktop S2 Local Engines on 780dp Tiled Viewport",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopTiled,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 1u8,
+    })
+    out.push(UiStateSpec {
+        id: "172_desktop_byo_narrow_drillin_unicode",
+        label: "Desktop S2 Narrow Drill-In with Back & Long Unicode Path",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopTiled,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 7u8,
+    })
+    out.push(UiStateSpec {
+        id: "173_desktop_byo_large_scrollable_library",
+        label: "Desktop S2 Large Scrollable Local Engine Library (10 Profiles)",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 8u8,
+    })
+    out.push(UiStateSpec {
+        id: "174_desktop_byo_running_custom_analysis",
+        label: "Desktop Workbench Running Custom Local UCI Profile Identity",
+        group: "desktop",
+        viewport: ViewportPreset.DesktopStandard,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        position: PositionPreset.SicilianLive,
+        byo_preset: 9u8,
+    })
+    out.push(UiStateSpec {
+        id: "175_touchmobile_unfolded_no_byo_negative_control",
+        label: "TouchMobile Landscape Expanded Negative Control (Zero BYO Chrome)",
+        group: "landscape",
+        viewport: ViewportPreset.Landscape,
+        ui_theme: ui.tokens.Theme.Dark,
+        board_theme: ui_chess.BoardTheme.Green,
+        sheet: ui_chess.SheetState.Open { kind: ui_chess.SheetKind.Engines },
+        byo_preset: 1u8,
     })
 
     out

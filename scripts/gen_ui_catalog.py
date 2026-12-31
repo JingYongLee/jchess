@@ -102,7 +102,7 @@ def render_doc(entries: list[StateEntry]) -> str:
             "## Live 5-Section Review Site & CI Artifacts",
             "",
             "- **Live Design System & VRT Review Site (GitHub Pages):** [`https://jingyonglee.github.io/jchess/`](https://jingyonglee.github.io/jchess/) (updated automatically on `main` from CI `ui-review-site`)",
-            "  - **Sections:** [`Foundations`](https://jingyonglee.github.io/jchess/#foundations) · [`Components`](https://jingyonglee.github.io/jchess/#components) (60 specimens) · [`Screens`](https://jingyonglee.github.io/jchess/#screens) (163 GPU states) · [`Platform Goldens`](https://jingyonglee.github.io/jchess/#platforms) (62 gallery entries across Linux, macOS, Android, iOS, foldable & motion strips) · [`Visual Diff`](https://jingyonglee.github.io/jchess/#diff)",
+            f"  - **Sections:** [`Foundations`](https://jingyonglee.github.io/jchess/#foundations) · [`Components`](https://jingyonglee.github.io/jchess/#components) (60 specimens) · [`Screens`](https://jingyonglee.github.io/jchess/#screens) ({len(entries)} GPU states) · [`Platform Goldens`](https://jingyonglee.github.io/jchess/#platforms) (62 gallery entries across Linux, macOS, Android, iOS, foldable & motion strips) · [`Visual Diff`](https://jingyonglee.github.io/jchess/#diff)",
             "- **Full-Res Individual PNGs & Contact Sheets:** Fetch the latest CI run artifacts locally via `./scripts/fetch_ci_vrt.sh` (bulky per-state PNGs and contact sheets are not committed to Git to keep repository size lean).",
             "",
             "## How to Regenerate & Verify",

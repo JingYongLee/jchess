@@ -65,7 +65,18 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.piece_theme = assets_svg.piece_theme_from_id(snap.piece_theme)
     s.flipped = snap.flipped
     if !snap.engine_id.is_empty() {
-        s.active_engine_id = snap.engine_id.clone()
+        let valid_builtin = engine.is_builtin_engine_id(snap.engine_id)
+        let valid_custom = match s.find_custom_engine(snap.engine_id) {
+            .Some(ce) => ce.trusted && !ce.resolved_path.is_empty(),
+            .None => false,
+        }
+        if valid_builtin || valid_custom {
+            s.active_engine_id = snap.engine_id.clone()
+            s.engines_selected_id = snap.engine_id.clone()
+        } else {
+            s.active_engine_id = "stockfish"
+            s.engines_selected_id = "stockfish"
+        }
     }
     s.multipv = std.num.clamp(snap.multipv, 1u32, 5u32)
     s.show_arrows = snap.aids_enabled
@@ -172,6 +183,7 @@ pub fn BoardApp.auto_restore_from_db(
     s.load_crash_consent_from_db(db_path)
     s.saved_games = storage.try_list_saved_games_page(db_path, s.saved_games_limit, 0u64)
     s.resume_match_offer = storage.try_load_active_match(db_path)
+    s.custom_engines = storage.try_list_custom_engines(db_path)
     let restored = match storage.try_load_session(db_path) {
         .Some(snap) => {
             s.apply_storage_snapshot(snap)
@@ -183,6 +195,30 @@ pub fn BoardApp.auto_restore_from_db(
         s.clear_analysis_for_play()
     }
     restored
+}
+
+/// Persists a user-registered Desktop BYO UCI engine profile to SQLite and refreshes in-memory list.
+pub fn BoardApp.persist_save_custom_engine(mut s: BoardApp, row: storage.CustomEngineRow) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_upsert_custom_engine(path, row) {
+            s.custom_engines = storage.try_list_custom_engines(path)
+            return true
+        }
+        return false
+    }
+    true
+}
+
+/// Deletes a user-registered Desktop BYO UCI engine profile from SQLite and refreshes in-memory list.
+pub fn BoardApp.persist_delete_custom_engine(mut s: BoardApp, id: str) -> bool needs { std.sys.Fs } {
+    if s.storage_db_path is .Some(path) {
+        if storage.try_delete_custom_engine(path, id) {
+            s.custom_engines = storage.try_list_custom_engines(path)
+            return true
+        }
+        return false
+    }
+    true
 }
 
 /// Persists `BoardApp` immediately to its configured SQLite database path (if any).

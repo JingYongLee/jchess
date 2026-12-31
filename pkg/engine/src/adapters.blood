@@ -27,13 +27,51 @@ pub fn detect_engine_kind(id_name: str) -> Kind {
     Kind.GenericUci
 }
 
-priv fn has_option(options: [UciOption], target: str) -> bool {
-    for o in options {
-        if o.name == target {
-            return true
+/// Closed allowlist of built-in engine IDs (P0.1: unknown IDs never fall through to PATH lookup).
+pub fn is_builtin_engine_id(id: str) -> bool {
+    id == "stockfish"
+        || id == "lc0"
+        || id == "patricia"
+        || id == "berserk"
+        || id == "plentychess"
+        || id == "maia2"
+}
+
+priv fn find_option_idx_icase(options: [UciOption], target: str) -> Option<u64> {
+    let i = 0u64
+    while i < options.len() {
+        if eq_ascii_icase(options[i].name, target) {
+            return .Some(i)
         }
+        i = i + 1u64
     }
-    false
+    .None
+}
+
+priv fn option_name_icase(options: [UciOption], target: str) -> Option<str> {
+    match find_option_idx_icase(options, target) {
+        .Some(idx) => .Some(options[idx].name.clone()),
+        .None => .None,
+    }
+}
+
+priv fn has_option(options: [UciOption], target: str) -> bool {
+    find_option_idx_icase(options, target).is_some()
+}
+
+priv fn spin_range_of(options: [UciOption], target: str) -> Option<SpinRange> {
+    match find_option_idx_icase(options, target) {
+        .Some(idx) => match options[idx].kind {
+            UciOptionKind.Spin { default_val, min_val, max_val } => {
+                let lo = std.num.clamp(std.num.min(min_val, max_val), -1_000_000i64, 1_000_000i64)
+                let hi = std.num.clamp(std.num.max(min_val, max_val), -1_000_000i64, 1_000_000i64)
+                let def = std.num.clamp(default_val, lo, hi)
+                .Some(SpinRange { default_val: def.to_i32(), min_val: lo.to_i32(), max_val: hi.to_i32() })
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
 }
 
 /// Computes typed `Capabilities` from the combination of engine family and dynamically
@@ -54,8 +92,19 @@ pub fn capabilities_for(kind: Kind, options: [UciOption]) -> Capabilities {
         eval_file: has_option(options, "EvalFile"),
         weights_file: has_option(options, "WeightsFile"),
         rating_conditioned_wdl: has_option(options, "White Rating") && has_option(options, "Black Rating"),
+        threads_range: spin_range_of(options, "Threads"),
+        hash_range: spin_range_of(options, "Hash"),
+        multipv_range: spin_range_of(options, "MultiPV"),
     }
     caps
+}
+
+/// Computes capabilities for a user-registered local BYO UCI engine: strictly disables
+/// raw `eval` static-eval and relies exclusively on advertised UCI declarations.
+pub fn capabilities_for_custom(options: [UciOption]) -> Capabilities {
+    let c = capabilities_for(Kind.GenericUci, options)
+    c.static_eval = false
+    c
 }
 
 pub struct Config {
@@ -85,24 +134,40 @@ pub fn build_startup_options(kind: Kind, config: Config, options: [UciOption]) -
     }
     let multipv = std.num.clamp(config.multipv.to_i64(), 1i64, 5i64).to_u32()
 
-    if has_option(options, "Threads") {
-        cmds.push("setoption name Threads value ${threads}")
+    if option_name_icase(options, "Threads") is .Some(t_name) {
+        let clamped_t = match spin_range_of(options, "Threads") {
+            .Some(r) => std.num.clamp(threads.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()),
+            .None => threads.to_i64(),
+        }
+        cmds.push("setoption name ${t_name} value ${clamped_t}")
     }
-    if has_option(options, "Hash") {
-        cmds.push("setoption name Hash value ${hash_mb}")
+    if option_name_icase(options, "Hash") is .Some(h_name) {
+        let clamped_h = match spin_range_of(options, "Hash") {
+            .Some(r) => std.num.clamp(hash_mb.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()),
+            .None => hash_mb.to_i64(),
+        }
+        cmds.push("setoption name ${h_name} value ${clamped_h}")
     }
-    if has_option(options, "MultiPV") {
-        cmds.push("setoption name MultiPV value ${multipv}")
+    if option_name_icase(options, "MultiPV") is .Some(m_name) {
+        let clamped_m = match spin_range_of(options, "MultiPV") {
+            .Some(r) => std.num.clamp(multipv.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()),
+            .None => multipv.to_i64(),
+        }
+        cmds.push("setoption name ${m_name} value ${clamped_m}")
     }
-    if has_option(options, "UCI_ShowWDL") {
-        cmds.push("setoption name UCI_ShowWDL value true")
+    if option_name_icase(options, "UCI_ShowWDL") is .Some(w_name) {
+        cmds.push("setoption name ${w_name} value true")
     }
-    if has_option(options, "UCI_Chess960") {
+    if option_name_icase(options, "UCI_Chess960") is .Some(c_name) {
         let v = if config.chess960 { "true" } else { "false" }
-        cmds.push("setoption name UCI_Chess960 value $v")
+        cmds.push("setoption name ${c_name} value $v")
     }
-    if !config.syzygy_path.is_empty() && has_option(options, "SyzygyPath") {
-        cmds.push("setoption name SyzygyPath value ${config.syzygy_path}")
+    if !config.syzygy_path.is_empty() {
+        if option_name_icase(options, "SyzygyPath") is .Some(s_name) {
+            if is_valid_uci_command_line(config.syzygy_path) {
+                cmds.push("setoption name ${s_name} value ${config.syzygy_path}")
+            }
+        }
     }
 
     // Engine-specific options

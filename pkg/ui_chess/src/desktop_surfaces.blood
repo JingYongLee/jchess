@@ -421,3 +421,399 @@ pub fn draw_desktop_appearance_pane(mut v: ui.View<Msg>, kit: UiKit, pal: Palett
         draw_toggle_row(mut v, kit, "ap_bd_badges", i18n.t_settings(loc, i18n.SettingsKey.ShowMoveBadges), s.show_move_badges, Msg.ToggleShowMoveBadges)
     }
 }
+
+priv fn draw_desktop_engines_list_pane(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    s: BoardApp,
+    nav_w: f32,
+    is_drill_mode: bool,
+) {
+    let all_ids: [str; 6] = ["stockfish", "patricia", "berserk", "plentychess", "lc0", "maia2"]
+    let q_low = s.engines_search.trim().lower()
+    let cur_q = s.engines_search.clone()
+    let cur_rev = s.engines_search_rev
+    let cur_anc = s.engines_search_anchor
+    let cur_car = s.engines_search_caret
+    let q_model = ui.TextField {
+        value: cur_q.clone(),
+        rev: cur_rev,
+        selection: ui.doc.Selection { anchor: cur_anc, caret: cur_car },
+    }
+    v.col("eng_lib_pane", ui.Box { w: if is_drill_mode { .Fill } else { .Fixed(nav_w) }, h: .Fixed(460.0), gap: 8.0 }) { mut v =>
+        v.text_field("eng_q", "Filter engines…", q_model, ui.FieldSpec { h: .Fixed(30.0), style: kit.desk_pv_alt }, |move c| {
+            let nf = ui.TextField {
+                value: cur_q.clone(),
+                rev: cur_rev,
+                selection: ui.doc.Selection { anchor: cur_anc, caret: cur_car },
+            }
+            let _ = nf.apply_change(c)
+            Msg.EnginesSearchChanged { value: nf.value, anchor: nf.selection.anchor, caret: nf.selection.caret }
+        })
+        v.button_box("eng_add_btn", "+ Add local engine", .Fill, .Fixed(32.0), if s.engines_adding { kit.desk_chip_active } else { kit.desk_chip_idle }, Msg.EnginesStartAdd)
+        v.scroll("eng_lib_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            v.text("eng_grp_bi", "Built-in", kit.desk_eyebrow)
+            let bi = 0u64
+            while bi < 6u64 {
+                let eid = all_ids[bi]
+                let disp = engine.short_name_for_id(eid)
+                if !q_low.is_empty() && !disp.lower().contains(q_low) && !eid.contains(q_low) {
+                    bi = bi + 1u64
+                    continue
+                }
+                let is_sel = !s.engines_adding && s.engines_selected_id == eid
+                let is_run = s.active_engine_id == eid
+                v.row_at("eb", bi, ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: if is_sel { kit.desk_nav_active } else { kit.desk_nav_item } }) { mut v =>
+                    v.on_click(Msg.EnginesSelectProfile { id: eid.clone() })
+                    v.row("eb_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                        if is_sel {
+                            v.rect("eb_b", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: kit.desk_accent_bar })
+                        }
+                    }
+                    v.row("eb_ng", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("eb_n", disp, if is_sel { kit.text_side_active } else { kit.text_primary })
+                    }
+                    if is_run {
+                        v.text("eb_act", "Active", kit.text_side_active)
+                    }
+                }
+                bi = bi + 1u64
+            }
+            v.text("eng_grp_loc", "Local", kit.desk_eyebrow)
+            if s.custom_engines.is_empty() {
+                v.text_box("eng_loc_empty", "No local UCI engines registered.", .Fill, .Hug, kit.text_side_muted_wrap)
+            } else {
+                let ci = 0u64
+                while ci < s.custom_engines.len() {
+                    let ce = s.custom_engines[ci]
+                    if !q_low.is_empty() && !ce.display_name.lower().contains(q_low) && !ce.id_name.lower().contains(q_low) {
+                        ci = ci + 1u64
+                        continue
+                    }
+                    let is_sel = !s.engines_adding && s.engines_selected_id == ce.id
+                    let is_run = s.active_engine_id == ce.id
+                    v.row_at("el", ci, ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center, style: if is_sel { kit.desk_nav_active } else { kit.desk_nav_item } }) { mut v =>
+                        v.on_click(Msg.EnginesSelectProfile { id: ce.id.clone() })
+                        v.row("el_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                            if is_sel {
+                                v.rect("el_b", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: kit.desk_accent_bar })
+                            }
+                        }
+                        v.row("el_ng", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("el_n", ce.display_name, if is_sel { kit.text_side_active } else { kit.text_primary })
+                        }
+                        if is_run {
+                            v.text("el_act", "Active", kit.text_side_active)
+                        }
+                    }
+                    ci = ci + 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_desktop_engines_add_form(mut v: ui.View<Msg>, kit: UiKit, tok: ui_kit.ThemeTokens, s: BoardApp) {
+    let cur_p = s.custom_engine_path_input.clone()
+    let p_rev = s.custom_engine_path_rev
+    let p_anc = s.custom_engine_path_anchor
+    let p_car = s.custom_engine_path_caret
+    let p_model = ui.TextField {
+        value: cur_p.clone(),
+        rev: p_rev,
+        selection: ui.doc.Selection { anchor: p_anc, caret: p_car },
+    }
+    let cur_n = s.custom_engine_name_input.clone()
+    let n_rev = s.custom_engine_name_rev
+    let n_anc = s.custom_engine_name_anchor
+    let n_car = s.custom_engine_name_caret
+    let n_model = ui.TextField {
+        value: cur_n.clone(),
+        rev: n_rev,
+        selection: ui.doc.Selection { anchor: n_anc, caret: n_car },
+    }
+    let is_probing = s.custom_engine_probe is CustomEngineProbeStatus.Probing { .. }
+    let can_save = match s.custom_engine_probe {
+        CustomEngineProbeStatus.Ready { executable_path, resolved_path, .. } => executable_path == cur_p.trim() && !resolved_path.is_empty(),
+        _ => false,
+    }
+
+    v.col("ce_add_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: kit.desk_group_flat, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.text("ce_add_h", "Add Local UCI Engine", kit.text_heading)
+        v.text_box("ce_trust_note", "Choose a local UCI executable and click Run & Test. Running an executable grants it your OS user privileges — only test trusted binaries.", .Fill, .Hug, kit.text_side_muted_wrap)
+        v.text("ce_path_lbl", "Executable path (absolute)", kit.desk_eyebrow)
+        v.row("ce_path_row", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+            v.row("ce_path_g", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+                v.text_field("ce_path", "/usr/games/stockfish", p_model, ui.FieldSpec { h: .Fixed(32.0), style: kit.desk_pv_alt }, |move c| {
+                    let nf = ui.TextField {
+                        value: cur_p.clone(),
+                        rev: p_rev,
+                        selection: ui.doc.Selection { anchor: p_anc, caret: p_car },
+                    }
+                    let _ = nf.apply_change(c)
+                    Msg.CustomEnginePathChanged { value: nf.value, anchor: nf.selection.anchor, caret: nf.selection.caret }
+                })
+            }
+            v.button_box("ce_browse", "Browse…", .Hug, .Fixed(32.0), kit.desk_chip_idle, Msg.CustomEnginePickBinary)
+        }
+        v.text("ce_name_lbl", "Display name (optional)", kit.desk_eyebrow)
+        v.text_field("ce_name", "Auto-filled from UCI id name", n_model, ui.FieldSpec { h: .Fixed(32.0), style: kit.desk_pv_alt }, |move c| {
+            let nf = ui.TextField {
+                value: cur_n.clone(),
+                rev: n_rev,
+                selection: ui.doc.Selection { anchor: n_anc, caret: n_car },
+            }
+            let _ = nf.apply_change(c)
+            Msg.CustomEngineNameChanged { value: nf.value, anchor: nf.selection.anchor, caret: nf.selection.caret }
+        })
+        v.row("ce_act_row", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+            if is_probing {
+                v.button_box("ce_cancel_probe", "Cancel Test", .Hug, .Fixed(32.0), kit.desk_chip_idle, Msg.CustomEngineCancelProbe)
+            } else {
+                v.button_box("ce_run_probe", "Run & Test", .Hug, .Fixed(32.0), kit.desk_chip_active, Msg.CustomEngineRunProbe)
+            }
+            if can_save {
+                v.button_box("ce_save_btn", "Save Profile", .Hug, .Fixed(32.0), kit.btn_active, Msg.CustomEngineSaveProfile)
+            }
+            v.button_box("ce_cancel_add", "Cancel", .Hug, .Fixed(32.0), kit.desk_chip_idle, Msg.EnginesCancelAdd)
+        }
+        match s.custom_engine_probe {
+            CustomEngineProbeStatus.Idle => {},
+            CustomEngineProbeStatus.Probing { executable_path, .. } => {
+                v.col("ce_st_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.desk_pv_alt, pad: ui.Insets.all(10.0) }) { mut v =>
+                    ui_kit.status_badge(mut v, tok, "ce_st_b", "Testing…", ui_kit.BadgeTone.Info)
+                    v.text_box("ce_st_t", "Running UCI handshake (uci → isready) on ${shorten_path_middle(executable_path, 48u64)}", .Fill, .Hug, kit.text_side_muted_wrap)
+                }
+            },
+            CustomEngineProbeStatus.Ready { resolved_path, id_name, id_author, has_threads, has_hash, has_multipv, has_wdl, has_chess960, .. } => {
+                v.col("ce_st_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.desk_pv_alt, pad: ui.Insets.all(10.0) }) { mut v =>
+                    v.row("ce_rdy_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        ui_kit.status_badge(mut v, tok, "ce_st_b", "UCI ready", ui_kit.BadgeTone.Success)
+                        v.text("ce_id_n", if id_name.is_empty() { "Unnamed UCI engine" } else { id_name }, kit.text_primary)
+                    }
+                    if !id_author.is_empty() {
+                        v.text("ce_id_a", "Author: ${id_author}", kit.text_side_muted)
+                    }
+                    v.text("ce_res_p", "Resolved: ${shorten_path_middle(resolved_path, 52u64)}", kit.desk_clock_tabular)
+                    let caps_s = ""
+                    if has_threads { caps_s = "${caps_s}Threads " }
+                    if has_hash { caps_s = "${caps_s}Hash " }
+                    if has_multipv { caps_s = "${caps_s}MultiPV " }
+                    if has_wdl { caps_s = "${caps_s}WDL " }
+                    if has_chess960 { caps_s = "${caps_s}Chess960" }
+                    v.text_box("ce_caps_t", if caps_s.is_empty() { "Advertised: basic UCI" } else { "Advertised: ${caps_s}" }, .Fill, .Hug, kit.text_side_muted_wrap)
+                }
+            },
+            CustomEngineProbeStatus.Failed { reason, .. } => {
+                v.col("ce_st_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.desk_pv_alt, pad: ui.Insets.all(10.0) }) { mut v =>
+                    ui_kit.status_badge(mut v, tok, "ce_st_b", "Handshake failed", ui_kit.BadgeTone.Danger)
+                    v.text_box("ce_st_t", reason, .Fill, .Hug, kit.text_side_muted_wrap)
+                }
+            },
+            CustomEngineProbeStatus.TimedOut { .. } => {
+                v.col("ce_st_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kit.desk_pv_alt, pad: ui.Insets.all(10.0) }) { mut v =>
+                    ui_kit.status_badge(mut v, tok, "ce_st_b", "Timed out", ui_kit.BadgeTone.Warning)
+                    v.text_box("ce_st_t", "Executable did not complete uciok + readyok within 4 seconds.", .Fill, .Hug, kit.text_side_muted_wrap)
+                }
+            },
+            CustomEngineProbeStatus.Cancelled => {
+                v.text("ce_st_c", "Test cancelled.", kit.text_side_muted)
+            },
+        }
+    }
+}
+
+/// En Croissant–inspired Desktop S2 Engines Library & Inspector (`PointerDesktop` only).
+/// Separates selected/browsed profile from active running engine; adaptive nav width (200/168dp,
+/// drill-in with Back below 728dp); independent list & detail scrolling.
+pub fn draw_desktop_engines_s2(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp) {
+    let tok = pal.to_ui_tokens()
+    let panel_w = std.num.min(820.0f32, std.num.max(320.0f32, s.viewport_w - 48.0))
+    let m = ui_kit.two_pane_metrics(panel_w)
+    let is_drill = m.use_top_pills
+    let dl_bar_w: f32 = std.num.max(220.0f32, panel_w - m.nav_w - 110.0)
+
+    if is_drill && !s.engines_drill_detail && !s.engines_adding {
+        draw_desktop_engines_list_pane(mut v, kit, s, m.nav_w, true)
+        return
+    }
+
+    v.row("eng_s2_md", ui.Box { w: .Fill, h: .Fixed(460.0), gap: 12.0, align: .Start }) { mut v =>
+        if !is_drill {
+            draw_desktop_engines_list_pane(mut v, kit, s, m.nav_w, false)
+            v.rect("eng_s2_div", ui.Box { w: .Fixed(1.0), h: .Fill, style: kit.desk_sep })
+        }
+        v.scroll("eng_det_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            if is_drill {
+                v.row("eng_back_row", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+                    v.button_box("eng_back_btn", "← Back to Engines", .Hug, .Fixed(30.0), kit.desk_chip_idle, Msg.EnginesBackToList)
+                }
+            }
+            if s.engines_adding {
+                draw_desktop_engines_add_form(mut v, kit, tok, s)
+            } else if s.find_custom_engine(s.engines_selected_id) is .Some(ce) {
+                let is_active = s.active_engine_id == ce.id
+                let c_caps = custom_engine_caps(ce.duplicate())
+                v.col("eng_prof", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.desk_group_flat, pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.row("ep_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.row("ep_ng", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("ep_name", ce.display_name, kit.text_heading)
+                            ui_kit.status_badge(mut v, tok, "ep_src", "Local", ui_kit.BadgeTone.Neutral)
+                            if ce.trusted {
+                                ui_kit.status_badge(mut v, tok, "ep_tr", "UCI ready", ui_kit.BadgeTone.Success)
+                            } else {
+                                ui_kit.status_badge(mut v, tok, "ep_tr", "Untrusted", ui_kit.BadgeTone.Warning)
+                            }
+                        }
+                        if is_active {
+                            ui_kit.status_badge(mut v, tok, "ep_act_b", "Active", ui_kit.BadgeTone.Accent)
+                        } else if ce.trusted {
+                            v.button_box("ep_activate", "Set as Active Engine", .Hug, .Fixed(32.0), kit.btn_active, Msg.EnginesActivateSelected)
+                        }
+                    }
+                    if !ce.id_name.is_empty() {
+                        v.text("ep_idn", "UCI id: ${ce.id_name}", kit.text_side_muted)
+                    }
+                    if !ce.id_author.is_empty() {
+                        v.text("ep_ida", "Author: ${ce.id_author}", kit.text_side_muted)
+                    }
+                    let show_p = if !ce.resolved_path.is_empty() { ce.resolved_path } else { ce.executable_path }
+                    v.text("ep_path", shorten_path_middle(show_p, 56u64), kit.desk_clock_tabular)
+                    if is_active && !s.engine_host_note.is_empty() {
+                        v.text_box("ep_run", s.engine_host_note, .Fill, .Hug, kit.text_side_muted_wrap)
+                    }
+                }
+                v.text("eng_opts_lbl", "Advertised UCI options", kit.desk_eyebrow)
+                v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
+                    let shown_any = false
+                    if c_caps.threads_range is .Some(tr) {
+                        draw_sheet_stepper_row(mut v, kit, "st_thr", "Threads (${tr.min_val}–${tr.max_val})", "${s.engine_threads}", true, Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
+                        shown_any = true
+                    }
+                    if c_caps.hash_range is .Some(hr) {
+                        if shown_any { draw_soft_hairline(mut v, kit, "hl_ce1") }
+                        draw_sheet_stepper_row(mut v, kit, "st_hsh", "Hash MB (${hr.min_val}–${hr.max_val})", "${s.engine_hash_mb} MB", true, Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
+                        shown_any = true
+                    }
+                    if c_caps.multipv_range is .Some(mr) {
+                        if shown_any { draw_soft_hairline(mut v, kit, "hl_ce2") }
+                        draw_sheet_stepper_row(mut v, kit, "st_pv", "MultiPV (${mr.min_val}–${mr.max_val})", "${s.multipv}", true, Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                        shown_any = true
+                    }
+                    if !shown_any {
+                        v.row("ce_no_opt", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(10.0) }) { mut v =>
+                            v.text_box("ce_no_opt_t", "This engine did not advertise Threads, Hash, or MultiPV spin options.", .Fill, .Hug, kit.text_side_muted_wrap)
+                        }
+                    }
+                }
+                v.row("ce_del_row", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center }) { mut v =>
+                    v.button_box("ce_del_btn", "Remove Profile", .Hug, .Fixed(32.0), kit.desk_chip_idle, Msg.CustomEngineDeleteProfile { id: ce.id.clone() })
+                }
+            } else {
+                // Built-in engine profile detail
+                let all_ids: [str; 6] = ["stockfish", "patricia", "berserk", "plentychess", "lc0", "maia2"]
+                let all_roles: [str; 6] = ["Reference", "Attacking", "Sharp C", "Threat NNUE", "Neural MCTS", "Human Prior"]
+                let all_descs: [str; 6] = [
+                    "Deepest alpha-beta + NNUE tactical precision.",
+                    "Hyper-aggressive sacrificial style (High-EAS).",
+                    "Pure C NNUE with contempt & WDL-calibrated evals.",
+                    "Threat-input NNUE with clean minimal UCI output.",
+                    "Monte-Carlo tree search with policy & visit arrows.",
+                    "Predicts real human moves at your target Elo.",
+                ]
+                let sel_pos: u64 = 0u64
+                let pi = 0u64
+                while pi < 6u64 {
+                    if all_ids[pi] == s.engines_selected_id {
+                        sel_pos = pi
+                        break
+                    }
+                    pi = pi + 1u64
+                }
+                let sel_id = all_ids[sel_pos]
+                let is_active = s.active_engine_id == sel_id
+                let caps = if is_active { s.active_engine_caps() } else { engine.capabilities_for_id(sel_id) }
+                v.col("eng_prof", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.desk_group_flat, pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.row("ep_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.row("ep_ng", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("ep_name", engine.short_name_for_id(sel_id), kit.text_heading)
+                            ui_kit.status_badge(mut v, tok, "ep_src", "Built-in", ui_kit.BadgeTone.Neutral)
+                            v.text("ep_role", all_roles[sel_pos], kit.text_side_muted)
+                        }
+                        if is_active {
+                            ui_kit.status_badge(mut v, tok, "ep_act_b", "Active", ui_kit.BadgeTone.Accent)
+                        } else {
+                            v.button_box("ep_activate", "Set as Active Engine", .Hug, .Fixed(32.0), kit.btn_active, Msg.EnginesActivateSelected)
+                        }
+                    }
+                    v.text_box("ep_desc", all_descs[sel_pos], .Fill, .Hug, kit.text_muted_wrap)
+                    if sel_id == "maia2" {
+                        if !s.maia2_runtime_note.is_empty() {
+                            v.text_box("ep_run", s.maia2_runtime_note, .Fill, .Hug, kit.text_side_muted_wrap)
+                        } else if s.maia2.is_ready() {
+                            v.text("ep_run", "Human Lens active alongside ${s.running_engine_label()}", kit.text_side_active)
+                        }
+                    } else if is_active && !s.engine_host_note.is_empty() {
+                        v.text_box("ep_run", s.engine_host_note, .Fill, .Hug, kit.text_side_muted_wrap)
+                    }
+                }
+                if caps.rating_conditioned_wdl {
+                    ui_kit.download_progress_row(mut v, kit.base, tok, "maia_dl", "Maia-2 Rapid ONNX", "~89 MB", s.maia2_dl, s.reduced_motion, dl_bar_w, Msg.RequestMaia2Download, Msg.CancelWeightDownload { kind: 0u8 })
+                }
+                if caps.verbose_move_stats && caps.weights_file && s.host_supports_lc0_download {
+                    ui_kit.download_progress_row(mut v, kit.base, tok, "lc0_dl", "Lc0 Network (t1-256x10)", "~35 MB", s.lc0_dl, s.reduced_motion, dl_bar_w, Msg.RequestLc0WeightDownload, Msg.CancelWeightDownload { kind: 1u8 })
+                }
+                v.text("eng_opts_lbl", "Search & engine options", kit.desk_eyebrow)
+                v.col("eng_grp", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
+                    draw_sheet_stepper_row(mut v, kit, "st_thr", "Threads", "${s.engine_threads}", true, Msg.StepThreads { delta: -1i32 }, Msg.StepThreads { delta: 1i32 })
+                    draw_soft_hairline(mut v, kit, "hl_e1")
+                    draw_sheet_stepper_row(mut v, kit, "st_hsh", "Hash", "${s.engine_hash_mb} MB", true, Msg.StepHashMb { delta: -32i32 }, Msg.StepHashMb { delta: 32i32 })
+                    draw_soft_hairline(mut v, kit, "hl_e2")
+                    draw_sheet_stepper_row(mut v, kit, "st_pv", "MultiPV lines", "${s.multipv}", true, Msg.StepMultiPv { delta: -1i32 }, Msg.StepMultiPv { delta: 1i32 })
+                    if caps.skill_level {
+                        draw_soft_hairline(mut v, kit, "hl_e_skl")
+                        draw_sheet_stepper_row(mut v, kit, "st_skl", "Skill level", "${s.engine_skill_level}", true, Msg.StepSkillLevel { delta: -1i32 }, Msg.StepSkillLevel { delta: 1i32 })
+                    }
+                    if caps.uci_elo {
+                        draw_soft_hairline(mut v, kit, "hl_e_lim")
+                        draw_toggle_row(mut v, kit, "st_lim", "Limit strength (UCI_Elo)", s.uci_elo_enabled, Msg.ToggleUciElo)
+                        if s.uci_elo_enabled {
+                            draw_soft_hairline(mut v, kit, "hl_e_elo")
+                            draw_sheet_stepper_row(mut v, kit, "st_uelo", "Target Elo", "${s.uci_elo}", true, Msg.StepUciElo { delta: -100i32 }, Msg.StepUciElo { delta: 100i32 })
+                        }
+                    }
+                    if caps.contempt {
+                        draw_soft_hairline(mut v, kit, "hl_e_cnt")
+                        draw_sheet_stepper_row(mut v, kit, "st_cnt", "Contempt", "${s.engine_contempt}", true, Msg.StepContempt { delta: -10i32 }, Msg.StepContempt { delta: 10i32 })
+                    }
+                    if caps.minimal {
+                        draw_soft_hairline(mut v, kit, "hl_e_min")
+                        ui_kit.toggle_row_sub(mut v, kit.base, "st_min", "Minimal UCI output", "Suppresses intermediate depth spam for cleaner analysis.", s.engine_minimal, Msg.ToggleEngineMinimal)
+                    }
+                    if caps.verbose_move_stats {
+                        draw_soft_hairline(mut v, kit, "hl_e_vms")
+                        ui_kit.toggle_row_sub(mut v, kit.base, "st_vms", "Lc0 policy/visit arrows", "Draws neural policy prior & MCTS visit-share overlays.", s.lc0_verbose_move_stats, Msg.ToggleLc0Verbose)
+                    }
+                    if caps.rating_conditioned_wdl {
+                        draw_soft_hairline(mut v, kit, "hl_e_ms")
+                        draw_sheet_stepper_row(mut v, kit, "st_ms", "Maia-2 self Elo", "${s.maia_elo}", true, Msg.StepMaiaElo { delta: -100i32 }, Msg.StepMaiaElo { delta: 100i32 })
+                        draw_soft_hairline(mut v, kit, "hl_e_mo")
+                        draw_sheet_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", true, Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
+                        draw_soft_hairline(mut v, kit, "hl_e_mtc")
+                        draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
+                    }
+                    if caps.static_eval && is_active {
+                        draw_soft_hairline(mut v, kit, "hl_e_sev")
+                        v.row("sev_row", ui.Box { w: .Fill, h: .Fixed(42.0), gap: 8.0, align: .Center }) { mut v =>
+                            let sev_txt = if s.static_eval_summary.is_empty() { "Static NNUE eval" } else { s.static_eval_summary }
+                            v.row("sev_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                v.text("sev_t", sev_txt, kit.text_primary)
+                            }
+                            v.button_styled("sev_btn", "Inspect", kit.tape_chip, Msg.RequestStaticEval)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

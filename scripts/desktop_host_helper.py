@@ -1615,6 +1615,8 @@ def main(argv: list[str]) -> int:
         sys.stdout.write("LICHESS_SIGNED_OUT")
     elif cmd == "open_github":
         cmd_open_github()
+    elif cmd == "pick_executable":
+        print(cmd_pick_executable())
     elif cmd == "clip_paste":
         sys.stdout.write(cmd_clip_paste())
     elif cmd == "clip_copy":
@@ -1883,6 +1885,42 @@ def cmd_sentry_send(
 
 def cmd_open_github() -> None:
     _open_https_url("https://github.com/JingYongLee/jchess")
+
+
+def cmd_pick_executable() -> str:
+    """Opens a native desktop file chooser to select a local UCI engine executable (no execution)."""
+    if sys.platform == "darwin":
+        script = 'POSIX path of (choose file with prompt "Choose local UCI chess engine executable")'
+        try:
+            res = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            chosen = res.stdout.strip()
+            if res.returncode == 0 and chosen:
+                return f"PICK_OK|{chosen}"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return "PICK_CANCEL"
+
+    for argv in (
+        ["zenity", "--file-selection", "--title=Choose local UCI chess engine executable"],
+        ["kdialog", "--getopenfilename", os.path.expanduser("~")],
+    ):
+        if shutil.which(argv[0]) is None:
+            continue
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
+            chosen = res.stdout.strip()
+            if res.returncode == 0 and chosen:
+                return f"PICK_OK|{chosen}"
+            return "PICK_CANCEL"
+        except (OSError, subprocess.TimeoutExpired):
+            return "PICK_CANCEL"
+    return "PICK_UNAVAILABLE"
 
 
 if __name__ == "__main__":

@@ -149,8 +149,14 @@ pub fn SubprocessTransport.flush_writes(mut t: SubprocessTransport) fails { Tran
 }
 
 /// Enqueues one UCI command line (appending `\n`) into the bounded outbound queue and attempts
-/// a non-blocking flush to the engine's stdin pipe.
+/// a non-blocking flush to the engine's stdin pipe. Rejects CR/LF/NUL control chars (P0.5).
 pub fn SubprocessTransport.send_line(mut t: SubprocessTransport, line: str) fails { TransportError } {
+    if !is_valid_uci_command_line(line) {
+        fail TransportError {
+            class: FaultClass.InvalidPosition,
+            msg: "rejected UCI command containing control characters or exceeding length cap",
+        }
+    }
     let pending = if t.out_buf.len() > t.out_offset { t.out_buf.len() - t.out_offset } else { 0u64 }
     if pending + line.len() + 1u64 > OUTBOUND_QUEUE_CAP {
         t.drain_stderr()
@@ -180,14 +186,16 @@ priv fn push_chunk_lines(mut t: SubprocessTransport, chunk: str) {
     }
     let i = 0u64
     while i + 1u64 < n {
-        let line = std.text.trim_end(parts[i])
-        t.queue.push(line)
+        let line = truncate_utf8_safe(std.text.trim_end(parts[i]), MAX_UCI_LINE_BYTES)
+        if t.queue.len() - t.queue_head < 1024u64 {
+            t.queue.push(line)
+        }
         i = i + 1u64
     }
-    // Last element after the final '\n' is either "" or an incomplete tail
+    // Last element after the final '\n' is either "" or an incomplete tail (bounded to MAX_UCI_LINE_BYTES)
     let tail = parts[n - 1u64]
     if !tail.is_empty() {
-        t.partial = tail.clone()
+        t.partial = truncate_utf8_safe(tail, MAX_UCI_LINE_BYTES)
     }
 }
 

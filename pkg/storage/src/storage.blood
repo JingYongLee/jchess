@@ -36,6 +36,58 @@ pub struct NetManifestRow {
     pub size_bytes: u64
 }
 
+/// Persisted Desktop-only local BYO UCI engine profile.
+/// Never auto-executed on load without matching resolved path + explicit trust record (P0.1).
+pub struct CustomEngineRow {
+    pub id: str
+    pub display_name: str
+    pub executable_path: str
+    pub resolved_path: str = ""
+    pub cwd: str = ""
+    pub args_csv: str = ""
+    pub id_name: str = ""
+    pub id_author: str = ""
+    pub trusted: bool = false
+    pub revision: u64 = 1u64
+    pub has_threads: bool = false
+    pub threads_min: i64 = 1i64
+    pub threads_max: i64 = 16i64
+    pub has_hash: bool = false
+    pub hash_min: i64 = 1i64
+    pub hash_max: i64 = 1024i64
+    pub has_multipv: bool = false
+    pub multipv_min: i64 = 1i64
+    pub multipv_max: i64 = 5i64
+    pub has_wdl: bool = false
+    pub has_chess960: bool = false
+}
+
+pub fn CustomEngineRow.duplicate(r: CustomEngineRow) -> CustomEngineRow {
+    CustomEngineRow {
+        id: r.id.clone(),
+        display_name: r.display_name.clone(),
+        executable_path: r.executable_path.clone(),
+        resolved_path: r.resolved_path.clone(),
+        cwd: r.cwd.clone(),
+        args_csv: r.args_csv.clone(),
+        id_name: r.id_name.clone(),
+        id_author: r.id_author.clone(),
+        trusted: r.trusted,
+        revision: r.revision,
+        has_threads: r.has_threads,
+        threads_min: r.threads_min,
+        threads_max: r.threads_max,
+        has_hash: r.has_hash,
+        hash_min: r.hash_min,
+        hash_max: r.hash_max,
+        has_multipv: r.has_multipv,
+        multipv_min: r.multipv_min,
+        multipv_max: r.multipv_max,
+        has_wdl: r.has_wdl,
+        has_chess960: r.has_chess960,
+    }
+}
+
 pub struct SavedGameRow {
     pub id: i64
     pub title: str
@@ -115,6 +167,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec("CREATE TABLE IF NOT EXISTS saved_games (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, pgn TEXT NOT NULL, ply_count INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'local', external_id TEXT NOT NULL DEFAULT '', match_id TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'analysis', white_name TEXT NOT NULL DEFAULT '', black_name TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '*', reason TEXT NOT NULL DEFAULT '', variant TEXT NOT NULL DEFAULT 'standard', chess960_num INTEGER NOT NULL DEFAULT 518, base_ms INTEGER NOT NULL DEFAULT 0, bonus_ms INTEGER NOT NULL DEFAULT 0, bonus_mode INTEGER NOT NULL DEFAULT 0, finished_at_ms INTEGER NOT NULL DEFAULT 0)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS active_match (id INTEGER PRIMARY KEY CHECK (id = 1), format_version INTEGER NOT NULL, match_id TEXT NOT NULL, mode TEXT NOT NULL, role TEXT NOT NULL, local_side TEXT NOT NULL, peer_name TEXT NOT NULL, root_fen TEXT NOT NULL, chess960_num INTEGER NOT NULL, moves_uci TEXT NOT NULL, ply INTEGER NOT NULL, epoch INTEGER NOT NULL, white_ms INTEGER NOT NULL, black_ms INTEGER NOT NULL, delay_ms INTEGER NOT NULL, turn_spent_ms INTEGER NOT NULL, base_ms INTEGER NOT NULL, bonus_ms INTEGER NOT NULL, bonus_mode INTEGER NOT NULL, phase TEXT NOT NULL, deadline_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, resume_data TEXT NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS app_prefs (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS custom_engines (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, executable_path TEXT NOT NULL, resolved_path TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', args_csv TEXT NOT NULL DEFAULT '', id_name TEXT NOT NULL DEFAULT '', id_author TEXT NOT NULL DEFAULT '', trusted INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1, has_threads INTEGER NOT NULL DEFAULT 0, threads_min INTEGER NOT NULL DEFAULT 1, threads_max INTEGER NOT NULL DEFAULT 16, has_hash INTEGER NOT NULL DEFAULT 0, hash_min INTEGER NOT NULL DEFAULT 1, hash_max INTEGER NOT NULL DEFAULT 1024, has_multipv INTEGER NOT NULL DEFAULT 0, multipv_min INTEGER NOT NULL DEFAULT 1, multipv_max INTEGER NOT NULL DEFAULT 5, has_wdl INTEGER NOT NULL DEFAULT 0, has_chess960 INTEGER NOT NULL DEFAULT 0)")?
     // Migration-safe column check for pre-existing saved_games tables
     let cols = db.query("PRAGMA table_info(saved_games)")?
     let present = Map.new<str, bool>()
@@ -700,6 +753,110 @@ pub fn try_clear_active_match(path: str) -> bool needs { std.sys.Fs } {
 pub fn try_delete_saved_game(path: str, id: i64) -> bool needs { std.sys.Fs } {
     try {
         delete_saved_game(path, id)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+/// Inserts or replaces a user-registered Desktop BYO UCI engine profile.
+pub fn upsert_custom_engine(path: str, row: CustomEngineRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(21u64)
+    p.push(text_param(row.id))
+    p.push(text_param(row.display_name))
+    p.push(text_param(row.executable_path))
+    p.push(text_param(row.resolved_path))
+    p.push(text_param(row.cwd))
+    p.push(text_param(row.args_csv))
+    p.push(text_param(row.id_name))
+    p.push(text_param(row.id_author))
+    p.push(bsqlite.OwnedVal.Int(if row.trusted { 1i64 } else { 0i64 }))
+    p.push(bsqlite.OwnedVal.Int(row.revision.to_i64()))
+    p.push(bsqlite.OwnedVal.Int(if row.has_threads { 1i64 } else { 0i64 }))
+    p.push(bsqlite.OwnedVal.Int(row.threads_min))
+    p.push(bsqlite.OwnedVal.Int(row.threads_max))
+    p.push(bsqlite.OwnedVal.Int(if row.has_hash { 1i64 } else { 0i64 }))
+    p.push(bsqlite.OwnedVal.Int(row.hash_min))
+    p.push(bsqlite.OwnedVal.Int(row.hash_max))
+    p.push(bsqlite.OwnedVal.Int(if row.has_multipv { 1i64 } else { 0i64 }))
+    p.push(bsqlite.OwnedVal.Int(row.multipv_min))
+    p.push(bsqlite.OwnedVal.Int(row.multipv_max))
+    p.push(bsqlite.OwnedVal.Int(if row.has_wdl { 1i64 } else { 0i64 }))
+    p.push(bsqlite.OwnedVal.Int(if row.has_chess960 { 1i64 } else { 0i64 }))
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO custom_engines (id, display_name, executable_path, resolved_path, cwd, args_csv, id_name, id_author, trusted, revision, has_threads, threads_min, threads_max, has_hash, hash_min, hash_max, has_multipv, multipv_min, multipv_max, has_wdl, has_chess960) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        p.view_of(),
+    )?
+}
+
+pub fn list_custom_engines(path: str) -> Vec<CustomEngineRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let rows = db.query("SELECT id, display_name, executable_path, resolved_path, cwd, args_csv, id_name, id_author, trusted, revision, has_threads, threads_min, threads_max, has_hash, hash_min, hash_max, has_multipv, multipv_min, multipv_max, has_wdl, has_chess960 FROM custom_engines ORDER BY display_name, id")?
+    let out = Vec.with_capacity<CustomEngineRow>(rows.len())
+    let i = 0u64
+    while i < rows.len() {
+        out.push(CustomEngineRow {
+            id: cell_text(rows, i, 0u64),
+            display_name: cell_text(rows, i, 1u64),
+            executable_path: cell_text(rows, i, 2u64),
+            resolved_path: cell_text(rows, i, 3u64),
+            cwd: cell_text(rows, i, 4u64),
+            args_csv: cell_text(rows, i, 5u64),
+            id_name: cell_text(rows, i, 6u64),
+            id_author: cell_text(rows, i, 7u64),
+            trusted: cell_i64(rows, i, 8u64) != 0i64,
+            revision: std.num.max(cell_i64(rows, i, 9u64), 1i64).to_u64(),
+            has_threads: cell_i64(rows, i, 10u64) != 0i64,
+            threads_min: cell_i64(rows, i, 11u64),
+            threads_max: cell_i64(rows, i, 12u64),
+            has_hash: cell_i64(rows, i, 13u64) != 0i64,
+            hash_min: cell_i64(rows, i, 14u64),
+            hash_max: cell_i64(rows, i, 15u64),
+            has_multipv: cell_i64(rows, i, 16u64) != 0i64,
+            multipv_min: cell_i64(rows, i, 17u64),
+            multipv_max: cell_i64(rows, i, 18u64),
+            has_wdl: cell_i64(rows, i, 19u64) != 0i64,
+            has_chess960: cell_i64(rows, i, 20u64) != 0i64,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn delete_custom_engine(path: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_schema(mut db)?
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(1u64)
+    p.push(text_param(id))
+    let _ = db.exec_params("DELETE FROM custom_engines WHERE id = ?1", p.view_of())?
+}
+
+pub fn try_upsert_custom_engine(path: str, row: CustomEngineRow) -> bool needs { std.sys.Fs } {
+    try {
+        upsert_custom_engine(path, row)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
+    }
+}
+
+pub fn try_list_custom_engines(path: str) -> Vec<CustomEngineRow> needs { std.sys.Fs } {
+    try {
+        list_custom_engines(path)?
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Vec.new<CustomEngineRow>()
+    }
+}
+
+pub fn try_delete_custom_engine(path: str, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        delete_custom_engine(path, id)?
         true
     } catch {
         bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
