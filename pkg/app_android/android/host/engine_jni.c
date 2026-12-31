@@ -16,6 +16,7 @@
 typedef struct {
     char lines[JCHESS_QUEUE_CAP][JCHESS_LINE_MAX];
     size_t lens[JCHESS_QUEUE_CAP];
+    bool critical[JCHESS_QUEUE_CAP];
     size_t head;
     size_t tail;
     size_t count;
@@ -74,22 +75,51 @@ static uint8_t *blob_queue_pop(BlobQueue *q, size_t *out_len) {
     return ptr;
 }
 
-static bool queue_push(LineQueue *q, const uint8_t *ptr, size_t len) {
+static bool queue_push_priority(LineQueue *q, const uint8_t *ptr, size_t len, bool is_critical) {
     if (!ptr || len == 0) return false;
     if (len >= JCHESS_LINE_MAX) len = JCHESS_LINE_MAX - 1;
     pthread_mutex_lock(&q->mu);
     if (q->count >= JCHESS_QUEUE_CAP) {
-        // Drop oldest line under backpressure so engine never blocks UI or writer
-        q->head = (q->head + 1) % JCHESS_QUEUE_CAP;
-        q->count--;
+        // Evict the oldest NON-critical entry while preserving exact FIFO order of all retained lines.
+        size_t evict_off = JCHESS_QUEUE_CAP;
+        for (size_t off = 0; off < q->count; off++) {
+            size_t slot = (q->head + off) % JCHESS_QUEUE_CAP;
+            if (!q->critical[slot]) {
+                evict_off = off;
+                break;
+            }
+        }
+        if (evict_off == 0) {
+            q->head = (q->head + 1) % JCHESS_QUEUE_CAP;
+            q->count--;
+        } else if (evict_off < q->count) {
+            for (size_t off = evict_off; off + 1 < q->count; off++) {
+                size_t dst = (q->head + off) % JCHESS_QUEUE_CAP;
+                size_t src = (q->head + off + 1) % JCHESS_QUEUE_CAP;
+                memcpy(q->lines[dst], q->lines[src], q->lens[src] + 1);
+                q->lens[dst] = q->lens[src];
+                q->critical[dst] = q->critical[src];
+            }
+            q->tail = (q->tail + JCHESS_QUEUE_CAP - 1) % JCHESS_QUEUE_CAP;
+            q->count--;
+        } else {
+            // Queue is 100% full of critical lines; drop oldest as last resort
+            q->head = (q->head + 1) % JCHESS_QUEUE_CAP;
+            q->count--;
+        }
     }
     memcpy(q->lines[q->tail], ptr, len);
     q->lines[q->tail][len] = '\0';
     q->lens[q->tail] = len;
+    q->critical[q->tail] = is_critical;
     q->tail = (q->tail + 1) % JCHESS_QUEUE_CAP;
     q->count++;
     pthread_mutex_unlock(&q->mu);
     return true;
+}
+
+static bool queue_push(LineQueue *q, const uint8_t *ptr, size_t len) {
+    return queue_push_priority(q, ptr, len, false);
 }
 
 static size_t queue_pop(LineQueue *q, uint8_t *out, size_t cap) {
@@ -231,7 +261,23 @@ static size_t format_i32_dec(int32_t v, char *dst, size_t cap) {
     return pos + format_u64_dec(mag, dst + pos, cap - pos);
 }
 
-// Epoch-tagged UCI stdout line: critical control lines go to lossless g_ctrl_q.
+// Internal helper for epoch-tagged UCI stdout lines: preserves strict single-queue FIFO ordering
+// while protecting critical control lines (`uciok`, `readyok`, `bestmove`, `CRITICAL ERROR`) from flood eviction.
+static bool feed_epoch_line_bytes(uint64_t epoch, const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0 || epoch == 0) return false;
+    uint8_t buf[JCHESS_LINE_MAX];
+    size_t pos = format_u64_dec(epoch, (char *)buf, 32);
+    buf[pos++] = '|';
+    size_t copy_len = len;
+    if (pos + copy_len >= JCHESS_LINE_MAX) {
+        copy_len = JCHESS_LINE_MAX - 1 - pos;
+    }
+    memcpy(buf + pos, bytes, copy_len);
+    bool critical = is_critical_uci_line((const char *)bytes, len);
+    return queue_push_priority(&g_stdout_q, buf, pos + copy_len, critical);
+}
+
+// Epoch-tagged UCI stdout line: single ordered queue with priority-preserving overflow eviction.
 JNIEXPORT jboolean JNICALL
 Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedEpochLine(
     JNIEnv *env,
@@ -245,17 +291,8 @@ Java_io_github_jingyonglee_jchess_EngineProcessHost_nativeFeedEpochLine(
     if (len <= 0) return JNI_FALSE;
     jbyte *bytes = (*env)->GetByteArrayElements(env, line, NULL);
     if (!bytes) return JNI_FALSE;
-    uint8_t buf[JCHESS_LINE_MAX];
-    size_t pos = format_u64_dec((uint64_t)epoch, (char *)buf, 32);
-    buf[pos++] = '|';
-    size_t copy_len = (size_t)len;
-    if (pos + copy_len >= JCHESS_LINE_MAX) {
-        copy_len = JCHESS_LINE_MAX - 1 - pos;
-    }
-    memcpy(buf + pos, bytes, copy_len);
-    bool critical = is_critical_uci_line((const char *)bytes, (size_t)len);
+    bool ok = feed_epoch_line_bytes((uint64_t)epoch, (const uint8_t *)bytes, (size_t)len);
     (*env)->ReleaseByteArrayElements(env, line, bytes, JNI_ABORT);
-    bool ok = queue_push(critical ? &g_ctrl_q : &g_stdout_q, buf, pos + copy_len);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 

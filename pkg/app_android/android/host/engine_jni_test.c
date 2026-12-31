@@ -78,6 +78,62 @@ int main(void) {
     assert(jchess_clip_push_req(NULL, 0uLL) == 0uLL);
     assert(jchess_engine_pop_line(NULL, 0uLL) == 0uLL);
 
+    // 5. P0.4: Strict single-queue FIFO ordering (option before uciok, final info before bestmove)
+    const char *opt = "option name UCI_Chess960 type check default false";
+    const char *uciok = "uciok";
+    const char *info_final = "info depth 20 score cp 45 pv e2e4";
+    const char *bestmv = "bestmove e2e4";
+    assert(feed_epoch_line_bytes(1uLL, (const uint8_t *)opt, strlen(opt)));
+    assert(feed_epoch_line_bytes(1uLL, (const uint8_t *)uciok, strlen(uciok)));
+    assert(feed_epoch_line_bytes(1uLL, (const uint8_t *)info_final, strlen(info_final)));
+    assert(feed_epoch_line_bytes(1uLL, (const uint8_t *)bestmv, strlen(bestmv)));
+
+    // g_ctrl_q must NOT reorder critical lines ahead of earlier stdout lines
+    assert(jchess_engine_pop_ctrl_line(buf, sizeof(buf)) == 0uLL);
+
+    uint8_t line_buf[256];
+    uint64_t r1 = jchess_engine_pop_line(line_buf, sizeof(line_buf));
+    assert(r1 == strlen("1|option name UCI_Chess960 type check default false"));
+    assert(memcmp(line_buf, "1|option name UCI_Chess960 type check default false", (size_t)r1) == 0);
+
+    uint64_t r2 = jchess_engine_pop_line(line_buf, sizeof(line_buf));
+    assert(r2 == strlen("1|uciok") && memcmp(line_buf, "1|uciok", (size_t)r2) == 0);
+
+    uint64_t r3 = jchess_engine_pop_line(line_buf, sizeof(line_buf));
+    assert(r3 == strlen("1|info depth 20 score cp 45 pv e2e4"));
+    assert(memcmp(line_buf, "1|info depth 20 score cp 45 pv e2e4", (size_t)r3) == 0);
+
+    uint64_t r4 = jchess_engine_pop_line(line_buf, sizeof(line_buf));
+    assert(r4 == strlen("1|bestmove e2e4") && memcmp(line_buf, "1|bestmove e2e4", (size_t)r4) == 0);
+    assert(jchess_engine_pop_line(line_buf, sizeof(line_buf)) == 0uLL);
+
+    // 6. P0.4: Bounded overflow flood retains critical lines (`uciok`, `bestmove`) in exact order
+    assert(feed_epoch_line_bytes(2uLL, (const uint8_t *)uciok, strlen(uciok)));
+    for (int fi = 0; fi < 320; fi++) {
+        char flood[64];
+        int flen = snprintf(flood, sizeof(flood), "info depth %d score cp %d", fi, fi);
+        assert(flen > 0);
+        assert(feed_epoch_line_bytes(2uLL, (const uint8_t *)flood, (size_t)flen));
+    }
+    assert(feed_epoch_line_bytes(2uLL, (const uint8_t *)bestmv, strlen(bestmv)));
+
+    int saw_uciok_at = -1;
+    int saw_bestmv_at = -1;
+    int saw_last_info_at = -1;
+    int popped_cnt = 0;
+    uint64_t rn;
+    while ((rn = jchess_engine_pop_line(line_buf, sizeof(line_buf) - 1)) > 0uLL) {
+        line_buf[rn] = '\0';
+        if (strcmp((char *)line_buf, "2|uciok") == 0) saw_uciok_at = popped_cnt;
+        if (strcmp((char *)line_buf, "2|info depth 319 score cp 319") == 0) saw_last_info_at = popped_cnt;
+        if (strcmp((char *)line_buf, "2|bestmove e2e4") == 0) saw_bestmv_at = popped_cnt;
+        popped_cnt++;
+    }
+    assert(popped_cnt == JCHESS_QUEUE_CAP);
+    assert(saw_uciok_at == 0);
+    assert(saw_last_info_at > saw_uciok_at);
+    assert(saw_bestmv_at == popped_cnt - 1);
+
     puts("engine_jni_test: ok");
     return 0;
 }
