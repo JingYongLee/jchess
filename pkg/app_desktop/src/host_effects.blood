@@ -1215,9 +1215,35 @@ pub fn drain_desktop_host_effects(
                 copy_to_clipboard(assets_dir, text)
             },
             ui_chess.HostEffect.SetCrashReporting { enabled, gen } => {
+                if !enabled {
+                    if resolve_helper_path(assets_dir) is .Some(helper) {
+                        let _ = spawn_detached_cmd("python3", [helper, "sentry_purge"])
+                    }
+                }
                 app.update(ui_chess.Msg.CrashReportingAck { enabled, gen })
             },
-            ui_chess.HostEffect.EmitDiagnosticEvent { .. } => {},
+            ui_chess.HostEffect.EmitDiagnosticEvent { event } => {
+                if app.crash_consent == ui_chess.CrashReportConsent.OptedIn && app.crash_reporting_active && !app.automation_mode {
+                    if resolve_helper_path(assets_dir) is .Some(helper) {
+                        let code = ui_chess.DiagnosticFaultCode.code(event.fault_code)
+                        let _ = spawn_detached_cmd(
+                            "python3",
+                            [
+                                helper,
+                                "sentry_send",
+                                assets_dir.clone(),
+                                code,
+                                event.engine_id,
+                                event.platform,
+                                event.app_version,
+                                event.build_type,
+                                "${event.move_count}",
+                                "${event.error_code}",
+                            ],
+                        )
+                    }
+                }
+            },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
                 let out_path = desktop_export_path("jchess_export.png")
                 let _ = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path)

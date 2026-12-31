@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import gzip
 import hashlib
 import http.server
 import json
@@ -24,7 +25,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -1417,7 +1420,251 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(cmd_sys_caps())
     elif cmd == "maia2_infer_bits" and len(argv) >= 5:
         sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4]))
+    elif cmd == "sentry_send" and len(argv) >= 10:
+        sys.stdout.write(
+            cmd_sentry_send(
+                assets_dir=argv[2],
+                fault_code=argv[3],
+                engine_id=argv[4],
+                platform_tag=argv[5],
+                app_version=argv[6],
+                build_type=argv[7],
+                move_count_raw=argv[8],
+                error_code_raw=argv[9],
+            )
+        )
+    elif cmd == "sentry_purge":
+        sys.stdout.write(cmd_sentry_purge())
     return 0
+
+
+SENTRY_ALLOWED_FAULTS = frozenset({
+    "storage_save_failed",
+    "engine_transport_fault",
+    "engine_start_failed",
+    "maia2_load_failed",
+    "ble_protocol_error",
+    "manual_test_event",
+})
+SENTRY_ALLOWED_ENGINES = frozenset({
+    "",
+    "stockfish",
+    "patricia",
+    "berserk",
+    "plentychess",
+    "lc0",
+    "maia2",
+})
+SENTRY_ALLOWED_BUILD_TYPES = frozenset({"release", "debug", "dev"})
+
+
+def parse_sentry_dsn(dsn: str, *, allow_loopback_http: bool = False) -> tuple[str, str, str] | None:
+    """Parses a Sentry DSN into `(envelope_url, public_key, canonical_dsn)` or None if invalid.
+
+    Production mode strictly requires HTTPS; `allow_loopback_http` is only for local unit tests.
+    """
+    raw = dsn.strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        pass
+    elif allow_loopback_http and scheme == "http" and host in {"127.0.0.1", "localhost"}:
+        pass
+    else:
+        return None
+    public_key = (parsed.username or "").strip()
+    if not public_key or not re.fullmatch(r"[A-Za-z0-9]+", public_key):
+        return None
+    if not host:
+        return None
+    project_id = parsed.path.strip("/")
+    if not project_id or not project_id.isdigit():
+        return None
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    envelope_url = f"{scheme}://{netloc}/api/{project_id}/envelope/"
+    canonical_dsn = f"{scheme}://{public_key}@{netloc}/{project_id}"
+    return envelope_url, public_key, canonical_dsn
+
+
+def resolve_sentry_dsn(assets_dir: str) -> str:
+    env_dsn = os.environ.get("JCHESS_SENTRY_DSN", "").strip()
+    if env_dsn:
+        return env_dsn
+    if assets_dir:
+        sidecar = Path(assets_dir) / "sentry_dsn.txt"
+        try:
+            if sidecar.is_file():
+                return sidecar.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def _sentry_backoff_path() -> Path:
+    return _data_dir() / "sentry_backoff.txt"
+
+
+def _read_sentry_backoff_until() -> float:
+    p = _sentry_backoff_path()
+    try:
+        if p.is_file():
+            return float(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0.0
+    return 0.0
+
+
+def _write_sentry_backoff_until(until_ts: float) -> None:
+    p = _sentry_backoff_path()
+    try:
+        p.write_text(f"{until_ts:.3f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cmd_sentry_purge() -> str:
+    p = _sentry_backoff_path()
+    try:
+        if p.exists():
+            p.unlink()
+    except OSError:
+        pass
+    return "SENTRY_PURGED"
+
+
+def _sanitize_short_token(val: str, default: str = "unknown") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._ -]", "", val.strip())[:40]
+    return cleaned if cleaned else default
+
+
+def build_sentry_envelope(
+    *,
+    canonical_dsn: str,
+    fault_code: str,
+    engine_id: str,
+    platform_tag: str,
+    app_version: str,
+    build_type: str,
+    move_count: int,
+    error_code: int,
+) -> bytes | None:
+    """Constructs a strictly allowlisted, zero-PII Sentry Envelope payload."""
+    if fault_code not in SENTRY_ALLOWED_FAULTS:
+        return None
+    safe_engine = engine_id if engine_id in SENTRY_ALLOWED_ENGINES else ""
+    safe_bt = build_type if build_type in SENTRY_ALLOWED_BUILD_TYPES else "release"
+    safe_ver = _sanitize_short_token(app_version, "0.1.0")
+    safe_plat = _sanitize_short_token(platform_tag, "desktop")
+    safe_moves = max(0, min(int(move_count), 100000))
+    safe_err = max(-1000000, min(int(error_code), 1000000))
+    event_id = uuid.uuid4().hex
+    sent_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    env_header = {
+        "event_id": event_id,
+        "sent_at": sent_at,
+        "dsn": canonical_dsn,
+        "sdk": {"name": "jchess.desktop", "version": safe_ver},
+    }
+    event_body: dict[str, Any] = {
+        "event_id": event_id,
+        "timestamp": sent_at,
+        "level": "error",
+        "platform": "other",
+        "release": f"jchess@{safe_ver}",
+        "environment": safe_bt,
+        "message": f"jchess:{fault_code}",
+        "tags": {
+            "platform": safe_plat,
+            "build_type": safe_bt,
+            "fault_code": fault_code,
+            "engine_id": safe_engine or "none",
+        },
+        "extra": {
+            "move_count": safe_moves,
+            "error_code": safe_err,
+        },
+    }
+    payload_bytes = json.dumps(event_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    item_header = json.dumps(
+        {"type": "event", "content_type": "application/json", "length": len(payload_bytes)},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    header_bytes = json.dumps(env_header, separators=(",", ":")).encode("utf-8")
+    return header_bytes + b"\n" + item_header + b"\n" + payload_bytes + b"\n"
+
+
+def cmd_sentry_send(
+    *,
+    assets_dir: str,
+    fault_code: str,
+    engine_id: str,
+    platform_tag: str,
+    app_version: str,
+    build_type: str,
+    move_count_raw: str,
+    error_code_raw: str,
+    allow_loopback_http: bool = False,
+) -> str:
+    dsn_raw = resolve_sentry_dsn(assets_dir)
+    parsed = parse_sentry_dsn(dsn_raw, allow_loopback_http=allow_loopback_http)
+    if parsed is None:
+        return "SENTRY_DISABLED"
+    now = time.time()
+    if now < _read_sentry_backoff_until():
+        return "SENTRY_BACKOFF"
+    try:
+        mc = int(move_count_raw)
+    except ValueError:
+        mc = 0
+    try:
+        ec = int(error_code_raw)
+    except ValueError:
+        ec = 0
+    envelope_url, public_key, canonical_dsn = parsed
+    envelope = build_sentry_envelope(
+        canonical_dsn=canonical_dsn,
+        fault_code=fault_code,
+        engine_id=engine_id,
+        platform_tag=platform_tag,
+        app_version=app_version,
+        build_type=build_type,
+        move_count=mc,
+        error_code=ec,
+    )
+    if envelope is None:
+        return "SENTRY_REJECTED"
+    gz_body = gzip.compress(envelope, compresslevel=6)
+    safe_ver = _sanitize_short_token(app_version, "0.1.0")
+    headers = {
+        "Content-Type": "application/x-sentry-envelope",
+        "Content-Encoding": "gzip",
+        "User-Agent": USER_AGENT,
+        "X-Sentry-Auth": (
+            f"Sentry sentry_version=7, sentry_client=jchess.desktop/{safe_ver}, "
+            f"sentry_key={public_key}"
+        ),
+    }
+    req = urllib.request.Request(envelope_url, data=gz_body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            code = getattr(resp, "status", 200)
+            if 200 <= code < 300:
+                return "SENTRY_OK"
+            return f"SENTRY_HTTP_{code}"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            retry_s = 60.0
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            if ra and ra.strip().isdigit():
+                retry_s = max(1.0, min(float(int(ra.strip())), 3600.0))
+            _write_sentry_backoff_until(now + retry_s)
+            return "SENTRY_429"
+        return f"SENTRY_HTTP_{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return "SENTRY_ERR"
 
 
 def cmd_open_github() -> None:
