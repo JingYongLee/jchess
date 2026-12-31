@@ -3442,3 +3442,28 @@ test "i18n_fan_localized_san_isolation_pgn_fallback_persistence_and_language_set
     app.update(Msg.SetLocaleOverride { loc: .None })
     assert app.active_locale() == i18n.Locale.PtBr
 }
+
+test "p0_1_play_adjudication_preserves_kbn_vs_k_and_draws_same_color_bishops" {
+    let app = BoardApp.new()
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.PassAndPlay
+    app.play.result = GameResult.Ongoing
+    // White K+B+N vs Black K after White plays Nf3 -> must remain Ongoing!
+    assert app.import_fen("4k3/8/8/8/8/8/8/4KBN1 w - - 0 1")
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.PassAndPlay
+    app.play.result = GameResult.Ongoing
+    // Tap g1 -> f3 (Knight move)
+    app.update(Msg.TapSquare { sq: chess.Square { file: 6u8, rank: 0u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 5u8, rank: 2u8 } })
+    assert app.play.result == GameResult.Ongoing
+
+    // K+B vs K+B on same-color squares after a move -> InsufficientMaterial draw!
+    assert app.import_fen("2b1k3/8/8/8/8/8/8/4KB2 w - - 0 1")
+    app.play.mode = AppMode.Playing
+    app.play.opponent = PlayOpponent.PassAndPlay
+    app.play.result = GameResult.Ongoing
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 0u8 } })
+    app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 0u8 } })
+    assert app.play.result == GameResult.Draw { reason: 6u8 }
+}

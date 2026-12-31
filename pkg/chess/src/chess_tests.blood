@@ -549,3 +549,51 @@ test "board_editor_castling_ep_and_admission_invariants" {
     let occ_orig = Position.from_fen("4k3/4n3/8/K2Pp3/8/8/8/8 w - - 0 1")?
     assert eligible_ep_squares(occ_orig).is_empty()
 }
+
+test "insufficient_material_fide_dead_positions_and_mixed_minors" {
+    // True FIDE dead positions (must return true / InsufficientMaterial)
+    let kk = Position.from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1")?
+    assert is_insufficient_material(kk)
+    assert outcome(kk) == GameOutcome.InsufficientMaterial
+
+    let kn_k = Position.from_fen("4k3/8/8/8/8/8/8/4K1N1 w - - 0 1")?
+    assert is_insufficient_material(kn_k)
+
+    let kb_k = Position.from_fen("4k3/8/8/8/8/8/8/4KB2 w - - 0 1")?
+    assert is_insufficient_material(kb_k)
+
+    // K+B vs K+B on same-colored squares (f1 = light, c8 = light)
+    let kb_kb_same = Position.from_fen("2b1k3/8/8/8/8/8/8/4KB2 w - - 0 1")?
+    assert is_insufficient_material(kb_kb_same)
+
+    // K+B+B vs K with promoted bishops all on the SAME color (f1 = light, h3 = light)
+    let kbb_same = Position.from_fen("4k3/8/8/8/8/7B/8/4KB2 w - - 0 1")?
+    assert is_insufficient_material(kbb_same)
+
+    // Sufficient material positions (MUST return false / Ongoing)
+    // P0.1: K+B+N vs K is a forced checkmate!
+    let kbn_k = Position.from_fen("4k3/8/8/8/8/8/8/4KBN1 w - - 0 1")?
+    assert !is_insufficient_material(kbn_k)
+    assert outcome(kbn_k) == GameOutcome.Ongoing
+
+    // P0.1: K+B vs K+N has legal helpmate!
+    let kb_kn = Position.from_fen("4k1n1/8/8/8/8/8/8/4KB2 w - - 0 1")?
+    assert !is_insufficient_material(kb_kn)
+    assert outcome(kb_kn) == GameOutcome.Ongoing
+
+    // K+N+N vs K has legal helpmate (not a dead position)
+    let knn_k = Position.from_fen("4k3/8/8/8/8/8/8/3NK1N1 w - - 0 1")?
+    assert !is_insufficient_material(knn_k)
+
+    // K+N vs K+N has legal helpmate
+    let kn_kn = Position.from_fen("4k1n1/8/8/8/8/8/8/4K1N1 w - - 0 1")?
+    assert !is_insufficient_material(kn_kn)
+
+    // Opposite-color bishops (f1 = light, f8 = dark)
+    let kb_kb_opp = Position.from_fen("4kb2/8/8/8/8/8/8/4KB2 w - - 0 1")?
+    assert !is_insufficient_material(kb_kb_opp)
+
+    // Two opposite-color bishops for one side (c1 = dark, f1 = light)
+    let kbb_opp = Position.from_fen("4k3/8/8/8/8/8/8/2B1KB2 w - - 0 1")?
+    assert !is_insufficient_material(kbb_opp)
+}
