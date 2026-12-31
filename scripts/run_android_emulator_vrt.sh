@@ -48,12 +48,20 @@ adb logcat -d > vrt-out/android-fold/logcat.txt || true
 # Reset display overrides immediately
 cleanup_wm
 
+ERR=0
 if [ "$GOLDEN_RC" -ne 0 ]; then
-  exit "$GOLDEN_RC"
+  echo "FAIL: JchessGoldenVrtTest exited with $GOLDEN_RC" >&2
+  ERR=1
 fi
 if [ "$FOLD_RC" -ne 0 ]; then
-  exit "$FOLD_RC"
+  echo "FAIL: JchessFoldableVrtTest exited with $FOLD_RC" >&2
+  ERR=1
 fi
 
-python3 scripts/diff_ios_vrt.py vrt-out/android-emulator --platform android-emulator --min-screens 7
-python3 scripts/diff_ios_vrt.py vrt-out/android-fold --platform android-fold --min-screens 3
+if ! python3 scripts/diff_ios_vrt.py vrt-out/android-emulator --platform android-emulator --min-screens 7; then
+  ERR=1
+fi
+if ! python3 scripts/diff_ios_vrt.py vrt-out/android-fold --platform android-fold --min-screens 3; then
+  ERR=1
+fi
+exit "$ERR"

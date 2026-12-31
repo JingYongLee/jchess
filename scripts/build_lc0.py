@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-from build_stockfish import fetch
+from engine_build_lib import fetch_verified as fetch
 
 ROOT = Path(__file__).resolve().parents[1]
 

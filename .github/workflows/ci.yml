@@ -184,7 +184,7 @@ jobs:
 
   ui-review:
     needs: [blood-verify, ios-staticlib, android-emulator-vrt]
-    if: always() && needs.blood-verify.result == 'success'
+    if: ${{ !cancelled() && needs.blood-verify.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -198,25 +198,44 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
 
-      - name: Download Linux components, L1 screens & Desktop L2 goldens
+      - name: Download required Linux VRT artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: vrt-*
+          pattern: vrt-*-linux
           path: vrt-artifacts
-        continue-on-error: true
+
+      - name: Download required Linux Desktop L2 goldens
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: vrt-linux-desktop
+          path: vrt-artifacts/vrt-linux-desktop
+
+      - name: Download Apple (macOS + iOS) VRT artifacts when available
+        if: needs.ios-staticlib.result == 'success'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: vrt-snapshots-macos
+          path: vrt-artifacts/vrt-snapshots-macos
+
+      - name: Download Android Emulator & Foldable VRT artifacts when available
+        if: needs.android-emulator-vrt.result == 'success'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: vrt-android-*
+          path: vrt-artifacts
 
       - name: Build unified 4-platform Design System review site & perceptual diff
         run: |
           set -euo pipefail
           WORK_TMP="$(mktemp -d)"
           trap 'rm -rf "$WORK_TMP"' EXIT
-          EXTRA_ARGS=()
-          if [ -d vrt-artifacts/vrt-snapshots-linux ]; then
-            EXTRA_ARGS+=(--screens vrt-artifacts/vrt-snapshots-linux)
-          fi
-          if [ -d vrt-artifacts/vrt-linux-desktop ]; then
-            EXTRA_ARGS+=(--platform-goldens "linux-desktop=vrt-artifacts/vrt-linux-desktop")
-          fi
+          EXTRA_ARGS=(
+            --require-nonempty
+            --screens vrt-artifacts/vrt-snapshots-linux
+            --platform-goldens "linux-desktop=vrt-artifacts/vrt-linux-desktop"
+            --platform-goldens "fold-l1-gpu=vrt-artifacts/vrt-fold-linux"
+            --platform-goldens "motion-l1-gpu=vrt-artifacts/vrt-motion-linux"
+          )
           if [ -d vrt-artifacts/vrt-snapshots-macos/macos-desktop ]; then
             EXTRA_ARGS+=(--platform-goldens "macos-desktop=vrt-artifacts/vrt-snapshots-macos/macos-desktop")
           fi
@@ -225,12 +244,6 @@ jobs:
           fi
           if [ -d vrt-artifacts/vrt-snapshots-macos/ios-sim ]; then
             EXTRA_ARGS+=(--platform-goldens "ios-sim=vrt-artifacts/vrt-snapshots-macos/ios-sim")
-          fi
-          if [ -d vrt-artifacts/vrt-fold-linux ]; then
-            EXTRA_ARGS+=(--platform-goldens "fold-l1-gpu=vrt-artifacts/vrt-fold-linux")
-          fi
-          if [ -d vrt-artifacts/vrt-motion-linux ]; then
-            EXTRA_ARGS+=(--platform-goldens "motion-l1-gpu=vrt-artifacts/vrt-motion-linux")
           fi
           if [ -d vrt-artifacts/vrt-android-fold ]; then
             EXTRA_ARGS+=(--platform-goldens "android-fold=vrt-artifacts/vrt-android-fold")
@@ -241,17 +254,21 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_DIR="$WORK_TMP/baseline-review"
             mkdir -p "$BASE_DIR"
-            MAIN_RUN_ID="$(gh run list --repo "${{ github.repository }}" --branch main --workflow CI --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+            BOOTSTRAP="${{ contains(github.event.pull_request.labels.*.name, 'vrt-bootstrap') }}"
+            MAIN_RUN_ID="$(gh run list --repo "${{ github.repository }}" --branch main --workflow CI --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
             if [ -n "$MAIN_RUN_ID" ]; then
-              if gh run download "$MAIN_RUN_ID" --repo "${{ github.repository }}" -n ui-review-site -D "$BASE_DIR" 2>/dev/null && [ -f "$BASE_DIR/components/manifest.jsonl" ]; then
-                EXTRA_ARGS+=(--baseline "$BASE_DIR/components" --fail-on-diff)
-                if [ -f "$BASE_DIR/screens/manifest.jsonl" ]; then
-                  EXTRA_ARGS+=(--screens-baseline "$BASE_DIR/screens")
-                fi
-                if [ "${{ contains(github.event.pull_request.labels.*.name, 'vrt-approved') }}" = "true" ]; then
-                  EXTRA_ARGS+=(--approved)
-                fi
+              gh run download "$MAIN_RUN_ID" --repo "${{ github.repository }}" -n ui-review-site -D "$BASE_DIR"
+              test -f "$BASE_DIR/components/manifest.jsonl"
+              EXTRA_ARGS+=(--baseline "$BASE_DIR/components" --fail-on-diff)
+              if [ -f "$BASE_DIR/screens/manifest.jsonl" ]; then
+                EXTRA_ARGS+=(--screens-baseline "$BASE_DIR/screens")
               fi
+              if [ "${{ contains(github.event.pull_request.labels.*.name, 'vrt-approved') }}" = "true" ]; then
+                EXTRA_ARGS+=(--approved)
+              fi
+            elif [ "$BOOTSTRAP" != "true" ]; then
+              echo "FAIL: no successful main CI baseline found for PR VRT diff (add 'vrt-bootstrap' label to bootstrap)" >&2
+              exit 1
             fi
           fi
           uv run python scripts/gen_design_site.py \
@@ -551,7 +568,7 @@ jobs:
           (yes || true) | "$SDKMGR" --licenses >/dev/null
           "$SDKMGR" "platforms;android-37.0" "build-tools;36.0.0" >/dev/null
 
-      - name: Run 8-screen Android Emulator Golden VRT (x86_64 KVM + libndk_translation)
+      - name: Run 7-screen Android Emulator + 3-posture Foldable VRT (x86_64 KVM + libndk_translation)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34

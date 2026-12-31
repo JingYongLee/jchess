@@ -1,30 +1,15 @@
 """Build the pinned offline Stockfish PIE executable (16 KiB aligned) using Android NDK."""
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
 import subprocess
-import tarfile
-import urllib.request
 from pathlib import Path
 
+from engine_build_lib import extract_tar_safe, fetch_verified
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def fetch(url: str, target: Path, checksum: str) -> None:
-    if not target.exists():
-        print(f"Downloading {url}", flush=True)
-        temporary = target.with_suffix(".download")
-        request = urllib.request.Request(url, headers={"User-Agent": "jchess-native-build/1.0"})
-        with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
-            shutil.copyfileobj(response, output)
-        temporary.replace(target)
-    with target.open("rb") as source:
-        actual = hashlib.file_digest(source, "sha256").hexdigest()
-    if actual != checksum:
-        raise ValueError(f"SHA-256 mismatch for {target}: expected {checksum}, received {actual}")
 
 
 def main() -> None:
@@ -39,13 +24,13 @@ def main() -> None:
     cache.mkdir(parents=True, exist_ok=True)
 
     archive = cache / f"{pins['commit']}.tar.gz"
-    fetch(
+    fetch_verified(
         f"https://codeload.github.com/official-stockfish/Stockfish/tar.gz/{pins['commit']}",
         archive,
         pins["source_sha256"],
     )
     network = cache / pins["network"]
-    fetch(
+    fetch_verified(
         f"https://media.githubusercontent.com/media/official-stockfish/networks/master/{pins['network']}",
         network,
         pins["network_sha256"],
@@ -66,8 +51,7 @@ def main() -> None:
         if work.exists():
             shutil.rmtree(work)
         work.mkdir()
-        with tarfile.open(archive) as tar_file:
-            tar_file.extractall(work, filter="data")
+        extract_tar_safe(archive, work)
         checkout = work / f"Stockfish-{pins['commit']}"
         src_dir = checkout / "src"
         shutil.copyfile(network, src_dir / pins["network"])

@@ -2,13 +2,12 @@
 """Build the pinned offline Berserk 14 PIE executable (16 KiB aligned) using Android NDK."""
 
 import argparse
-import hashlib
 import json
 import shutil
 import subprocess
-import tarfile
-import urllib.request
 from pathlib import Path
+
+from engine_build_lib import extract_tar_safe, fetch_verified
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,20 +17,6 @@ SOURCES = [
     "search.c", "see.c", "tb.c", "thread.c", "transposition.c", "uci.c",
     "util.c", "zobrist.c", "nn/accumulator.c", "nn/evaluate.c", "pyrrhic/tbprobe.c",
 ]
-
-
-def fetch(url: str, target: Path, checksum: str) -> None:
-    if not target.exists():
-        print(f"Downloading {url}", flush=True)
-        temporary = target.with_suffix(".download")
-        request = urllib.request.Request(url, headers={"User-Agent": "jchess-native-build/1.0"})
-        with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
-            shutil.copyfileobj(response, output)
-        temporary.replace(target)
-    with target.open("rb") as source:
-        actual = hashlib.file_digest(source, "sha256").hexdigest()
-    if actual != checksum:
-        raise ValueError(f"SHA-256 mismatch for {target}: expected {checksum}, received {actual}")
 
 
 def main() -> None:
@@ -46,13 +31,12 @@ def main() -> None:
     cache.mkdir(parents=True, exist_ok=True)
     tarball = cache / f"berserk-{pins['version']}.tar.gz"
     net_file = cache / pins["network_name"]
-    fetch(pins["url"], tarball, pins["sha256"])
-    fetch(pins["network_url"], net_file, pins["network_sha256"])
+    fetch_verified(pins["url"], tarball, pins["sha256"])
+    fetch_verified(pins["network_url"], net_file, pins["network_sha256"])
 
     src_root = cache / pins["subdir"]
     if not src_root.exists():
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(cache)
+        extract_tar_safe(tarball, cache)
 
     src_dir = src_root / "src"
     shutil.copy2(net_file, src_dir / pins["network_name"])

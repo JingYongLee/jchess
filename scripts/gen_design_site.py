@@ -517,6 +517,21 @@ def generate_site(
             shutil.copy2(png, dst_plat / png.name)
             decoded = decode_png_rgb(png)
             w, h = (decoded[0], decoded[1]) if decoded is not None else (0, 0)
+            if not check_non_blank_png(png):
+                blank_pngs.append(f"{plat_name}/{png.stem}")
+            elif plat_name == "motion-l1-gpu" and decoded is not None and w >= 5 and h > 0:
+                rgb_bytes = decoded[2]
+                tile_w = w // 5
+                tile_hashes: set[bytes] = set()
+                for t_idx in range(5):
+                    x0 = t_idx * tile_w
+                    h_slice = hashlib.sha256()
+                    for y_row in range(0, h, max(1, h // 64)):
+                        row_off = (y_row * w + x0) * 3
+                        h_slice.update(rgb_bytes[row_off : row_off + tile_w * 3])
+                    tile_hashes.add(h_slice.digest())
+                if len(tile_hashes) < 2:
+                    blank_pngs.append(f"{plat_name}/{png.stem}:static_filmstrip")
             plat_items.append(
                 {
                     "name": png.stem,
@@ -706,6 +721,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "vrt-out/review", help="Output directory for review site")
     parser.add_argument("--fail-on-diff", action="store_true", help="Exit non-zero if any perceptual 'changed' diffs or blank PNGs are found")
     parser.add_argument("--approved", action="store_true", help="Bypass --fail-on-diff (for PR label vrt-approved)")
+    parser.add_argument("--require-nonempty", action="store_true", help="Exit non-zero if required component/screen manifests are missing or empty")
     args = parser.parse_args(argv[1:])
 
     platform_dirs: dict[str, Path] = {}
@@ -726,6 +742,13 @@ def main(argv: list[str]) -> int:
         f"comp_changed={len(comp_diff['changed'])}, screen_changed={len(screens_diff['changed'])}, "
         f"minor_drift={len(comp_diff['minor_drift'])}, blank={len(blank_pngs)}, missing={len(missing_pngs)})"
     )
+    if args.require_nonempty:
+        if args.components is not None and cat["components_count"] == 0:
+            print(f"FAIL: --components ({args.components}) yielded 0 specimens", file=sys.stderr)
+            return 1
+        if args.screens is not None and int(screens_diff.get("total", 0)) == 0:
+            print(f"FAIL: --screens ({args.screens}) yielded 0 screen manifest entries", file=sys.stderr)
+            return 1
     if missing_pngs:
         print(f"FAIL: manifest references missing PNG(s): {missing_pngs[:8]}", file=sys.stderr)
         return 1

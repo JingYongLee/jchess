@@ -28,6 +28,8 @@ def sha256_file(path: Path) -> str:
 
 
 def fetch_verified(url: str, target: Path, expected_sha256: str, user_agent: str = "jchess-native-build/1.0") -> Path:
+    if not url.startswith("https://"):
+        raise ValueError(f"Refusing non-HTTPS download URL: {url}")
     if not expected_sha256:
         raise ValueError(f"Refusing unpinned download without SHA-256: {url}")
     target.parent.mkdir(parents=True, exist_ok=True)

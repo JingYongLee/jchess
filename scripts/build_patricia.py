@@ -2,29 +2,13 @@
 """Build the pinned offline Patricia PIE executable (16 KiB aligned) using Android NDK."""
 
 import argparse
-import hashlib
 import json
-import shutil
 import subprocess
-import tarfile
-import urllib.request
 from pathlib import Path
 
+from engine_build_lib import extract_tar_safe, fetch_verified
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def fetch(url: str, target: Path, checksum: str) -> None:
-    if not target.exists():
-        print(f"Downloading {url}", flush=True)
-        temporary = target.with_suffix(".download")
-        request = urllib.request.Request(url, headers={"User-Agent": "jchess-native-build/1.0"})
-        with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
-            shutil.copyfileobj(response, output)
-        temporary.replace(target)
-    with target.open("rb") as source:
-        actual = hashlib.file_digest(source, "sha256").hexdigest()
-    if actual != checksum:
-        raise ValueError(f"SHA-256 mismatch for {target}: expected {checksum}, received {actual}")
 
 
 def main() -> None:
@@ -38,12 +22,11 @@ def main() -> None:
     cache = ROOT / "build/patricia"
     cache.mkdir(parents=True, exist_ok=True)
     tarball = cache / f"patricia-{pins['version']}.tar.gz"
-    fetch(pins["url"], tarball, pins["sha256"])
+    fetch_verified(pins["url"], tarball, pins["sha256"])
 
     src_root = cache / pins["subdir"]
     if not src_root.exists():
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(cache)
+        extract_tar_safe(tarball, cache)
 
     abis = args.abi or ["arm64-v8a"]
     toolchain = args.ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
