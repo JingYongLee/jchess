@@ -49,6 +49,7 @@ pub fn index_pgn_into_ref_db(path: str, pgn: str) -> bool needs { std.sys.Fs } f
     let eco = parsed.headers.get_view("ECO") ?? ""
     let res = if parsed.result.is_empty() { "*" } else { parsed.result }
 
+    let _ = db.exec("BEGIN IMMEDIATE")?
     let params = Vec.with_capacity<bsqlite.OwnedVal>(7u64)
     params.push(text_param(w))
     params.push(text_param(b))
@@ -59,13 +60,14 @@ pub fn index_pgn_into_ref_db(path: str, pgn: str) -> bool needs { std.sys.Fs } f
     params.push(text_param(pgn))
     let _ = db.exec_params("INSERT INTO ref_games (white, black, white_elo, black_elo, eco, result, pgn) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params.view_of())?
 
-    let id_rows = db.query("SELECT MAX(id) FROM ref_games")?
+    let id_rows = db.query("SELECT last_insert_rowid()")?
     let gid = if !id_rows.is_empty() { cell_i64(id_rows, 0u64, 0u64) } else { 0i64 }
     if gid <= 0i64 {
+        let _ = db.exec("ROLLBACK")?
         return false
     }
 
-    // Index every reachable node EPD in the game tree for instant exact-position lookup
+    // Index every reachable node EPD in the game tree atomically within the same transaction
     let ni = 0u64
     while ni < parsed.tree.nodes.len() {
         let epd = parsed.tree.nodes[ni].pos.to_epd()
@@ -75,6 +77,7 @@ pub fn index_pgn_into_ref_db(path: str, pgn: str) -> bool needs { std.sys.Fs } f
         let _ = db.exec_params("INSERT INTO ref_positions (epd, game_id) VALUES (?1, ?2)", pp.view_of())?
         ni = ni + 1u64
     }
+    let _ = db.exec("COMMIT")?
     true
 }
 

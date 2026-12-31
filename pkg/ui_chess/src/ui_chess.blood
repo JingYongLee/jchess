@@ -595,6 +595,7 @@ pub struct BoardApp {
     pub locale_override: Option<i18n.Locale> = .None
     pub system_locale: i18n.Locale = i18n.Locale.En
     pub move_notation: i18n.MoveNotation = i18n.MoveNotation.Fan
+    pub next_match_seq: u64 = 1u64
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
@@ -2720,7 +2721,7 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         }
         let host_side_s = if host_is_white { "white" } else { "black" }
         let var_s = if s.play_draft.chess960 { "960:${s.play_draft.chess960_num}" } else { "std" }
-        let match_id = (s.last_tick_ns % 999_999u64) + 1u64
+        let match_id = s.allocate_match_id()
         let tc = s.play_draft.tc
         let bm_code = tc.bonus_mode.code()
         let hdl = s.safe_player_handle()
@@ -2968,6 +2969,15 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         }
         s.on_position_changed()
     }
+}
+
+/// Allocates a collision-resistant, strictly non-zero match ID combining monotonic sequence
+/// and monotonic clock entropy so consecutive or `t=0` matches never collide on `saved_games.match_id`.
+pub fn BoardApp.allocate_match_id(mut s: BoardApp) -> u64 {
+    let seq = s.next_match_seq
+    s.next_match_seq = seq + 1u64
+    let mixed = ((s.last_tick_ns ^ (seq * 2654435761u64)) & 0x00FF_FFFFu64) + (seq << 24u64)
+    if mixed == 0u64 { seq } else { mixed }
 }
 
 /// Active UI locale (`locale_override` if explicitly set, else `system_locale`).

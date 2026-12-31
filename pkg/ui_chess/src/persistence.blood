@@ -232,13 +232,18 @@ pub fn BoardApp.persist_active_match(s: BoardApp, row: storage.ActiveMatchRow) -
     false
 }
 
-/// Clears any stored active-match checkpoint row from SQLite.
+/// Clears any stored active-match checkpoint row from SQLite, acknowledging the write
+/// before clearing the in-memory `resume_match_offer` so a failed DB write never hides a resumable match.
 pub fn BoardApp.persist_clear_active_match(mut s: BoardApp) -> bool needs { std.sys.Fs } {
-    s.resume_match_offer = .None
     if s.storage_db_path is .Some(path) {
-        return storage.try_clear_active_match(path)
+        if storage.try_clear_active_match(path) {
+            s.resume_match_offer = .None
+            return true
+        }
+        return false
     }
-    false
+    s.resume_match_offer = .None
+    true
 }
 
 /// Deletes a saved game row from SQLite (triggered by `HostEffect.DeleteSavedGame`).
