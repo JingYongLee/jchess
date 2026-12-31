@@ -1,0 +1,77 @@
+namespace i18n
+
+test "locale_bcp47_endonym_and_parsing" {
+    let locs = Locale.selectable()
+    assert locs.len() == 6u64
+    let i = 0u64
+    while i < locs.len() {
+        let loc = locs[i]
+        assert !loc.bcp47().is_empty()
+        assert !loc.endonym().is_empty()
+        assert Locale.from_bcp47(loc.bcp47()) == loc
+        i = i + 1u64
+    }
+    assert Locale.from_bcp47("de_DE.UTF-8") == Locale.De
+    assert Locale.from_bcp47("pt_BR") == Locale.PtBr
+    assert Locale.from_bcp47("fr-CA") == Locale.Fr
+    assert Locale.from_bcp47("es-419") == Locale.Es
+    assert Locale.from_bcp47("it-CH") == Locale.It
+    assert Locale.from_bcp47("en-XA") == Locale.Pseudo
+    assert Locale.from_bcp47("pseudo") == Locale.Pseudo
+    assert Locale.from_bcp47("ja-JP") == Locale.En
+    assert Locale.Pseudo.bcp47() == "en-XA"
+    assert Locale.Pseudo.endonym() == "Pseudo"
+}
+
+test "cldr_plural_rules_for_tier1" {
+    assert plural_category(Locale.En, 0i64) == PluralCategory.Other
+    assert plural_category(Locale.En, 1i64) == PluralCategory.One
+    assert plural_category(Locale.En, 2i64) == PluralCategory.Other
+    assert plural_category(Locale.Fr, 0i64) == PluralCategory.One
+    assert plural_category(Locale.Fr, 1i64) == PluralCategory.One
+    assert plural_category(Locale.Fr, 2i64) == PluralCategory.Other
+    assert plural_category(Locale.PtBr, 0i64) == PluralCategory.One
+    assert plural_category(Locale.PtBr, 1i64) == PluralCategory.One
+    assert plural_category(Locale.De, 0i64) == PluralCategory.Other
+    assert plural_category(Locale.De, -1i64) == PluralCategory.One
+    let _f = PluralCategory.Few
+    let _m = PluralCategory.Many
+    assert _f != _m
+}
+
+test "all_domains_and_fmt_helpers_non_empty_across_locales" {
+    let all_locs: [Locale; 7] = [
+        Locale.En,
+        Locale.Es,
+        Locale.Fr,
+        Locale.De,
+        Locale.PtBr,
+        Locale.It,
+        Locale.Pseudo,
+    ]
+    let li = 0u64
+    while li < 7u64 {
+        let loc = all_locs[li]
+        assert !t_common(loc, CommonKey.Done).is_empty()
+        assert !t_play(loc, PlayKey.PlayGame).is_empty()
+        assert !t_analysis(loc, AnalysisKey.AnalysisBoard).is_empty()
+        assert !t_settings(loc, SettingsKey.Settings).is_empty()
+        assert !t_desktop(loc, DesktopKey.LiveBroadcasts).is_empty()
+        assert !t_chess(loc, ChessKey.BoardEditor).is_empty()
+
+        assert fmt_peer_disconnected(loc, "42").contains("42")
+        assert fmt_reconnecting_sync(loc, "15").contains("15")
+        assert fmt_all_mistakes_reviewed(loc, "3").contains("3")
+        assert fmt_analyzing_pos(loc, "4", "20").contains("20")
+        assert fmt_review_paused(loc, "2", "10", "Stopped").contains("Stopped")
+        assert fmt_chesscom_loading_month(loc, "2026-12").contains("2026-12")
+        assert fmt_follow_system_resolved(loc, "English").contains("English")
+        li = li + 1u64
+    }
+    // Verify Pseudo expansion is strictly longer than English
+    let en_done = t_common(Locale.En, CommonKey.Done)
+    let ps_done = t_common(Locale.Pseudo, CommonKey.Done)
+    assert ps_done.len() > en_done.len()
+    assert ps_done.starts_with("[")
+    assert ps_done.ends_with("!]")
+}

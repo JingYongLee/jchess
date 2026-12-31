@@ -236,7 +236,7 @@ def check_ui_glyph_coverage() -> None:
 
     # Outfit weights must cover all UI string literals; union with IBM Plex Mono checked per font.
     outfit_common = set.intersection(*(cps for name, cps in font_cps if name.startswith("outfit_")))
-    ui_pkgs = ["ui_chess", "ui_kit", "app_android", "app_desktop", "app_ios"]
+    ui_pkgs = ["i18n", "ui_chess", "ui_kit", "app_android", "app_desktop", "app_ios"]
     str_lit_re = re.compile(r'"((?:[^"\\]|\\.)*)"')
     missing: list[str] = []
     for pkg in ui_pkgs:
@@ -464,7 +464,7 @@ def check_security_and_supply_chain_invariants() -> None:
         mtext = (ROOT / mobile_pkg).read_text(encoding="utf-8")
         if ".Process" in mtext:
             fail(f"{mobile_pkg} must not request .Process capability")
-    for pure_pkg in ("chess", "engine", "masters", "openings", "assets_svg", "ui_kit", "ui_stories"):
+    for pure_pkg in ("chess", "engine", "i18n", "masters", "openings", "assets_svg", "ui_kit", "ui_stories"):
         ptext = (ROOT / "pkg" / pure_pkg / "package.blood").read_text(encoding="utf-8")
         if not re.search(r"^\s*caps:\s*\[\s*\]", ptext, flags=re.MULTILINE):
             fail(f"pkg/{pure_pkg}/package.blood must remain pure (caps: [])")
@@ -481,9 +481,24 @@ def check_security_and_supply_chain_invariants() -> None:
     print(f"OK: security & supply-chain invariants ({len(native_jsons)} native/*.json pins, AST safety, caps, AndroidManifest)")
 
 
+def check_i18n_codegen() -> None:
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/gen_i18n.py"), "--check"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        fail(res.stderr.strip() or res.stdout.strip() or "scripts/gen_i18n.py --check failed")
+    else:
+        print(res.stdout.strip())
+
+
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
     require_goldens = "--require-goldens" in sys.argv[1:]
+    check_i18n_codegen()
     check_font_face_bindings()
     check_ui_glyph_coverage()
     check_piece_svg_assets()

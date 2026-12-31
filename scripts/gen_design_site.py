@@ -125,11 +125,11 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
             rgb[dst : dst + stride] = row
             dst += stride
         else:
-            for i in range(0, stride, 4):
-                rgb[dst] = row[i]
-                rgb[dst + 1] = row[i + 1]
-                rgb[dst + 2] = row[i + 2]
-                dst += 3
+            row_rgb_len = w * 3
+            rgb[dst : dst + row_rgb_len : 3] = row[0::4]
+            rgb[dst + 1 : dst + row_rgb_len : 3] = row[1::4]
+            rgb[dst + 2 : dst + row_rgb_len : 3] = row[2::4]
+            dst += row_rgb_len
         prev = row
     return (w, h, bytes(rgb))
 
