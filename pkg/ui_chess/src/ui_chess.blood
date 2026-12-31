@@ -267,6 +267,7 @@ pub enum Msg {
     BroadcastTogglePinBoard { board_id: str }
     BroadcastTogglePinnedOnly
     BroadcastSearchChanged { query: str }
+    BroadcastSearchEdit { value: str, rev: u64, anchor: u64, caret: u64 }
     BroadcastStepRoundWindow { delta: i32 }
     RequestTablebaseQuery
     PlayTablebaseMove { index: u64 }
@@ -2245,6 +2246,9 @@ priv fn on_cursor_navigated(mut s: BoardApp) {
     }
     s.refresh_opening()
     s.refresh_chesscom_pos_cache()
+    if (s.desktop_sidebar_open && s.desktop_sidebar_tab == 0u8) || s.sheet == (SheetState.Open { kind: SheetKind.GameDatabase }) {
+        s.push_effect(HostEffect.QueryRefDb { epd: s.current_position().to_epd() })
+    }
     s.schedule_or_admit_explorer(s.input_modality == InputModality.PointerDesktop, s.last_tick_ns)
 }
 
@@ -7086,6 +7090,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.BroadcastSearchChanged { query } => {
             s.broadcast.search_query = query.clone()
+            s.broadcast.search_rev = s.broadcast.search_rev + 1u64
+        },
+        Msg.BroadcastSearchEdit { value, rev, anchor, caret } => {
+            s.broadcast.search_query = value.clone()
+            s.broadcast.search_rev = rev
+            s.broadcast.search_anchor = anchor
+            s.broadcast.search_caret = caret
         },
         Msg.BroadcastStepRoundWindow { delta } => {
             let total_r = s.broadcast.rounds.len()
@@ -8709,6 +8720,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.PlaySetStep { step } => {
+            if step == 1u8 && s.play_hub_mode == 0u8 && s.play_draft.opponent == PlayOpponent.Maia2 && !s.maia2.is_ready() {
+                return
+            }
             s.play_setup_step = step
         },
         Msg.BleRequestEnableBt => {
@@ -9796,6 +9810,7 @@ priv fn draw_desktop_split_workbench(
     _is_compact: bool,
     total_pieces: u32,
     maia_strip: str,
+    pane_w: f32,
 ) {
     let hide_top_for_play = s.play.is_active()
     let top_tab = s.desktop_top_tab
@@ -9954,7 +9969,7 @@ priv fn draw_desktop_split_workbench(
                         draw_masters_content(mut v, kit, pal, s)
                     }
                 } else if top_tab == 2u8 {
-                    let rpt_w = std.num.max(260.0f32, s.desk_inspector_w - 29.0)
+                    let rpt_w = std.num.max(220.0f32, pane_w - 29.0)
                     v.col("rpt_scroll", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                         draw_report_content(mut v, kit, pal, s, rpt_w)
                     }
@@ -11797,10 +11812,11 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                     }
 
                     // Right column: Integrated Flat Desktop Inspector OR compact Landscape 2-tab workspace
+                    let actual_insp_w = std.num.max(240.0f32, s.viewport_w - budget.left_chrome_w - board_px - 42.0f32)
                     if budget.use_split_workbench {
-                        draw_desktop_split_workbench(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip)
+                        draw_desktop_split_workbench(mut v, kit, pal, s, pos, is_compact, total_pieces, maia_strip, actual_insp_w)
                     } else if budget.use_compact_inspector {
-                        draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
+                        draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None, actual_insp_w)
                     } else {
                         v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                             draw_header_bar(mut v, kit, s, pos)
@@ -12178,7 +12194,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                 if budget.use_halfscreen_workbench {
                     // Half-Screen Pointer Desktop: 8dp hairline splitter + compact inspector filling remaining height
                     draw_halfscreen_splitter(mut v, kit, s)
-                    draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None)
+                    draw_desktop_compact_inspector(mut v, kit, pal, s, pos, .None, s.viewport_w)
                 } else if is_fold_tabletop {
                     // Tabletop Flex: fill remaining top pane height above the hinge, then explicit hinge keepout spacer, then bottom deck pane
                     let top_used_h = (side_row_h * 2.0) + board_px
@@ -13959,8 +13975,13 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         if !hide_nb_host_cta {
                             v.row("ps_go_pin", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center }) { mut v =>
                                 if s.play_setup_step == 0u8 {
-                                    let step_lbl = if s.play_hub_mode == 2u8 { "Host a Match ›" } else { "Next: Clock & Rules ›" }
-                                    draw_fill_button(mut v, kit, "btn_next_play", step_lbl, ui_kit.ButtonKind.Primary, Msg.PlaySetStep { step: 1u8 })
+                                    let maia_missing = s.play_hub_mode == 0u8 && s.play_draft.opponent == PlayOpponent.Maia2 && !s.maia2.is_ready()
+                                    if maia_missing {
+                                        draw_fill_button(mut v, kit, "btn_maia_dl_play", "Download Maia-2 Weights ›", ui_kit.ButtonKind.Secondary, Msg.RequestMaia2Download)
+                                    } else {
+                                        let step_lbl = if s.play_hub_mode == 2u8 { "Host a Match ›" } else { "Next: Clock & Rules ›" }
+                                        draw_fill_button(mut v, kit, "btn_next_play", step_lbl, ui_kit.ButtonKind.Primary, Msg.PlaySetStep { step: 1u8 })
+                                    }
                                 } else if s.play_hub_mode == 2u8 {
                                     draw_fill_button(mut v, kit, "btn_host_play", "Host Challenge", ui_kit.ButtonKind.Primary, Msg.BleHostGame)
                                 } else {

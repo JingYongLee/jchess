@@ -479,20 +479,26 @@ pub fn draw_desktop_compact_inspector(
     s: BoardApp,
     pos: chess.Position,
     fixed_h: Option<f32>,
+    pane_w: f32,
 ) {
     let hide_eval_now = s.is_analysis_suppressed()
     let top_tab = s.desktop_top_tab
+    let tight_tabs = pane_w < 400.0f32
+    let tab_active_st = if tight_tabs { kit.desk_chip_active } else { kit.desk_tab_active }
+    let tab_idle_st = if tight_tabs { kit.desk_chip_idle } else { kit.desk_tab_idle }
+    let tab_gap: f32 = if tight_tabs { 2.0 } else { 4.0 }
+    let tab_pad = if tight_tabs { ui.Insets.xy(6.0, 0.0) } else { ui.Insets.xy(10.0, 0.0) }
     v.col("desk_compact_insp", ui.Box { w: .Fill, h: if fixed_h is .Some(fh) { .Fixed(fh) } else { .Fill }, gap: 0.0, style: kit.desk_inspector }) { mut v =>
         // 0. Compact 34dp Tab Strip + Note / Move Actions
         if !hide_eval_now {
-            v.row("dci_tabs", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                v.button_styled("dci_t_eng", "Analysis", if top_tab == 0u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 0u8 })
-                v.button_styled("dci_t_exp", "Explorer", if top_tab == 1u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 1u8 })
-                v.button_styled("dci_t_rpt", "Report", if top_tab == 2u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 2u8 })
-                v.button_styled("dci_t_ann", "Notes", if top_tab == 3u8 { kit.desk_tab_active } else { kit.desk_tab_idle }, Msg.SelectDesktopTopTab { tab: 3u8 })
+            v.row("dci_tabs", ui.Box { w: .Fill, h: .Fixed(34.0), gap: tab_gap, align: .Center, pad: tab_pad }) { mut v =>
+                v.button_styled("dci_t_eng", "Analysis", if top_tab == 0u8 { tab_active_st } else { tab_idle_st }, Msg.SelectDesktopTopTab { tab: 0u8 })
+                v.button_styled("dci_t_exp", "Explorer", if top_tab == 1u8 { tab_active_st } else { tab_idle_st }, Msg.SelectDesktopTopTab { tab: 1u8 })
+                v.button_styled("dci_t_rpt", "Report", if top_tab == 2u8 { tab_active_st } else { tab_idle_st }, Msg.SelectDesktopTopTab { tab: 2u8 })
+                v.button_styled("dci_t_ann", "Notes", if top_tab == 3u8 { tab_active_st } else { tab_idle_st }, Msg.SelectDesktopTopTab { tab: 3u8 })
                 v.row("dci_tsp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
                 let has_note = !s.tree.nodes[s.tree.cursor].comment.is_empty() || !s.tree.nodes[s.tree.cursor].nags.is_empty()
-                v.button_styled("dci_note", "Note", if has_note { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.OpenMoveNote { node_id: s.tree.cursor })
+                v.button_styled("dci_note", "Note", if has_note { kit.desk_icon_btn_active } else { tab_idle_st }, Msg.OpenMoveNote { node_id: s.tree.cursor })
                 if s.tree.cursor != 0u64 {
                     draw_icon_btn(mut v, kit, s.icon_atlas, "dci_ctx", IconId.More, 26.0, 24.0, 14.0, kit.desk_dense_btn, "Move actions", "...", true, Msg.OpenMoveContext { node_id: s.tree.cursor })
                 }
@@ -569,7 +575,7 @@ pub fn draw_desktop_compact_inspector(
                 draw_masters_content(mut v, kit, pal, s)
             }
         } else if !hide_eval_now && top_tab == 2u8 {
-            let rpt_w = std.num.max(300.0f32, s.viewport_w - 28.0)
+            let rpt_w = std.num.max(220.0f32, pane_w - 28.0)
             v.scroll("dci_rpt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
                 draw_report_content(mut v, kit, pal, s, rpt_w)
             }
@@ -1152,10 +1158,35 @@ pub fn draw_desktop_broadcast_browser(mut v: ui.View<Msg>, kit: UiKit, s: BoardA
                     }
                 }
             }
-            // Level 3 filter bar: Pinned toggle + board count
+            // Level 3 filter bar: Pinned toggle + board count + player search field
             v.row("bc_fbar", ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: 6.0, align: .Center }) { mut v =>
                 v.button_styled("bc_pin_f", if s.broadcast.pinned_only { "Pinned: On" } else { "Pinned" }, if s.broadcast.pinned_only { kit.desk_chip_active } else { kit.desk_chip_idle }, Msg.BroadcastTogglePinnedOnly)
                 v.text("bc_cnt", "${s.broadcast.boards.len()} boards", kit.text_side_muted)
+            }
+            v.row("bc_srow", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 4.0, align: .Center }) { mut v =>
+                let cur_q = s.broadcast.search_query.clone()
+                let cur_rev = s.broadcast.search_rev
+                let cur_anc = s.broadcast.search_anchor
+                let cur_car = s.broadcast.search_caret
+                let f_model = ui.TextField {
+                    value: cur_q.clone(),
+                    rev: cur_rev,
+                    selection: ui.doc.Selection { anchor: cur_anc, caret: cur_car },
+                }
+                v.text_field("bc_search", "Filter players…", f_model, ui.FieldSpec { h: .Fixed(28.0), style: kit.desk_pv_alt }, |move c| {
+                    let nf = ui.TextField {
+                        value: cur_q.clone(),
+                        rev: cur_rev,
+                        selection: ui.doc.Selection { anchor: cur_anc, caret: cur_car },
+                    }
+                    let _ = nf.apply_change(c)
+                    Msg.BroadcastSearchEdit {
+                        value: nf.value,
+                        rev: nf.rev,
+                        anchor: nf.selection.anchor,
+                        caret: nf.selection.caret,
+                    }
+                })
             }
             if s.broadcast.loading_round {
                 v.text("bc_rld", "Loading round pairings...", kit.text_muted)
@@ -1198,7 +1229,7 @@ pub fn draw_desktop_broadcast_browser(mut v: ui.View<Msg>, kit: UiKit, s: BoardA
                                 }
                                 v.row("bc_bsp", ui.Box { w: .Fill, h: .Fixed(1.0) }) { _ => {} }
                                 v.text("bc_bst", row.status, kit.text_side_muted)
-                                v.button_box("bc_bp_${bi}", if is_pinned { "Unpin" } else { "Pin" }, .Hug, .Fixed(24.0), if is_pinned { kit.desk_chip_active } else { kit.desk_chip_idle }, Msg.BroadcastTogglePinBoard { board_id: row.board_id.clone() })
+                                v.button_styled("bc_bp_${bi}", if is_pinned { "Unpin" } else { "Pin" }, if is_pinned { kit.desk_chip_active } else { kit.desk_chip_idle }, Msg.BroadcastTogglePinBoard { board_id: row.board_id.clone() })
                             }
                             v.row("bc_bw", ui.Box { w: .Fill, h: .Hug, min_h: 20.0, gap: 6.0, align: .Center }) { mut v =>
                                 v.row("bc_bwg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
@@ -1272,8 +1303,8 @@ pub fn draw_desktop_game_database_body(mut v: ui.View<Msg>, kit: UiKit, s: Board
         }
     }
     v.row("db_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.button_styled("db_idx", "+ Index current game", kit.btn_default, Msg.IndexCurrentGameIntoRefDb)
-        v.button_styled("db_imp", "Paste PGN", kit.desk_tab_idle, Msg.RequestClipboardImport)
+        v.button_styled("db_idx", "+ Index game", kit.desk_chip_active, Msg.IndexCurrentGameIntoRefDb)
+        v.button_styled("db_imp", "Paste PGN", kit.desk_chip_idle, Msg.RequestClipboardImport)
     }
 }
 
@@ -1294,10 +1325,16 @@ pub fn draw_desktop_repertoire_body(mut v: ui.View<Msg>, kit: UiKit, s: BoardApp
         let lim = std.num.min(s.repertoire_cards.len(), 10u64)
         while ri < lim {
             let card = s.repertoire_cards[ri]
+            let is_drilling_card = s.active_srs_card_id > 0i64 && s.active_srs_card_id == card.id
+            let card_lbl = if is_drilling_card {
+                "${card.line_name} · ?"
+            } else {
+                "${card.line_name} · ${s.fmt_move(card.expected_san)}"
+            }
             v.row_at("rep_c", ri, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center, style: kit.desk_pv_alt }) { mut v =>
                 v.on_click(Msg.PracticeRepertoireCard { index: ri })
                 v.row("rc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("rc_t", "${card.line_name} · ${s.fmt_move(card.expected_san)}", kit.move_text)
+                    v.text("rc_t", card_lbl, kit.move_text)
                 }
                 v.text("rc_lv", "Lv.${card.srs_level}", kit.desk_eval_col)
             }

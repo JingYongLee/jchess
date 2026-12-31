@@ -4204,3 +4204,59 @@ test "slice4_uci_underpromotion_move_table_and_inactive_tab_export" {
     assert tab_app.saved_games[0u64].pgn.contains("e6")
     assert tab_app.saved_games[0u64].ply_count == 4u32
 }
+
+test "slice6_desktop_compact_ux_palette_play_guard_and_refdb_requery" {
+    // 1. Fuzzy command ranking: "an" ranks "Analyze Game (Game Report)" #1
+    let an_matches = filter_desktop_commands("an")
+    assert !an_matches.is_empty()
+    assert an_matches[0u64].id == 2u8
+
+    // 2. Game Database, Repertoire Trainer, and Endgame Tablebase are reachable via Command Palette
+    let reg = desktop_command_registry()
+    let has_db = false
+    let has_rep = false
+    let has_tb = false
+    for c in reg {
+        if c.id == 20u8 { has_db = true }
+        if c.id == 21u8 { has_rep = true }
+        if c.id == 22u8 { has_tb = true }
+    }
+    assert has_db && has_rep && has_tb
+
+    // 3. Palette command 17 closes the CommandPalette when opening the >=1280dp inline Broadcast drawer
+    let pal_app = BoardApp.new()
+    pal_app.input_modality = InputModality.PointerDesktop
+    pal_app.viewport_w = 1360.0
+    pal_app.viewport_h = 840.0
+    pal_app.open_sheet_root(SheetKind.CommandPalette)
+    execute_palette_command(mut pal_app, 17u8)
+    assert pal_app.sheet == SheetState.Closed
+    assert pal_app.desktop_sidebar_open && pal_app.desktop_sidebar_tab == 2u8
+
+    // 4. PlaySetup Step 1 blocks advancing when Maia-2 weights are missing, allows when Ready
+    let ps_app = BoardApp.new()
+    ps_app.play_hub_mode = 0u8
+    ps_app.play_draft.opponent = PlayOpponent.Maia2
+    ps_app.maia2 = Maia2State.NotInstalled
+    ps_app.play_setup_step = 0u8
+    ps_app.update(Msg.PlaySetStep { step: 1u8 })
+    assert ps_app.play_setup_step == 0u8
+    ps_app.maia2 = Maia2State.Ready { pred: .None }
+    ps_app.update(Msg.PlaySetStep { step: 1u8 })
+    assert ps_app.play_setup_step == 1u8
+
+    // 5. Navigating while Game Database sidebar is open emits HostEffect.QueryRefDb
+    let db_app = BoardApp.new()
+    assert db_app.import_pgn("1. e4 e5 *")
+    db_app.desktop_sidebar_open = true
+    db_app.desktop_sidebar_tab = 0u8
+    let _ = db_app.drain_host_effects()
+    db_app.update(Msg.StepForward)
+    let queried_db = false
+    for ef in db_app.drain_host_effects() {
+        if ef is HostEffect.QueryRefDb { .. } {
+            queried_db = true
+        }
+    }
+    assert queried_db
+}

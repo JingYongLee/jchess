@@ -44,36 +44,54 @@ pub fn desktop_command_registry() -> Vec<CommandSpec> {
     out.push(CommandSpec { id: 15u8, group: "Configure", label: "Appearance & Themes…", keywords: "dark light porcelain walnut ruby indigo pieces", keycap: "", destructive: false })
     out.push(CommandSpec { id: 16u8, group: "Configure", label: "Keyboard Shortcuts", keywords: "help keys hotkeys", keycap: "?", destructive: false })
     out.push(CommandSpec { id: 17u8, group: "Watch", label: "Live Broadcasts / Tournaments", keywords: "live broadcast tournament lichess watch gm", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 20u8, group: "Study", label: "Game Database", keywords: "database ref db pgn library", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 21u8, group: "Study", label: "Repertoire Trainer", keywords: "repertoire srs drill spaced repetition", keycap: "", destructive: false })
+    out.push(CommandSpec { id: 22u8, group: "Board", label: "Endgame Tablebase", keywords: "syzygy tablebase endgame 7-man", keycap: "", destructive: false })
     out.push(CommandSpec { id: 18u8, group: "Configure", label: "Language & Notation…", keywords: "language locale i18n notation figurine fan san deutsch espanol francais italiano portugues", keycap: "", destructive: false })
     out.push(CommandSpec { id: 19u8, group: "Configure", label: "Copy Build Info", keywords: "version build commit info debug about copy", keycap: "", destructive: false })
     out
 }
 
 /// Returns up to 12 fuzzy-matched commands sorted by descending match score.
+/// Label prefix/match strongly outranks scattered keyword matches so e.g. `"an"` ranks `"Analyze Game"` #1.
 pub fn filter_desktop_commands(query: str) -> Vec<CommandSpec> {
     let all = desktop_command_registry()
+    let q_trim = query.trim()
     let scored = Vec.new<(i32, u64)>()
     let i = 0u64
     while i < all.len() {
         let c = all[i]
-        let hay = "${c.group} ${c.label} ${c.keywords}"
-        let sc = ui_kit.fuzzy_score(query, hay)
-        if sc >= 0i32 {
-            scored.push((sc, i))
+        if q_trim.is_empty() {
+            scored.push((0i32, i))
+        } else {
+            let lbl_sc = ui_kit.fuzzy_score(q_trim, c.label)
+            let hay = "${c.group} ${c.label} ${c.keywords}"
+            let all_sc = ui_kit.fuzzy_score(q_trim, hay)
+            if lbl_sc >= 0i32 || all_sc >= 0i32 {
+                let best = if lbl_sc >= 0i32 {
+                    let bonus = if c.label.lower().starts_with(q_trim.lower()) { 400i32 } else { 200i32 }
+                    lbl_sc + bonus
+                } else {
+                    all_sc
+                }
+                scored.push((best, i))
+            }
         }
         i = i + 1u64
     }
-    // Simple insertion sort descending by score (N <= 16)
-    let a = 1u64
-    while a < scored.len() {
-        let cur = scored[a]
-        let b = a
-        while b > 0u64 && scored[b - 1u64].0 < cur.0 {
-            scored[b] = scored[b - 1u64]
-            b = b - 1u64
+    if !q_trim.is_empty() {
+        // Stable insertion sort descending by score (N <= 24)
+        let a = 1u64
+        while a < scored.len() {
+            let cur = scored[a]
+            let b = a
+            while b > 0u64 && scored[b - 1u64].0 < cur.0 {
+                scored[b] = scored[b - 1u64]
+                b = b - 1u64
+            }
+            scored[b] = cur
+            a = a + 1u64
         }
-        scored[b] = cur
-        a = a + 1u64
     }
     let lim = std.num.min(scored.len(), 12u64)
     let out = Vec.with_capacity<CommandSpec>(lim)
@@ -131,8 +149,18 @@ pub fn execute_palette_command(mut s: BoardApp, cmd_id: u8) {
         },
         16u8 => s.open_sheet_root(SheetKind.BoardActions),
         17u8 => {
+            s.close_all_sheets()
             s.open_desktop_sidebar_tab(2u8)
         },
+        20u8 => {
+            s.close_all_sheets()
+            s.open_desktop_sidebar_tab(0u8)
+        },
+        21u8 => {
+            s.close_all_sheets()
+            s.open_desktop_sidebar_tab(1u8)
+        },
+        22u8 => s.open_sheet_root(SheetKind.Tablebase),
         18u8 => {
             s.settings_category = 8u8
             s.open_sheet_root(SheetKind.Settings)
@@ -157,6 +185,9 @@ pub fn draw_desktop_command_popover(
     v.col("cm_g1", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
         if !rail_visible {
             ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_play", label: "Play Game" }, Msg.PushSheet { kind: SheetKind.PlaySetup })
+            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_db", label: "Game Database" }, Msg.PaletteRunId { id: 20u8 })
+            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_rep", label: "Repertoire Trainer" }, Msg.PaletteRunId { id: 21u8 })
+            ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_tb", label: "Endgame Tablebase" }, Msg.PushSheet { kind: SheetKind.Tablebase })
         }
         ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_rpt", label: "Analyze Game", keycap: "Ctrl+R", highlighted: true }, Msg.RunGameReview)
         ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "cm_pal", label: "Command Palette…", keycap: "Ctrl+K" }, Msg.OpenSheet { kind: SheetKind.CommandPalette })
@@ -228,17 +259,19 @@ pub fn draw_desktop_command_palette(
             }
         } else {
             let i = 0u64
+            let show_groups = s.palette_query.trim().is_empty()
             let last_group = ""
             while i < matches.len() {
                 let c = matches[i]
-                if c.group != last_group {
+                if show_groups && c.group != last_group {
                     last_group = c.group.clone()
                     v.row("pal_grp_${i}", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
                         v.text("pal_gt_${i}", c.group, kit.text_side_muted)
                     }
                 }
                 let is_sel = i == s.palette_selected
-                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "pal_it_${i}", label: c.label.clone(), keycap: c.keycap.clone(), highlighted: is_sel, destructive: c.destructive }, Msg.PaletteRunId { id: c.id })
+                let det = if !show_groups && c.keycap.is_empty() { c.group.clone() } else { "" }
+                ui_kit.menu_item_row(mut v, kit.base, ui_kit.MenuItemSpec { id: "pal_it_${i}", label: c.label.clone(), detail: det, keycap: c.keycap.clone(), highlighted: is_sel, destructive: c.destructive }, Msg.PaletteRunId { id: c.id })
                 i = i + 1u64
             }
         }
