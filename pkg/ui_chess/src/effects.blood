@@ -99,13 +99,16 @@ pub enum CrashReportConsent {
     OptedIn
 }
 
-/// One-time non-intrusive consent prompt lifecycle.
+/// Explicit diagnostics transport lifecycle state machine (separate from desired preference).
+/// Default is `Disabled` (fail-closed; never transmits unless `Active` with matching persisted grant & ack).
 @derive(Copy, Eq, Hash, Show)
-pub enum ConsentPromptPhase {
-    Idle
-    Countdown { remaining_ms: i32 }
-    Shown
-    Done
+pub enum DiagnosticsLifecycle {
+    Disabled
+    Saving
+    Starting
+    Active
+    Stopping
+    Unavailable
 }
 
 /// Fixed allowlisted fault codes for structured diagnostic events (zero freeform strings, FEN, PGN, or PII).
@@ -130,9 +133,47 @@ pub fn DiagnosticFaultCode.code(c: DiagnosticFaultCode) -> str {
     }
 }
 
+pub fn DiagnosticFaultCode.bit_index(c: DiagnosticFaultCode) -> u32 {
+    match c {
+        DiagnosticFaultCode.StorageSaveFailed => 0u32,
+        DiagnosticFaultCode.EngineTransportFault => 1u32,
+        DiagnosticFaultCode.EngineStartFailed => 2u32,
+        DiagnosticFaultCode.Maia2LoadFailed => 3u32,
+        DiagnosticFaultCode.BleProtocolError => 4u32,
+        DiagnosticFaultCode.ManualTestEvent => 5u32,
+    }
+}
+
+/// Closed typed diagnostic payload union: either a runtime fault or a release-eligible invariant code.
+@derive(Copy, Eq, Hash, Show)
+pub enum DiagnosticPayload {
+    Fault { code: DiagnosticFaultCode }
+    Invariant { code: ViolationCode }
+}
+
+pub fn DiagnosticPayload.wire_code(p: DiagnosticPayload) -> str {
+    match p {
+        DiagnosticPayload.Fault { code } => DiagnosticFaultCode.code(code),
+        DiagnosticPayload.Invariant { code } => ViolationCode.wire_id(code),
+    }
+}
+
+/// Process-session diagnostic admission budget (1 per (kind, code), >=30s cooldown, max 5 total).
+/// Preserved across backgrounding, board replacement, and consent toggles.
+@derive(Copy, Eq, Hash, Show)
+pub struct DiagnosticSessionBudget {
+    pub sent_fault_mask: u64 = 0u64
+    pub sent_inv_mask: u64 = 0u64
+    pub total_sent: u32 = 0u32
+    pub last_sent_ns: u64 = 0u64
+    pub has_sent_any: bool = false
+    pub last_inv_sample_ns: u64 = 0u64
+    pub has_sampled: bool = false
+}
+
 /// Strictly allowlisted structured diagnostic payload. Never carries FEN, PGN, handles, paths, or tokens.
 pub struct StructuredDiagnosticEvent {
-    pub fault_code: DiagnosticFaultCode
+    pub payload: DiagnosticPayload
     pub engine_id: str
     pub platform: str
     pub app_version: str
@@ -281,7 +322,6 @@ pub enum ConfirmAction {
     LeavePlayMode
     StartNewPlayGame
     DownloadOnMetered { kind: u8 }
-    CrashReportConsent
 }
 
 @derive(Copy, Eq, Show)

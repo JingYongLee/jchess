@@ -548,11 +548,26 @@ def check_build_info_codegen() -> None:
         print(res.stdout.strip())
 
 
+def check_diagnostic_codes_codegen() -> None:
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/gen_diagnostic_codes.py"), "--check"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        fail(res.stderr.strip() or res.stdout.strip() or "scripts/gen_diagnostic_codes.py --check failed")
+    else:
+        print(res.stdout.strip())
+
+
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
     require_goldens = "--require-goldens" in sys.argv[1:]
     check_i18n_codegen()
     check_build_info_codegen()
+    check_diagnostic_codes_codegen()
     check_font_face_bindings()
     check_ui_glyph_coverage()
     check_piece_svg_assets()

@@ -132,7 +132,8 @@ priv fn apply_inbound_message(mut s: IosSession, raw: str) -> bool {
     }
     if trimmed.starts_with("AUTOMATION|") {
         s.app.automation_mode = true
-        s.app.consent_prompt = ui_chess.ConsentPromptPhase.Done
+        s.app.diag_lifecycle = ui_chess.DiagnosticsLifecycle.Disabled
+        s.app.crash_reporting_active = false
         return false
     }
     if trimmed.starts_with("CRASH_CONSENT_ACK|") {
@@ -282,7 +283,7 @@ priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
                     push_outbound_effect(mut s, "CRASH_CONSENT|${en}|${gen}")
                 },
                 ui_chess.HostEffect.EmitDiagnosticEvent { event } => {
-                    let code = ui_chess.DiagnosticFaultCode.code(event.fault_code)
+                    let code = ui_chess.DiagnosticPayload.wire_code(event.payload)
                     push_outbound_effect(mut s, "DIAG_EVENT|${code}|${event.engine_id}|${event.platform}|${event.app_version}|${event.build_type}|${event.move_count}|${event.error_code}")
                 },
                 ui_chess.HostEffect.SharePgn { pgn } => push_outbound_effect(mut s, "SHARE_PGN|${pgn}"),
@@ -351,6 +352,7 @@ priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
                 ui_chess.HostEffect.ResetCustomUciOptions { .. } => {},
             }
         }
+    let _ = s.app.observe_release_invariants_if_due(s.app.last_tick_ns)
     if s.app.storage_dirty {
         let _ = s.app.flush_auto_save()
     }
@@ -499,7 +501,7 @@ pub fn jchess_ios_configure_paths(
         provide { std.sys.SystemFs } {
             let loaded_op = s.app.load_openings_from_path(op_str)
             let restored = s.app.auto_restore_from_db(db_str)
-            s.app.maybe_arm_crash_consent_prompt()
+            s.app.reconcile_diagnostics_after_bootstrap()
             loaded_op || restored
         }
     }

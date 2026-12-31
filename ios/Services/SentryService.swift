@@ -17,6 +17,11 @@ final class SentryService {
         "maia2_load_failed",
         "ble_protocol_error",
         "manual_test_event",
+        "tree_cursor_oob",
+        "game_tab_oob",
+        "review_idx_oob",
+        "sheet_stack_overflow",
+        "broadcast_live_head_oob",
     ]
 
     private static let allowedEngines: Set<String> = [
@@ -29,8 +34,9 @@ final class SentryService {
         "maia2",
     ]
 
-    private let lock = NSLock()
-    private var consentActive = false
+    private static let sharedLock = NSLock()
+    private static var consentActive = false
+    private static var activeDsn = ""
 
     private func isolatedCacheURL() -> URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -38,9 +44,18 @@ final class SentryService {
         return base.appendingPathComponent("sentry_jchess", isDirectory: true)
     }
 
-    private func purgeIsolatedCache() {
+    @discardableResult
+    private func purgeIsolatedCache() -> Bool {
         let dir = isolatedCacheURL()
-        try? FileManager.default.removeItem(at: dir)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            return true
+        }
+        do {
+            try FileManager.default.removeItem(at: dir)
+            return !FileManager.default.fileExists(atPath: dir.path)
+        } catch {
+            return false
+        }
     }
 
     private func resolveDsn() -> String {
@@ -55,38 +70,63 @@ final class SentryService {
     }
 
     private func isValidHttpsDsn(_ dsn: String) -> Bool {
-        dsn.hasPrefix("https://") && dsn.contains("@") && dsn.count <= 512
+        let t = dsn.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count <= 512, let comps = URLComponents(string: t) else { return false }
+        guard comps.scheme?.lowercased() == "https",
+              comps.password == nil,
+              comps.query == nil,
+              comps.fragment == nil,
+              let host = comps.host?.lowercased(),
+              (host == "sentry.io" || host.hasSuffix(".sentry.io")),
+              let user = comps.user,
+              !user.isEmpty,
+              user.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return false
+        }
+        let segs = comps.path.split(separator: "/")
+        return segs.count == 1 && segs[0].allSatisfy({ $0.isASCII && $0.isNumber })
     }
 
     private func isConsentActive() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return consentActive
+        Self.sharedLock.lock()
+        defer { Self.sharedLock.unlock() }
+        return Self.consentActive
     }
 
     @discardableResult
     func setConsent(enabled: Bool) -> Bool {
-        lock.lock()
+        Self.sharedLock.lock()
+        defer { Self.sharedLock.unlock() }
+
         if !enabled {
             // Close gate FIRST so any flush attempted during close() is dropped by beforeSend.
-            consentActive = false
-            lock.unlock()
+            Self.consentActive = false
+            Self.activeDsn = ""
             SentrySDK.close()
-            purgeIsolatedCache()
+            _ = purgeIsolatedCache()
             return false
         }
 
         let dsn = resolveDsn()
         guard isValidHttpsDsn(dsn) else {
-            consentActive = false
-            lock.unlock()
+            Self.consentActive = false
             return false
         }
 
-        let cacheURL = isolatedCacheURL()
-        try? FileManager.default.createDirectory(at: cacheURL, withIntermediateDirectories: true)
-        consentActive = true
-        lock.unlock()
+        if SentrySDK.isEnabled && Self.activeDsn == dsn {
+            Self.consentActive = true
+            return true
+        }
+        if SentrySDK.isEnabled && Self.activeDsn != dsn {
+            Self.consentActive = false
+            Self.activeDsn = ""
+            SentrySDK.close()
+        }
+
+        guard purgeIsolatedCache() else {
+            Self.consentActive = false
+            return false
+        }
 
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
         #if DEBUG
@@ -95,31 +135,63 @@ final class SentryService {
         let envName = "release"
         #endif
 
-        SentrySDK.start { [weak self] options in
+        let cacheURL = isolatedCacheURL()
+        SentrySDK.start { options in
             options.dsn = dsn
             options.releaseName = "jchess@\(version)"
             options.environment = envName
             options.cacheDirectoryPath = cacheURL.path
             options.sendDefaultPii = false
+            options.enableCrashHandler = false
+            options.enableWatchdogTerminationTracking = false
+            options.enableAppHangTracking = false
             options.enableAutoSessionTracking = false
             options.enableAutoBreadcrumbTracking = false
+            options.maxBreadcrumbs = 0
             options.sendClientReports = false
-            options.enableAppHangTracking = false
             options.tracesSampleRate = 0
-            options.attachStacktrace = true
+            options.attachStacktrace = false
+            options.attachScreenshot = false
+            options.attachViewHierarchy = false
             options.beforeSend = { event in
-                guard let self, self.isConsentActive() else {
+                Self.sharedLock.lock()
+                let allowed = Self.consentActive
+                Self.sharedLock.unlock()
+                guard allowed,
+                      let faultCode = event.tags?["fault_code"],
+                      Self.allowedFaults.contains(faultCode) else {
                     return nil
                 }
-                event.user = nil
-                var tags = event.tags ?? [:]
-                tags["platform"] = "ios"
-                tags["build_type"] = envName
-                event.tags = tags
-                return event
+                let rawEng = event.tags?["engine_id"] ?? "none"
+                let safeEng = (Self.allowedEngines.contains(rawEng) && !rawEng.isEmpty) ? rawEng : "none"
+                let clean = Event(level: .error)
+                clean.message = SentryMessage(formatted: "jchess:\(faultCode)")
+                clean.user = nil
+                clean.tags = [
+                    "platform": "ios",
+                    "build_type": envName,
+                    "fault_code": faultCode,
+                    "engine_id": safeEng,
+                ]
+                var safeExtra: [String: Any] = ["app_version": version]
+                if let mc = event.extra?["move_count"] as? Int {
+                    safeExtra["move_count"] = max(0, min(mc, 100000))
+                }
+                if let ec = event.extra?["error_code"] as? Int {
+                    safeExtra["error_code"] = max(-1000000, min(ec, 1000000))
+                }
+                clean.extra = safeExtra
+                return clean
             }
         }
-        return SentrySDK.isEnabled && isConsentActive()
+        guard SentrySDK.isEnabled else {
+            Self.consentActive = false
+            Self.activeDsn = ""
+            return false
+        }
+        Self.activeDsn = dsn
+        Self.consentActive = true
+        return true
     }
 
     func emitStructuredDiagnostic(

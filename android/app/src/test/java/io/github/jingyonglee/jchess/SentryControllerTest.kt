@@ -16,25 +16,45 @@ class SentryControllerTest {
         assertTrue(SentryController.isValidHttpsDsn("https://abc123@o4512695.ingest.us.sentry.io/123"))
         assertFalse(SentryController.isValidHttpsDsn(""))
         assertFalse(SentryController.isValidHttpsDsn("http://abc123@127.0.0.1:9000/123"))
+        assertFalse(SentryController.isValidHttpsDsn("https://abc123:pw@o1.ingest.sentry.io/123"))
+        assertFalse(SentryController.isValidHttpsDsn("https://abc123@o1.ingest.sentry.io/123?x=1"))
+        assertFalse(SentryController.isValidHttpsDsn("https://abc123@example.com/123"))
         assertFalse(SentryController.isValidHttpsDsn("not-a-dsn"))
     }
 
     @Test
-    fun beforeSendDropsWhenRevokedAndStripsUserWhenActive() {
-        val ev = SentryEvent().apply {
+    fun beforeSendDropsUnstructuredAndReconstructsAllowlistedOnly() {
+        val unstructured = SentryEvent().apply {
             user = User().apply {
                 id = "persistent-install-id"
                 ipAddress = "203.0.113.10"
             }
+            setExtra("secret_fen", "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
         }
         SentryController.consentActive.set(false)
-        assertNull(SentryController.sanitizeEventForPrivacy(ev))
+        assertNull(SentryController.sanitizeEventForPrivacy(unstructured))
 
         SentryController.consentActive.set(true)
         try {
-            val sanitized = SentryController.sanitizeEventForPrivacy(ev)
+            // Unstructured / automatic crash without allowlisted fault_code is dropped
+            assertNull(SentryController.sanitizeEventForPrivacy(unstructured))
+
+            // Allowlisted structured event is reconstructed cleanly without user or secret extras
+            val structured = SentryEvent().apply {
+                user = User().apply { id = "should-be-stripped" }
+                setTag("fault_code", "storage_save_failed")
+                setTag("engine_id", "/data/local/secret_engine")
+                setExtra("secret_fen", "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR")
+                setExtra("app_version", "0.1.0")
+                setExtra("move_count", 14)
+                setExtra("error_code", 2)
+            }
+            val sanitized = SentryController.sanitizeEventForPrivacy(structured)
             assertNotNull(sanitized)
             assertNull(sanitized!!.user)
+            assertNull(sanitized.getExtra("secret_fen"))
+            assertTrue(sanitized.getTag("engine_id") == "none")
+            assertTrue(sanitized.getTag("fault_code") == "storage_save_failed")
         } finally {
             SentryController.consentActive.set(false)
         }

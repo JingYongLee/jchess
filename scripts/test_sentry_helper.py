@@ -22,9 +22,15 @@ class _RecordedReq:
 
 
 class _StubSentryServer:
-    def __init__(self, status: int = 200, retry_after: str | None = None) -> None:
+    def __init__(
+        self,
+        status: int = 200,
+        retry_after: str | None = None,
+        rate_limits: str | None = None,
+    ) -> None:
         self.status = status
         self.retry_after = retry_after
+        self.rate_limits = rate_limits
         self.requests: list[_RecordedReq] = []
         outer = self
 
@@ -42,6 +48,8 @@ class _StubSentryServer:
                 self.send_response(outer.status)
                 if outer.retry_after is not None:
                     self.send_header("Retry-After", outer.retry_after)
+                if outer.rate_limits is not None:
+                    self.send_header("X-Sentry-Rate-Limits", outer.rate_limits)
                 self.end_headers()
                 self.wfile.write(b"{}")
 
@@ -74,10 +82,16 @@ def test_parse_sentry_dsn() -> None:
     assert helper.parse_sentry_dsn("http://abc123@127.0.0.1:9999/1", allow_loopback_http=True) is not None
     # Non-loopback HTTP always rejected even when allow_loopback_http=True
     assert helper.parse_sentry_dsn("http://abc123@example.com/1", allow_loopback_http=True) is None
-    # Invalid / empty DSNs
+    # Invalid / empty DSNs, bad ports, passwords, queries, fragments, non-Sentry hosts
     assert helper.parse_sentry_dsn("") is None
     assert helper.parse_sentry_dsn("https://bad_key!@o1.ingest.sentry.io/123") is None
     assert helper.parse_sentry_dsn("https://abc123@o1.ingest.sentry.io/notanumber") is None
+    assert helper.parse_sentry_dsn("https://abc123@o1.ingest.sentry.io:notaport/123") is None
+    assert helper.parse_sentry_dsn("https://abc123:secret@o1.ingest.sentry.io/123") is None
+    assert helper.parse_sentry_dsn("https://abc123@o1.ingest.sentry.io/123?foo=bar") is None
+    assert helper.parse_sentry_dsn("https://abc123@o1.ingest.sentry.io/123#frag") is None
+    assert helper.parse_sentry_dsn("https://abc123@example.com/123") is None
+    assert helper.parse_sentry_dsn("https://abc123@o1.ingest.sentry.io/123/extra") is None
 
 
 def test_allowlist_and_zero_pii_envelope() -> None:
@@ -115,9 +129,28 @@ def test_allowlist_and_zero_pii_envelope() -> None:
     assert item_hdr["type"] == "event"
     assert body["tags"]["engine_id"] == "none"
     assert body["tags"]["fault_code"] == "engine_transport_fault"
+    assert body["tags"]["platform"] == "linux"
     assert body["extra"] == {"error_code": 7, "move_count": 18}
     assert "user" not in body
     assert "alice" not in lines[2]
+
+    # Arbitrary sentinel platform/version strings are strictly normalized
+    env2 = helper.build_sentry_envelope(
+        canonical_dsn="https://k@o1.ingest.sentry.io/1",
+        fault_code="storage_save_failed",
+        engine_id="",
+        platform_tag="SENTINEL_PLAT_123",
+        app_version="SENTINEL_VER_999",
+        build_type="release",
+        move_count=1,
+        error_code=0,
+    )
+    assert env2 is not None
+    raw2 = env2.decode("utf-8")
+    assert "SENTINEL" not in raw2
+    b2 = json.loads(raw2.splitlines()[2])
+    assert b2["tags"]["platform"] == "desktop"
+    assert b2["release"] == "jchess@0.1.0"
 
 
 def test_loopback_delivery_429_backoff_and_purge() -> None:
@@ -126,8 +159,9 @@ def test_loopback_delivery_429_backoff_and_purge() -> None:
         old_dsn = os.environ.get("JCHESS_SENTRY_DSN")
         os.environ["XDG_DATA_HOME"] = tmp
         try:
-            # 1. Missing DSN -> SENTRY_DISABLED, 0 network requests
+            # 1. Missing DSN -> SENTRY_UNAVAILABLE & SENTRY_DISABLED, 0 network requests
             os.environ.pop("JCHESS_SENTRY_DSN", None)
+            assert helper.cmd_sentry_check(tmp, allow_loopback_http=True) == "SENTRY_UNAVAILABLE"
             res_dis = helper.cmd_sentry_send(
                 assets_dir=tmp,
                 fault_code="storage_save_failed",
@@ -204,6 +238,39 @@ def test_loopback_delivery_429_backoff_and_purge() -> None:
                 assert len(srv429.requests) == 1
                 assert helper.cmd_sentry_purge() == "SENTRY_PURGED"
                 assert not (Path(tmp) / "jchess" / "sentry_backoff.txt").exists()
+
+            # 4. X-Sentry-Rate-Limits on HTTP 200 enforces backoff for subsequent calls
+            with _StubSentryServer(status=200, rate_limits="90:error:key") as srv200_rl:
+                (Path(tmp) / "sentry_dsn.txt").write_text(
+                    f"http://pub999@127.0.0.1:{srv200_rl.port}/42\n",
+                    encoding="utf-8",
+                )
+                assert helper.cmd_sentry_check(tmp, allow_loopback_http=True) == "SENTRY_READY"
+                r_rl1 = helper.cmd_sentry_send(
+                    assets_dir=tmp,
+                    fault_code="storage_save_failed",
+                    engine_id="stockfish",
+                    platform_tag="Linux x86_64",
+                    app_version="0.1.0",
+                    build_type="release",
+                    move_count_raw="1",
+                    error_code_raw="1",
+                    allow_loopback_http=True,
+                )
+                assert r_rl1 == "SENTRY_OK"
+                r_rl2 = helper.cmd_sentry_send(
+                    assets_dir=tmp,
+                    fault_code="storage_save_failed",
+                    engine_id="stockfish",
+                    platform_tag="Linux x86_64",
+                    app_version="0.1.0",
+                    build_type="release",
+                    move_count_raw="1",
+                    error_code_raw="1",
+                    allow_loopback_http=True,
+                )
+                assert r_rl2 == "SENTRY_BACKOFF"
+                assert len(srv200_rl.requests) == 1
         finally:
             if old_xdg is None:
                 os.environ.pop("XDG_DATA_HOME", None)

@@ -1636,6 +1636,8 @@ def main(argv: list[str]) -> int:
     elif cmd == "maia2_infer_bits" and len(argv) >= 5:
         maia_mode = argv[5] if len(argv) >= 6 else "rapid"
         sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4], maia_mode))
+    elif cmd == "sentry_check" and len(argv) >= 3:
+        sys.stdout.write(cmd_sentry_check(argv[2]))
     elif cmd == "sentry_send" and len(argv) >= 10:
         sys.stdout.write(
             cmd_sentry_send(
@@ -1661,6 +1663,11 @@ SENTRY_ALLOWED_FAULTS = frozenset({
     "maia2_load_failed",
     "ble_protocol_error",
     "manual_test_event",
+    "tree_cursor_oob",
+    "game_tab_oob",
+    "review_idx_oob",
+    "sheet_stack_overflow",
+    "broadcast_live_head_oob",
 })
 SENTRY_ALLOWED_ENGINES = frozenset({
     "",
@@ -1672,20 +1679,45 @@ SENTRY_ALLOWED_ENGINES = frozenset({
     "maia2",
 })
 SENTRY_ALLOWED_BUILD_TYPES = frozenset({"release", "debug", "dev"})
+SENTRY_ALLOWED_PLATFORMS = frozenset({"desktop", "linux", "macos", "android", "ios"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
 
 
 def parse_sentry_dsn(dsn: str, *, allow_loopback_http: bool = False) -> tuple[str, str, str] | None:
     """Parses a Sentry DSN into `(envelope_url, public_key, canonical_dsn)` or None if invalid.
 
-    Production mode strictly requires HTTPS; `allow_loopback_http` is only for local unit tests.
+    Production mode strictly requires HTTPS on `*.sentry.io` with no password, query, or fragment;
+    `allow_loopback_http` is only for local unit tests.
     """
     raw = dsn.strip()
-    if not raw:
+    if not raw or len(raw) > 512:
         return None
     parsed = urllib.parse.urlparse(raw)
+    if parsed.password is not None or parsed.query or parsed.fragment or parsed.params:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
-    if scheme == "https":
+    if not host:
+        return None
+    if scheme == "https" and (host == "sentry.io" or host.endswith(".sentry.io")):
         pass
     elif allow_loopback_http and scheme == "http" and host in {"127.0.0.1", "localhost"}:
         pass
@@ -1694,15 +1726,22 @@ def parse_sentry_dsn(dsn: str, *, allow_loopback_http: bool = False) -> tuple[st
     public_key = (parsed.username or "").strip()
     if not public_key or not re.fullmatch(r"[A-Za-z0-9]+", public_key):
         return None
-    if not host:
+    path_parts = [seg for seg in parsed.path.split("/") if seg]
+    if len(path_parts) != 1 or not path_parts[0].isdigit():
         return None
-    project_id = parsed.path.strip("/")
-    if not project_id or not project_id.isdigit():
-        return None
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    project_id = path_parts[0]
+    netloc = f"{host}:{port}" if port else host
     envelope_url = f"{scheme}://{netloc}/api/{project_id}/envelope/"
     canonical_dsn = f"{scheme}://{public_key}@{netloc}/{project_id}"
     return envelope_url, public_key, canonical_dsn
+
+
+def cmd_sentry_check(assets_dir: str, *, allow_loopback_http: bool = False) -> str:
+    """Local readiness check (zero network traffic): validates configured Sentry DSN."""
+    dsn_raw = resolve_sentry_dsn(assets_dir)
+    if parse_sentry_dsn(dsn_raw, allow_loopback_http=allow_loopback_http) is None:
+        return "SENTRY_UNAVAILABLE"
+    return "SENTRY_READY"
 
 
 def resolve_sentry_dsn(assets_dir: str) -> str:
@@ -1751,9 +1790,51 @@ def cmd_sentry_purge() -> str:
     return "SENTRY_PURGED"
 
 
-def _sanitize_short_token(val: str, default: str = "unknown") -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._ -]", "", val.strip())[:40]
-    return cleaned if cleaned else default
+def _normalize_sentry_platform(val: str) -> str:
+    low = val.strip().lower()
+    if low in SENTRY_ALLOWED_PLATFORMS:
+        return low
+    if low.startswith("linux"):
+        return "linux"
+    if low.startswith("macos") or low.startswith("darwin"):
+        return "macos"
+    return "desktop"
+
+
+def _normalize_sentry_version(val: str) -> str:
+    t = val.strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+", t):
+        return t
+    return "0.1.0"
+
+
+def _parse_sentry_rate_limit_s(headers: Any, status_code: int) -> float:
+    """Parses Sentry `X-Sentry-Rate-Limits` (all responses) and `Retry-After` (429 fallback)."""
+    if headers is None:
+        return 60.0 if status_code == 429 else 0.0
+    max_wait = 0.0
+    rl_hdr = headers.get("X-Sentry-Rate-Limits")
+    if rl_hdr:
+        for entry in str(rl_hdr).split(","):
+            parts = [p.strip() for p in entry.split(":")]
+            if not parts or not parts[0]:
+                continue
+            try:
+                secs = float(parts[0])
+            except ValueError:
+                continue
+            cats = {c.strip().lower() for c in parts[1].split(";") if c.strip()} if len(parts) > 1 and parts[1] else set()
+            # Empty category set applies globally; otherwise check `error` / `default`
+            if not cats or "error" in cats or "default" in cats:
+                max_wait = max(max_wait, secs)
+    if max_wait > 0.0:
+        return max(1.0, min(max_wait, 3600.0))
+    if status_code == 429:
+        ra = headers.get("Retry-After")
+        if ra and str(ra).strip().isdigit():
+            return max(1.0, min(float(int(str(ra).strip())), 3600.0))
+        return 60.0
+    return 0.0
 
 
 def build_sentry_envelope(
@@ -1772,8 +1853,8 @@ def build_sentry_envelope(
         return None
     safe_engine = engine_id if engine_id in SENTRY_ALLOWED_ENGINES else ""
     safe_bt = build_type if build_type in SENTRY_ALLOWED_BUILD_TYPES else "release"
-    safe_ver = _sanitize_short_token(app_version, "0.1.0")
-    safe_plat = _sanitize_short_token(platform_tag, "desktop")
+    safe_ver = _normalize_sentry_version(app_version)
+    safe_plat = _normalize_sentry_platform(platform_tag)
     safe_moves = max(0, min(int(move_count), 100000))
     safe_err = max(-1000000, min(int(error_code), 1000000))
     event_id = uuid.uuid4().hex
@@ -1853,7 +1934,7 @@ def cmd_sentry_send(
     if envelope is None:
         return "SENTRY_REJECTED"
     gz_body = gzip.compress(envelope, compresslevel=6)
-    safe_ver = _sanitize_short_token(app_version, "0.1.0")
+    safe_ver = _normalize_sentry_version(app_version)
     headers = {
         "Content-Type": "application/x-sentry-envelope",
         "Content-Encoding": "gzip",
@@ -1863,20 +1944,22 @@ def cmd_sentry_send(
             f"sentry_key={public_key}"
         ),
     }
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     req = urllib.request.Request(envelope_url, data=gz_body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with opener.open(req, timeout=4) as resp:
             code = getattr(resp, "status", 200)
+            wait_s = _parse_sentry_rate_limit_s(getattr(resp, "headers", None), code)
+            if wait_s > 0.0:
+                _write_sentry_backoff_until(now + wait_s)
             if 200 <= code < 300:
                 return "SENTRY_OK"
             return f"SENTRY_HTTP_{code}"
     except urllib.error.HTTPError as exc:
+        wait_s = _parse_sentry_rate_limit_s(exc.headers, exc.code)
+        if wait_s > 0.0:
+            _write_sentry_backoff_until(now + wait_s)
         if exc.code == 429:
-            retry_s = 60.0
-            ra = exc.headers.get("Retry-After") if exc.headers else None
-            if ra and ra.strip().isdigit():
-                retry_s = max(1.0, min(float(int(ra.strip())), 3600.0))
-            _write_sentry_backoff_until(now + retry_s)
             return "SENTRY_429"
         return f"SENTRY_HTTP_{exc.code}"
     except (urllib.error.URLError, TimeoutError, OSError):

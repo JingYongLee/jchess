@@ -26,6 +26,44 @@ pub fn parse_invariant_mode(raw: str) -> InvariantMode {
     }
 }
 
+/// Constant-time O(1), zero-allocation release invariant probe covering ONLY the 5 audited
+/// release-eligible `ViolationCode`s. Never dereferences suspect cursors or mutates state.
+pub fn check_release_invariants_o1(s: BoardApp) -> Option<ViolationCode> {
+    if s.tree.cursor >= s.tree.nodes.len() {
+        return .Some(ViolationCode.TreeCursorOob)
+    }
+    if !s.game_tabs.is_empty() && s.active_game_tab >= s.game_tabs.len() {
+        return .Some(ViolationCode.GameTabOob)
+    }
+    if s.review_state is ReviewState.Running { queue, idx, .. } {
+        if idx > queue.len() {
+            return .Some(ViolationCode.ReviewIdxOob)
+        }
+    }
+    if s.sheet_back_stack.len() > 6u64 {
+        return .Some(ViolationCode.SheetStackOverflow)
+    }
+    match s.broadcast.session {
+        BroadcastSession.FollowingLive { live_head_node_id, .. } => {
+            if live_head_node_id >= s.tree.nodes.len() {
+                return .Some(ViolationCode.BroadcastLiveHeadOob)
+            }
+        },
+        BroadcastSession.ExploringLive { live_head_node_id, .. } => {
+            if live_head_node_id >= s.tree.nodes.len() {
+                return .Some(ViolationCode.BroadcastLiveHeadOob)
+            }
+        },
+        BroadcastSession.ViewingFinished { live_head_node_id, .. } => {
+            if live_head_node_id >= s.tree.nodes.len() {
+                return .Some(ViolationCode.BroadcastLiveHeadOob)
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
 /// Pure, side-effect-free invariant checker over `BoardApp`.
 pub fn check_invariants(s: BoardApp) -> Vec<Violation> {
     let out = Vec.new<Violation>()

@@ -1623,31 +1623,34 @@ test "verify_broadcast_stream_state_machine_proof_with_deadlock_and_mutant" {
     assert !broken.is_empty()
 }
 
-// --- SM-6 Crash-Reporting Consent & Host-Ack State Machine Proof ---
+// --- SM-6 Settings-Only Diagnostics Consent, Marker, Restart & Host-Ack Proof (deadlock: true) ---
 
 @derive(Copy, Eq, Hash, Show)
 pub struct ConsentSmState {
     pub automation: bool
     pub consent: u8          // 0=Undecided, 1=OptedOut, 2=OptedIn
-    pub prompt: u8           // 0=Idle, 1=Countdown, 2=Shown, 3=Done
-    pub persisted: bool
-    pub active: bool
-    pub gen: u8              // bounded 0..4
-    pub pending_ack_gen: u8  // 0=none, 1..4=in-flight enable gen
+    pub lifecycle: u8        // 0=Disabled, 1=Saving, 2=Starting, 3=Active, 4=Stopping, 5=Unavailable
+    pub db_row: u8           // 0=None, 1=OptedOut, 2=OptedIn
+    pub auth_marker: bool    // independent local marker file (invalidated FIRST on revoke)
+    pub dirty: bool
+    pub gen: u8              // bounded 0..3
+    pub acked_gen: u8        // 0=none, 1..3=matched enable ack
+    pub inflight_enable: u8  // 0=none, 1..3=queued enable gen
+    pub sent_ok: bool        // witness that at least one authorized send occurred
 }
 
 @derive(Copy, Eq, Hash, Show)
 pub enum ConsentSmAction {
-    ArmPrompt
-    TickExpire
-    AcceptPrompt
-    DeclinePrompt
     ToggleOn
     ToggleOff
     PersistOk
-    PersistFail
+    PersistDbFail
     HostAckEnable
+    HostAckUnavailable
+    HostAckDisabled
     HostAckStale
+    SendEvent
+    Restart
 }
 
 @derive(Copy)
@@ -1658,135 +1661,161 @@ impl verify.Model<ConsentSmState, ConsentSmAction> for ConsentSmModel {
         out.push(ConsentSmState {
             automation: false,
             consent: 0u8,
-            prompt: 0u8,
-            persisted: false,
-            active: false,
+            lifecycle: 0u8,
+            db_row: 0u8,
+            auth_marker: false,
+            dirty: false,
             gen: 0u8,
-            pending_ack_gen: 0u8,
+            acked_gen: 0u8,
+            inflight_enable: 0u8,
+            sent_ok: false,
         })
         out.push(ConsentSmState {
             automation: true,
             consent: 0u8,
-            prompt: 0u8,
-            persisted: false,
-            active: false,
+            lifecycle: 0u8,
+            db_row: 2u8,
+            auth_marker: true,
+            dirty: false,
             gen: 0u8,
-            pending_ack_gen: 0u8,
+            acked_gen: 0u8,
+            inflight_enable: 0u8,
+            sent_ok: false,
         })
     }
 
     fn actions(_m: ConsentSmModel, s: ConsentSmState, mut out: Vec<ConsentSmAction>) {
-        if s.prompt == 0u8 {
-            out.push(ConsentSmAction.ArmPrompt)
-        }
-        if s.prompt == 1u8 {
-            out.push(ConsentSmAction.TickExpire)
-        }
-        if s.prompt == 2u8 {
-            out.push(ConsentSmAction.AcceptPrompt)
-            out.push(ConsentSmAction.DeclinePrompt)
-        }
-        if s.consent != 2u8 && s.gen < 4u8 {
+        if s.consent != 2u8 && s.gen < 3u8 {
             out.push(ConsentSmAction.ToggleOn)
         }
-        if s.consent == 2u8 && s.gen < 4u8 {
+        if s.consent == 2u8 && s.gen < 3u8 {
             out.push(ConsentSmAction.ToggleOff)
         }
-        if !s.persisted && s.consent != 0u8 {
+        if s.dirty {
             out.push(ConsentSmAction.PersistOk)
-            out.push(ConsentSmAction.PersistFail)
+            out.push(ConsentSmAction.PersistDbFail)
         }
-        if s.pending_ack_gen > 0u8 {
+        if s.inflight_enable > 0u8 {
             out.push(ConsentSmAction.HostAckEnable)
+            out.push(ConsentSmAction.HostAckUnavailable)
             out.push(ConsentSmAction.HostAckStale)
         }
+        if s.lifecycle == 4u8 {
+            out.push(ConsentSmAction.HostAckDisabled)
+        }
+        if s.lifecycle == 3u8 {
+            out.push(ConsentSmAction.SendEvent)
+        }
+        // Always allow process restart so the model has zero deadlocks (deadlock: true)
+        out.push(ConsentSmAction.Restart)
     }
 
     fn step(_m: ConsentSmModel, s: ConsentSmState, a: ConsentSmAction) -> Option<ConsentSmState> {
         let n = s
         match a {
-            ConsentSmAction.ArmPrompt => {
-                if s.automation {
-                    n.prompt = 3u8
-                } else if s.consent == 0u8 && s.prompt == 0u8 {
-                    n.prompt = 1u8
-                }
-            },
-            ConsentSmAction.TickExpire => {
-                if s.automation || s.consent != 0u8 {
-                    n.prompt = 3u8
-                } else {
-                    n.prompt = 2u8
-                }
-            },
-            ConsentSmAction.AcceptPrompt => {
-                if s.automation {
-                    n.consent = 1u8
-                    n.prompt = 3u8
-                    n.active = false
-                } else {
-                    n.consent = 2u8
-                    n.prompt = 3u8
-                    n.active = false
-                    n.persisted = false
-                    if n.gen < 4u8 { n.gen = n.gen + 1u8 }
-                }
-            },
-            ConsentSmAction.DeclinePrompt => {
-                n.consent = 1u8
-                n.prompt = 3u8
-                n.active = false
-                n.persisted = false
-                if n.gen < 4u8 { n.gen = n.gen + 1u8 }
-            },
             ConsentSmAction.ToggleOn => {
                 if s.automation {
                     n.consent = 1u8
-                    n.prompt = 3u8
-                    n.active = false
+                    n.lifecycle = 0u8
+                    n.acked_gen = 0u8
+                    n.dirty = false
                 } else {
                     n.consent = 2u8
-                    n.prompt = 3u8
-                    n.active = false
-                    n.persisted = false
-                    n.gen = n.gen + 1u8
+                    n.lifecycle = 1u8
+                    n.acked_gen = 0u8
+                    n.dirty = true
+                    n.gen = s.gen + 1u8
                 }
             },
             ConsentSmAction.ToggleOff => {
                 n.consent = 1u8
-                n.prompt = 3u8
-                n.active = false
-                n.persisted = false
-                n.gen = n.gen + 1u8
+                n.lifecycle = 4u8
+                n.acked_gen = 0u8
+                n.dirty = true
+                n.gen = s.gen + 1u8
             },
             ConsentSmAction.PersistOk => {
-                n.persisted = true
-                if n.consent == 2u8 && !n.automation {
-                    n.pending_ack_gen = n.gen
+                n.dirty = false
+                if s.consent == 2u8 && !s.automation {
+                    n.db_row = 2u8
+                    n.auth_marker = true
+                    n.lifecycle = 2u8
+                    n.inflight_enable = s.gen
+                } else {
+                    n.auth_marker = false
+                    n.db_row = 1u8
                 }
             },
-            ConsentSmAction.PersistFail => {
-                if n.consent == 2u8 {
+            ConsentSmAction.PersistDbFail => {
+                if s.consent == 2u8 {
+                    // Opt-in save failure rolls back fail-closed and deletes marker
                     n.consent = 1u8
-                    n.active = false
-                    n.persisted = true
+                    n.lifecycle = 0u8
+                    n.auth_marker = false
+                    n.acked_gen = 0u8
+                    n.dirty = false
                 } else {
-                    n.persisted = true
+                    // Opt-out removes independent marker FIRST even if SQLite write fails!
+                    n.auth_marker = false
+                    n.dirty = false
                 }
             },
             ConsentSmAction.HostAckEnable => {
-                let ack_g = s.pending_ack_gen
-                n.pending_ack_gen = 0u8
-                if ack_g == s.gen && s.consent == 2u8 && s.persisted && !s.automation {
-                    n.active = true
+                let g = s.inflight_enable
+                n.inflight_enable = 0u8
+                if g == s.gen && s.consent == 2u8 && s.lifecycle == 2u8 && s.db_row == 2u8 && s.auth_marker && !s.automation {
+                    n.lifecycle = 3u8
+                    n.acked_gen = g
+                }
+            },
+            ConsentSmAction.HostAckUnavailable => {
+                let g = s.inflight_enable
+                n.inflight_enable = 0u8
+                if g == s.gen && s.consent == 2u8 {
+                    n.lifecycle = 5u8
+                    n.acked_gen = 0u8
+                }
+            },
+            ConsentSmAction.HostAckDisabled => {
+                if s.lifecycle == 4u8 && s.consent != 2u8 {
+                    n.lifecycle = 0u8
+                    n.acked_gen = 0u8
                 }
             },
             ConsentSmAction.HostAckStale => {
-                // Stale ack (gen != current gen) MUST NEVER activate reporting
-                let stale_g = if s.gen > 0u8 { s.gen - 1u8 } else { 4u8 }
-                n.pending_ack_gen = 0u8
-                if stale_g == s.gen && s.consent == 2u8 && s.persisted && !s.automation {
-                    n.active = true
+                // Stale generation ack (g != current gen) MUST NEVER activate reporting
+                let stale_g = if s.gen > 0u8 { s.gen - 1u8 } else { 3u8 }
+                if stale_g == s.gen && s.consent == 2u8 && s.lifecycle == 2u8 && s.db_row == 2u8 && s.auth_marker && !s.automation {
+                    n.lifecycle = 3u8
+                    n.acked_gen = stale_g
+                }
+            },
+            ConsentSmAction.SendEvent => {
+                if s.lifecycle == 3u8 && s.consent == 2u8 && s.acked_gen == s.gen && !s.automation {
+                    n.sent_ok = true
+                }
+            },
+            ConsentSmAction.Restart => {
+                // Process restart reloads from durable DB row + independent auth marker, resets runtime epoch/gen
+                n.lifecycle = 0u8
+                n.acked_gen = 0u8
+                n.inflight_enable = 0u8
+                n.dirty = false
+                n.gen = 0u8
+                if s.db_row == 2u8 && s.auth_marker {
+                    n.consent = 2u8
+                    if !s.automation {
+                        n.lifecycle = 2u8
+                        n.gen = 1u8
+                        n.inflight_enable = 1u8
+                    }
+                } else if s.db_row == 1u8 || (s.db_row == 2u8 && !s.auth_marker) {
+                    // Missing marker after failed opt-out DB write stays strictly OptedOut/Disabled!
+                    n.consent = 1u8
+                    n.auth_marker = false
+                } else {
+                    n.consent = 0u8
+                    n.auth_marker = false
                 }
             },
         }
@@ -1794,42 +1823,156 @@ impl verify.Model<ConsentSmState, ConsentSmAction> for ConsentSmModel {
     }
 
     fn check(_m: ConsentSmModel, s: ConsentSmState, mut broken: Vec<verify.FailureId>) {
-        // Never active unless opted in, durably persisted, and not in automation mode
-        if s.active && (s.consent != 2u8 || !s.persisted || s.automation) {
-            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("active_without_persisted_opt_in")))
+        // 1. Active implies opted in, committed DB row + independent marker, matching ack, and not automation
+        if s.lifecycle == 3u8 && (s.consent != 2u8 || s.db_row != 2u8 || !s.auth_marker || s.acked_gen == 0u8 || s.acked_gen != s.gen || s.automation) {
+            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("active_without_committed_grant_and_ack")))
         }
-        // Prompt can never be shown in automation mode or after a decision has been made
-        if s.prompt == 2u8 && (s.automation || s.consent != 0u8) {
-            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("prompt_shown_illegally")))
+        // 2. Any authorized send witness implies non-automation mode
+        if s.sent_ok && s.automation {
+            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("sent_in_automation")))
         }
-        // Prompt countdown can never be active after a decision or in automation mode
-        if s.prompt == 1u8 && (s.automation || s.consent != 0u8) {
-            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("prompt_countdown_illegally")))
+        // 3. Starting in automation mode is forbidden
+        if s.lifecycle == 2u8 && s.automation {
+            broken.push(verify.FailureId.invariant("consent_sm", verify.FailureKind.Custom("starting_in_automation")))
         }
     }
 }
 
 test "verify_crash_consent_state_machine_proof_with_negative_mutants" {
     let sp = verify.spec<ConsentSmModel, ConsentSmState, ConsentSmAction>(ConsentSmModel {})
-    let res = sp.explore(verify.ExploreOptions { deadlock: false })
+    let res = sp.explore(verify.ExploreOptions { deadlock: true })
     assert res.is_exhausted()
-    assert res.states_len() >= 15u64
+    assert res.states_len() >= 30u64
 
-    // Negative mutant 1: active=true without persisted=true MUST fail
-    let m1 = ConsentSmState { automation: false, consent: 2u8, prompt: 3u8, persisted: false, active: true, gen: 1u8, pending_ack_gen: 0u8 }
+    // Negative mutant 1: Active without auth_marker MUST fail (resurrection after failed revoke DB write)
+    let m1 = ConsentSmState { automation: false, consent: 2u8, lifecycle: 3u8, db_row: 2u8, auth_marker: false, dirty: false, gen: 1u8, acked_gen: 1u8, inflight_enable: 0u8, sent_ok: false }
     let b1 = Vec.new<verify.FailureId>()
     ConsentSmModel {}.check(m1, mut b1)
     assert !b1.is_empty()
 
-    // Negative mutant 2: active=true while opted out MUST fail
-    let m2 = ConsentSmState { automation: false, consent: 1u8, prompt: 3u8, persisted: true, active: true, gen: 2u8, pending_ack_gen: 0u8 }
+    // Negative mutant 2: Active with stale acked_gen != gen MUST fail
+    let m2 = ConsentSmState { automation: false, consent: 2u8, lifecycle: 3u8, db_row: 2u8, auth_marker: true, dirty: false, gen: 2u8, acked_gen: 1u8, inflight_enable: 0u8, sent_ok: false }
     let b2 = Vec.new<verify.FailureId>()
     ConsentSmModel {}.check(m2, mut b2)
     assert !b2.is_empty()
 
-    // Negative mutant 3: prompt shown in automation mode MUST fail
-    let m3 = ConsentSmState { automation: true, consent: 0u8, prompt: 2u8, persisted: false, active: false, gen: 0u8, pending_ack_gen: 0u8 }
+    // Negative mutant 3: Active while opted out MUST fail
+    let m3 = ConsentSmState { automation: false, consent: 1u8, lifecycle: 3u8, db_row: 1u8, auth_marker: false, dirty: false, gen: 2u8, acked_gen: 2u8, inflight_enable: 0u8, sent_ok: false }
     let b3 = Vec.new<verify.FailureId>()
     ConsentSmModel {}.check(m3, mut b3)
     assert !b3.is_empty()
+
+    // Negative mutant 4: Starting in automation mode MUST fail
+    let m4 = ConsentSmState { automation: true, consent: 2u8, lifecycle: 2u8, db_row: 2u8, auth_marker: true, dirty: false, gen: 1u8, acked_gen: 0u8, inflight_enable: 1u8, sent_ok: false }
+    let b4 = Vec.new<verify.FailureId>()
+    ConsentSmModel {}.check(m4, mut b4)
+    assert !b4.is_empty()
+}
+
+// --- SM-7 Bounded Diagnostic Session Budget Proof (deadlock: true) ---
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DiagBudgetSmState {
+    pub sent_mask: u8      // 6-bit mask of admitted distinct codes
+    pub total_sent: u8     // 0..5 session cap
+    pub cooldown_ready: bool
+    pub active: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DiagBudgetSmAction {
+    AdmitCode0
+    AdmitCode1
+    AdmitCode2
+    AdmitCode3
+    AdmitCode4
+    AdmitCode5
+    CooldownElapsed
+    ToggleActive
+}
+
+@derive(Copy)
+pub struct DiagBudgetSmModel {}
+
+impl verify.Model<DiagBudgetSmState, DiagBudgetSmAction> for DiagBudgetSmModel {
+    fn init(_m: DiagBudgetSmModel, mut out: Vec<DiagBudgetSmState>) {
+        out.push(DiagBudgetSmState { sent_mask: 0u8, total_sent: 0u8, cooldown_ready: true, active: true })
+    }
+
+    fn actions(_m: DiagBudgetSmModel, _s: DiagBudgetSmState, mut out: Vec<DiagBudgetSmAction>) {
+        out.push(DiagBudgetSmAction.AdmitCode0)
+        out.push(DiagBudgetSmAction.AdmitCode1)
+        out.push(DiagBudgetSmAction.AdmitCode2)
+        out.push(DiagBudgetSmAction.AdmitCode3)
+        out.push(DiagBudgetSmAction.AdmitCode4)
+        out.push(DiagBudgetSmAction.AdmitCode5)
+        out.push(DiagBudgetSmAction.CooldownElapsed)
+        out.push(DiagBudgetSmAction.ToggleActive)
+    }
+
+    fn step(_m: DiagBudgetSmModel, s: DiagBudgetSmState, a: DiagBudgetSmAction) -> Option<DiagBudgetSmState> {
+        let n = s
+        match a {
+            DiagBudgetSmAction.CooldownElapsed => {
+                n.cooldown_ready = true
+            },
+            DiagBudgetSmAction.ToggleActive => {
+                // Toggling active MUST NEVER reset sent_mask or total_sent!
+                n.active = !s.active
+            },
+            DiagBudgetSmAction.AdmitCode0 | DiagBudgetSmAction.AdmitCode1 | DiagBudgetSmAction.AdmitCode2 | DiagBudgetSmAction.AdmitCode3 | DiagBudgetSmAction.AdmitCode4 | DiagBudgetSmAction.AdmitCode5 => {
+                let bit: u8 = match a {
+                    DiagBudgetSmAction.AdmitCode0 => 1u8,
+                    DiagBudgetSmAction.AdmitCode1 => 2u8,
+                    DiagBudgetSmAction.AdmitCode2 => 4u8,
+                    DiagBudgetSmAction.AdmitCode3 => 8u8,
+                    DiagBudgetSmAction.AdmitCode4 => 16u8,
+                    _ => 32u8,
+                }
+                if s.active && s.cooldown_ready && s.total_sent < 5u8 && (s.sent_mask & bit) == 0u8 {
+                    n.sent_mask = s.sent_mask | bit
+                    n.total_sent = s.total_sent + 1u8
+                    n.cooldown_ready = false
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: DiagBudgetSmModel, s: DiagBudgetSmState, mut broken: Vec<verify.FailureId>) {
+        if s.total_sent > 5u8 {
+            broken.push(verify.FailureId.invariant("diag_budget_sm", verify.FailureKind.Custom("exceeded_session_cap")))
+        }
+        // Popcount of sent_mask must always equal total_sent (no duplicate admission, no reset)
+        let pc = 0u8
+        let b = 0u8
+        while b < 6u8 {
+            if (s.sent_mask & (1u8 << b)) != 0u8 {
+                pc = pc + 1u8
+            }
+            b = b + 1u8
+        }
+        if pc != s.total_sent {
+            broken.push(verify.FailureId.invariant("diag_budget_sm", verify.FailureKind.Custom("mask_count_mismatch")))
+        }
+    }
+}
+
+test "verify_diag_budget_state_machine_proof_with_negative_mutants" {
+    let sp = verify.spec<DiagBudgetSmModel, DiagBudgetSmState, DiagBudgetSmAction>(DiagBudgetSmModel {})
+    let res = sp.explore(verify.ExploreOptions { deadlock: true })
+    assert res.is_exhausted()
+    assert res.states_len() >= 64u64
+
+    // Negative mutant 1: total_sent > 5 MUST fail
+    let m1 = DiagBudgetSmState { sent_mask: 63u8, total_sent: 6u8, cooldown_ready: false, active: true }
+    let b1 = Vec.new<verify.FailureId>()
+    DiagBudgetSmModel {}.check(m1, mut b1)
+    assert !b1.is_empty()
+
+    // Negative mutant 2: duplicate admission (total_sent > popcount) MUST fail
+    let m2 = DiagBudgetSmState { sent_mask: 1u8, total_sent: 2u8, cooldown_ready: false, active: true }
+    let b2 = Vec.new<verify.FailureId>()
+    DiagBudgetSmModel {}.check(m2, mut b2)
+    assert !b2.is_empty()
 }

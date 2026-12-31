@@ -3887,99 +3887,102 @@ test "board_display_options_defaults_toggles_square_style_and_persistence" {
 }
 
 test "crash_reporting_consent_lifecycle_and_fail_closed_guards" {
-    // 1. Default state is Undecided, fail-closed, never emits diagnostic events
+    // 1. Default state is Undecided / Disabled, fail-closed, never opens a blocking prompt or emits events
     let app = BoardApp.new()
     assert app.crash_consent == CrashReportConsent.Undecided
-    assert app.consent_prompt == ConsentPromptPhase.Idle
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Disabled
     assert !app.crash_reporting_active
+    assert app.confirm_dialog == ConfirmDialogState.None
+    app.reconcile_diagnostics_after_bootstrap()
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Disabled
+    assert app.drain_host_effects().is_empty()
     app.emit_structured_diagnostic(DiagnosticFaultCode.StorageSaveFailed, 1i32)
     assert app.drain_host_effects().is_empty()
 
-    // 2. Deferred 2.5s prompt wakes Choreographer during countdown and opens ConfirmAction.CrashReportConsent
-    app.maybe_arm_crash_consent_prompt()
-    assert app.consent_prompt == (ConsentPromptPhase.Countdown { remaining_ms: 2500i32 })
-    let flags_counting = compute_android_host_flags(app, AndroidHostInputs { engine_active: false, review_active: false, scene_wants_frame: false })
-    assert flags_counting.wants_frame
-    assert !app.tick_crash_consent_prompt(1500i64)
-    assert app.confirm_dialog == ConfirmDialogState.None
-    assert app.tick_crash_consent_prompt(1000i64)
-    assert app.consent_prompt == ConsentPromptPhase.Shown
-    assert app.confirm_dialog == (ConfirmDialogState.Pending { action: ConfirmAction.CrashReportConsent })
-    let flags_shown = compute_android_host_flags(app, AndroidHostInputs { engine_active: false, review_active: false, scene_wants_frame: false })
-    assert !flags_shown.wants_frame
-    assert flags_shown.wants_back
-
-    // 3. Dismissing via ConfirmDismiss permanently opts out and never re-prompts
-    app.update(Msg.ConfirmDismiss)
-    assert app.crash_consent == CrashReportConsent.OptedOut
-    assert app.consent_prompt == ConsentPromptPhase.Done
-    assert !app.crash_reporting_active
-    let dis_effs = app.drain_host_effects()
-    assert dis_effs.len() == 1u64
-    assert dis_effs[0u64] is HostEffect.SetCrashReporting { enabled: false, .. }
-    app.maybe_arm_crash_consent_prompt()
-    assert app.consent_prompt == ConsentPromptPhase.Done
-
-    // 4. Opting in requires durable persistence + matching generation ack before emitting diagnostics
+    // 2. Opting in enters Saving (not Active) and does NOT emit SetCrashReporting until persisted
     app.update(Msg.ToggleCrashReporting)
     assert app.crash_consent == CrashReportConsent.OptedIn
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Saving
     assert app.crash_consent_dirty
     assert !app.crash_consent_persisted
     assert !app.crash_reporting_active
     assert app.drain_host_effects().is_empty()
     let opt_gen = app.crash_consent_gen
-    // Ack before durable persistence MUST NOT activate reporting
+    // Ack before durable persistence / Starting MUST NOT activate reporting
     app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
     assert !app.crash_reporting_active
-    // Simulate durable persistence complete
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Saving
+
+    // 3. Simulate durable persistence + Starting transition
     app.crash_consent_persisted = true
     app.crash_consent_dirty = false
+    app.diag_lifecycle = DiagnosticsLifecycle.Starting
     // Stale generation ack MUST NOT activate reporting
     app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen - 1u64 })
     assert !app.crash_reporting_active
-    // Matching generation ack activates reporting
-    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
-    assert app.crash_reporting_active
+    // Matching generation negative ack transitions to Unavailable (truthful status)
+    app.update(Msg.CrashReportingAck { enabled: false, gen: opt_gen })
+    assert !app.crash_reporting_active
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Unavailable
+    assert app.diagnostics_status_label() == "Unavailable"
 
-    // 5. Structured diagnostic event allowlists engine ID and strips custom paths
+    // Retry opt-in after withdrawal -> Starting -> matching positive ack activates reporting
+    app.update(Msg.ToggleCrashReporting)
+    assert app.crash_consent == CrashReportConsent.OptedOut
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Stopping
+    let _ = app.drain_host_effects()
+    app.update(Msg.ToggleCrashReporting)
+    let opt_gen2 = app.crash_consent_gen
+    app.crash_consent_persisted = true
+    app.crash_consent_dirty = false
+    app.diag_lifecycle = DiagnosticsLifecycle.Starting
+    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen2 })
+    assert app.crash_reporting_active
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Active
+    assert app.crash_consent_acked_gen == opt_gen2
+
+    // 4. Structured diagnostic event allowlists engine ID and strips custom paths
     app.active_engine_id = "/home/user/secret/custom_engine"
     app.emit_structured_diagnostic(DiagnosticFaultCode.EngineTransportFault, 42i32)
     let diag_effs = app.drain_host_effects()
     assert diag_effs.len() == 1u64
     assert diag_effs[0u64] is HostEffect.EmitDiagnosticEvent { event } && event.engine_id == "" && event.error_code == 42i32
 
-    // 6. Opting out immediately clears active flag before ack and blocks further diagnostics
+    // 5. Opting out immediately enters Stopping, clears active flag, emits disable before ack, and blocks late acks
     app.update(Msg.ToggleCrashReporting)
     assert app.crash_consent == CrashReportConsent.OptedOut
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Stopping
     assert !app.crash_reporting_active
     let rev_effs = app.drain_host_effects()
     assert rev_effs.len() == 1u64
     assert rev_effs[0u64] is HostEffect.SetCrashReporting { enabled: false, .. }
-    // Late ack from previous opt-in gen MUST NOT re-activate reporting
-    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
+    app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen2 })
     assert !app.crash_reporting_active
+    app.update(Msg.CrashReportingAck { enabled: false, gen: app.crash_consent_gen })
+    assert app.diag_lifecycle == DiagnosticsLifecycle.Disabled
 
-    // 7. Automation mode & VRT preset suppress prompt and opt-in (mirrors Android blood_android_open)
+    // 6. Automation mode & VRT preset suppress opt-in and startup reconciliation
     let auto_app = BoardApp.new()
     auto_app.automation_mode = true
-    auto_app.maybe_arm_crash_consent_prompt()
-    assert auto_app.consent_prompt == ConsentPromptPhase.Done
-    assert !auto_app.tick_crash_consent_prompt(5000i64)
-    assert auto_app.confirm_dialog == ConfirmDialogState.None
+    auto_app.crash_consent = CrashReportConsent.OptedIn
+    auto_app.crash_consent_persisted = true
+    auto_app.reconcile_diagnostics_after_bootstrap()
+    assert auto_app.diag_lifecycle == DiagnosticsLifecycle.Disabled
+    assert auto_app.drain_host_effects().is_empty()
     auto_app.update(Msg.ToggleCrashReporting)
     assert auto_app.crash_consent == CrashReportConsent.OptedOut
     assert !auto_app.crash_reporting_active
 
     let vrt_app = BoardApp.new()
     assert apply_vrt_preset(mut vrt_app, false, "analysis_dark")
-    vrt_app.maybe_arm_crash_consent_prompt()
     assert vrt_app.automation_mode
-    assert vrt_app.consent_prompt == ConsentPromptPhase.Done
+    assert vrt_app.diag_lifecycle == DiagnosticsLifecycle.Disabled
 
-    // 8. AppSnapshot round-trip NEVER restores crash reporting consent or active state
+    // 7. AppSnapshot round-trip NEVER restores crash reporting consent or active state
     let snap_bytes = app.encode_snapshot()
     let restored = BoardApp.restore_snapshot(snap_bytes.view_of())
     assert restored.crash_consent == CrashReportConsent.Undecided
+    assert restored.diag_lifecycle == DiagnosticsLifecycle.Disabled
     assert !restored.crash_reporting_active
 }
 
@@ -4565,4 +4568,58 @@ test "byo_phase2_dynamic_uci_options_inspector_state" {
     assert !mob.uci_opt_expanded
     mob.update(Msg.SetCustomUciOption { engine_id: "stockfish", name: "Ponder", value: "true" })
     assert mob.count_uci_option_overrides("stockfish") == 0u64
+}
+
+test "diagnostic_invariant_reporter_36000_frame_60hz_flood_and_session_cap" {
+    // 1. Single persistent violation over 36,000 frames at 60 Hz (10 minutes) MUST admit at most ONCE
+    let app = BoardApp.new()
+    app.crash_consent = CrashReportConsent.OptedIn
+    app.crash_consent_persisted = true
+    app.diag_lifecycle = DiagnosticsLifecycle.Active
+    app.crash_consent_gen = 1u64
+    app.crash_consent_acked_gen = 1u64
+    app.crash_reporting_active = true
+    app.tree.cursor = 999u64 // persistent TreeCursorOob
+
+    let admitted_single = 0u32
+    let frame = 0u64
+    while frame < 36_000u64 {
+        let now_ns = frame * 16_666_667u64
+        if app.observe_release_invariants_if_due(now_ns) {
+            admitted_single = admitted_single + 1u32
+        }
+        frame = frame + 1u64
+    }
+    assert admitted_single == 1u32
+    assert app.diag_budget.total_sent == 1u32
+    let effs1 = app.drain_host_effects()
+    assert effs1.len() == 1u64
+
+    // 2. Mixed violations + faults across a session with >=30s spacing MUST cap at 5 total
+    // and survive consent toggle off -> on without resetting the session budget!
+    let app2 = BoardApp.new()
+    app2.crash_consent = CrashReportConsent.OptedIn
+    app2.crash_consent_persisted = true
+    app2.diag_lifecycle = DiagnosticsLifecycle.Active
+    app2.crash_consent_gen = 1u64
+    app2.crash_consent_acked_gen = 1u64
+    app2.crash_reporting_active = true
+
+    // Local-only invariant is NEVER admitted in release
+    assert !app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.FoldHingeOob }, 0i32, 0u64)
+    // First release-eligible invariant admitted at t=0
+    assert app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.TreeCursorOob }, 0i32, 0u64)
+    // Second distinct invariant within 30s cooldown is rejected
+    assert !app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.GameTabOob }, 0i32, 10_000_000_000u64)
+    // After 30s, admit 4 more distinct codes -> reaches session cap of 5
+    assert app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.GameTabOob }, 0i32, 31_000_000_000u64)
+    assert app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.ReviewIdxOob }, 0i32, 62_000_000_000u64)
+    assert app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.SheetStackOverflow }, 0i32, 93_000_000_000u64)
+    assert app2.admit_structured_diagnostic(DiagnosticPayload.Fault { code: DiagnosticFaultCode.StorageSaveFailed }, 1i32, 124_000_000_000u64)
+    assert app2.diag_budget.total_sent == 5u32
+    // 6th distinct event after cooldown MUST be dropped by session cap
+    assert !app2.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: ViolationCode.BroadcastLiveHeadOob }, 0i32, 180_000_000_000u64)
+    // Toggling consent off -> on does NOT reset session budget
+    app2.set_crash_consent_opted_out()
+    assert app2.diag_budget.total_sent == 5u32
 }

@@ -278,35 +278,94 @@ pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Loads the authoritative installation-scoped crash-reporting consent from `app_prefs`,
-/// independent of `session_state` (works on first launch before any game exists).
-pub fn BoardApp.load_crash_consent_from_db(mut s: BoardApp, db_path: str) needs { std.sys.Fs } {
-    if db_path.is_empty() {
-        return
-    }
-    match storage.try_load_app_pref(db_path, "crash_reporting_consent") {
-        .Some(v) => {
-            if v == "opted_in" {
-                s.crash_consent = CrashReportConsent.OptedIn
-                s.consent_prompt = ConsentPromptPhase.Done
-                s.crash_consent_persisted = true
-                if !s.automation_mode {
-                    s.crash_consent_gen = s.crash_consent_gen + 1u64
-                    s.push_effect(HostEffect.SetCrashReporting { enabled: true, gen: s.crash_consent_gen })
-                }
-            } else if v == "opted_out" {
-                s.crash_consent = CrashReportConsent.OptedOut
-                s.consent_prompt = ConsentPromptPhase.Done
-                s.crash_consent_persisted = true
-                s.crash_reporting_active = false
-            }
-        },
-        .None => {},
+priv fn diag_auth_marker_path(db_path: str) -> str {
+    "${db_path}.diag_auth"
+}
+
+priv fn read_diag_auth_marker(db_path: str) -> bool needs { std.sys.Fs } {
+    let mp = diag_auth_marker_path(db_path)
+    let raw = try { std.sys.Fs.read_text(mp)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "missing" }
+    raw.trim() == "v2:opted_in"
+}
+
+priv fn write_diag_auth_marker(db_path: str) -> bool needs { std.sys.Fs } {
+    let mp = diag_auth_marker_path(db_path)
+    let payload = std.bytes.of_str("v2:opted_in\n")
+    try {
+        std.sys.Fs.write(mp, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
 }
 
-/// Immediately persists the current `crash_consent` choice to `app_prefs` (never debounced).
-/// Returns `true` if committed to SQLite or when running without a configured DB path.
+priv fn remove_diag_auth_marker(db_path: str) -> bool needs { std.sys.Fs } {
+    let mp = diag_auth_marker_path(db_path)
+    let ex = try { std.sys.Fs.exists(mp)? } catch { std.sys.IoError { .. } => false }
+    if !ex {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(mp)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Loads the authoritative installation-scoped diagnostics preference from `app_prefs` +
+/// independent authorization marker into `DiagnosticsLifecycle.Disabled` (never emits startup
+/// effects before `automation_mode` and build identity are resolved).
+pub fn BoardApp.load_crash_consent_from_db(mut s: BoardApp, db_path: str) needs { std.sys.Fs } {
+    s.diag_lifecycle = DiagnosticsLifecycle.Disabled
+    s.crash_reporting_active = false
+    s.crash_consent_acked_gen = 0u64
+    s.diag_save_warning = ""
+    if db_path.is_empty() {
+        s.crash_consent = CrashReportConsent.Undecided
+        s.crash_consent_persisted = false
+        return
+    }
+    match storage.try_load_app_pref(db_path, "crash_reporting_consent_v2") {
+        .Some(v) => {
+            if v == "opted_in" && read_diag_auth_marker(db_path) {
+                s.crash_consent = CrashReportConsent.OptedIn
+                s.crash_consent_persisted = true
+            } else if v == "opted_out" {
+                let _ = remove_diag_auth_marker(db_path)
+                s.crash_consent = CrashReportConsent.OptedOut
+                s.crash_consent_persisted = true
+            } else {
+                // Missing/mismatched marker or corrupt value: fail closed to OptedOut.
+                let _ = remove_diag_auth_marker(db_path)
+                s.crash_consent = CrashReportConsent.OptedOut
+                s.crash_consent_persisted = false
+            }
+        },
+        .None => {
+            // Preserve legacy opt-outs; require fresh explicit opt-in for v2 scope.
+            let _ = remove_diag_auth_marker(db_path)
+            match storage.try_load_app_pref(db_path, "crash_reporting_consent") {
+                .Some(lv) => {
+                    if lv == "opted_out" {
+                        s.crash_consent = CrashReportConsent.OptedOut
+                        s.crash_consent_persisted = true
+                    } else {
+                        s.crash_consent = CrashReportConsent.Undecided
+                        s.crash_consent_persisted = false
+                    }
+                },
+                .None => {
+                    s.crash_consent = CrashReportConsent.Undecided
+                    s.crash_consent_persisted = false
+                },
+            }
+        },
+    }
+}
+
+/// Immediately persists the current `crash_consent` choice to SQLite + independent auth marker.
+/// A missing DB path NEVER grants durable opt-in authorization.
 pub fn BoardApp.persist_crash_consent_to_db(mut s: BoardApp) -> bool needs { std.sys.Fs } {
     let val = match s.crash_consent {
         CrashReportConsent.OptedIn => "opted_in",
@@ -314,21 +373,45 @@ pub fn BoardApp.persist_crash_consent_to_db(mut s: BoardApp) -> bool needs { std
         CrashReportConsent.Undecided => "undecided",
     }
     if s.storage_db_path is .Some(path) {
-        let ok = storage.try_save_app_pref(path, "crash_reporting_consent", val)
-        if ok {
+        if s.crash_consent == CrashReportConsent.OptedIn {
+            let db_ok = storage.try_save_app_pref(path, "crash_reporting_consent_v2", val)
+            let mk_ok = if db_ok { write_diag_auth_marker(path) } else { false }
+            if db_ok && mk_ok {
+                s.crash_consent_persisted = true
+                s.crash_consent_dirty = false
+                s.diag_save_warning = ""
+                return true
+            }
+            let _ = remove_diag_auth_marker(path)
+            s.crash_consent_persisted = false
+            return false
+        }
+        // Withdrawal: invalidate local auth marker FIRST so a failed SQLite write cannot resurrect opt-in!
+        let mk_rm = remove_diag_auth_marker(path)
+        let db_ok = storage.try_save_app_pref(path, "crash_reporting_consent_v2", val)
+        if mk_rm && db_ok {
             s.crash_consent_persisted = true
             s.crash_consent_dirty = false
+            s.diag_save_warning = ""
+            return true
         }
-        return ok
+        s.crash_consent_persisted = false
+        s.diag_save_warning = "Preference could not be saved; diagnostics stay off."
+        return false
+    }
+    // No configured DB: never authorize opt-in without durable storage.
+    if s.crash_consent == CrashReportConsent.OptedIn {
+        s.crash_consent_persisted = false
+        return false
     }
     s.crash_consent_persisted = true
     s.crash_consent_dirty = false
     true
 }
 
-/// Immediately flushes any pending crash-reporting consent change to SQLite.
-/// If opt-in persistence succeeds (and not in automation mode), emits `HostEffect.SetCrashReporting { enabled: true }`.
-/// If opt-in persistence fails, rolls back fail-closed to `OptedOut` so reporting never activates unpersisted.
+/// Immediately flushes any pending diagnostics consent change to SQLite + local auth marker.
+/// Only a committed v2 opt-in (outside automation mode) transitions to `Starting` and emits
+/// `HostEffect.SetCrashReporting { enabled: true }`.
 pub fn BoardApp.flush_crash_consent(mut s: BoardApp) -> bool needs { std.sys.Fs } {
     if !s.crash_consent_dirty {
         return false
@@ -336,16 +419,22 @@ pub fn BoardApp.flush_crash_consent(mut s: BoardApp) -> bool needs { std.sys.Fs 
     let ok = s.persist_crash_consent_to_db()
     if ok {
         if s.crash_consent == CrashReportConsent.OptedIn && !s.automation_mode {
+            s.diag_lifecycle = DiagnosticsLifecycle.Starting
             s.push_effect(HostEffect.SetCrashReporting { enabled: true, gen: s.crash_consent_gen })
         }
         return true
     }
     if s.crash_consent == CrashReportConsent.OptedIn {
         s.crash_consent = CrashReportConsent.OptedOut
+        s.diag_lifecycle = DiagnosticsLifecycle.Disabled
         s.crash_reporting_active = false
         s.crash_consent_dirty = false
+        s.diag_save_warning = "Could not save diagnostics preference."
         s.save_status = SaveStatus.Failed { reason: "Local save failed" }
         s.diag_trace.record("consent", "persist failed; rolled back to opted_out")
+    } else {
+        s.save_status = SaveStatus.Failed { reason: "Local save failed" }
+        s.diag_trace.record("consent", "opt-out persist failed; marker removed and session kept off")
     }
     false
 }

@@ -5,7 +5,7 @@ A cross-platform chess analysis & play workbench written in **[Blood](https://gi
 ![JChess Desktop & Mobile Workbench](docs/hero_workbench.png)
 
 > **Live 5-Section Design System & VRT Review Site (CI-deployed to GitHub Pages):**
-> [Foundations](https://jingyonglee.github.io/jchess/#foundations) · [Components (60)](https://jingyonglee.github.io/jchess/#components) · [Screens (175)](https://jingyonglee.github.io/jchess/#screens) · [Platform Goldens (62)](https://jingyonglee.github.io/jchess/#platforms) · [Visual Diff](https://jingyonglee.github.io/jchess/#diff) · [Full 175-State Catalog](docs/UI_STATES_CATALOG.md)
+> [Foundations](https://jingyonglee.github.io/jchess/#foundations) · [Components (60)](https://jingyonglee.github.io/jchess/#components) · [Screens (178)](https://jingyonglee.github.io/jchess/#screens) · [Platform Goldens (62)](https://jingyonglee.github.io/jchess/#platforms) · [Visual Diff](https://jingyonglee.github.io/jchess/#diff) · [Full 178-State Catalog](docs/UI_STATES_CATALOG.md)
 > *(The Platform Goldens gallery combines 4-platform CI captures with 28 L1 foldable/motion entries; physical-phone captures are not published on GitHub Pages.)*
 
 | Target | Host Surface | Packaging / Artifact |
@@ -60,7 +60,7 @@ pkg/
 ├── ui_kit/         # Chess-agnostic Atomic Design system (5 ChromeThemes, WCAG 2.1 tokens, 6 primitives, overlays, legacy i18n bridge)
 ├── ui_stories/     # Platform-agnostic component story registry (caps: [], depends only on ui + ui_kit)
 ├── ui_chess/       # Shared BoardApp state machine, ActionCaps, PeerPresence, mobile/foldable & desktop workbench, verify proofs
-├── ui_harness/     # 175-state headless GPU VRT harness, same-scene component exporter & E2E/a11y tests
+├── ui_harness/     # 178-state headless GPU VRT harness, same-scene component exporter & E2E/a11y tests
 ├── vrt_render/     # Pure-Blood board rasterizer, PNG & animated GIF89a LZW encoder
 ├── app_desktop/    # Linux (Wayland/X11 + wgpu-native) & macOS (Metal) desktop host
 ├── app_storybook/  # Native interactive Desktop Storybook runner with live controls & deep links
@@ -72,14 +72,15 @@ pkg/
 
 ## Documentation
 
-- **[docs/UI_STATES_CATALOG.md](docs/UI_STATES_CATALOG.md)** — Auto-generated 175-state GPU VRT catalog across 9 viewport presets
+- **[PRIVACY.md](PRIVACY.md)** — Privacy policy for strictly opt-in structured diagnostics and optional chess-network features
+- **[docs/UI_STATES_CATALOG.md](docs/UI_STATES_CATALOG.md)** — Auto-generated 178-state GPU VRT catalog across 9 viewport presets
 - **[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)** — `pkg/ui_kit`, `pkg/ui_stories`, `pkg/app_storybook`, canonical `S0–S4` surfaces, and WCAG 2.1 tokens
 - **[docs/DESKTOP_SPEC.md](docs/DESKTOP_SPEC.md)** — 5-class responsive Desktop workbench, `S0–S4` desktop surface routing, shortcuts, and packaging
 - **[docs/QA_FLOWS_INVENTORY.md](docs/QA_FLOWS_INVENTORY.md)** — Repeatable QA flows (Desktop, Mobile, Foldable, BLE, Engines, Storage, i18n, Design System)
 - **[docs/SPEC.md](docs/SPEC.md)** — Product specification and milestone history
 - **[docs/CONTEXT.md](docs/CONTEXT.md)** — Canonical domain glossary
 - **[docs/DECISIONS.md](docs/DECISIONS.md)** — Architectural decision log
-- **[pkg/ui_harness/README.md](pkg/ui_harness/README.md)** — Headless 175-state VRT & component exporter usage
+- **[pkg/ui_harness/README.md](pkg/ui_harness/README.md)** — Headless 178-state VRT & component exporter usage
 - **[ios/README.md](ios/README.md)** — XcodeGen (`ios/project.yml`) + SwiftUI/`CAMetalLayer` iOS host setup
 
 ---
@@ -108,7 +109,7 @@ blood run pkg/app_storybook
 ./scripts/build_android_cdylib.sh
 ./scripts/build_ios_staticlib.sh
 
-# Render all 175 headless GPU VRT states locally (macOS Metal / Linux Vulkan)
+# Render all 178 headless GPU VRT states locally (macOS Metal / Linux Vulkan)
 JCHESS_HARNESS_OUT=/tmp/jchess-vrt JCHESS_HARNESS_MODE=all blood run pkg/ui_harness/
 ```
 

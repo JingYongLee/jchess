@@ -675,11 +675,15 @@ pub struct BoardApp {
     pub clipboard_import_pending_gen: Option<u64> = .None
     pub automation_mode: bool = false
     pub crash_consent: CrashReportConsent = CrashReportConsent.Undecided
-    pub consent_prompt: ConsentPromptPhase = ConsentPromptPhase.Idle
+    pub diag_lifecycle: DiagnosticsLifecycle = DiagnosticsLifecycle.Disabled
+    pub diag_epoch: u64 = 1u64
     pub crash_consent_gen: u64 = 0u64
+    pub crash_consent_acked_gen: u64 = 0u64
     pub crash_consent_dirty: bool = false
     pub crash_consent_persisted: bool = false
     pub crash_reporting_active: bool = false
+    pub diag_save_warning: str = ""
+    pub diag_budget: DiagnosticSessionBudget = DiagnosticSessionBudget {}
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
     pub retry_return_cursor: Option<u64> = .None
@@ -1308,11 +1312,8 @@ pub fn BoardApp.push_sheet(mut s: BoardApp, kind: SheetKind) {
 /// 4. Non-empty sheet_back_stack -> pop parent without re-running fresh-entry initializers
 /// 5. Otherwise -> close_all_sheets()
 pub fn BoardApp.pop_sheet_or_close(mut s: BoardApp) {
-    if s.confirm_dialog is ConfirmDialogState.Pending { action } {
+    if s.confirm_dialog is ConfirmDialogState.Pending { .. } {
         s.confirm_dialog = ConfirmDialogState.None
-        if action == ConfirmAction.CrashReportConsent {
-            s.set_crash_consent_opted_out()
-        }
         return
     }
     if s.context_menu.is_some() {
@@ -1729,94 +1730,164 @@ pub fn allowlisted_engine_id(id: str) -> str {
     }
 }
 
-/// Immediately transitions crash reporting consent to `OptedOut` (fail-closed: clears active gate
-/// and emits `SetCrashReporting { enabled: false }` immediately before disk flush).
+/// Immediately transitions diagnostics consent to `OptedOut` (fail-closed: bumps epoch/gen,
+/// clears active gate, enters `Stopping`, and emits `SetCrashReporting { enabled: false }` before disk flush).
 pub fn BoardApp.set_crash_consent_opted_out(mut s: BoardApp) {
     s.crash_consent = CrashReportConsent.OptedOut
-    s.consent_prompt = ConsentPromptPhase.Done
+    s.diag_lifecycle = DiagnosticsLifecycle.Stopping
     s.crash_reporting_active = false
+    s.diag_epoch = s.diag_epoch + 1u64
     s.crash_consent_gen = s.crash_consent_gen + 1u64
+    s.crash_consent_acked_gen = 0u64
     s.crash_consent_dirty = true
     s.crash_consent_persisted = false
+    s.diag_save_warning = ""
     s.push_effect(HostEffect.SetCrashReporting { enabled: false, gen: s.crash_consent_gen })
 }
 
-/// Transitions crash reporting consent to `OptedIn` pending immediate durable persistence.
-/// Does NOT set `crash_reporting_active = true` or emit `SetCrashReporting { enabled: true }`
-/// until `flush_crash_consent()` commits to SQLite and the host replies with `CrashReportingAck`.
+/// Transitions diagnostics consent to `OptedIn` pending immediate durable persistence.
+/// Does NOT enter `Active` or emit `SetCrashReporting { enabled: true }` until `flush_crash_consent()`
+/// commits both SQLite and the local auth marker and the host replies with a matching `CrashReportingAck`.
 pub fn BoardApp.set_crash_consent_opted_in(mut s: BoardApp) {
     if s.automation_mode {
         s.crash_consent = CrashReportConsent.OptedOut
-        s.consent_prompt = ConsentPromptPhase.Done
+        s.diag_lifecycle = DiagnosticsLifecycle.Disabled
         s.crash_reporting_active = false
         return
     }
     s.crash_consent = CrashReportConsent.OptedIn
-    s.consent_prompt = ConsentPromptPhase.Done
+    s.diag_lifecycle = DiagnosticsLifecycle.Saving
     s.crash_reporting_active = false
+    s.diag_epoch = s.diag_epoch + 1u64
     s.crash_consent_gen = s.crash_consent_gen + 1u64
+    s.crash_consent_acked_gen = 0u64
     s.crash_consent_dirty = true
     s.crash_consent_persisted = false
+    s.diag_save_warning = ""
 }
 
-/// Arms the one-time 2.5s deferred crash-reporting consent prompt if undecided and not in automation mode.
-pub fn BoardApp.maybe_arm_crash_consent_prompt(mut s: BoardApp) {
+/// Reconciles diagnostics startup ONCE after bootstrap, `automation_mode`, `build_info`, and VRT preset
+/// are finalized. Never requests startup in automation mode or without a committed v2 grant.
+pub fn BoardApp.reconcile_diagnostics_after_bootstrap(mut s: BoardApp) {
     if s.automation_mode {
-        s.consent_prompt = ConsentPromptPhase.Done
+        s.diag_lifecycle = DiagnosticsLifecycle.Disabled
+        s.crash_reporting_active = false
         return
     }
-    if s.crash_consent == CrashReportConsent.Undecided && s.consent_prompt == ConsentPromptPhase.Idle {
-        s.consent_prompt = ConsentPromptPhase.Countdown { remaining_ms: 2500i32 }
+    if s.crash_consent == CrashReportConsent.OptedIn
+        && s.crash_consent_persisted
+        && s.diag_lifecycle == DiagnosticsLifecycle.Disabled
+    {
+        s.diag_lifecycle = DiagnosticsLifecycle.Starting
+        s.diag_epoch = s.diag_epoch + 1u64
+        s.crash_consent_gen = s.crash_consent_gen + 1u64
+        s.crash_consent_acked_gen = 0u64
+        s.push_effect(HostEffect.SetCrashReporting { enabled: true, gen: s.crash_consent_gen })
     }
 }
 
-/// Advances the deferred crash-reporting prompt countdown. Returns `true` when the prompt opens.
-pub fn BoardApp.tick_crash_consent_prompt(mut s: BoardApp, dt_ms: i64) -> bool {
-    if s.automation_mode || s.crash_consent != CrashReportConsent.Undecided {
-        if s.consent_prompt is ConsentPromptPhase.Countdown { .. } {
-            s.consent_prompt = ConsentPromptPhase.Done
-        }
+/// Truthful user-facing status label for the Settings -> Privacy & Diagnostics group.
+pub fn BoardApp.diagnostics_status_label(s: BoardApp) -> str {
+    match s.diag_lifecycle {
+        DiagnosticsLifecycle.Disabled => "Off",
+        DiagnosticsLifecycle.Saving => "Saving…",
+        DiagnosticsLifecycle.Starting => "Starting…",
+        DiagnosticsLifecycle.Active => "On",
+        DiagnosticsLifecycle.Stopping => "Stopping…",
+        DiagnosticsLifecycle.Unavailable => "Unavailable",
+    }
+}
+
+/// Single shared Blood admission gate for ALL structured diagnostics (faults + release invariants).
+/// Enforces: opt-in + Active lifecycle + matched acked gen + non-automation + release eligibility +
+/// 1 per (kind, code) per session + >=30s monotonic cooldown + max 5 total per session.
+pub fn BoardApp.admit_structured_diagnostic(
+    mut s: BoardApp,
+    payload: DiagnosticPayload,
+    error_code: i32,
+    now_ns: u64,
+) -> bool {
+    if s.crash_consent != CrashReportConsent.OptedIn
+        || s.diag_lifecycle != DiagnosticsLifecycle.Active
+        || !s.crash_reporting_active
+        || s.crash_consent_acked_gen != s.crash_consent_gen
+        || s.automation_mode
+    {
         return false
     }
-    if s.consent_prompt is ConsentPromptPhase.Countdown { remaining_ms } {
-        let dec = if dt_ms > 0i64 { dt_ms.to_i32() } else { 0i32 }
-        let rem = if remaining_ms > dec { remaining_ms - dec } else { 0i32 }
-        if rem > 0i32 {
-            s.consent_prompt = ConsentPromptPhase.Countdown { remaining_ms: rem }
+    if s.diag_budget.total_sent >= 5u32 {
+        return false
+    }
+    // Global >=30s cooldown (conservative on backward clock; allows first event at time 0)
+    if s.diag_budget.has_sent_any {
+        if now_ns < s.diag_budget.last_sent_ns || now_ns - s.diag_budget.last_sent_ns < 30_000_000_000u64 {
             return false
         }
-        // Only present when the main surface is clear (no active game, sheet, or other confirm dialog).
-        if s.confirm_dialog == ConfirmDialogState.None && s.sheet == SheetState.Closed && !s.play.is_active() {
-            s.consent_prompt = ConsentPromptPhase.Shown
-            s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.CrashReportConsent }
-            return true
-        }
-        s.consent_prompt = ConsentPromptPhase.Countdown { remaining_ms: 0i32 }
     }
-    false
-}
+    match payload {
+        DiagnosticPayload.Fault { code } => {
+            if code == DiagnosticFaultCode.ManualTestEvent && s.build_info.build_type == BuildType.Release {
+                return false
+            }
+            let bit = 1u64 << DiagnosticFaultCode.bit_index(code).to_u64()
+            if (s.diag_budget.sent_fault_mask & bit) != 0u64 {
+                return false
+            }
+            s.diag_budget.sent_fault_mask = s.diag_budget.sent_fault_mask | bit
+        },
+        DiagnosticPayload.Invariant { code } => {
+            if !ViolationCode.is_release_eligible(code) {
+                return false
+            }
+            let bit = 1u64 << ViolationCode.bit_index(code).to_u64()
+            if (s.diag_budget.sent_inv_mask & bit) != 0u64 {
+                return false
+            }
+            s.diag_budget.sent_inv_mask = s.diag_budget.sent_inv_mask | bit
+        },
+    }
+    s.diag_budget.total_sent = s.diag_budget.total_sent + 1u32
+    s.diag_budget.last_sent_ns = now_ns
+    s.diag_budget.has_sent_any = true
 
-/// Emits a strictly allowlisted structured diagnostic event ONLY when consent is `OptedIn`,
-/// host-acknowledged active, and not in automation mode.
-pub fn BoardApp.emit_structured_diagnostic(mut s: BoardApp, fault_code: DiagnosticFaultCode, error_code: i32) {
-    if s.crash_consent != CrashReportConsent.OptedIn || !s.crash_reporting_active || s.automation_mode {
-        return
-    }
     let bt = match s.build_info.build_type {
         BuildType.Release => "release",
         BuildType.Debug => "debug",
         BuildType.Dev => "dev",
     }
+    let is_inv = payload is DiagnosticPayload.Invariant { .. }
     let ev = StructuredDiagnosticEvent {
-        fault_code,
-        engine_id: allowlisted_engine_id(s.active_engine_id),
+        payload,
+        engine_id: if is_inv { "" } else { allowlisted_engine_id(s.active_engine_id) },
         platform: s.build_info.platform_arch.clone(),
         app_version: s.build_info.version.clone(),
         build_type: bt,
-        move_count: s.tree.nodes.len().to_u32(),
-        error_code,
+        move_count: if is_inv { 0u32 } else { s.tree.nodes.len().to_u32() },
+        error_code: if is_inv { 0i32 } else { error_code },
     }
     s.push_effect(HostEffect.EmitDiagnosticEvent { event: ev })
+    true
+}
+
+/// Samples the O(1) release-eligible invariant checks at most once per 500ms of monotonic time
+/// on settled foreground work (no new timer or wake loop).
+pub fn BoardApp.observe_release_invariants_if_due(mut s: BoardApp, now_ns: u64) -> bool {
+    if s.diag_budget.has_sampled {
+        if now_ns < s.diag_budget.last_inv_sample_ns || now_ns - s.diag_budget.last_inv_sample_ns < 500_000_000u64 {
+            return false
+        }
+    }
+    s.diag_budget.last_inv_sample_ns = now_ns
+    s.diag_budget.has_sampled = true
+    if check_release_invariants_o1(s) is .Some(vc) {
+        return s.admit_structured_diagnostic(DiagnosticPayload.Invariant { code: vc }, 0i32, now_ns)
+    }
+    false
+}
+
+/// Emits a strictly allowlisted structured fault diagnostic event through the shared admission gate.
+pub fn BoardApp.emit_structured_diagnostic(mut s: BoardApp, fault_code: DiagnosticFaultCode, error_code: i32) {
+    let _ = s.admit_structured_diagnostic(DiagnosticPayload.Fault { code: fault_code }, error_code, s.last_tick_ns)
 }
 
 pub fn BoardApp.schedule_or_admit_explorer(mut s: BoardApp, debounced: bool, now_ns: u64) {
@@ -7831,14 +7902,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.push_effect(HostEffect.CopyPgn { pgn: report })
         },
         Msg.ConfirmDismiss => {
-            let was_consent = match s.confirm_dialog {
-                ConfirmDialogState.Pending { action } => action == ConfirmAction.CrashReportConsent,
-                ConfirmDialogState.None => false,
-            }
             s.confirm_dialog = ConfirmDialogState.None
-            if was_consent {
-                s.set_crash_consent_opted_out()
-            }
         },
         Msg.ConfirmProceed => {
             let act = s.confirm_dialog
@@ -7941,9 +8005,6 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                                 s.push_effect(HostEffect.Lc0WeightDownload)
                             }
                         }
-                    },
-                    ConfirmAction.CrashReportConsent => {
-                        s.set_crash_consent_opted_in()
                     },
                 }
             }
@@ -9259,10 +9320,23 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.CrashReportingAck { enabled, gen } => {
             if gen == s.crash_consent_gen {
-                if enabled && s.crash_consent == CrashReportConsent.OptedIn && s.crash_consent_persisted && !s.automation_mode {
+                if enabled
+                    && s.crash_consent == CrashReportConsent.OptedIn
+                    && s.crash_consent_persisted
+                    && s.diag_lifecycle == DiagnosticsLifecycle.Starting
+                    && !s.automation_mode
+                {
+                    s.diag_lifecycle = DiagnosticsLifecycle.Active
+                    s.crash_consent_acked_gen = gen
                     s.crash_reporting_active = true
                 } else if !enabled {
                     s.crash_reporting_active = false
+                    s.crash_consent_acked_gen = 0u64
+                    if s.crash_consent == CrashReportConsent.OptedIn {
+                        s.diag_lifecycle = DiagnosticsLifecycle.Unavailable
+                    } else {
+                        s.diag_lifecycle = DiagnosticsLifecycle.Disabled
+                    }
                 }
             }
         },
@@ -13396,7 +13470,9 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
                                         draw_soft_hairline(mut v, kit, "hl_s3")
                                         draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
-                                        draw_soft_hairline(mut v, kit, "hl_s_cr")
+                                    }
+                                    v.text("set_priv_lbl", "Privacy & Diagnostics", kit.desk_eyebrow)
+                                    v.col("set_priv_grp", ui.Box { w: .Fill, h: .Hug, style: kit.desk_group_flat }) { mut v =>
                                         ui_kit.toggle_row_sub(
                                             mut v,
                                             kit.base,
@@ -13406,6 +13482,26 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                             s.crash_consent == CrashReportConsent.OptedIn,
                                             Msg.ToggleCrashReporting,
                                         )
+                                        draw_soft_hairline(mut v, kit, "hl_priv_st")
+                                        v.row("s_priv_st_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(12.0, 8.0), align: .Center }) { mut v =>
+                                            v.row("s_priv_st_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                                v.text("s_priv_st_k", "Status", kit.text_side_muted)
+                                            }
+                                            let st_tone = if s.diag_lifecycle == DiagnosticsLifecycle.Active {
+                                                ui_kit.BadgeTone.Success
+                                            } else if s.diag_lifecycle == DiagnosticsLifecycle.Unavailable {
+                                                ui_kit.BadgeTone.Warning
+                                            } else {
+                                                ui_kit.BadgeTone.Neutral
+                                            }
+                                            ui_kit.status_badge(mut v, pal.to_ui_tokens(), "s_priv_st_b", s.diagnostics_status_label(), st_tone)
+                                        }
+                                        if !s.diag_save_warning.is_empty() {
+                                            draw_soft_hairline(mut v, kit, "hl_priv_w")
+                                            v.row("s_priv_w_r", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                                                v.text_box("s_priv_w_t", s.diag_save_warning, .Fill, .Hug, kit.text_side_muted_wrap)
+                                            }
+                                        }
                                     }
                                 } else if s.settings_category == 3u8 {
                                     v.text("set_eng_grp_lbl", "Active engine", kit.desk_eyebrow)
@@ -13952,7 +14048,10 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 draw_toggle_row(mut v, kit, "s_sfx", "Sound effects", s.sound_enabled, Msg.ToggleSound)
                                 draw_hairline(mut v, kit, "hl_s3")
                                 draw_toggle_row(mut v, kit, "s_mot", "Reduce motion", s.reduced_motion, Msg.ToggleReducedMotion)
-                                draw_hairline(mut v, kit, "hl_s_cr")
+                            }
+                            // 3b. Privacy & Diagnostics (Settings-only, default off)
+                            v.text("set_priv_h", "Privacy & Diagnostics", kit.text_side_muted)
+                            v.col("set_priv_grp", ui.Box { w: .Fill, h: .Hug, style: kit.group_card }) { mut v =>
                                 ui_kit.toggle_row_sub(
                                     mut v,
                                     kit.base,
@@ -13962,6 +14061,26 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     s.crash_consent == CrashReportConsent.OptedIn,
                                     Msg.ToggleCrashReporting,
                                 )
+                                draw_hairline(mut v, kit, "hl_priv_st")
+                                v.row("s_priv_st_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(12.0, 8.0), align: .Center }) { mut v =>
+                                    v.row("s_priv_st_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("s_priv_st_k", "Status", kit.text_side_muted)
+                                    }
+                                    let st_tone = if s.diag_lifecycle == DiagnosticsLifecycle.Active {
+                                        ui_kit.BadgeTone.Success
+                                    } else if s.diag_lifecycle == DiagnosticsLifecycle.Unavailable {
+                                        ui_kit.BadgeTone.Warning
+                                    } else {
+                                        ui_kit.BadgeTone.Neutral
+                                    }
+                                    ui_kit.status_badge(mut v, pal.to_ui_tokens(), "s_priv_st_b", s.diagnostics_status_label(), st_tone)
+                                }
+                                if !s.diag_save_warning.is_empty() {
+                                    draw_hairline(mut v, kit, "hl_priv_w")
+                                    v.row("s_priv_w_r", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                                        v.text_box("s_priv_w_t", s.diag_save_warning, .Fill, .Hug, kit.text_side_muted_wrap)
+                                    }
+                                }
                             }
                             // 4. Storage & Tablebases
                             v.text("set_st_h", "Storage & Tablebases", kit.text_side_muted)
@@ -14764,14 +14883,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         ("Download on metered network?", "Lc0 Network t1-256x10 (~35 MB) will use cellular or metered data.", "Download")
                     }
                 },
-                ConfirmAction.CrashReportConsent => {
-                    let cloc = s.active_locale()
-                    (
-                        i18n.t_settings(cloc, i18n.SettingsKey.CrashPromptTitle),
-                        i18n.t_settings(cloc, i18n.SettingsKey.CrashPromptBody),
-                        i18n.t_settings(cloc, i18n.SettingsKey.CrashPromptAccept),
-                    )
-                },
             }
             let is_destr = match action {
                 ConfirmAction.NewLine | ConfirmAction.DeleteSavedGame { .. } | ConfirmAction.DisconnectLichess | ConfirmAction.DeleteVariation { .. } | ConfirmAction.OpenChessComGame { .. } | ConfirmAction.StartNewPlayGame => true,
@@ -14816,25 +14927,6 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         draw_action_pair(mut v, kit, "cd_btns", "cd_cancel", "Cancel", ui_kit.ButtonKind.Secondary, Msg.ConfirmDismiss, "cd_ok", dlg_verb, ui_kit.ButtonKind.Destructive, Msg.ConfirmProceed)
                     }
                 }
-            } else if action == ConfirmAction.CrashReportConsent {
-                let cloc = s.active_locale()
-                ui_kit.confirm_dialog_padded_labeled(
-                    mut v,
-                    kit.base,
-                    pal.to_ui_tokens(),
-                    ui_kit.ConfirmDialogCopy {
-                        title: dlg_title,
-                        body: dlg_body,
-                        cancel_lbl: i18n.t_settings(cloc, i18n.SettingsKey.CrashPromptDecline),
-                        confirm_lbl: dlg_verb,
-                    },
-                    ui_kit.ButtonKind.Secondary,
-                    confirm_pad,
-                    Msg.ConfirmDismiss,
-                    Msg.ConfirmDismiss,
-                    Msg.ConfirmDismiss,
-                    Msg.ConfirmProceed,
-                )
             } else {
                 ui_kit.confirm_dialog_padded(
                     mut v,

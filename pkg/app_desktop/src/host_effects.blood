@@ -222,6 +222,8 @@ priv enum AsyncJobKind {
     BroadcastRound
     BroadcastLive
     PickEngine
+    SentryCheck
+    SentrySend
 }
 
 priv struct DesktopEngineProbe {
@@ -328,6 +330,10 @@ pub struct DesktopAsyncJobs {
     priv maia2_cache_vals: Vec<str> = Vec.new<str>()
     priv pick_engine: Option<AsyncHelperJob> = .None
     priv active_probe: Option<DesktopEngineProbe> = .None
+    priv sentry_check: Option<AsyncHelperJob> = .None
+    priv sentry_check_gen: u64 = 0u64
+    priv sentry_send: Option<AsyncHelperJob> = .None
+    priv sentry_backoff_until_ns: u64 = 0u64
 }
 
 priv fn consume_job_opt(move opt: Option<AsyncHelperJob>) needs { std.sys.Process } {
@@ -592,6 +598,7 @@ priv fn poll_async_slot(
             apply_maia2_decoded_for_mode(mut app, decoded)
         },
         AsyncJobKind.PickEngine => app.apply_custom_engine_pick_result(payload),
+        AsyncJobKind.SentryCheck | AsyncJobKind.SentrySend => false,
     }
 }
 
@@ -1099,6 +1106,17 @@ pub fn DesktopAsyncJobs.poll(
             }
         }
     }
+    if poll_raw_slot(mut jobs.sentry_check, now_ns) is .Some(payload) {
+        let ready = payload.trim() == "SENTRY_READY"
+        app.update(ui_chess.Msg.CrashReportingAck { enabled: ready, gen: jobs.sentry_check_gen })
+        changed = true
+    }
+    if poll_raw_slot(mut jobs.sentry_send, now_ns) is .Some(payload) {
+        let trimmed = payload.trim()
+        if trimmed == "SENTRY_429" || trimmed == "SENTRY_BACKOFF" {
+            jobs.sentry_backoff_until_ns = now_ns + 60_000_000_000u64
+        }
+    }
     if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
     if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
     if poll_async_slot(mut jobs.broadcast_list, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
@@ -1342,7 +1360,7 @@ priv fn poll_engine_probe(mut jobs: DesktopAsyncJobs, mut app: ui_chess.BoardApp
 }
 
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, clip_paste, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, pick_engine, active_probe, .. } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, clip_paste, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, pick_engine, active_probe, sentry_check, sentry_send, .. } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
@@ -1358,6 +1376,8 @@ pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Pr
     consume_job_opt(move maia2)
     consume_job_opt(move pick_engine)
     consume_probe_opt(move active_probe)
+    consume_job_opt(move sentry_check)
+    consume_job_opt(move sentry_send)
 }
 
 /// Drains all `ui_chess.HostEffect` variants on Desktop (Linux / macOS), dispatching
@@ -1394,33 +1414,47 @@ pub fn drain_desktop_host_effects(
                 copy_to_clipboard(assets_dir, text)
             },
             ui_chess.HostEffect.SetCrashReporting { enabled, gen } => {
+                // Cancel any in-flight readiness check or send worker on every consent transition.
+                abort_slot(mut jobs.sentry_check)
                 if !enabled {
-                    if resolve_helper_path(assets_dir) is .Some(helper) {
-                        let _ = spawn_detached_cmd("python3", [helper, "sentry_purge"])
+                    abort_slot(mut jobs.sentry_send)
+                    app.update(ui_chess.Msg.CrashReportingAck { enabled: false, gen })
+                    changed = true
+                } else {
+                    jobs.sentry_check_gen = gen
+                    if !spawn_async_slot(mut jobs.sentry_check, assets_dir, AsyncJobKind.SentryCheck, ["sentry_check", assets_dir.clone()], now_ns, 4_000_000_000u64) {
+                        app.update(ui_chess.Msg.CrashReportingAck { enabled: false, gen })
+                        changed = true
                     }
                 }
-                app.update(ui_chess.Msg.CrashReportingAck { enabled, gen })
             },
             ui_chess.HostEffect.EmitDiagnosticEvent { event } => {
-                if app.crash_consent == ui_chess.CrashReportConsent.OptedIn && app.crash_reporting_active && !app.automation_mode {
-                    if resolve_helper_path(assets_dir) is .Some(helper) {
-                        let code = ui_chess.DiagnosticFaultCode.code(event.fault_code)
-                        let _ = spawn_detached_cmd(
-                            "python3",
-                            [
-                                helper,
-                                "sentry_send",
-                                assets_dir.clone(),
-                                code,
-                                event.engine_id,
-                                event.platform,
-                                event.app_version,
-                                event.build_type,
-                                "${event.move_count}",
-                                "${event.error_code}",
-                            ],
-                        )
-                    }
+                // Single supervised worker at a time, zero backlog, respects backoff and live authorization.
+                if app.crash_consent == ui_chess.CrashReportConsent.OptedIn
+                    && app.crash_reporting_active
+                    && !app.automation_mode
+                    && jobs.sentry_send.is_none()
+                    && (now_ns == 0u64 || now_ns >= jobs.sentry_backoff_until_ns)
+                {
+                    let code = ui_chess.DiagnosticPayload.wire_code(event.payload)
+                    let _ = spawn_async_slot(
+                        mut jobs.sentry_send,
+                        assets_dir,
+                        AsyncJobKind.SentrySend,
+                        [
+                            "sentry_send",
+                            assets_dir.clone(),
+                            code,
+                            event.engine_id,
+                            event.platform,
+                            event.app_version,
+                            event.build_type,
+                            "${event.move_count}",
+                            "${event.error_code}",
+                        ],
+                        now_ns,
+                        8_000_000_000u64,
+                    )
                 }
             },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {

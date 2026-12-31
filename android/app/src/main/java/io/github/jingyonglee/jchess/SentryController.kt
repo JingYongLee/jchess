@@ -7,19 +7,24 @@ import io.sentry.SentryLevel
 import io.sentry.android.core.SentryAndroid
 import io.sentry.protocol.Message
 import java.io.File
+import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Privacy-first, strictly opt-in Android Sentry controller.
+ * Privacy-first, strictly opt-in Android Sentry controller (Slice 1 hardened).
  *
  * Enforces:
- * - Zero auto-init (manifest providers stripped).
- * - Immediate capture/transmission gate closure + isolated cache purge on revocation.
- * - Pre-consent ANR / historical ApplicationExitInfo / auto-sessions / auto-breadcrumbs / user ID disabled.
- * - Strictly allowlisted structured diagnostic events (zero FEN, PGN, handles, paths, or tokens).
+ * - Zero auto-init (manifest providers stripped); single serialized process owner.
+ * - Structured-only fault events in v1: automatic uncaught crashes, ANR, stacks, screenshots,
+ *   view hierarchy, auto-sessions, breadcrumbs, traces, client reports, offline disk cache,
+ *   and default PII are explicitly disabled.
+ * - `beforeSend` reconstructs a clean event from allowlisted fields only and drops everything else.
  */
 object SentryController {
     private const val CACHE_DIR_NAME = "sentry_jchess"
+    private val PUBLIC_KEY_RE = Regex("^[A-Za-z0-9]+$")
+    private val PROJECT_ID_RE = Regex("^/[0-9]+$")
+    private val VERSION_RE = Regex("^[0-9]+\\.[0-9]+\\.[0-9]+$")
 
     internal val ALLOWED_FAULTS = setOf(
         "storage_save_failed",
@@ -28,6 +33,11 @@ object SentryController {
         "maia2_load_failed",
         "ble_protocol_error",
         "manual_test_event",
+        "tree_cursor_oob",
+        "game_tab_oob",
+        "review_idx_oob",
+        "sheet_stack_overflow",
+        "broadcast_live_head_oob",
     )
 
     internal val ALLOWED_ENGINES = setOf(
@@ -41,26 +51,61 @@ object SentryController {
     )
 
     internal val consentActive = AtomicBoolean(false)
+    private var activeDsn: String = ""
 
     internal fun isValidHttpsDsn(dsn: String): Boolean {
         val t = dsn.trim()
-        return t.startsWith("https://") && t.contains("@") && t.length <= 512
+        if (t.isEmpty() || t.length > 512) return false
+        return runCatching {
+            val uri = URI(t)
+            if (!uri.scheme.equals("https", ignoreCase = true)) return@runCatching false
+            if (uri.query != null || uri.fragment != null) return@runCatching false
+            val host = uri.host?.lowercase() ?: return@runCatching false
+            if (host != "sentry.io" && !host.endsWith(".sentry.io")) return@runCatching false
+            val userInfo = uri.userInfo ?: return@runCatching false
+            if (userInfo.contains(":") || !PUBLIC_KEY_RE.matches(userInfo)) return@runCatching false
+            val path = uri.path ?: return@runCatching false
+            PROJECT_ID_RE.matches(path)
+        }.getOrDefault(false)
     }
 
     internal fun purgeCacheDir(cacheRoot: File): Boolean {
         val dir = File(cacheRoot, CACHE_DIR_NAME)
-        return if (dir.exists()) dir.deleteRecursively() else true
+        return if (dir.exists()) dir.deleteRecursively() && !dir.exists() else true
     }
 
+    /**
+     * Reconstructs a clean structured-only event from allowlisted fields and drops everything else
+     * (including uncaught exceptions, breadcrumbs, user identity, contexts, and unknown faults).
+     */
     internal fun sanitizeEventForPrivacy(event: SentryEvent): SentryEvent? {
         if (!consentActive.get()) {
             return null
         }
-        // Strip persistent installation/user identity; server-side IP scrubbing is also enabled.
-        event.user = null
-        event.setTag("platform", "android")
-        event.setTag("build_type", if (BuildConfig.DEBUG) "debug" else "release")
-        return event
+        val faultCode = event.getTag("fault_code") ?: return null
+        if (faultCode !in ALLOWED_FAULTS) {
+            return null
+        }
+        val rawEng = event.getTag("engine_id") ?: "none"
+        val safeEngine = if (rawEng in ALLOWED_ENGINES && rawEng.isNotEmpty()) rawEng else "none"
+        val rawVer = event.getExtra("app_version")?.toString()?.trim() ?: ""
+        val safeVer = if (VERSION_RE.matches(rawVer)) rawVer else BuildConfig.VERSION_NAME
+        val moveCount = (event.getExtra("move_count") as? Number)?.toInt()?.coerceIn(0, 100000) ?: 0
+        val errorCode = (event.getExtra("error_code") as? Number)?.toInt()?.coerceIn(-1000000, 1000000) ?: 0
+        val safeBt = if (BuildConfig.DEBUG) "debug" else "release"
+
+        return SentryEvent().apply {
+            level = SentryLevel.ERROR
+            message = Message().apply { message = "jchess:$faultCode" }
+            user = null
+            setTag("platform", "android")
+            setTag("build_type", safeBt)
+            setTag("fault_code", faultCode)
+            setTag("engine_id", safeEngine)
+            setExtra("app_version", safeVer)
+            setExtra("move_count", moveCount)
+            setExtra("error_code", errorCode)
+        }
     }
 
     /**
@@ -73,6 +118,7 @@ object SentryController {
         if (!enabled) {
             // Close gate FIRST so any in-flight flush during close() is dropped by beforeSend.
             consentActive.set(false)
+            activeDsn = ""
             runCatching {
                 if (Sentry.isEnabled()) {
                     Sentry.close()
@@ -88,19 +134,30 @@ object SentryController {
             return false
         }
 
-        // Start from a clean cache dir so no pre-consent or pre-revocation artifacts can be flushed.
-        val isolatedCache = File(cacheRoot, CACHE_DIR_NAME)
-        if (!isolatedCache.exists()) {
-            isolatedCache.mkdirs()
+        // Idempotent when already initialized with the same DSN
+        if (Sentry.isEnabled() && activeDsn == dsn) {
+            consentActive.set(true)
+            return true
+        }
+        if (Sentry.isEnabled() && activeDsn != dsn) {
+            consentActive.set(false)
+            runCatching { Sentry.close() }
+            activeDsn = ""
         }
 
-        consentActive.set(true)
-        if (!Sentry.isEnabled()) {
+        // Purge any legacy unsanitized cache directory before init; keep offline cache disabled in v1.
+        if (!purgeCacheDir(cacheRoot)) {
+            consentActive.set(false)
+            return false
+        }
+
+        val initialized = runCatching {
             SentryAndroid.init(context.applicationContext) { options ->
                 options.dsn = dsn
                 options.release = "jchess@${BuildConfig.VERSION_NAME}"
                 options.environment = if (BuildConfig.DEBUG) "debug" else "release"
-                options.cacheDirPath = isolatedCache.absolutePath
+                options.cacheDirPath = null
+                options.isEnableUncaughtExceptionHandler = false
                 options.isAnrEnabled = false
                 options.isEnableAutoSessionTracking = false
                 options.isEnableActivityLifecycleBreadcrumbs = false
@@ -109,13 +166,25 @@ object SentryController {
                 options.isEnableAppComponentBreadcrumbs = false
                 options.isEnableUserInteractionBreadcrumbs = false
                 options.isEnableNetworkEventBreadcrumbs = false
+                options.maxBreadcrumbs = 0
                 options.isSendClientReports = false
                 options.tracesSampleRate = 0.0
-                options.isAttachStacktrace = true
+                options.isAttachStacktrace = false
+                options.isAttachScreenshot = false
+                options.isAttachViewHierarchy = false
                 options.setBeforeSend { event, _ -> sanitizeEventForPrivacy(event) }
             }
+            Sentry.isEnabled()
+        }.getOrDefault(false)
+
+        if (!initialized) {
+            consentActive.set(false)
+            activeDsn = ""
+            return false
         }
-        return Sentry.isEnabled() && consentActive.get()
+        activeDsn = dsn
+        consentActive.set(true)
+        return true
     }
 
     /**
