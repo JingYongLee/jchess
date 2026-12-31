@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from engine_build_lib import verify_elf_16k_alignment
+from engine_build_lib import verify_elf_16k_alignment, verify_elf_hardening
 
 ROOT = Path(__file__).resolve().parents[1]
 ERRORS: list[str] = []
@@ -117,27 +117,48 @@ def check_apk_16k_alignment(require_apk: bool = False) -> None:
         else:
             print("SKIP: no built APKs found for full-.so 16 KiB check")
         return
+    engine_notice_map = {
+        "libstockfish.so": "assets/stockfish/SOURCE.txt",
+        "libberserk.so": "assets/berserk/SOURCE.txt",
+        "libpatricia.so": "assets/patricia/SOURCE.txt",
+        "libplentychess.so": "assets/plentychess/SOURCE.txt",
+        "liblc0.so": "assets/lc0/SOURCE.txt",
+    }
     checked = 0
     for apk in apks:
         is_test_apk = "androidtest" in apk.name.lower()
         apk_has_libjchess = False
+        bundled_engines: set[str] = set()
         with zipfile.ZipFile(apk) as zf, tempfile.TemporaryDirectory() as td:
-            for name in sorted(zf.namelist()):
+            names = set(zf.namelist())
+            for name in sorted(names):
                 if not name.endswith(".so"):
                     continue
-                if name.endswith("/libjchess.so"):
+                base = Path(name).name
+                if base == "libjchess.so":
                     apk_has_libjchess = True
-                out = Path(td) / Path(name).name
+                if base in engine_notice_map:
+                    bundled_engines.add(base)
+                out = Path(td) / base
                 out.write_bytes(zf.read(name))
                 try:
                     verify_elf_16k_alignment(out)
                 except RuntimeError as exc:
                     fail(f"{apk.name} -> {name} failed 16 KiB ELF alignment: {exc}")
+                try:
+                    verify_elf_hardening(out, require_bind_now=True)
+                except RuntimeError as exc:
+                    fail(f"{apk.name} -> {name} failed ELF hardening: {exc}")
                 checked += 1
+            if require_apk and not is_test_apk:
+                for eng_so in sorted(bundled_engines):
+                    req_notice = engine_notice_map[eng_so]
+                    if req_notice not in names:
+                        fail(f"{apk.name} bundles {eng_so} but is missing {req_notice}")
         if require_apk and not is_test_apk and not apk_has_libjchess:
             fail(f"--require-apk set but libjchess.so was not packaged in {apk.name}")
             return
-    print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment")
+    print(f"OK: all {checked} .so binaries inside {len(apks)} built APK(s) pass 16 KiB alignment & ELF hardening")
 
 
 def check_jni_descriptor_parity() -> None:

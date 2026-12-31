@@ -7,7 +7,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from engine_build_lib import extract_tar_safe, fetch_verified
+from engine_build_lib import (
+    extract_tar_safe,
+    fetch_verified,
+    llvm_strip,
+    ndk_llvm_bin,
+    verify_elf_16k_alignment,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,7 +48,7 @@ def main() -> None:
     shutil.copy2(net_file, src_dir / pins["network_name"])
 
     abis = args.abi or ["arm64-v8a"]
-    toolchain = args.ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+    toolchain = ndk_llvm_bin(args.ndk)
 
     for abi in abis:
         triple = "aarch64-linux-android28" if abi == "arm64-v8a" else "x86_64-linux-android28"
@@ -66,6 +72,7 @@ def main() -> None:
                 "-fPIE",
                 "-pie",
                 "-Wl,-z,max-page-size=16384",
+                "-Wl,-z,relro,-z,now,-z,noexecstack",
                 *SOURCES,
                 "-lm",
                 "-o",
@@ -74,8 +81,23 @@ def main() -> None:
             cwd=src_dir,
             check=True,
         )
-        subprocess.run([str(ROOT / "scripts/check_16k_alignment.sh"), str(out_bin)], check=True)
+        llvm_strip(args.ndk, out_bin)
+        verify_elf_16k_alignment(out_bin)
         print(f"OK: {out_bin} ({out_bin.stat().st_size / (1024 * 1024):.1f} MiB)", flush=True)
+
+    notices = args.output.resolve() / "assets/berserk"
+    notices.mkdir(parents=True, exist_ok=True)
+    for lic_name in ("LICENSE", "LICENSE.txt", "COPYING"):
+        if (src_root / lic_name).is_file():
+            shutil.copyfile(src_root / lic_name, notices / "LICENSE")
+            break
+    (notices / "SOURCE.txt").write_text(
+        f"Berserk {pins['version']} ({pins['license']})\n"
+        f"Corresponding source: {pins['url']}\n"
+        f"Network: {pins['network_url']}\n"
+        "Unmodified engine source. Build recipe: scripts/build_berserk.py in jchess.\n",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

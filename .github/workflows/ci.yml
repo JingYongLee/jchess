@@ -28,6 +28,40 @@ env:
 jobs:
   blood-verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (SHA-256 verified)
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+          sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
+          platform: linux-x86_64
+
+      - name: Set up Python tooling (uv)
+        uses: ./.github/actions/setup-python-tools
+
+      - name: Install Linux UI, C23 ASan & Vulkan dev headers
+        uses: ./.github/actions/setup-linux
+
+      - name: Verify Blood workspace, unit tests, pkg/verify, C23 ASan/UBSan & Python tooling
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          uv run python scripts/check.py --profile ci
+          uv run python scripts/diff_ios_vrt.py --self-test
+          PYTHONPATH=scripts python3 -m unittest -v scripts/test_gen_design_site.py
+          python3 scripts/validate_skills_and_docs.py
+          JCHESS_HARNESS_OUT=vrt-out/linux-fakeshell JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
+
+  linux-desktop-vrt:
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
@@ -43,39 +77,25 @@ jobs:
           sha256: ${{ env.BLOOD_LINUX_X64_SHA256 }}
           platform: linux-x86_64
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          enable-cache: true
+      - name: Set up Python tooling (uv)
+        uses: ./.github/actions/setup-python-tools
 
-      - name: Install Linux UI, C23 ASan & Vulkan headless dev headers
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 libclang-rt-19-dev libwayland-dev libxcb1-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers \
-            libfreetype-dev libfontconfig1-dev libharfbuzz-dev libdbus-1-dev libsystemd-dev libgl-dev unzip
-
-      - name: Verify Blood workspace, unit tests, pkg/verify, C23 ASan/UBSan & Python tooling
-        run: |
-          set -euo pipefail
-          blood --version
-          blood pkg fetch
-          uv run python scripts/check.py --profile ci
-          uv run python scripts/diff_ios_vrt.py --self-test
-          JCHESS_HARNESS_OUT=vrt-out/linux-fakeshell JCHESS_HARNESS_MODE=fakeshell blood run pkg/ui_harness
+      - name: Install Linux UI & Vulkan headless dev headers
+        uses: ./.github/actions/setup-linux
 
       - name: Build, package & smoke-test Linux Desktop native binary (wgpu-native v29)
-        run: ./scripts/package_linux_desktop.sh build/desktop --smoke-out vrt-out/linux-desktop
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          ./scripts/package_linux_desktop.sh build/desktop --smoke-out vrt-out/linux-desktop
 
       - name: Upload Linux Desktop L2 Golden VRT artifact
-        if: always() && hashFiles('vrt-out/linux-desktop/*.png') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vrt-linux-desktop
           path: vrt-out/linux-desktop/
           retention-days: 14
+          if-no-files-found: error
 
       - name: Strict Linux GPU headless VRT (Mesa lavapipe + wgpu-native v29)
         run: |
@@ -141,8 +161,6 @@ jobs:
           JCHESS_HARNESS_MODE=motion \
           JCHESS_HARNESS_STRICT_GPU=1 \
           blood run pkg/ui_harness
-          PYTHONPATH=scripts python3 -m unittest -v scripts/test_gen_design_site.py
-          python3 scripts/validate_skills_and_docs.py
 
       - name: Upload Linux GPU VRT artifacts (contact sheets + full-res PNGs)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -184,10 +202,11 @@ jobs:
             build/desktop/jchess-linux-x86_64.tar.gz
             build/desktop/jchess-linux-x86_64.tar.gz.sha256
           retention-days: 14
+          if-no-files-found: error
 
   ui-review:
-    needs: [blood-verify, ios-staticlib, android-emulator-vrt]
-    if: ${{ !cancelled() && needs.blood-verify.result == 'success' }}
+    needs: [blood-verify, linux-desktop-vrt, apple, android-emulator-vrt]
+    if: ${{ !cancelled() && needs.blood-verify.result == 'success' && needs.linux-desktop-vrt.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -198,11 +217,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          enable-cache: true
+      - name: Set up Python tooling (uv)
+        uses: ./.github/actions/setup-python-tools
 
       - name: Download required Linux VRT artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -217,7 +233,7 @@ jobs:
           path: vrt-artifacts/vrt-linux-desktop
 
       - name: Download Apple (macOS + iOS) VRT artifacts when available
-        if: needs.ios-staticlib.result == 'success'
+        if: needs.apple.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vrt-snapshots-macos
@@ -325,6 +341,7 @@ jobs:
             build/android/arm64-v8a/libjchess.so
             build/android/jchess_android.h
           retention-days: 7
+          if-no-files-found: error
 
   android-gradle:
     needs: [android-cdylib]
@@ -337,27 +354,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
-          cache-jdk: false
-          problem-matcher: true
+      - name: Set up Android SDK & JDK 17
+        uses: ./.github/actions/setup-android
 
       - name: Download built libjchess.so
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-arm64-cdylib
           path: build/android
-
-      - name: Provision Android SDK 37.0 & Build Tools 36.0.0
-        run: |
-          set -euo pipefail
-          SDKMGR="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          (yes || true) | "$SDKMGR" --licenses >/dev/null
-          "$SDKMGR" "platforms;android-37.0" "build-tools;36.0.0" >/dev/null
 
       - name: Run Android unit tests, Lint (Debug + Release), and APK assembly
         run: |
@@ -383,10 +387,9 @@ jobs:
           platform: linux-x86_64
 
       - name: Install sanitizer runtime headers
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-19 libclang-rt-19-dev
+        uses: ./.github/actions/setup-linux
+        with:
+          profile: sanitizers
 
       - name: Run Blood ASan, UBSan & targeted TSan suites
         run: |
@@ -396,7 +399,8 @@ jobs:
           blood test --ubsan pkg/chess pkg/engine pkg/analysis pkg/masters pkg/openings pkg/storage
           blood test --tsan pkg/engine pkg/storage
 
-  ios-staticlib:
+  apple:
+    name: Apple (macOS Desktop + iOS Staticlibs & Sim VRT)
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
@@ -413,7 +417,7 @@ jobs:
           sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
           platform: macos-arm64
 
-      - name: Build iOS sim-arm64 & device-arm64 staticlibs + Metal renderer + macOS Metal VRT
+      - name: Build iOS sim-arm64 & device-arm64 staticlibs + macOS Metal L1 VRT
         run: |
           set -euo pipefail
           blood pkg fetch
@@ -421,41 +425,10 @@ jobs:
           IOS_TARGET=ios-arm64 ./scripts/build_ios_staticlib.sh
           JCHESS_HARNESS_OUT=vrt-out/macos JCHESS_HARNESS_SCALE=2x JCHESS_HARNESS_MODE=all JCHESS_HARNESS_STRICT_GPU=1 blood run pkg/ui_harness
 
-      - name: Build & package macOS Desktop native binary + real Metal smoke capture
-        run: |
-          set -euo pipefail
-          mkdir -p build/desktop/pkg-macos/scripts vrt-out/macos-desktop
-          blood build pkg/app_desktop/ -o build/desktop/pkg-macos/jchess-desktop
-          cp -R assets build/desktop/pkg-macos/assets
-          cp scripts/desktop_host_helper.py build/desktop/pkg-macos/scripts/
-          tar -czf build/desktop/jchess-macos-arm64.tar.gz -C build/desktop/pkg-macos .
-          (cd build/desktop && shasum -a 256 jchess-macos-arm64.tar.gz | tee jchess-macos-arm64.tar.gz.sha256)
-          MAC_VERIFY="$(mktemp -d)"
-          trap 'rm -rf "$MAC_VERIFY"' EXIT
-          tar -xzf build/desktop/jchess-macos-arm64.tar.gz -C "$MAC_VERIFY"
-          JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
-          JCHESS_OPENINGS_PATH="$MAC_VERIFY/assets/openings/names.tsv" \
-          JCHESS_DB_PATH="$MAC_VERIFY/smoke.db" \
-          JCHESS_ENGINE_PATH="" \
-          "$MAC_VERIFY/jchess-desktop" --headless-render vrt-out/macos-desktop/smoke.png --frames 3
-          for preset in analysis_dark analysis_light menu_sheet settings_dark play_setup engines_sheet; do
-            JCHESS_VRT_STATE="$preset" \
-            JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
-            JCHESS_OPENINGS_PATH="$MAC_VERIFY/assets/openings/names.tsv" \
-            JCHESS_DB_PATH="$MAC_VERIFY/vrt_${preset}.db" \
-            JCHESS_ENGINE_PATH="" \
-            "$MAC_VERIFY/jchess-desktop" --headless-render "vrt-out/macos-desktop/${preset}.png" --frames 3
-          done
-          python3 scripts/diff_ios_vrt.py vrt-out/macos-desktop --platform macos-desktop --min-screens 7
-          JCHESS_E2E_SMOKE=1 \
-          JCHESS_DEV_INVARIANTS=fail \
-          JCHESS_ASSETS_DIR="$MAC_VERIFY/assets" \
-          JCHESS_OPENINGS_PATH="$MAC_VERIFY/assets/openings/names.tsv" \
-          JCHESS_DB_PATH="$MAC_VERIFY/e2e_smoke.db" \
-          JCHESS_ENGINE_PATH="" \
-          "$MAC_VERIFY/jchess-desktop"
+      - name: Build, package & smoke-test macOS Desktop (real Metal + E2E)
+        run: ./scripts/package_macos_desktop.sh build/desktop --smoke-out vrt-out/macos-desktop
 
-      - name: Build iOS Xcode project (device-arm64 + Simulator smoke PNG)
+      - name: Build iOS Xcode project (device-arm64 + Simulator VRT)
         run: |
           set -euo pipefail
           python3 scripts/gen_ios_assets.py
@@ -528,6 +501,7 @@ jobs:
             build/ios/device-arm64/libjchess_ios.a
             build/ios/device-arm64/libblood_metal_ios.a
           retention-days: 7
+          if-no-files-found: error
 
       - name: Upload macOS Desktop native artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -537,6 +511,7 @@ jobs:
             build/desktop/jchess-macos-arm64.tar.gz
             build/desktop/jchess-macos-arm64.tar.gz.sha256
           retention-days: 14
+          if-no-files-found: error
 
   android-emulator-vrt:
     needs: [android-cdylib]
@@ -562,21 +537,8 @@ jobs:
           name: android-arm64-cdylib
           path: build/android
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: gradle
-          cache-jdk: false
-          problem-matcher: true
-
-      - name: Provision Android SDK 37.0 & Build Tools 36.0.0
-        run: |
-          set -euo pipefail
-          SDKMGR="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          (yes || true) | "$SDKMGR" --licenses >/dev/null
-          "$SDKMGR" "platforms;android-37.0" "build-tools;36.0.0" >/dev/null
+      - name: Set up Android SDK & JDK 17
+        uses: ./.github/actions/setup-android
 
       - name: Run 7-screen Android Emulator + 3-posture Foldable VRT (x86_64 KVM + libndk_translation)
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0

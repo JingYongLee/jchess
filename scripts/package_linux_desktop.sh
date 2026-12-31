@@ -106,7 +106,7 @@ done
 if [ "\$is_compile" -eq 1 ]; then
   exec "${BASE_CC}" -DUI_LINUX_HAS_WGPU=1 "\$@"
 else
-  exec "${BASE_CC}" -DUI_LINUX_HAS_WGPU=1 -L"${WGPU_DIR}/lib" -Wl,-rpath,'\$ORIGIN/lib' -Wl,--enable-new-dtags "\$@"
+  exec "${BASE_CC}" -DUI_LINUX_HAS_WGPU=1 -L"${WGPU_DIR}/lib" -Wl,-rpath,'\$ORIGIN/lib' -Wl,--enable-new-dtags -Wl,-z,relro,-z,now,-z,noexecstack "\$@"
 fi
 EOF
 chmod +x "$WRAPPER_CC"
@@ -117,7 +117,8 @@ BLOOD_CC="$WRAPPER_CC" blood build pkg/app_desktop/ -o "$STAGE_DIR/jchess-deskto
 if [ -f "native/bluez_ble_bridge.c" ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsystemd; then
   echo "=== 3b. Build native/bluez_ble_bridge.c (sd-bus BlueZ GATT helper) ==="
   # shellcheck disable=SC2046
-  "$BASE_CC" -std=c11 -O2 -Wall -Wextra -Werror native/bluez_ble_bridge.c \
+  "$BASE_CC" -std=c11 -O2 -D_FORTIFY_SOURCE=2 -fPIE -pie -fstack-protector-strong \
+    -Wl,-z,relro,-z,now,-z,noexecstack -Wall -Wextra -Werror native/bluez_ble_bridge.c \
     $(pkg-config --cflags --libs libsystemd) -o "$STAGE_DIR/bin/jchess-ble-bridge"
 fi
 
@@ -173,6 +174,13 @@ if ! printf '%s\n' "$LDD_OUT" | grep -F "libwgpu_native.so => ${BUNDLED_SO}" >/d
   echo "FAIL: libwgpu_native.so did not resolve to bundled ${BUNDLED_SO}" >&2
   echo "$LDD_OUT" >&2
   exit 1
+fi
+
+echo "=== 5b. Verify ELF64 hardening (PIE, NX stack, full RELRO, exact \$ORIGIN/lib RUNPATH, zero RPATH) ==="
+# shellcheck disable=SC2016
+python3 "$REPO_ROOT/scripts/engine_build_lib.py" "$BIN" --check-hardening --expected-runpath '$ORIGIN/lib'
+if [ -x "$VERIFY_DIR/bin/jchess-ble-bridge" ]; then
+  python3 "$REPO_ROOT/scripts/engine_build_lib.py" "$VERIFY_DIR/bin/jchess-ble-bridge" --check-hardening
 fi
 
 echo "=== 6. Real-renderer smoke check (Mesa software Vulkan lavapipe + wgpu-native) ==="

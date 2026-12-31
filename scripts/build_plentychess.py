@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,12 +19,6 @@ from engine_build_lib import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "b-v8.0.0"
-SOURCE_URL = f"https://github.com/Yoshie2000/PlentyChess/archive/refs/tags/{VERSION}.tar.gz"
-SOURCE_SHA256 = "28ff0ba4dba89880cd61d7d6b5119e748a206ec09a8e85e194f18cfd2be5ab5a"
-NET_ID = "0178r"
-NET_URL = f"https://github.com/Yoshie2000/PlentyNetworks/releases/download/{NET_ID}/{NET_ID}.bin"
-NET_SHA256 = "663e0531ac71c6c7c6d3bc4f1fac923bf69136f9786fa1da5c4ac25382aee54b"
 
 
 def main() -> None:
@@ -33,19 +28,23 @@ def main() -> None:
     parser.add_argument("--abi", choices=["arm64-v8a", "x86_64"], action="append")
     args = parser.parse_args()
 
+    pins = json.loads((ROOT / "native/plentychess.json").read_text(encoding="utf-8"))
+    version = str(pins["version"])
+    net_id_pin = str(pins["network_id"])
+
     ndk = resolve_ndk(args.ndk)
     cache = ROOT / "build/plentychess"
     cache.mkdir(parents=True, exist_ok=True)
-    tarball = fetch_verified(SOURCE_URL, cache / f"plentychess-{VERSION}.tar.gz", SOURCE_SHA256)
+    tarball = fetch_verified(pins["url"], cache / f"plentychess-{version}.tar.gz", pins["sha256"])
 
-    src_root = cache / f"PlentyChess-{VERSION}"
+    src_root = cache / pins["subdir"]
     if not src_root.exists():
         extract_tar_safe(tarball, cache)
 
     net_id = (src_root / "network.txt").read_text(encoding="utf-8").strip()
-    if net_id != NET_ID:
-        raise RuntimeError(f"Expected PlentyChess network {NET_ID}, got {net_id}")
-    net_file = fetch_verified(NET_URL, src_root / f"{NET_ID}.bin", NET_SHA256)
+    if net_id != net_id_pin:
+        raise RuntimeError(f"Expected PlentyChess network {net_id_pin}, got {net_id}")
+    net_file = fetch_verified(pins["network_url"], src_root / f"{net_id_pin}.bin", pins["network_sha256"])
 
     toolchain = ndk_llvm_bin(ndk)
     host_cxx = shutil.which("clang++") or shutil.which("g++") or "c++"
@@ -70,7 +69,7 @@ def main() -> None:
         )
         subprocess.run([str(proc_bin), "false", str(net_file), str(proc_net)], cwd=src_root, check=True)
 
-        print(f"Building PlentyChess {VERSION} (net {net_id}) for {abi} -> {out_bin}", flush=True)
+        print(f"Building PlentyChess {version} (net {net_id}) for {abi} -> {out_bin}", flush=True)
         subprocess.run(
             [str(cc), "-O3", *arch_flags, "-fPIE", "-c", "src/fathom/src/tbprobe.c", "-o", str(tb_obj)],
             cwd=src_root,
@@ -89,6 +88,7 @@ def main() -> None:
                 "-pie",
                 "-static-libstdc++",
                 "-Wl,-z,max-page-size=16384",
+                "-Wl,-z,relro,-z,now,-z,noexecstack",
                 *cpp_files,
                 str(tb_obj),
                 "-lm",
@@ -101,6 +101,20 @@ def main() -> None:
         llvm_strip(ndk, out_bin)
         verify_elf_16k_alignment(out_bin)
         print(f"OK: {out_bin} ({out_bin.stat().st_size / (1024 * 1024):.1f} MiB)", flush=True)
+
+    notices = args.output.resolve() / "assets/plentychess"
+    notices.mkdir(parents=True, exist_ok=True)
+    for lic_name in ("LICENSE", "LICENSE.txt", "COPYING"):
+        if (src_root / lic_name).is_file():
+            shutil.copyfile(src_root / lic_name, notices / "LICENSE")
+            break
+    (notices / "SOURCE.txt").write_text(
+        f"PlentyChess {version} ({pins['license']})\n"
+        f"Corresponding source: {pins['url']}\n"
+        f"Network: {pins['network_url']}\n"
+        "Unmodified engine source. Build recipe: scripts/build_plentychess.py in jchess.\n",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

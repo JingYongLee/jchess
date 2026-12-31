@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Shared macOS arm64 Desktop build, packaging, and real Metal renderer smoke gate.
+# Used by both .github/workflows/ci.yml and .github/workflows/release.yml.
+#
+# Usage:
+#   ./scripts/package_macos_desktop.sh [output_dir] [--smoke-out <dir>]
+
+OUT_DIR="build/desktop"
+SMOKE_OUT_DIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --smoke-out)
+      SMOKE_OUT_DIR="${2:-}"
+      if [ -z "$SMOKE_OUT_DIR" ]; then
+        echo "FAIL: --smoke-out requires a directory argument" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    *)
+      OUT_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jchess-macos-pkg.XXXXXX")"
+cleanup() {
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+STAGE_DIR="$WORK_DIR/pkg-macos"
+VERIFY_DIR="$WORK_DIR/verify-unpack"
+
+echo "=== 1. Build pkg/app_desktop (macOS arm64) ==="
+mkdir -p "$STAGE_DIR/scripts" "$OUT_DIR"
+blood build pkg/app_desktop/ -o "$STAGE_DIR/jchess-desktop"
+
+echo "=== 2. Stage tarball (jchess-desktop + assets + scripts + notices) ==="
+cp -R assets "$STAGE_DIR/assets"
+cp scripts/desktop_host_helper.py "$STAGE_DIR/scripts/"
+cp LICENSE THIRD_PARTY_NOTICES.md "$STAGE_DIR/"
+
+TARBALL="$OUT_DIR/jchess-macos-arm64.tar.gz"
+tar -czf "$TARBALL" -C "$STAGE_DIR" .
+(cd "$OUT_DIR" && shasum -a 256 jchess-macos-arm64.tar.gz | tee jchess-macos-arm64.tar.gz.sha256)
+
+echo "=== 3. Unpack tarball into clean directory and run Metal headless smoke ==="
+mkdir -p "$VERIFY_DIR"
+tar -xzf "$TARBALL" -C "$VERIFY_DIR"
+
+BIN="$VERIFY_DIR/jchess-desktop"
+if [ ! -x "$BIN" ]; then
+  echo "FAIL: unpacked tarball missing executable jchess-desktop" >&2
+  exit 1
+fi
+
+SMOKE_PNG="$VERIFY_DIR/smoke.png"
+JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
+JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
+JCHESS_DB_PATH="$VERIFY_DIR/smoke.db" \
+JCHESS_ENGINE_PATH="" \
+"$BIN" --headless-render "$SMOKE_PNG" --frames 3
+
+if [ ! -s "$SMOKE_PNG" ]; then
+  echo "FAIL: Metal smoke check did not produce rendered PNG at $SMOKE_PNG" >&2
+  exit 1
+fi
+
+if [ -n "$SMOKE_OUT_DIR" ]; then
+  mkdir -p "$SMOKE_OUT_DIR"
+  SMOKE_OUT_ABS="$(cd "$SMOKE_OUT_DIR" && pwd)"
+  cp "$SMOKE_PNG" "$SMOKE_OUT_ABS/smoke.png"
+  echo "=== 4. Capture 6 curated macOS Desktop L2 golden PNGs ==="
+  for preset in analysis_dark analysis_light menu_sheet settings_dark play_setup engines_sheet; do
+    JCHESS_VRT_STATE="$preset" \
+    JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
+    JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
+    JCHESS_DB_PATH="$VERIFY_DIR/vrt_${preset}.db" \
+    JCHESS_ENGINE_PATH="" \
+    "$BIN" --headless-render "$SMOKE_OUT_ABS/${preset}.png" --frames 3
+  done
+  python3 "$REPO_ROOT/scripts/diff_ios_vrt.py" "$SMOKE_OUT_ABS" --platform macos-desktop --min-screens 7
+fi
+
+echo "=== 5. Run E2E smoke test on unpacked binary ==="
+JCHESS_E2E_SMOKE=1 \
+JCHESS_DEV_INVARIANTS=fail \
+JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \
+JCHESS_OPENINGS_PATH="$VERIFY_DIR/assets/openings/names.tsv" \
+JCHESS_DB_PATH="$VERIFY_DIR/e2e_smoke.db" \
+JCHESS_ENGINE_PATH="" \
+"$BIN"
+
+echo "OK: macOS Desktop package verified -> $TARBALL"

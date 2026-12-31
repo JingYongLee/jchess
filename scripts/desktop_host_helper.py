@@ -256,7 +256,36 @@ def cmd_tablebase(fen: str) -> str:
     return f"TB_OK|{cat}|{dtz}|{','.join(rows)}"
 
 
+_LICHESS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_ALLOWED_SFX = frozenset({"move", "capture", "check", "castle", "low_time"})
+
+
+def _valid_lichess_id(raw: str) -> bool:
+    return bool(_LICHESS_ID_RE.match(raw))
+
+
+def _open_https_url(url: str) -> None:
+    if not url.startswith("https://") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    exe = shutil.which(opener)
+    if not exe:
+        return
+    try:
+        subprocess.Popen(
+            [exe, url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def cmd_load_game(game_id: str) -> str:
+    if not _valid_lichess_id(game_id):
+        return ""
     code, body = http_get(
         f"https://lichess.org/game/export/{game_id}?clocks=true&evals=false&opening=true",
         accept="application/x-chess-pgn",
@@ -265,6 +294,8 @@ def cmd_load_game(game_id: str) -> str:
 
 
 def cmd_load_study(study_id: str, chapter_id: str = "") -> str:
+    if not _valid_lichess_id(study_id) or (chapter_id and not _valid_lichess_id(chapter_id)):
+        return ""
     auth = load_auth()
     path = f"{study_id}/{chapter_id}.pgn" if chapter_id else f"{study_id}.pgn"
     code, body = http_get(
@@ -777,9 +808,7 @@ def cmd_oauth() -> str:
     # Bind loopback listener BEFORE launching the browser so the callback can never race.
     server = ReusableHTTPServer(("127.0.0.1", OAUTH_PORT), Handler)
     try:
-        opener = shutil.which("xdg-open") or shutil.which("open")
-        if opener:
-            subprocess.Popen([opener, auth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _open_https_url(auth_url)
         deadline = time.monotonic() + 90.0
         while "code" not in result:
             remaining = deadline - time.monotonic()
@@ -915,23 +944,47 @@ def _write_dl_status(dl_id: str, line: str) -> None:
     tmp_path.replace(st_path)
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def cmd_download_status(dl_id: str) -> str:
     spec = WEIGHT_SPECS.get(dl_id)
     if spec is None:
         return "NONE"
-    filename, _url, _est, _sha = spec
+    filename, _url, _est, expected_sha = spec
     target = _weights_dir() / filename
     st_path = _downloads_dir() / f"{dl_id}.status"
     if st_path.exists():
         text = st_path.read_text(encoding="utf-8").strip()
         if text:
+            if text.startswith("READY|"):
+                if not target.is_file() or _sha256_file(target).lower() != expected_sha.lower():
+                    try:
+                        if target.is_file():
+                            target.unlink()
+                    except OSError:
+                        pass
+                    _write_dl_status(dl_id, "FAILED|0|0|0|Cached weight SHA-256 mismatch")
+                    return "FAILED|0|0|0|Cached weight SHA-256 mismatch"
             return text
     if target.exists() and target.stat().st_size > 0:
-        return f"READY|{target}|{target.stat().st_size}|0|"
+        if _sha256_file(target).lower() == expected_sha.lower():
+            return f"READY|{target}|{target.stat().st_size}|0|"
+        try:
+            target.unlink()
+        except OSError:
+            pass
     return "NONE"
 
 
 def cmd_download_cancel(dl_id: str) -> str:
+    if dl_id not in WEIGHT_SPECS:
+        return "NONE"
     cancel_flag = _downloads_dir() / f"{dl_id}.cancel"
     cancel_flag.write_text("1", encoding="utf-8")
     _write_dl_status(dl_id, "CANCELLED|0|0|0|")
@@ -963,10 +1016,15 @@ def cmd_download_worker(dl_id: str) -> None:
     tmp = _weights_dir() / f"{filename}.{os.getpid()}.tmp"
     cancel_flag = _downloads_dir() / f"{dl_id}.cancel"
     try:
+        if not url.startswith("https://"):
+            raise RuntimeError("Refusing non-HTTPS weight URL")
+        max_bytes = max(est_size * 2, 128 * 1024 * 1024)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=25) as resp:
             cl = resp.headers.get("Content-Length")
             total = int(cl) if cl and cl.isdigit() and int(cl) > 0 else est_size
+            if total > max_bytes:
+                raise RuntimeError("Download exceeds maximum allowed weight size")
             downloaded = 0
             hasher = hashlib.sha256()
             t_start = time.monotonic()
@@ -983,9 +1041,11 @@ def cmd_download_worker(dl_id: str) -> None:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise RuntimeError("Download exceeded maximum allowed weight size")
                     out.write(chunk)
                     hasher.update(chunk)
-                    downloaded += len(chunk)
                     now = time.monotonic()
                     if now - t_last >= 0.12:
                         dt = max(0.001, now - t_start)
@@ -1015,6 +1075,8 @@ def cmd_download_worker(dl_id: str) -> None:
 
 
 def cmd_sfx(name: str) -> None:
+    if name not in _ALLOWED_SFX:
+        return
     wav = ensure_sfx_wav(name)
     for player in ("paplay", "aplay", "afplay"):
         exe = shutil.which(player)
@@ -1359,17 +1421,7 @@ def main(argv: list[str]) -> int:
 
 
 def cmd_open_github() -> None:
-    opener = "open" if sys.platform == "darwin" else "xdg-open"
-    try:
-        subprocess.Popen(
-            [opener, "https://github.com/JingYongLee/jchess"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        pass
+    _open_https_url("https://github.com/JingYongLee/jchess")
 
 
 if __name__ == "__main__":
