@@ -1107,7 +1107,7 @@ priv fn drain_host_ipc_events(mut s: Session) needs { Bridge, std.sys.Fs } {
 
 @export("blood_android_open")
 pub fn blood_android_open(snapshot: [u8]) -> u64 {
-    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw, alerts_raw, rel_raw, vrt_state_raw, sys_locale_raw) = provide { std.sys.SystemEnv } {
+    let (db_path, openings_path, assets_dir, syzygy_path, syzygy_cnt_str, inv_raw, alerts_raw, rel_raw, vrt_state_raw, sys_locale_raw, inc_bi_raw, sha_raw, ts_raw) = provide { std.sys.SystemEnv } {
         (
             std.sys.Env.var("JCHESS_DB_PATH") ?? "",
             std.sys.Env.var("JCHESS_OPENINGS_PATH") ?? "assets/openings/names.tsv",
@@ -1119,6 +1119,9 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
             std.sys.Env.var("JCHESS_RELEASE_BUILD") ?? "",
             std.sys.Env.var("JCHESS_VRT_STATE") ?? "",
             std.sys.Env.var("JCHESS_SYSTEM_LOCALE") ?? "",
+            std.sys.Env.var("JCHESS_INCLUDE_BUILD_INFO") ?? "",
+            std.sys.Env.var("JCHESS_BUILD_COMMIT_SHA") ?? "",
+            std.sys.Env.var("JCHESS_BUILD_TIMESTAMP_UTC") ?? "",
         )
     }
     let app = if !snapshot.is_empty() {
@@ -1144,7 +1147,21 @@ pub fn blood_android_open(snapshot: [u8]) -> u64 {
     app.can_import_pgn_file = true
     app.can_share_pgn = true
     app.use_platform_editor = true
-    let is_release = rel_raw == "1"
+    let is_release = rel_raw != "0"
+    let include_details = inc_bi_raw == "1"
+    app.build_info = ui_chess.BuildInfo {
+        version: ui_chess.APP_VERSION,
+        build_number: ui_chess.APP_VERSION_CODE,
+        build_type: if is_release { ui_chess.BuildType.Release } else { ui_chess.BuildType.Debug },
+        platform_arch: "Android arm64-v8a",
+        include_details,
+        commit_sha: if include_details { ui_chess.sanitize_commit_sha(sha_raw, !is_release) } else { "" },
+        blood_version: ui_chess.BLOOD_VERSION,
+        target_abi: if include_details { "arm64-v8a" } else { "" },
+        graphics_backend: if include_details { "Vulkan" } else { "" },
+        app_flavor: "",
+        build_timestamp_utc: if include_details { ts_raw.clone() } else { "" },
+    }
     let (inv_mode, alert_mode) = ui_chess.resolve_dev_modes(is_release, inv_raw, alerts_raw)
     app.invariant_mode = inv_mode
     app.dev_alerts.mode = alert_mode
@@ -1256,7 +1273,8 @@ priv fn apply_external_host_config(mut s: Session, payload: str) needs { Bridge 
         s.atlas_retry_count = 0u8
         s.dirty = true
     }
-    s.is_release_build = debug_flag != "1"
+    // Session build identity is immutable after open: a host-config payload NEVER promotes Release -> Debug
+    let _ = debug_flag
     s.vrt_launch_id = launch_id
     if !s.is_release_build && !preset.is_empty() && (s.vrt_preset_applied != preset || !s.host_config_applied) {
         let applied = ui_chess.apply_vrt_preset(mut s.app, s.is_release_build, preset)

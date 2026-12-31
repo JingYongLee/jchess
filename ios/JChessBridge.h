@@ -25,6 +25,7 @@ bool     jchess_ios_configure_paths(
     const uint8_t *openings_path, size_t openings_len,
     const uint8_t *assets_dir, size_t assets_len
 );
+bool     jchess_ios_set_build_info(uint64_t handle, const uint8_t *payload, size_t payload_len);
 uint32_t jchess_ios_event(
     uint64_t handle,
     uint32_t kind,

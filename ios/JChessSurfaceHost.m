@@ -426,6 +426,24 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
             (const uint8_t *)opData.bytes, opData.length,
             (const uint8_t *)asData.bytes, asData.length
         );
+#ifdef DEBUG
+        NSString *btStr = @"debug";
+#else
+        NSString *btStr = @"release";
+#endif
+#ifdef JCHESS_FLAVOR_SIDELOAD_FULL
+        NSString *flavorStr = @"SideloadFull";
+#else
+        NSString *flavorStr = @"AppStoreMIT";
+#endif
+#if TARGET_OS_SIMULATOR
+        NSString *platStr = @"iOS Simulator";
+#else
+        NSString *platStr = @"iOS arm64";
+#endif
+        NSString *biPayload = [NSString stringWithFormat:@"%@|0|%@||arm64-ios|Metal|%@|", btStr, platStr, flavorStr];
+        NSData *biData = [biPayload dataUsingEncoding:NSUTF8StringEncoding];
+        (void)jchess_ios_set_build_info(_handle, (const uint8_t *)biData.bytes, biData.length);
         tc = blood_last_trap_code();
         if (tc != 0) {
             const char *msg = blood_last_trap_msg();

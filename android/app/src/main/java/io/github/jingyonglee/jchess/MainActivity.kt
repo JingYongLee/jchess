@@ -172,6 +172,9 @@ class MainActivity : ComponentActivity() {
         Os.setenv("JCHESS_SYZYGY_COUNT", syzygyCount.toString(), true)
         val initialLocaleTag = resources.configuration.locales.get(0)?.toLanguageTag() ?: "en"
         Os.setenv("JCHESS_SYSTEM_LOCALE", initialLocaleTag, true)
+        Os.setenv("JCHESS_INCLUDE_BUILD_INFO", if (BuildConfig.INCLUDE_BUILD_INFO) "1" else "0", true)
+        Os.setenv("JCHESS_BUILD_COMMIT_SHA", if (BuildConfig.INCLUDE_BUILD_INFO) BuildConfig.BUILD_COMMIT_SHA else "", true)
+        Os.setenv("JCHESS_BUILD_TIMESTAMP_UTC", if (BuildConfig.INCLUDE_BUILD_INFO) BuildConfig.BUILD_TIMESTAMP_UTC else "", true)
         if (openingsFile != null) {
             Os.setenv("JCHESS_OPENINGS_PATH", openingsFile.absolutePath, true)
         }

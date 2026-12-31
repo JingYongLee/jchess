@@ -31,6 +31,7 @@ pub struct IosSession {
     pub dirty: bool = false
     pub outbound_effects: Vec<str> = Vec.new<str>()
     pub inbound_queue: Vec<str> = Vec.new<str>()
+    pub build_info_locked: bool = false
 }
 
 priv fn push_outbound_effect(mut s: IosSession, line: str) {
@@ -131,11 +132,12 @@ priv fn apply_inbound_message(mut s: IosSession, raw: str) -> bool {
         return true
     }
     if trimmed.starts_with("VRT_PRESET|") {
-        // Format: VRT_PRESET|<0=debug|1=release>|<preset_id>
+        // Format: VRT_PRESET|<ignored_flag>|<preset_id>
+        // Enforce immutable session build identity (never trust message-supplied release flag).
         let rest = trimmed[11u64..trimmed.len()].clone()
         let parts = rest.split("|")
         if parts.len() >= 2u64 {
-            let is_rel = parts[0u64] != "0"
+            let is_rel = s.app.build_info.build_type == ui_chess.BuildType.Release
             return ui_chess.apply_vrt_preset(mut s.app, is_rel, parts[1u64])
         }
         return false
@@ -302,6 +304,48 @@ pub fn jchess_ios_open(snapshot: [u8]) -> u64 {
     app.engine_host_note = "Local UCI engine unavailable in this iOS build"
     let surface = ui.ios.Surface.new<ui_chess.Msg>(1024u64, .Dark)
     std.hot.box_new<IosSession>(IosSession { surface, app })
+}
+
+/// One-shot host build identity setter called immediately after `jchess_ios_configure_paths`.
+/// Rejects any subsequent mutation so runtime messages can never promote Release -> Debug.
+@export("jchess_ios_set_build_info")
+pub fn jchess_ios_set_build_info(handle: u64, payload: [u8]) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let raw = try { std.text.from_utf8_slice(payload)? } catch { std.Malformed { .. } => return false }
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        if s.build_info_locked {
+            return false
+        }
+        s.build_info_locked = true
+        let parts = raw.split("|")
+        let bt = if !parts.is_empty() { ui_chess.BuildType.from_wire(parts[0u64]) } else { ui_chess.BuildType.Release }
+        let inc = if parts.len() >= 2u64 { parts[1u64].trim() == "1" } else { false }
+        let plat = if parts.len() >= 3u64 { parts[2u64].trim() } else { "iOS arm64" }
+        let is_rel = bt == ui_chess.BuildType.Release
+        let sha = if inc && parts.len() >= 4u64 { ui_chess.sanitize_commit_sha(parts[3u64], !is_rel) } else { "" }
+        let abi = if inc && parts.len() >= 5u64 { parts[4u64].trim() } else { "" }
+        let gfx = if inc && parts.len() >= 6u64 { parts[5u64].trim() } else { "" }
+        let flv = if inc && parts.len() >= 7u64 { parts[6u64].trim() } else { "" }
+        let ts = if inc && parts.len() >= 8u64 { parts[7u64].trim() } else { "" }
+        s.app.build_info = ui_chess.BuildInfo {
+            version: ui_chess.APP_VERSION,
+            build_number: ui_chess.APP_VERSION_CODE,
+            build_type: bt,
+            platform_arch: plat,
+            include_details: inc,
+            commit_sha: sha,
+            blood_version: ui_chess.BLOOD_VERSION,
+            target_abi: abi,
+            graphics_backend: gfx,
+            app_flavor: flv,
+            build_timestamp_utc: ts,
+        }
+        s.dirty = true
+        true
+    }
+    ok ?? false
 }
 
 @export("jchess_ios_snapshot")

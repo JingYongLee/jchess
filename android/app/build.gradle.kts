@@ -16,6 +16,29 @@ android {
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        val includeBuildInfo = (
+            providers.gradleProperty("jchessIncludeBuildInfo").orNull
+                ?: providers.environmentVariable("JCHESS_INCLUDE_BUILD_INFO").orNull
+                ?: "0"
+            ) == "1"
+        val commitShaRaw = if (includeBuildInfo) {
+            (providers.gradleProperty("jchessBuildCommitSha").orNull
+                ?: providers.environmentVariable("JCHESS_BUILD_COMMIT_SHA").orNull
+                ?: "").replace("\"", "")
+        } else {
+            ""
+        }
+        val buildTsRaw = if (includeBuildInfo) {
+            (providers.gradleProperty("jchessBuildTimestampUtc").orNull
+                ?: providers.environmentVariable("JCHESS_BUILD_TIMESTAMP_UTC").orNull
+                ?: "").replace("\"", "")
+        } else {
+            ""
+        }
+        buildConfigField("boolean", "INCLUDE_BUILD_INFO", includeBuildInfo.toString())
+        buildConfigField("String", "BUILD_COMMIT_SHA", "\"$commitShaRaw\"")
+        buildConfigField("String", "BUILD_TIMESTAMP_UTC", "\"$buildTsRaw\"")
+
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

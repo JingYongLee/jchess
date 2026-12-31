@@ -524,23 +524,52 @@ priv fn run_desktop_e2e_smoke(
     0u8
 }
 
-pub fn main() -> u8 {
-    let (db_path, openings_path, assets_dir, engine_bin, syzygy_path, e2e_smoke) = provide { std.sys.SystemEnv } {
-        (
-            env_or_default("JCHESS_DB_PATH", "jchess_state.db"),
-            env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv"),
-            env_or_default("JCHESS_ASSETS_DIR", "assets"),
-            match std.sys.Env.var("JCHESS_ENGINE_PATH") {
-                .Some(v) => v,
-                .None => "stockfish",
-            },
-            env_or_default("JCHESS_SYZYGY_PATH", ""),
-            env_or_default("JCHESS_E2E_SMOKE", ""),
-        )
+priv fn apply_desktop_build_info_sidecar(
+    mut bi: ui_chess.BuildInfo,
+    assets_dir: str,
+    allow_dirty: bool,
+) needs { std.sys.Fs } {
+    let sidecar_path = "${assets_dir}/build_info.txt"
+    let raw = try {
+        let bytes = std.sys.Fs.read(sidecar_path)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return
     }
-    let app = provide { std.sys.SystemFs } {
-        ui_chess.BoardApp.bootstrap(db_path, openings_path)
+    for line in raw.split("\n") {
+        let t = line.trim()
+        let eq = try { t.find("=")? } catch { std.NotFound => continue }
+        let k = t[0u64..eq].trim()
+        let v = t[(eq + 1u64)..t.len()].trim()
+        if v.is_empty() {
+            continue
+        }
+        // Strictly allowlisted Tier 1 descriptive fields only; NEVER flips build_type or include_details
+        if k == "commit_sha" {
+            bi.commit_sha = ui_chess.sanitize_commit_sha(v, allow_dirty)
+        } else if k == "target_abi" {
+            bi.target_abi = v.clone()
+        } else if k == "graphics_backend" {
+            bi.graphics_backend = v.clone()
+        } else if k == "app_flavor" {
+            bi.app_flavor = v.clone()
+        } else if k == "build_timestamp_utc" {
+            bi.build_timestamp_utc = v.clone()
+        }
     }
+}
+
+pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let db_path = env_or_default("JCHESS_DB_PATH", "jchess_state.db")
+    let openings_path = env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv")
+    let assets_dir = env_or_default("JCHESS_ASSETS_DIR", "assets")
+    let engine_bin = match std.sys.Env.var("JCHESS_ENGINE_PATH") {
+        .Some(v) => v,
+        .None => "stockfish",
+    }
+    let syzygy_path = env_or_default("JCHESS_SYZYGY_PATH", "")
+    let e2e_smoke = env_or_default("JCHESS_E2E_SMOKE", "")
+    let app = ui_chess.BoardApp.bootstrap(db_path, openings_path)
     app.viewport_w = 1280.0
     app.viewport_h = 800.0
     app.inset_top = 8.0
@@ -557,40 +586,47 @@ pub fn main() -> u8 {
         })
         app.active_game_tab = 0u64
     }
-    if e2e_smoke == "1" {
-        return provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemStdio } {
-            run_desktop_e2e_smoke(move app, assets_dir)
-        }
-    }
     app.syzygy_path = syzygy_path.clone()
-    let (inv_raw, alerts_raw, rel_raw, vrt_state_raw, sys_loc_raw) = provide { std.sys.SystemEnv } {
-        let lc_all = env_or_default("LC_ALL", "")
-        let lc_msg = env_or_default("LC_MESSAGES", "")
-        let lang = env_or_default("LANG", "")
-        let raw_loc = if !lc_all.is_empty() && lc_all != "C" && lc_all != "POSIX" {
-            lc_all
-        } else if !lc_msg.is_empty() && lc_msg != "C" && lc_msg != "POSIX" {
-            lc_msg
-        } else {
-            lang
-        }
-        (
-            env_or_default("JCHESS_DEV_INVARIANTS", ""),
-            env_or_default("JCHESS_DEV_ALERTS", ""),
-            env_or_default("JCHESS_RELEASE_BUILD", ""),
-            env_or_default("JCHESS_VRT_STATE", ""),
-            raw_loc,
-        )
+    let lc_all = env_or_default("LC_ALL", "")
+    let lc_msg = env_or_default("LC_MESSAGES", "")
+    let lang = env_or_default("LANG", "")
+    let sys_loc_raw = if !lc_all.is_empty() && lc_all != "C" && lc_all != "POSIX" {
+        lc_all
+    } else if !lc_msg.is_empty() && lc_msg != "C" && lc_msg != "POSIX" {
+        lc_msg
+    } else {
+        lang
     }
+    let inv_raw = env_or_default("JCHESS_DEV_INVARIANTS", "")
+    let alerts_raw = env_or_default("JCHESS_DEV_ALERTS", "")
+    let vrt_state_raw = env_or_default("JCHESS_VRT_STATE", "")
+    let inc_details_raw = env_or_default("JCHESS_INCLUDE_BUILD_INFO", "")
     if !sys_loc_raw.is_empty() {
         app.set_system_locale_bcp47(sys_loc_raw)
     }
-    let is_release = rel_raw == "1"
+    // Authoritative compiled entry-point identity: Release binary NEVER promotes itself via env
+    let is_release = build_type == ui_chess.BuildType.Release
+    let include_details = inc_details_raw == "1"
+    let bi = ui_chess.BuildInfo {
+        version: ui_chess.APP_VERSION,
+        build_number: ui_chess.APP_VERSION_CODE,
+        build_type,
+        platform_arch: "Desktop",
+        include_details,
+        blood_version: ui_chess.BLOOD_VERSION,
+    }
+    if include_details {
+        apply_desktop_build_info_sidecar(mut bi, assets_dir, !is_release)
+    }
+    app.build_info = bi
     let (inv_mode, alert_mode) = ui_chess.resolve_dev_modes(is_release, inv_raw, alerts_raw)
     app.invariant_mode = inv_mode
     app.dev_alerts.mode = alert_mode
     if !vrt_state_raw.is_empty() {
         let _ = ui_chess.apply_vrt_preset(mut app, is_release, vrt_state_raw)
+    }
+    if e2e_smoke == "1" {
+        return run_desktop_e2e_smoke(move app, assets_dir)
     }
     let cfg = engine.Config {
         hash_mb: app.engine_hash_mb,
@@ -600,9 +636,7 @@ pub fn main() -> u8 {
         syzygy_path,
     }
     let engine_args = Vec.new<str>()
-    let raw_args = provide { std.sys.SystemEnv } {
-        env_or_default("JCHESS_ENGINE_ARGS", "")
-    }
+    let raw_args = env_or_default("JCHESS_ENGINE_ARGS", "")
     if !raw_args.is_empty() {
         for tok in raw_args.split(" ") {
             if !tok.is_empty() {
@@ -610,8 +644,7 @@ pub fn main() -> u8 {
             }
         }
     }
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
-        let host_caps = parse_host_caps(run_helper_sync(assets_dir, ["sys_caps"]))
+    let host_caps = parse_host_caps(run_helper_sync(assets_dir, ["sys_caps"]))
         let spawned: Option<engine.SubprocessEngine> = try {
             let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
             let started = try {
@@ -662,5 +695,11 @@ pub fn main() -> u8 {
             app.uci_elo,
         )
         run_desktop(move app, move eng_host, assets_dir)
+}
+
+/// Default fail-closed Release desktop entry point (`blood run app_desktop.main`).
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
+        run_desktop_entry(ui_chess.BuildType.Release)
     }
 }
