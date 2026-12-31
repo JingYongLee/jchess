@@ -260,11 +260,186 @@ def cmd_tablebase(fen: str) -> str:
 
 
 _LICHESS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_LICHESS_8_RE = re.compile(r"^[A-Za-z0-9]{8}$")
+_LICHESS_8_OR_12_RE = re.compile(r"^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?$")
+_URL_TOKEN_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_PGN_HEADER_RE = re.compile(r"^\s*\[[A-Za-z0-9_]+\s+\"", re.MULTILINE)
+_PGN_MOVETEXT_RE = re.compile(r"(?:^|\s)1\.\s*(?:O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8])")
+_FEN_RE = re.compile(r"^(?:[rnbqkpRNBQKP1-8]+/){7}[rnbqkpRNBQKP1-8]+\s+[wb]\s+(?:-|[KQkqA-Ha-h]+)\s+(?:-|[a-h][36])(?:\s+\d+\s+\d+)?$")
+_LICHESS_HOSTS = frozenset({"lichess.org", "www.lichess.org", "m.lichess.org"})
+_CHESSCOM_HOSTS = frozenset({"chess.com", "www.chess.com", "m.chess.com"})
+_LICHESS_RESERVED_ROOTS = frozenset({
+    "analysis", "training", "practice", "features", "insights", "streamer",
+    "timeline", "password", "bookmark", "markdown", "manifest", "settings",
+    "sponsors", "security", "verified", "register", "callback", "download",
+    "explorer", "standing", "broadcast", "tournaments", "puzzles", "coaches",
+    "studies", "account", "inbox", "forum", "teams", "swiss", "learn",
+    "video", "blog", "patron", "contact", "privacy", "terms", "source",
+    "donate", "mobile", "about", "login", "signup", "logout", "tv",
+    "games", "player", "players", "simul", "racer", "storm", "streak",
+})
+_MAX_IMPORT_PGN_BYTES = 2 * 1024 * 1024
 _ALLOWED_SFX = frozenset({"move", "capture", "check", "castle", "low_time"})
 
 
 def _valid_lichess_id(raw: str) -> bool:
     return bool(_LICHESS_ID_RE.match(raw))
+
+
+def _lichess_cooldown_path() -> Path:
+    return _data_dir() / "lichess_429_until.txt"
+
+
+def _is_lichess_rate_limited(now: float | None = None) -> bool:
+    cur = time.time() if now is None else now
+    p = _lichess_cooldown_path()
+    try:
+        if p.is_file():
+            return cur < float(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _record_lichess_429(retry_after: str | None = None, now: float | None = None) -> None:
+    cur = time.time() if now is None else now
+    wait_s = 60.0
+    if retry_after and retry_after.strip().isdigit():
+        wait_s = max(60.0, min(float(int(retry_after.strip())), 3600.0))
+    try:
+        _lichess_cooldown_path().write_text(f"{cur + wait_s:.3f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def classify_clipboard_text(text: str) -> tuple[str, str, str]:
+    """Classifies clipboard text without performing any network I/O.
+
+    Returns one of:
+    - ("raw", trimmed_text, "")
+    - ("lichess_game", id8, "")
+    - ("lichess_study", study_id8, chapter_id8_or_empty)
+    - ("chesscom_link", "", "")
+    - ("invalid_link", "", "")
+    """
+    trimmed = text.strip()
+    if not trimmed:
+        return ("raw", "", "")
+    # PGN/FEN-first guard: full PGNs (with [Site "https://lichess.org/game/..."] or [Link "..."])
+    # and FENs ALWAYS import locally with 0 HTTP requests.
+    if _PGN_HEADER_RE.search(trimmed) or _PGN_MOVETEXT_RE.search(trimmed) or _FEN_RE.match(trimmed):
+        return ("raw", trimmed, "")
+    urls = _URL_TOKEN_RE.findall(trimmed)
+    if not urls:
+        return ("raw", trimmed, "")
+    if len(urls) > 1:
+        return ("invalid_link", "", "")
+    raw_url = urls[0].rstrip(".,;:!?)\"']>")
+    parsed = urllib.parse.urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    segs = [s for s in parsed.path.split("/") if s]
+    if host in _CHESSCOM_HOSTS:
+        # Strip optional trailing /review or /analysis
+        norm = list(segs)
+        if len(norm) >= 4 and norm[-1].lower() in {"review", "analysis"}:
+            norm = norm[:-1]
+        if (
+            (len(norm) == 3 and norm[0].lower() == "game" and norm[1].lower() in {"live", "daily"} and norm[2].isdigit())
+            or (len(norm) == 3 and norm[0].lower() in {"live", "daily"} and norm[1].lower() == "game" and norm[2].isdigit())
+            or (len(norm) == 4 and norm[0].lower() == "analysis" and norm[1].lower() == "game" and norm[2].lower() in {"live", "daily"} and norm[3].isdigit())
+        ):
+            return ("chesscom_link", "", "")
+        return ("invalid_link", "", "")
+    if host in _LICHESS_HOSTS:
+        if not segs:
+            return ("invalid_link", "", "")
+        first = segs[0].lower()
+        # Lichess Study: /study/<id8>[/<id8>] or /study/embed/<id8>/<id8>
+        if first == "study":
+            if len(segs) == 2 and _LICHESS_8_RE.match(segs[1]):
+                return ("lichess_study", segs[1], "")
+            if len(segs) == 3 and _LICHESS_8_RE.match(segs[1]) and _LICHESS_8_RE.match(segs[2]):
+                return ("lichess_study", segs[1], segs[2])
+            if (
+                len(segs) == 4
+                and segs[1].lower() == "embed"
+                and _LICHESS_8_RE.match(segs[2])
+                and _LICHESS_8_RE.match(segs[3])
+            ):
+                return ("lichess_study", segs[2], segs[3])
+            return ("invalid_link", "", "")
+        # Lichess Game: /game/<id8|12>[/white|/black], /game/export/<id8|12>[.pgn], /embed[/game]/<id8|12>, /<id8|12>[/white|/black]
+        cand_id = ""
+        if first == "game":
+            if len(segs) == 2:
+                cand_id = segs[1]
+            elif len(segs) == 3 and segs[2].lower() in {"white", "black"}:
+                cand_id = segs[1]
+            elif len(segs) == 3 and segs[1].lower() == "export":
+                raw_exp = segs[2]
+                cand_id = raw_exp[:-4] if raw_exp.lower().endswith(".pgn") else raw_exp
+            else:
+                return ("invalid_link", "", "")
+        elif first == "embed":
+            if len(segs) == 2:
+                cand_id = segs[1]
+            elif len(segs) == 3 and segs[1].lower() == "game":
+                cand_id = segs[2]
+            else:
+                return ("invalid_link", "", "")
+        else:
+            if len(segs) in {1, 2}:
+                if len(segs) == 2 and segs[1].lower() not in {"white", "black"}:
+                    return ("invalid_link", "", "")
+                if "." in segs[0] or first in _LICHESS_RESERVED_ROOTS:
+                    return ("invalid_link", "", "")
+                cand_id = segs[0]
+            else:
+                return ("invalid_link", "", "")
+        if _LICHESS_8_OR_12_RE.match(cand_id):
+            # Discard 4-char player secret before export; never forward/log secret
+            return ("lichess_game", cand_id[:8], "")
+        return ("invalid_link", "", "")
+    return ("invalid_link", "", "")
+
+
+def _is_valid_pgn_body(body: str) -> bool:
+    t = body.strip()
+    if not t:
+        return False
+    low = t[:64].lower()
+    if low.startswith("<!doctype") or low.startswith("<html") or low.startswith("<?xml"):
+        return False
+    return True
+
+
+def _fetch_lichess_pgn(url: str, *, token: str | None = None, timeout: float = 12.0) -> str:
+    if _is_lichess_rate_limited():
+        return "CLIP_ERR|RATE_LIMIT"
+    headers = {
+        "User-Agent": CHESSCOM_USER_AGENT,
+        "Accept": "application/x-chess-pgn",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_IMPORT_PGN_BYTES + 1)
+            if len(raw) > _MAX_IMPORT_PGN_BYTES:
+                return "CLIP_ERR|FETCH"
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not _is_valid_pgn_body(text):
+                return "CLIP_ERR|FETCH"
+            return f"CLIP_IN|{text}"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            _record_lichess_429(ra)
+            return "CLIP_ERR|RATE_LIMIT"
+        return "CLIP_ERR|FETCH"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return "CLIP_ERR|FETCH"
 
 
 def _open_https_url(url: str) -> None:
@@ -287,26 +462,23 @@ def _open_https_url(url: str) -> None:
 
 
 def cmd_load_game(game_id: str) -> str:
-    if not _valid_lichess_id(game_id):
+    if not _LICHESS_8_RE.match(game_id):
         return ""
-    code, body = http_get(
+    res = _fetch_lichess_pgn(
         f"https://lichess.org/game/export/{game_id}?clocks=true&evals=false&opening=true",
-        accept="application/x-chess-pgn",
     )
-    return body.strip() if code == 200 else ""
+    return res[len("CLIP_IN|"):] if res.startswith("CLIP_IN|") else ""
 
 
 def cmd_load_study(study_id: str, chapter_id: str = "") -> str:
-    if not _valid_lichess_id(study_id) or (chapter_id and not _valid_lichess_id(chapter_id)):
-        return ""
+    if not _LICHESS_8_RE.match(study_id) or (chapter_id and not _LICHESS_8_RE.match(chapter_id)):
+        return "CLIP_ERR|INVALID"
     auth = load_auth()
     path = f"{study_id}/{chapter_id}.pgn" if chapter_id else f"{study_id}.pgn"
-    code, body = http_get(
+    return _fetch_lichess_pgn(
         f"https://lichess.org/api/study/{path}?clocks=true&comments=true",
-        accept="application/x-chess-pgn",
-        token=auth.get("access_token"),
+        token=auth.get("access_token") or None,
     )
-    return body.strip() if code == 200 else ""
 
 
 def _clean_bc_field(text: str) -> str:
@@ -855,6 +1027,23 @@ def cmd_oauth() -> str:
     return f"LICHESS_AUTH|{user}"
 
 
+def resolve_clipboard_text(text: str) -> str:
+    kind, a, b = classify_clipboard_text(text)
+    if kind == "raw":
+        return f"CLIP_IN|{a}" if a else ""
+    if kind == "chesscom_link":
+        return "CLIP_ERR|CHESSCOM_LINK"
+    if kind == "invalid_link":
+        return "CLIP_ERR|INVALID"
+    if kind == "lichess_study":
+        return cmd_load_study(a, b)
+    if kind == "lichess_game":
+        return _fetch_lichess_pgn(
+            f"https://lichess.org/game/export/{a}?clocks=true&evals=false&opening=true",
+        )
+    return "CLIP_ERR|INVALID"
+
+
 def cmd_clip_paste() -> str:
     text = ""
     for cmd in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"], ["pbpaste"]):
@@ -865,13 +1054,7 @@ def cmd_clip_paste() -> str:
                 break
     if not text:
         return ""
-    m_study = re.search(r"https?://(?:www\.)?lichess\.org/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?", text)
-    if m_study:
-        return cmd_load_study(m_study.group(1), m_study.group(2) or "")
-    m_game = re.search(r"https?://(?:www\.)?lichess\.org/([A-Za-z0-9]{8})(?:/|\?|$)", text)
-    if m_game:
-        return cmd_load_game(m_game.group(1))
-    return text
+    return resolve_clipboard_text(text)
 
 
 def cmd_clip_copy(text: str) -> None:

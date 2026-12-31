@@ -100,6 +100,9 @@ pub enum StatusBanner {
     MastersSignedOut
     MastersRateLimited
     ImportError
+    ImportChessComHint
+    ImportFetchFailed
+    ImportRateLimited
     MatchDisputed
 }
 
@@ -626,6 +629,8 @@ pub struct BoardApp {
     pub next_match_seq: u64 = 1u64
     pub build_info: BuildInfo = BuildInfo.release_default()
     pub diag_trace: DiagTraceLog = DiagTraceLog.new()
+    pub clipboard_import_gen: u64 = 0u64
+    pub clipboard_import_pending_gen: Option<u64> = .None
     pub automation_mode: bool = false
     pub crash_consent: CrashReportConsent = CrashReportConsent.Undecided
     pub consent_prompt: ConsentPromptPhase = ConsentPromptPhase.Idle
@@ -2222,6 +2227,7 @@ priv fn on_cursor_navigated(mut s: BoardApp) {
 }
 
 pub fn BoardApp.on_position_changed(mut s: BoardApp) {
+    s.clipboard_import_pending_gen = .None
     on_cursor_navigated(mut s)
     if !s.broadcast.is_active() {
         s.storage_dirty = true
@@ -3583,15 +3589,118 @@ priv fn normalize_localized_pgn(pgn: str, loc: i18n.Locale) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => pgn.clone() }
 }
 
+/// Shared localized resolver for `StatusBanner` used across Desktop, Landscape, and Portrait views.
+pub fn BoardApp.banner_text(s: BoardApp) -> str {
+    let loc = s.active_locale()
+    match s.banner {
+        StatusBanner.EngineWarming => "Engine warming up",
+        StatusBanner.WeightMissing => "Weights not downloaded",
+        StatusBanner.MastersSignedOut => "Connect Lichess for Explorer",
+        StatusBanner.MastersRateLimited => "Explorer paused (60s)",
+        StatusBanner.ImportError => "Invalid FEN or PGN",
+        StatusBanner.ImportChessComHint => i18n.t_common(loc, i18n.CommonKey.BannerImportChesscom),
+        StatusBanner.ImportFetchFailed => i18n.t_common(loc, i18n.CommonKey.BannerImportFetchFailed),
+        StatusBanner.ImportRateLimited => i18n.t_common(loc, i18n.CommonKey.BannerImportRateLimited),
+        StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
+        StatusBanner.None => "",
+    }
+}
+
+/// Extracts the first game/chapter from a multi-chapter PGN (e.g. a Lichess study export).
+/// Stops before any subsequent `[Event "` header once movetext has been seen.
+priv fn extract_first_pgn_chapter(pgn: str) -> str {
+    let trimmed = pgn.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let seen_non_header = false
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for line in trimmed.split("\n") {
+        let lt = line.trim()
+        if seen_non_header && lt.starts_with("[Event \"") {
+            break
+        }
+        if !lt.is_empty() && !lt.starts_with("[") {
+            seen_non_header = true
+        }
+        if !first {
+            out.push_byte(10u8)
+        }
+        first = false
+        out.push_str(line)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => trimmed.clone() }
+}
+
+/// Initiates a tracked clipboard import request with a monotonic generation guard.
+pub fn BoardApp.begin_clipboard_import(mut s: BoardApp) {
+    s.clipboard_import_gen = s.clipboard_import_gen + 1u64
+    s.clipboard_import_pending_gen = .Some(s.clipboard_import_gen)
+    s.push_effect(HostEffect.ClipboardPaste)
+}
+
+/// Applies an explicit host clipboard import reply (`CLIP_IN|...` or `CLIP_ERR|...`).
+/// Guards against stale async replies and active play / retry-drill / live broadcast states.
+pub fn BoardApp.apply_clipboard_payload(mut s: BoardApp, payload: str, req_gen: u64) -> bool {
+    if req_gen > 0u64 && s.clipboard_import_pending_gen != .Some(req_gen) {
+        return false
+    }
+    s.clipboard_import_pending_gen = .None
+    if s.play.is_active() || s.retry_drill.is_active() || s.broadcast.is_active() {
+        return false
+    }
+    let trimmed = payload.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed == "CLIP_ERR|CHESSCOM_LINK" {
+        s.banner = StatusBanner.ImportChessComHint
+        s.close_all_sheets()
+        return true
+    }
+    if trimmed == "CLIP_ERR|RATE_LIMIT" {
+        s.banner = StatusBanner.ImportRateLimited
+        s.close_all_sheets()
+        return true
+    }
+    if trimmed == "CLIP_ERR|FETCH" {
+        s.banner = StatusBanner.ImportFetchFailed
+        s.close_all_sheets()
+        return true
+    }
+    if trimmed == "CLIP_ERR|INVALID" {
+        s.banner = StatusBanner.ImportError
+        s.close_all_sheets()
+        return true
+    }
+    let body = if trimmed.starts_with("CLIP_IN|") {
+        trimmed[8u64..trimmed.len()].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    if body.is_empty() {
+        s.banner = StatusBanner.ImportError
+        s.close_all_sheets()
+        return true
+    }
+    if !s.import_fen(body) {
+        let _ = s.import_pgn(body)
+    }
+    s.close_all_sheets()
+    true
+}
+
 /// Imports a PGN string (including nested variations & comments) into `BoardApp`.
 /// Falls back to normalizing localized/figurine SAN tokens if canonical parsing fails.
 pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
+    let chapter = extract_first_pgn_chapter(pgn)
     let parsed: Option<chess.PgnGame> = try {
-        .Some(chess.parse_pgn(pgn)?)
+        .Some(chess.parse_pgn(chapter)?)
     } catch {
         chess.FenError { .. } | chess.NotationError { .. } => {
-            let norm = normalize_localized_pgn(pgn, s.active_locale())
-            if norm != pgn {
+            let norm = normalize_localized_pgn(chapter, s.active_locale())
+            if norm != chapter {
                 try {
                     .Some(chess.parse_pgn(norm)?)
                 } catch {
@@ -6179,7 +6288,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.tree.nodes.len() > 1u64 {
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.ReplaceImportClipboard }
             } else {
-                s.push_effect(HostEffect.ClipboardPaste)
+                s.begin_clipboard_import()
             }
         },
         Msg.RequestClipboardCopyFen => {
@@ -6997,7 +7106,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     },
                     ConfirmAction.ReplaceImportClipboard => {
                         s.close_all_sheets()
-                        s.push_effect(HostEffect.ClipboardPaste)
+                        s.begin_clipboard_import()
                     },
                     ConfirmAction.ReplaceImportSaf => {
                         s.close_all_sheets()
@@ -9718,18 +9827,10 @@ priv fn draw_desktop_split_workbench(
                 }
 
                 if s.banner != StatusBanner.None {
-                    let banner_msg = match s.banner {
-                        StatusBanner.EngineWarming => "Engine warming up",
-                        StatusBanner.WeightMissing => "Weights not downloaded",
-                        StatusBanner.MastersSignedOut => "Connect Lichess for Explorer",
-                        StatusBanner.MastersRateLimited => "Explorer paused (60s)",
-                        StatusBanner.ImportError => "Invalid FEN or PGN",
-                        StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
-                        StatusBanner.None => "",
-                    }
-                    v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+                    let banner_msg = s.banner_text()
+                    v.row("status_banner", ui.Box { w: .Fill, h: .Hug, min_h: 26.0, gap: 8.0, align: .Center }) { mut v =>
                         v.row("b_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            v.text("banner_text", banner_msg, kit.text_muted)
+                            v.text_box("banner_text", banner_msg, .Fill, .Hug, kit.text_side_muted_wrap)
                         }
                         v.button_styled("banner_close", "Dismiss", kit.desk_tab_idle, Msg.DismissBanner)
                     }
@@ -9894,18 +9995,10 @@ priv fn draw_two_tab_workspace(
         }
 
         if s.banner != StatusBanner.None {
-            let banner_msg = match s.banner {
-                StatusBanner.EngineWarming => "Engine warming up",
-                StatusBanner.WeightMissing => "Weights not downloaded",
-                StatusBanner.MastersSignedOut => "Connect Lichess for Masters",
-                StatusBanner.MastersRateLimited => "Masters paused (60s)",
-                StatusBanner.ImportError => "Invalid FEN or PGN",
-                StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
-                StatusBanner.None => "",
-            }
-            v.row("status_banner", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+            let banner_msg = s.banner_text()
+            v.row("status_banner", ui.Box { w: .Fill, h: .Hug, min_h: 26.0, gap: 8.0, align: .Center }) { mut v =>
                 v.row("b_g", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                    v.text("banner_text", banner_msg, kit.text_muted)
+                    v.text_box("banner_text", banner_msg, .Fill, .Hug, kit.text_side_muted_wrap)
                 }
                 v.button_styled("banner_close", "Dismiss", kit.tape_chip, Msg.DismissBanner)
             }

@@ -3958,7 +3958,7 @@ test "crash_reporting_consent_lifecycle_and_fail_closed_guards" {
     app.update(Msg.CrashReportingAck { enabled: true, gen: opt_gen })
     assert !app.crash_reporting_active
 
-    // 7. Automation mode suppresses prompt and opt-in
+    // 7. Automation mode & VRT preset suppress prompt and opt-in (mirrors Android blood_android_open)
     let auto_app = BoardApp.new()
     auto_app.automation_mode = true
     auto_app.maybe_arm_crash_consent_prompt()
@@ -3969,9 +3969,66 @@ test "crash_reporting_consent_lifecycle_and_fail_closed_guards" {
     assert auto_app.crash_consent == CrashReportConsent.OptedOut
     assert !auto_app.crash_reporting_active
 
+    let vrt_app = BoardApp.new()
+    assert apply_vrt_preset(mut vrt_app, false, "analysis_dark")
+    vrt_app.maybe_arm_crash_consent_prompt()
+    assert vrt_app.automation_mode
+    assert vrt_app.consent_prompt == ConsentPromptPhase.Done
+
     // 8. AppSnapshot round-trip NEVER restores crash reporting consent or active state
     let snap_bytes = app.encode_snapshot()
     let restored = BoardApp.restore_snapshot(snap_bytes.view_of())
     assert restored.crash_consent == CrashReportConsent.Undecided
     assert !restored.crash_reporting_active
+}
+
+test "clipboard_import_n2n6XWUW_multichapter_errors_and_stale_guard" {
+    // 1. Real n2n6XWUW Ruy Lopez fixture (13 plies = 14 nodes incl. root, final move Nxf6+, clocks & headers preserved)
+    let app = BoardApp.new()
+    app.begin_clipboard_import()
+    let g1 = app.clipboard_import_gen
+    let n2n6_pgn = "[Event \"Rated Blitz game\"]\n[Site \"https://lichess.org/game/n2n6XWUW\"]\n[White \"WhitePlayer\"]\n[Black \"BlackPlayer\"]\n[Result \"1-0\"]\n[Opening \"Ruy Lopez\"]\n\n1. e4 { [%clk 0:03:00] } 1... e5 { [%clk 0:03:00] } 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Nc3 O-O 7. Nxe5 Nxe5 1-0"
+    assert app.apply_clipboard_payload("CLIP_IN|${n2n6_pgn}", g1)
+    assert app.banner == StatusBanner.None
+    assert app.tree.nodes.len() == 15u64
+    assert app.pgn_headers.get_view("Site") == .Some("https://lichess.org/game/n2n6XWUW")
+
+    // 2. Explicit Chess.com / Rate-limit / Fetch error contracts set localized banner, close sheet, and preserve board
+    let prev_nodes = app.tree.nodes.len()
+    app.update(Msg.PushSheet { kind: SheetKind.ImportExport })
+    app.begin_clipboard_import()
+    let g2 = app.clipboard_import_gen
+    assert app.apply_clipboard_payload("CLIP_ERR|CHESSCOM_LINK", g2)
+    assert app.banner == StatusBanner.ImportChessComHint
+    assert app.sheet == SheetState.Closed
+    assert app.tree.nodes.len() == prev_nodes
+    assert app.banner_text().contains("Chess.com")
+
+    app.begin_clipboard_import()
+    let g3 = app.clipboard_import_gen
+    assert app.apply_clipboard_payload("CLIP_ERR|RATE_LIMIT", g3)
+    assert app.banner == StatusBanner.ImportRateLimited
+    assert app.tree.nodes.len() == prev_nodes
+
+    app.begin_clipboard_import()
+    let g4 = app.clipboard_import_gen
+    assert app.apply_clipboard_payload("CLIP_ERR|FETCH", g4)
+    assert app.banner == StatusBanner.ImportFetchFailed
+    assert app.tree.nodes.len() == prev_nodes
+
+    // 3. Stale-response guard: user moves/changes position before async reply arrives -> reply is ignored
+    app.begin_clipboard_import()
+    let stale_gen = app.clipboard_import_gen
+    app.on_position_changed()
+    assert !app.apply_clipboard_payload("CLIP_IN|1. d4 d5 *", stale_gen)
+    assert app.tree.nodes.len() == prev_nodes
+
+    // 4. Multi-chapter Lichess study PGN cleanly imports Chapter 1 without choking on Chapter 2
+    let study_pgn = "[Event \"Opening Study: Chapter 1\"]\n[Result \"*\"]\n\n1. d4 d5 2. c4 e6 *\n\n[Event \"Opening Study: Chapter 2\"]\n[Result \"*\"]\n\n1. c4 e5 2. Nc3 *"
+    app.begin_clipboard_import()
+    let g5 = app.clipboard_import_gen
+    assert app.apply_clipboard_payload("CLIP_IN|${study_pgn}", g5)
+    assert app.banner == StatusBanner.None
+    assert app.tree.nodes.len() == 5u64
+    assert app.pgn_headers.get_view("Event") == .Some("Opening Study: Chapter 1")
 }

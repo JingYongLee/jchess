@@ -214,6 +214,7 @@ priv enum AsyncJobKind {
     CloudEval
     Tablebase
     LoadGame
+    ClipPaste
     OAuth
     ChessCom
     Maia2
@@ -260,6 +261,8 @@ pub struct DesktopAsyncJobs {
     priv tablebase: Option<AsyncHelperJob> = .None
     priv tablebase_fen: str = ""
     priv load_game: Option<AsyncHelperJob> = .None
+    priv clip_paste: Option<AsyncHelperJob> = .None
+    priv clip_paste_gen: u64 = 0u64
     priv oauth: Option<AsyncHelperJob> = .None
     priv chesscom: Option<AsyncHelperJob> = .None
     priv broadcast_list: Option<AsyncHelperJob> = .None
@@ -530,6 +533,7 @@ priv fn poll_async_slot(
             let _ = app.import_pgn(payload)
             true
         },
+        AsyncJobKind.ClipPaste => false,
         AsyncJobKind.ChessCom => {
             app.apply_chesscom_payload(payload)
             true
@@ -1042,6 +1046,13 @@ pub fn DesktopAsyncJobs.poll(
     if poll_async_slot(mut jobs.cloud_eval, mut app, now_ns, "", 0u32, "", jobs.cloud_eval_gen, jobs.cloud_eval_fen, "", 0u64) { changed = true }
     if poll_async_slot(mut jobs.tablebase, mut app, now_ns, "", 0u32, "", 0u64, "", jobs.tablebase_fen, 0u64) { changed = true }
     if poll_async_slot(mut jobs.load_game, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
+    if poll_raw_slot(mut jobs.clip_paste, now_ns) is .Some(payload) {
+        if !payload.trim().is_empty() {
+            if app.apply_clipboard_payload(payload, jobs.clip_paste_gen) {
+                changed = true
+            }
+        }
+    }
     if poll_async_slot(mut jobs.oauth, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
     if poll_async_slot(mut jobs.chesscom, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
     if poll_async_slot(mut jobs.broadcast_list, mut app, now_ns, "", 0u32, "", 0u64, "", "", 0u64) { changed = true }
@@ -1164,11 +1175,12 @@ pub fn DesktopAsyncJobs.poll(
 }
 
 pub fn DesktopAsyncJobs.shutdown(move jobs: DesktopAsyncJobs) needs { std.sys.Process } {
-    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, .. } = move jobs
+    let DesktopAsyncJobs { explorer, cloud_eval, tablebase, load_game, clip_paste, oauth, chesscom, broadcast_list, broadcast_round, broadcast_live, broadcast_stream, ble_bridge, maia2, .. } = move jobs
     consume_job_opt(move explorer)
     consume_job_opt(move cloud_eval)
     consume_job_opt(move tablebase)
     consume_job_opt(move load_game)
+    consume_job_opt(move clip_paste)
     consume_job_opt(move oauth)
     consume_job_opt(move chesscom)
     consume_job_opt(move broadcast_list)
@@ -1196,13 +1208,11 @@ pub fn drain_desktop_host_effects(
     for eff in move effects {
         match move eff {
             ui_chess.HostEffect.ClipboardPaste => {
-                let pasted = run_helper_sync(assets_dir, ["clip_paste"])
-                if !pasted.is_empty() {
-                    if !app.import_fen(pasted) {
-                        let _ = app.import_pgn(pasted)
+                jobs.clip_paste_gen = app.clipboard_import_gen
+                if !spawn_async_slot(mut jobs.clip_paste, assets_dir, AsyncJobKind.ClipPaste, ["clip_paste"], now_ns, 15_000_000_000u64) {
+                    if app.apply_clipboard_payload("CLIP_ERR|FETCH", jobs.clip_paste_gen) {
+                        changed = true
                     }
-                    app.close_all_sheets()
-                    changed = true
                 }
             },
             ui_chess.HostEffect.ClipboardCopyFen { fen } => {

@@ -44,6 +44,7 @@ object LichessOAuthHelper {
         .appendQueryParameter("response_type", "code")
         .appendQueryParameter("client_id", CLIENT_ID)
         .appendQueryParameter("redirect_uri", REDIRECT_URI)
+        .appendQueryParameter("scope", "study:read")
         .appendQueryParameter("code_challenge_method", "S256")
         .appendQueryParameter("code_challenge", session.challenge)
         .appendQueryParameter("state", session.state)

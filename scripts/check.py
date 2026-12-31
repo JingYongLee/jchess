@@ -165,9 +165,10 @@ def main(argv: list[str]) -> int:
     check_blood_core()
     check_python_syntax_and_lint(is_ci=is_ci)
     run_blood_tests(args.profile)
-    print("=== Python broadcast, sentry & design-site unit tests ===", flush=True)
+    print("=== Python broadcast, sentry, clipboard & design-site unit tests ===", flush=True)
     run([sys.executable, str(ROOT / "scripts/test_broadcast_helper.py")])
     run([sys.executable, str(ROOT / "scripts/test_sentry_helper.py")])
+    run([sys.executable, str(ROOT / "scripts/test_clipboard_import.py")])
     print("=== C23 Android host unit tests (ASan + UBSan) ===", flush=True)
     run([str(ROOT / "scripts/run_c_host_tests.sh")])
     if args.profile == "pre-push":

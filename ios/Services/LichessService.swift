@@ -441,14 +441,101 @@ final class LichessService: NSObject, ASWebAuthenticationPresentationContextProv
         }.resume()
     }
 
-    func fetchMasterGame(id: String, onResult: @escaping (String) -> Void) {
-        let safe = id.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-        guard !safe.isEmpty, let url = URL(string: "https://lichess.org/game/export/\(safe)?evals=0&clocks=1") else { return }
+    private let cooldownLock = NSLock()
+    private var lichessCooldownUntil: Date = .distantPast
+
+    private func isRateLimited() -> Bool {
+        cooldownLock.lock()
+        defer { cooldownLock.unlock() }
+        return Date() < lichessCooldownUntil
+    }
+
+    private func record429(_ http: HTTPURLResponse) {
+        let raw = http.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sec = max(60.0, min(Double(raw ?? "") ?? 60.0, 3600.0))
+        cooldownLock.lock()
+        lichessCooldownUntil = Date().addingTimeInterval(sec)
+        cooldownLock.unlock()
+    }
+
+    private func fetchPgnForClipboard(url: URL, includeAuth: Bool, onResult: @escaping (String) -> Void) {
+        if isRateLimited() {
+            onResult("CLIP_ERR|RATE_LIMIT")
+            return
+        }
         var req = URLRequest(url: url)
         req.setValue("application/x-chess-pgn", forHTTPHeaderField: "Accept")
-        session.dataTask(with: req) { data, resp, _ in
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let data, let pgn = String(data: data, encoding: .utf8), !pgn.isEmpty else { return }
+        if includeAuth, let tok = loadToken() {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        session.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let http = resp as? HTTPURLResponse else {
+                onResult("CLIP_ERR|FETCH")
+                return
+            }
+            if http.statusCode == 429 {
+                self?.record429(http)
+                onResult("CLIP_ERR|RATE_LIMIT")
+                return
+            }
+            guard http.statusCode == 200,
+                  let data,
+                  data.count <= 2 * 1024 * 1024,
+                  let pgn = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ClipboardClassifier.isValidPgnBody(pgn) else {
+                onResult("CLIP_ERR|FETCH")
+                return
+            }
+            onResult("CLIP_IN|\(pgn)")
+        }.resume()
+    }
+
+    func fetchPublicGame(id: String, onResult: @escaping (String) -> Void) {
+        guard let url = URL(string: "https://lichess.org/game/export/\(id)?clocks=true&evals=false&opening=true") else {
+            onResult("CLIP_ERR|INVALID")
+            return
+        }
+        fetchPgnForClipboard(url: url, includeAuth: false, onResult: onResult)
+    }
+
+    func fetchStudy(studyId: String, chapterId: String, onResult: @escaping (String) -> Void) {
+        let path = chapterId.isEmpty ? "\(studyId).pgn" : "\(studyId)/\(chapterId).pgn"
+        guard let url = URL(string: "https://lichess.org/api/study/\(path)?clocks=true&comments=true") else {
+            onResult("CLIP_ERR|INVALID")
+            return
+        }
+        fetchPgnForClipboard(url: url, includeAuth: true, onResult: onResult)
+    }
+
+    func fetchMasterGame(id: String, onResult: @escaping (String) -> Void) {
+        let safe = id.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        guard !safe.isEmpty, let url = URL(string: "https://lichess.org/game/export/\(safe)?evals=0&clocks=1") else {
+            onResult("CLIP_ERR|FETCH")
+            return
+        }
+        if isRateLimited() {
+            onResult("CLIP_ERR|RATE_LIMIT")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue("application/x-chess-pgn", forHTTPHeaderField: "Accept")
+        session.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let http = resp as? HTTPURLResponse else {
+                onResult("CLIP_ERR|FETCH")
+                return
+            }
+            if http.statusCode == 429 {
+                self?.record429(http)
+                onResult("CLIP_ERR|RATE_LIMIT")
+                return
+            }
+            guard http.statusCode == 200,
+                  let data,
+                  let pgn = String(data: data, encoding: .utf8),
+                  ClipboardClassifier.isValidPgnBody(pgn) else {
+                onResult("CLIP_ERR|FETCH")
+                return
+            }
             onResult("LOAD_GAME|\(pgn)")
         }.resume()
     }

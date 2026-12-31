@@ -372,18 +372,16 @@ class MainActivity : ComponentActivity() {
                 ""
             }
             if (text.isNotEmpty()) {
-                val studyMatch = Regex("""https?://(?:www\.)?lichess\.org/study/([A-Za-z0-9]{8})(?:/([A-Za-z0-9]{8}))?""").find(text)
-                val lichessMatch = Regex("""https?://(?:www\.)?lichess\.org/([A-Za-z0-9]{8})(?:/|\?|$)""").find(text)
-                if (studyMatch != null) {
-                    val studyId = studyMatch.groupValues[1]
-                    val chapterId = studyMatch.groupValues.getOrNull(2).orEmpty()
-                    fetchLichessStudyPgnAsync(studyId, chapterId)
-                } else if (lichessMatch != null) {
-                    val gameId = lichessMatch.groupValues[1]
-                    fetchPublicLichessGameAsync(gameId)
-                } else {
-                    feedClipTextUnbounded(text)
-                    Toast.makeText(this, "Imported from clipboard", Toast.LENGTH_SHORT).show()
+                when (val kind = ClipboardClassifier.classify(text)) {
+                    is ClipboardKind.LichessStudy -> fetchLichessStudyPgnAsync(kind.studyId8, kind.chapterId8)
+                    is ClipboardKind.LichessGame -> fetchPublicLichessGameAsync(kind.gameId8)
+                    is ClipboardKind.ChessComGameLink -> feedClipTextUnbounded("CLIP_ERR|CHESSCOM_LINK")
+                    is ClipboardKind.InvalidLink -> feedClipTextUnbounded("CLIP_ERR|INVALID")
+                    is ClipboardKind.RawNotation -> {
+                        if (kind.text.isNotEmpty()) {
+                            feedClipTextUnbounded("CLIP_IN|${kind.text}")
+                        }
+                    }
                 }
             } else {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
@@ -712,27 +710,62 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val lichessCooldownUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun readBoundedPgn(conn: HttpURLConnection): String? {
+        val maxBytes = 2 * 1024 * 1024
+        val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(16384)
+        var total = 0
+        conn.inputStream.use { inp ->
+            while (true) {
+                val n = inp.read(chunk)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                buf.write(chunk, 0, n)
+            }
+        }
+        val text = buf.toString(StandardCharsets.UTF_8.name()).trim()
+        return if (ClipboardClassifier.isValidPgnBody(text)) text else null
+    }
+
+    private fun recordLichess429(conn: HttpURLConnection) {
+        val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull() ?: 60L
+        val waitMs = retryAfterSec.coerceIn(60L, 3600L) * 1000L
+        lichessCooldownUntilMs.set(System.currentTimeMillis() + waitMs)
+    }
+
     private fun fetchPublicLichessGameAsync(gameId: String) {
-        Toast.makeText(this, "Fetching Lichess game $gameId...", Toast.LENGTH_SHORT).show()
+        if (System.currentTimeMillis() < lichessCooldownUntilMs.get()) {
+            feedClipTextUnbounded("CLIP_ERR|RATE_LIMIT")
+            return
+        }
         maia2Executor.execute {
             try {
-                val url = java.net.URL("https://lichess.org/game/export/$gameId?clocks=false&evals=false&opening=true")
+                val url = java.net.URL("https://lichess.org/game/export/$gameId?clocks=true&evals=false&opening=true")
                 val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
                     connectTimeout = 12_000
                     readTimeout = 15_000
+                    setRequestProperty("User-Agent", "JChess/0.1.0 (+https://github.com/JingYongLee/jchess)")
                     setRequestProperty("Accept", "application/x-chess-pgn")
                 }
-                if (conn.responseCode == 200) {
-                    val pgn = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
-                    if (pgn.isNotEmpty()) {
-                        feedClipTextUnbounded(pgn)
-                        runOnUiThread { Toast.makeText(this, "Imported Lichess game $gameId", Toast.LENGTH_SHORT).show() }
+                val code = conn.responseCode
+                if (code == 429) {
+                    recordLichess429(conn)
+                    feedClipTextUnbounded("CLIP_ERR|RATE_LIMIT")
+                    return@execute
+                }
+                if (code == 200) {
+                    val pgn = readBoundedPgn(conn)
+                    if (pgn != null) {
+                        feedClipTextUnbounded("CLIP_IN|$pgn")
                         return@execute
                     }
                 }
-                runOnUiThread { Toast.makeText(this, "Lichess game not found ($gameId)", Toast.LENGTH_SHORT).show() }
+                feedClipTextUnbounded("CLIP_ERR|FETCH")
             } catch (_: Exception) {
-                runOnUiThread { Toast.makeText(this, "Could not fetch Lichess game", Toast.LENGTH_SHORT).show() }
+                feedClipTextUnbounded("CLIP_ERR|FETCH")
             }
         }
     }
@@ -1033,27 +1066,37 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun fetchLichessStudyPgnAsync(studyId: String, chapterId: String) {
+        if (System.currentTimeMillis() < lichessCooldownUntilMs.get()) {
+            feedClipTextUnbounded("CLIP_ERR|RATE_LIMIT")
+            return
+        }
         maia2Executor.execute {
             try {
                 val path = if (chapterId.isNotEmpty()) "$studyId/$chapterId.pgn" else "$studyId.pgn"
-                val url = URL("https://lichess.org/api/study/$path?clocks=false&comments=false")
+                val url = URL("https://lichess.org/api/study/$path?clocks=true&comments=true")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 12_000
                     readTimeout = 15_000
+                    setRequestProperty("User-Agent", "JChess/0.1.0 (+https://github.com/JingYongLee/jchess)")
                     setRequestProperty("Accept", "application/x-chess-pgn")
                     lichessToken?.let { setRequestProperty("Authorization", "Bearer $it") }
                 }
-                if (conn.responseCode == 200) {
-                    val pgn = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }.trim()
-                    if (pgn.isNotEmpty()) {
-                        feedClipTextUnbounded(pgn)
-                        runOnUiThread { Toast.makeText(this, "Imported Lichess study $studyId", Toast.LENGTH_SHORT).show() }
+                val code = conn.responseCode
+                if (code == 429) {
+                    recordLichess429(conn)
+                    feedClipTextUnbounded("CLIP_ERR|RATE_LIMIT")
+                    return@execute
+                }
+                if (code == 200) {
+                    val pgn = readBoundedPgn(conn)
+                    if (pgn != null) {
+                        feedClipTextUnbounded("CLIP_IN|$pgn")
                         return@execute
                     }
                 }
-                runOnUiThread { Toast.makeText(this, "Lichess study not found ($studyId)", Toast.LENGTH_SHORT).show() }
+                feedClipTextUnbounded("CLIP_ERR|FETCH")
             } catch (_: Exception) {
-                runOnUiThread { Toast.makeText(this, "Could not fetch Lichess study", Toast.LENGTH_SHORT).show() }
+                feedClipTextUnbounded("CLIP_ERR|FETCH")
             }
         }
     }

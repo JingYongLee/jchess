@@ -57,7 +57,20 @@ final class SystemServices {
         switch cmd {
         case "CLIP_PASTE":
             if let text = UIPasteboard.general.string, !text.isEmpty {
-                inboundRing.enqueue("CLIP_IN|\(text)")
+                switch ClipboardClassifier.classify(text) {
+                case .rawNotation(let raw):
+                    if !raw.isEmpty {
+                        inboundRing.enqueue("CLIP_IN|\(raw)")
+                    }
+                case .lichessGame(let id8):
+                    lichess.fetchPublicGame(id: id8) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+                case .lichessStudy(let sid, let cid):
+                    lichess.fetchStudy(studyId: sid, chapterId: cid) { [weak self] msg in self?.inboundRing.enqueue(msg) }
+                case .chessComGameLink:
+                    inboundRing.enqueue("CLIP_ERR|CHESSCOM_LINK")
+                case .invalidLink:
+                    inboundRing.enqueue("CLIP_ERR|INVALID")
+                }
             }
         case "CLIP_COPY_FEN", "COPY_PGN", "COPY_BUILD_INFO":
             UIPasteboard.general.string = arg
