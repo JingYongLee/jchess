@@ -44,4 +44,15 @@ for mode in TEST_ANDROID_TEXT TEST_VK_TEXT TEST_VK_RENDERER; do
     -lm -o "${OUT_TMP}/${mode}"
   "${OUT_TMP}/${mode}"
 done
-echo "=== All 3 C23 host test suites PASSED ==="
+
+echo "=== C23 host test: TEST_ENGINE_JNI (${CC_BIN}) ==="
+"$CC_BIN" -std=c23 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DTEST_ENGINE_JNI \
+  -I"${HOST_DIR}/test_stubs" \
+  -I"${ROOT}/pkg/app_android/android" \
+  -I"${HOST_DIR}" \
+  "${HOST_DIR}/engine_jni_test.c" \
+  -lpthread -o "${OUT_TMP}/TEST_ENGINE_JNI"
+"${OUT_TMP}/TEST_ENGINE_JNI"
+
+echo "=== All 4 C23 host test suites PASSED ==="

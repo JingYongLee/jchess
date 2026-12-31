@@ -70,7 +70,10 @@ def check_python_syntax_and_lint(is_ci: bool) -> None:
     py_strs = [str(p.relative_to(ROOT)) for p in py_files]
     ruff_cmd: list[str] | None = None
     mypy_cmd: list[str] | None = None
-    if shutil.which("uvx"):
+    if shutil.which("uv") and (ROOT / "uv.lock").is_file():
+        ruff_cmd = ["uv", "run", "--frozen", "ruff", "check", *py_strs]
+        mypy_cmd = ["uv", "run", "--frozen", "mypy", *py_strs]
+    elif shutil.which("uvx"):
         ruff_cmd = ["uvx", "ruff", "check", *py_strs]
         mypy_cmd = ["uvx", "mypy", *py_strs]
     else:

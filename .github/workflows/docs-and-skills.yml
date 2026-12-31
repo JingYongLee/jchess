@@ -7,22 +7,30 @@ on:
       - "AGENTS.md"
       - "CLAUDE.md"
       - "README.md"
+      - "THIRD_PARTY_NOTICES.md"
       - "docs/**"
       - ".agents/**"
       - ".claude/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - "scripts/validate_skills_and_docs.py"
       - "scripts/swarm_preflight.py"
+      - "scripts/test_gen_design_site.py"
       - ".github/workflows/docs-and-skills.yml"
   pull_request:
     paths:
       - "AGENTS.md"
       - "CLAUDE.md"
       - "README.md"
+      - "THIRD_PARTY_NOTICES.md"
       - "docs/**"
       - ".agents/**"
       - ".claude/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - "scripts/validate_skills_and_docs.py"
       - "scripts/swarm_preflight.py"
+      - "scripts/test_gen_design_site.py"
       - ".github/workflows/docs-and-skills.yml"
 
 permissions:
@@ -33,13 +41,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: true
+
       - name: Validate AGENTS.md, skills, symlinks, sidecars, lockfile & Markdown links
         run: python3 scripts/validate_skills_and_docs.py
-      - name: Ruff & Mypy on skill/docs/preflight scripts
+
+      - name: Ruff & Mypy on skill/docs/preflight scripts (locked uv)
         run: |
-          pip install --quiet ruff mypy
-          ruff check scripts/validate_skills_and_docs.py scripts/swarm_preflight.py scripts/test_gen_design_site.py
-          mypy scripts/validate_skills_and_docs.py scripts/swarm_preflight.py scripts/test_gen_design_site.py
+          uv run --frozen ruff check scripts/validate_skills_and_docs.py scripts/swarm_preflight.py scripts/test_gen_design_site.py
+          uv run --frozen mypy scripts/validate_skills_and_docs.py scripts/swarm_preflight.py scripts/test_gen_design_site.py
+
       - name: Run gen_design_site unit tests
         run: PYTHONPATH=scripts python3 -m unittest -v scripts/test_gen_design_site.py

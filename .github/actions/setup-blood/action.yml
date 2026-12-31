@@ -14,39 +14,69 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Cache Blood toolchain & fetched packages
-      id: blood-cache
-      uses: actions/cache@v4
+    - name: Cache compressed Blood release tarball
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: |
-          ~/.blood
-          ~/.cache/blood/v1/pkgs
-        key: blood-${{ inputs.platform }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
-        restore-keys: |
-          blood-${{ inputs.platform }}-${{ inputs.version }}-
+        path: ~/.blood-cache
+        key: blood-tgz-${{ inputs.platform }}-${{ inputs.version }}-${{ inputs.sha256 }}
 
-    - name: Verify workspace.blood toolchain parity & install Blood
+    - name: Cache fetched Blood packages
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood/v1/pkgs
+        key: blood-pkgs-${{ inputs.platform }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-pkgs-${{ inputs.platform }}-${{ inputs.version }}-
+
+    - name: Verify workspace.blood toolchain parity, verify tarball SHA-256 & install Blood
       shell: bash
+      env:
+        BLOOD_IN_VERSION: ${{ inputs.version }}
+        BLOOD_IN_SHA256: ${{ inputs.sha256 }}
+        BLOOD_IN_PLATFORM: ${{ inputs.platform }}
       run: |
         set -euo pipefail
         WS_VER="$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' workspace.blood | head -n 1)"
-        if [ "$WS_VER" != "${{ inputs.version }}" ]; then
-          echo "FAIL: workflow BLOOD_VERSION (${{ inputs.version }}) != workspace.blood (${WS_VER})" >&2
+        if [ "$WS_VER" != "$BLOOD_IN_VERSION" ]; then
+          echo "FAIL: workflow BLOOD_VERSION (${BLOOD_IN_VERSION}) != workspace.blood (${WS_VER})" >&2
           exit 1
         fi
-        BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood 2>/dev/null | head -n 1 || true)"
-        if [ -z "$BLOOD_BIN" ]; then
-          URL="https://github.com/anomalyco/blood/releases/download/v${{ inputs.version }}/blood-${{ inputs.version }}-${{ inputs.platform }}.tar.gz"
+
+        verify_sha256() {
+          local expected="$1"
+          local target="$2"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$expected" "$target" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$expected" "$target" | shasum -a 256 -c -
+          fi
+        }
+
+        mkdir -p "$HOME/.blood-cache"
+        TGZ="$HOME/.blood-cache/blood-${BLOOD_IN_VERSION}-${BLOOD_IN_PLATFORM}.tar.gz"
+        if [ -f "$TGZ" ]; then
+          if ! verify_sha256 "$BLOOD_IN_SHA256" "$TGZ"; then
+            echo "Cached Blood tarball failed SHA-256 verification; re-downloading" >&2
+            rm -f "$TGZ"
+          fi
+        fi
+
+        if [ ! -f "$TGZ" ]; then
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_IN_VERSION}/blood-${BLOOD_IN_VERSION}-${BLOOD_IN_PLATFORM}.tar.gz"
           TMP_TGZ="$(mktemp "${TMPDIR:-/tmp}/blood.XXXXXX.tar.gz")"
           trap 'rm -f "$TMP_TGZ"' EXIT
-          curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o "$TMP_TGZ"
-          if command -v sha256sum >/dev/null 2>&1; then
-            echo "${{ inputs.sha256 }}  ${TMP_TGZ}" | sha256sum -c -
-          else
-            echo "${{ inputs.sha256 }}  ${TMP_TGZ}" | shasum -a 256 -c -
-          fi
-          mkdir -p "$HOME/.blood"
-          tar -xzf "$TMP_TGZ" -C "$HOME/.blood"
-          BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood | head -n 1)"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 300 -fsSL "$URL" -o "$TMP_TGZ"
+          verify_sha256 "$BLOOD_IN_SHA256" "$TMP_TGZ"
+          mv "$TMP_TGZ" "$TGZ"
+          trap - EXIT
+        fi
+
+        rm -rf "$HOME/.blood"
+        mkdir -p "$HOME/.blood"
+        tar -xzf "$TGZ" -C "$HOME/.blood"
+        BLOOD_BIN="$(find "$HOME/.blood" -type f -name blood -print -quit)"
+        if [ -z "$BLOOD_BIN" ]; then
+          echo "FAIL: extracted Blood archive did not contain 'blood' binary" >&2
+          exit 1
         fi
         echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"

@@ -385,6 +385,81 @@ def check_doc_catalog_sync() -> None:
         print(f"OK: doc catalog sync ({expected_count} states, {len(md_files)} markdown docs verified, 0 broken links)")
 
 
+def check_security_and_supply_chain_invariants() -> None:
+    """Verify THIRD_PARTY_NOTICES parity, native/*.json pin hygiene, Python AST safety,
+    Blood least-privilege caps policy, and AndroidManifest.xml security flags."""
+    # 1. THIRD_PARTY_NOTICES.md parity between repo root and bundled assets
+    root_notices = ROOT / "THIRD_PARTY_NOTICES.md"
+    asset_notices = ROOT / "assets/licenses/THIRD_PARTY_NOTICES.md"
+    if not root_notices.is_file() or not asset_notices.is_file():
+        fail("Missing THIRD_PARTY_NOTICES.md or assets/licenses/THIRD_PARTY_NOTICES.md")
+    elif root_notices.read_bytes() != asset_notices.read_bytes():
+        fail("assets/licenses/THIRD_PARTY_NOTICES.md is out of sync with repo root THIRD_PARTY_NOTICES.md")
+
+    # 2. native/*.json HTTPS-only + 64-hex SHA-256 + license field
+    hex64_re = re.compile(r"^[0-9a-fA-F]{64}$")
+
+    def _walk_pin(nj_path: Path, obj: object, prefix: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, str):
+                    if k.endswith("url") and not v.startswith("https://"):
+                        fail(f"{nj_path.relative_to(ROOT)}:{prefix}{k} must use https:// (got {v})")
+                    if k.endswith("sha256") and not hex64_re.match(v):
+                        fail(f"{nj_path.relative_to(ROOT)}:{prefix}{k} must be 64-hex SHA-256 (got {v})")
+                else:
+                    _walk_pin(nj_path, v, f"{prefix}{k}.")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk_pin(nj_path, item, f"{prefix}[{idx}].")
+
+    native_jsons = sorted((ROOT / "native").glob("*.json"))
+    for nj in native_jsons:
+        data = json.loads(nj.read_text(encoding="utf-8"))
+        if not isinstance(data.get("license"), str) or not data["license"].strip():
+            fail(f"{nj.relative_to(ROOT)} missing non-empty 'license' field")
+        _walk_pin(nj, data, "")
+
+    # 3. Python AST check banning bare tarfile.extractall() without filter= and shell=True
+    import ast
+
+    for py in sorted((ROOT / "scripts").glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "extractall":
+                    kw_names = {kw.arg for kw in node.keywords}
+                    if "filter" not in kw_names:
+                        fail(f"{py.relative_to(ROOT)}:{node.lineno} calls extractall() without filter='data'")
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        fail(f"{py.relative_to(ROOT)}:{node.lineno} passes shell=True")
+
+    # 4. Blood caps least-privilege policy
+    ws_text = (ROOT / "workspace.blood").read_text(encoding="utf-8")
+    if "caps:" in ws_text:
+        fail("workspace.blood must not declare workspace-wide caps")
+    for mobile_pkg in ("pkg/app_android/package.blood", "pkg/app_ios/package.blood"):
+        mtext = (ROOT / mobile_pkg).read_text(encoding="utf-8")
+        if ".Process" in mtext:
+            fail(f"{mobile_pkg} must not request .Process capability")
+    for pure_pkg in ("chess", "engine", "masters", "openings", "assets_svg", "ui_kit", "ui_stories"):
+        ptext = (ROOT / "pkg" / pure_pkg / "package.blood").read_text(encoding="utf-8")
+        if not re.search(r"^\s*caps:\s*\[\s*\]", ptext, flags=re.MULTILINE):
+            fail(f"pkg/{pure_pkg}/package.blood must remain pure (caps: [])")
+
+    # 5. AndroidManifest.xml security flags
+    manifest_text = (ROOT / "android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+    if 'android:allowBackup="false"' not in manifest_text:
+        fail("AndroidManifest.xml must set android:allowBackup=\"false\"")
+    if 'android:usesCleartextTraffic="true"' in manifest_text:
+        fail("AndroidManifest.xml must not enable usesCleartextTraffic")
+    if 'android:name="androidx.core.content.FileProvider"' in manifest_text and 'android:exported="false"' not in manifest_text:
+        fail("AndroidManifest.xml FileProvider must set android:exported=\"false\"")
+
+    print(f"OK: security & supply-chain invariants ({len(native_jsons)} native/*.json pins, AST safety, caps, AndroidManifest)")
+
+
 def main() -> None:
     require_apk = "--require-apk" in sys.argv[1:]
     require_goldens = "--require-goldens" in sys.argv[1:]
@@ -400,6 +475,7 @@ def main() -> None:
     check_doc_catalog_sync()
     check_jni_descriptor_parity()
     check_apk_16k_alignment(require_apk=require_apk)
+    check_security_and_supply_chain_invariants()
     if ERRORS:
         sys.exit(1)
     print("=== audit_invariants OK ===")
