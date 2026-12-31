@@ -91,9 +91,8 @@ final class EngineSupervisor {
 
     func sendCommand(_ line: String) {
         lock.lock()
-        let fn = sendFn
-        lock.unlock()
-        guard let fn else { return }
+        defer { lock.unlock() }
+        guard let fn = sendFn else { return }
         _ = line.withCString { fn($0) }
     }
 

@@ -134,11 +134,12 @@ final class SystemServices {
         case "MAIA2_DOWNLOAD":
             maia2.startDownload { [weak self] msg in self?.inboundRing.enqueue(msg) }
         case "MAIA2_INFER":
-            let f = arg.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
-            if f.count == 4 {
+            let f = arg.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+            if f.count >= 4 {
                 let eloSelf = UInt32(f[1]) ?? 1500
                 let eloOppo = UInt32(f[2]) ?? 1500
-                maia2.infer(gen: f[0], eloSelf: eloSelf, eloOppo: eloOppo, fen: f[3], legalCsv: "") { [weak self] msg in
+                let legalCsv = f.count >= 5 ? f[4] : ""
+                maia2.infer(gen: f[0], eloSelf: eloSelf, eloOppo: eloOppo, fen: f[3], legalCsv: legalCsv) { [weak self] msg in
                     self?.inboundRing.enqueue(msg)
                 }
             }

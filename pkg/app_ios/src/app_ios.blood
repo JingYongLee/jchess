@@ -224,7 +224,16 @@ priv fn route_ios_host_effects(mut s: IosSession) needs { std.sys.Fs } {
                 ui_chess.HostEffect.OpenGitHubRepo => push_outbound_effect(mut s, "OPEN_GITHUB"),
                 ui_chess.HostEffect.Maia2Download => push_outbound_effect(mut s, "MAIA2_DOWNLOAD"),
                 ui_chess.HostEffect.Maia2Infer { fen, elo_self, elo_oppo, gen } => {
-                    push_outbound_effect(mut s, "MAIA2_INFER|${gen}|${elo_self}|${elo_oppo}|${fen}")
+                    let cur_pos = s.app.current_position()
+                    let legals = chess.legal_moves(cur_pos)
+                    let legal_csv = ""
+                    let li = 0u64
+                    while li < legals.len() {
+                        let u = legals[li].to_uci(cur_pos.chess960)
+                        legal_csv = if li == 0u64 { u } else { "${legal_csv},${u}" }
+                        li = li + 1u64
+                    }
+                    push_outbound_effect(mut s, "MAIA2_INFER|${gen}|${elo_self}|${elo_oppo}|${fen}|${legal_csv}")
                 },
                 ui_chess.HostEffect.Lc0WeightDownload => push_outbound_effect(mut s, "LC0_DOWNLOAD"),
                 ui_chess.HostEffect.CancelDownload { id } => push_outbound_effect(mut s, "CANCEL_DL|${id}"),
@@ -289,6 +298,8 @@ pub fn jchess_ios_local_engine_count(sideload_flag: u8) -> u64 {
 pub fn jchess_ios_open(snapshot: [u8]) -> u64 {
     let app = ui_chess.BoardApp.restore_snapshot(snapshot)
     app.host_supports_lc0_download = false
+    app.engine_paused = true
+    app.engine_host_note = "Local UCI engine unavailable in this iOS build"
     let surface = ui.ios.Surface.new<ui_chess.Msg>(1024u64, .Dark)
     std.hot.box_new<IosSession>(IosSession { surface, app })
 }

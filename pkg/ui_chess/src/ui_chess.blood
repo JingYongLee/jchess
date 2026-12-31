@@ -235,6 +235,7 @@ pub enum Msg {
     LoadRefDbGame { index: u64 }
     IndexCurrentGameIntoRefDb
     PracticeRepertoireCard { index: u64 }
+    ExitRepertoireDrill
     AddCurrentToRepertoire
     OpenBroadcastRound { index: u64 }
     RefreshBroadcasts
@@ -455,6 +456,7 @@ pub struct BoardApp {
     pub active_srs_card_id: i64 = 0i64
     pub active_srs_expected_uci: str = ""
     pub active_srs_feedback: str = ""
+    pub srs_stashed_doc: Option<StashedDocument> = .None
     pub broadcast_rounds: Vec<BroadcastRoundRow> = Vec.new<BroadcastRoundRow>()
     pub broadcast: BroadcastState = BroadcastState.new()
     pub flipped: bool = false
@@ -6260,6 +6262,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.PracticeRepertoireCard { index } => {
             if index < s.repertoire_cards.len() {
                 let card = s.repertoire_cards[index]
+                if s.srs_stashed_doc.is_none() && s.broadcast.stashed_doc.is_none() {
+                    s.srs_stashed_doc = .Some(StashedDocument {
+                        pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"),
+                        cursor: s.tree.cursor,
+                        active_tab: s.active_tab,
+                        desktop_top_tab: s.desktop_top_tab,
+                        flipped: s.flipped,
+                        storage_dirty: s.storage_dirty,
+                        cursor_dirty: s.cursor_dirty,
+                    })
+                }
                 if s.import_fen(card.fen.clone()) {
                     s.flipped = !card.for_white
                     s.active_srs_card_id = card.id
@@ -6269,6 +6282,35 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.close_desktop_sidebar()
                     }
                 }
+            }
+        },
+        Msg.ExitRepertoireDrill => {
+            s.active_srs_card_id = 0i64
+            s.active_srs_expected_uci = ""
+            s.active_srs_feedback = ""
+            let restored_opt: Option<StashedDocument> = match s.srs_stashed_doc {
+                .Some(stashed) => .Some(StashedDocument {
+                    pgn: stashed.pgn.clone(),
+                    cursor: stashed.cursor,
+                    active_tab: stashed.active_tab,
+                    desktop_top_tab: stashed.desktop_top_tab,
+                    flipped: stashed.flipped,
+                    storage_dirty: stashed.storage_dirty,
+                    cursor_dirty: stashed.cursor_dirty,
+                }),
+                .None => .None,
+            }
+            if restored_opt is .Some(st) {
+                s.srs_stashed_doc = .None
+                if s.import_pgn(st.pgn.clone()) {
+                    let _ = s.tree.go_to(st.cursor)
+                }
+                s.active_tab = st.active_tab
+                s.desktop_top_tab = st.desktop_top_tab
+                s.flipped = st.flipped
+                s.storage_dirty = st.storage_dirty
+                s.cursor_dirty = st.cursor_dirty
+                s.on_position_changed()
             }
         },
         Msg.AddCurrentToRepertoire => {

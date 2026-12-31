@@ -48,7 +48,7 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
 
     func infer(gen: String, eloSelf: UInt32, eloOppo: UInt32, fen: String, legalCsv: String, onInbound: @escaping (String) -> Void) {
         guard isInstalled else {
-            onInbound("MAIA2|MAIA2_UNAVAILABLE")
+            onInbound("MAIA2|MAIA2_ERR|Maia-2 weights not installed")
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
@@ -61,14 +61,14 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
                     }
                 }
                 guard encodedCount == 1152 else {
-                    return "MAIA2|MAIA2_ERROR|encode_failed"
+                    return "MAIA2|MAIA2_ERR|encode_failed"
                 }
                 let _ = jchess_ios_maia2_elo_category(eloSelf)
                 let _ = jchess_ios_maia2_elo_category(eloOppo)
                 #if canImport(onnxruntime_objc)
                 return self.runOrtSession(fen: fen, eloSelf: eloSelf, eloOppo: eloOppo, legalCsv: legalCsv, boardTensor: boardTensor)
                 #else
-                return "MAIA2|MAIA2_UNAVAILABLE"
+                return "MAIA2|MAIA2_ERR|ONNX Runtime unavailable in this iOS build"
                 #endif
             }
             onInbound(result)
@@ -98,7 +98,7 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
                 runOptions: nil
             )
             guard let logitsData = try outputs["logits_maia"]?.tensorData() as Data? else {
-                return "MAIA2|MAIA2_ERROR|missing_logits"
+                return "MAIA2|MAIA2_ERR|missing_logits"
             }
             let logits = logitsData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
             var valRaw: Float = 0.0
@@ -122,9 +122,9 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
             if written > 0, let decoded = String(bytes: outBuf.prefix(Int(written)), encoding: .utf8) {
                 return "MAIA2|\(decoded)"
             }
-            return "MAIA2|MAIA2_ERROR|decode_failed"
+            return "MAIA2|MAIA2_ERR|decode_failed"
         } catch {
-            return "MAIA2|MAIA2_ERROR|\(error.localizedDescription)"
+            return "MAIA2|MAIA2_ERR|\(error.localizedDescription)"
         }
     }
     #endif
@@ -134,7 +134,7 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         if totalBytesExpectedToWrite > 0 {
             let pct = Int((totalBytesWritten * 100) / totalBytesExpectedToWrite)
-            onInbound?("MAIA2|MAIA2_DL|\(pct)")
+            onInbound?("MAIA2|MAIA2_PROGRESS|\(pct)")
         }
     }
 

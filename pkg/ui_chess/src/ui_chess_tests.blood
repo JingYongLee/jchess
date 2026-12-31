@@ -3467,3 +3467,35 @@ test "p0_1_play_adjudication_preserves_kbn_vs_k_and_draws_same_color_bishops" {
     app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 0u8 } })
     assert app.play.result == GameResult.Draw { reason: 6u8 }
 }
+
+test "p0_2_repertoire_practice_preserves_active_document_and_storage_snapshot" {
+    let app = BoardApp.new()
+    assert app.import_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 *")
+    let orig_len = app.tree.nodes.len()
+    assert orig_len >= 7u64
+    let _ = app.tree.go_to(4u64)
+    app.repertoire_cards.push(RepertoireCard {
+        id: 99i64,
+        fen: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        expected_uci: "c7c5",
+        expected_san: "c5",
+        line_name: "Sicilian",
+        for_white: false,
+        srs_level: 1u32,
+    })
+
+    // Start repertoire practice: must NOT destroy the user's persisted analysis document
+    app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    assert app.active_srs_card_id == 99i64
+    let snap = app.to_storage_snapshot()
+    assert snap.pgn.contains("Bb5")
+    assert snap.cursor_node == 4u64
+
+    // Existing cards are preserved and exiting drill restores the original MoveTree & cursor
+    assert app.repertoire_cards.len() == 1u64
+    app.update(Msg.ExitRepertoireDrill)
+    assert app.active_srs_card_id == 0i64
+    assert app.tree.nodes.len() == orig_len
+    assert app.tree.cursor == 4u64
+    assert chess.export_pgn(app.tree, "*").contains("Bb5")
+}
