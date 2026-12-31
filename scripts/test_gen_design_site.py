@@ -150,6 +150,60 @@ class GenDesignSiteTests(unittest.TestCase):
             cat = json.loads((out / "api/catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(cat["screens_diff"]["changed"], ["01_s"])
 
+    def test_parallel_and_serial_workers_produce_identical_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            screens = root / "screens"
+            plat = root / "plat"
+            screens.mkdir()
+            plat.mkdir()
+            entries: list[dict[str, object]] = []
+            for idx in range(6):
+                name = f"{idx:02d}_s.png"
+                _write_png(screens / name, 16, 16, (10 + idx * 10, 20, 30), (200, 210, 220))
+                _write_png(plat / name, 16, 16, (15 + idx * 10, 30, 40), (210, 220, 230))
+                entries.append({"id": f"{idx:02d}_s", "png": name})
+            _write_manifest(screens, entries)
+
+            out_serial = root / "out_serial"
+            out_parallel = root / "out_parallel"
+            rc1 = gds.main(
+                [
+                    "gen_design_site.py",
+                    "--screens",
+                    str(screens),
+                    "--platform-goldens",
+                    f"linux-desktop={plat}",
+                    "--out",
+                    str(out_serial),
+                    "--workers",
+                    "1",
+                ]
+            )
+            rc2 = gds.main(
+                [
+                    "gen_design_site.py",
+                    "--screens",
+                    str(screens),
+                    "--platform-goldens",
+                    f"linux-desktop={plat}",
+                    "--out",
+                    str(out_parallel),
+                    "--workers",
+                    "2",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                (out_serial / "api/catalog.json").read_text(encoding="utf-8"),
+                (out_parallel / "api/catalog.json").read_text(encoding="utf-8"),
+            )
+            self.assertEqual(
+                (out_serial / "diff.json").read_text(encoding="utf-8"),
+                (out_parallel / "diff.json").read_text(encoding="utf-8"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

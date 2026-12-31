@@ -11,9 +11,11 @@ Generates `vrt-out/review/`:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import html
 import json
+import os
 import re
 import shutil
 import struct
@@ -148,9 +150,13 @@ def encode_png_rgb(path: Path, w: int, h: int, rgb: bytes) -> None:
     path.write_bytes(out)
 
 
-def inspect_app_interior(path: Path, platform: str = "generic") -> dict[str, Any]:
+def inspect_app_interior(
+    path: Path,
+    platform: str = "generic",
+    decoded: tuple[int, int, bytes] | None = None,
+) -> dict[str, Any]:
     """Masks OS system bars/cutouts and checks app-interior color diversity, letterboxing, and hash."""
-    dec = decode_png_rgb(path)
+    dec = decoded if decoded is not None else decode_png_rgb(path)
     if dec is None:
         return {
             "ok": False,
@@ -216,9 +222,55 @@ def inspect_app_interior(path: Path, platform: str = "generic") -> dict[str, Any
     }
 
 
-def check_non_blank_png(path: Path) -> bool:
+def check_non_blank_png(path: Path, decoded: tuple[int, int, bytes] | None = None) -> bool:
     """Returns True if PNG decodes and has a non-uniform, non-letterboxed app interior."""
-    return bool(inspect_app_interior(path, "generic")["ok"])
+    return bool(inspect_app_interior(path, "generic", decoded=decoded)["ok"])
+
+
+def _check_manifest_png_task(item: tuple[str, str]) -> tuple[str, str]:
+    """Top-level worker for checking a manifest PNG (returns ('ok'|'missing'|'blank', id))."""
+    row_id, path_str = item
+    p = Path(path_str)
+    if not p.is_file():
+        return ("missing", row_id)
+    if not check_non_blank_png(p):
+        return ("blank", row_id)
+    return ("ok", row_id)
+
+
+def _inspect_platform_png_task(item: tuple[str, str, str]) -> tuple[dict[str, Any], str | None]:
+    """Top-level worker decoding each platform golden PNG once for dims, blank check, motion variation, and SHA-256."""
+    plat_name, src_str, dst_str = item
+    png = Path(src_str)
+    dst = Path(dst_str)
+    shutil.copy2(png, dst)
+    decoded = decode_png_rgb(png)
+    w, h = (decoded[0], decoded[1]) if decoded is not None else (0, 0)
+    blank_reason: str | None = None
+    if not check_non_blank_png(png, decoded=decoded):
+        blank_reason = f"{plat_name}/{png.stem}"
+    elif plat_name == "motion-l1-gpu" and decoded is not None and w >= 5 and h > 0:
+        rgb_bytes = decoded[2]
+        tile_w = w // 5
+        tile_hashes: set[bytes] = set()
+        for t_idx in range(5):
+            x0 = t_idx * tile_w
+            h_slice = hashlib.sha256()
+            for y_row in range(0, h, max(1, h // 64)):
+                row_off = (y_row * w + x0) * 3
+                h_slice.update(rgb_bytes[row_off : row_off + tile_w * 3])
+            tile_hashes.add(h_slice.digest())
+        if len(tile_hashes) < 2:
+            blank_reason = f"{plat_name}/{png.stem}:static_filmstrip"
+    entry: dict[str, Any] = {
+        "name": png.stem,
+        "file": png.name,
+        "rel_path": f"platforms/{plat_name}/{png.name}",
+        "width": w,
+        "height": h,
+        "sha256": sha256_file(png),
+    }
+    return (entry, blank_reason)
 
 
 def perceptual_compare_png(head_png: Path, base_png: Path, diff_out: Path | None) -> dict[str, Any]:
@@ -453,10 +505,12 @@ def generate_site(
     screens_dir: Path | None = None,
     screens_baseline_dir: Path | None = None,
     platform_dirs: dict[str, Path] | None = None,
+    workers: int = 0,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "api").mkdir(parents=True, exist_ok=True)
     diff_dir = out_dir / "diff"
+    eff_workers = workers if workers > 0 else min(4, os.cpu_count() or 1)
 
     rows = load_manifest(comp_dir) if comp_dir is not None else []
     base_rows = load_manifest(baseline_dir) if baseline_dir is not None else []
@@ -478,12 +532,20 @@ def generate_site(
 
     blank_pngs: list[str] = []
     missing_pngs: list[str] = []
-    for r in rows + screen_rows:
-        p = Path(str(r.get("_png_path", "")))
-        if not p.is_file():
-            missing_pngs.append(str(r.get("id", p.name)))
-        elif not check_non_blank_png(p):
-            blank_pngs.append(str(r["id"]))
+    manifest_tasks = [
+        (str(r.get("id", Path(str(r.get("_png_path", ""))).name)), str(r.get("_png_path", "")))
+        for r in rows + screen_rows
+    ]
+    if eff_workers > 1 and len(manifest_tasks) >= 4:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=eff_workers) as pool:
+            check_results = list(pool.map(_check_manifest_png_task, manifest_tasks))
+    else:
+        check_results = [_check_manifest_png_task(t) for t in manifest_tasks]
+    for status, row_id in check_results:
+        if status == "missing":
+            missing_pngs.append(row_id)
+        elif status == "blank":
+            blank_pngs.append(row_id)
 
     has_pngs = False
     if comp_dir is not None and comp_dir.is_dir():
@@ -512,36 +574,20 @@ def generate_site(
             continue
         dst_plat = out_dir / "platforms" / plat_name
         dst_plat.mkdir(parents=True, exist_ok=True)
+        plat_tasks = [
+            (plat_name, str(png), str(dst_plat / png.name))
+            for png in sorted(pdir.glob("*.png"))
+        ]
+        if eff_workers > 1 and len(plat_tasks) >= 4:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=eff_workers) as pool:
+                plat_results = list(pool.map(_inspect_platform_png_task, plat_tasks))
+        else:
+            plat_results = [_inspect_platform_png_task(t) for t in plat_tasks]
         plat_items: list[dict[str, Any]] = []
-        for png in sorted(pdir.glob("*.png")):
-            shutil.copy2(png, dst_plat / png.name)
-            decoded = decode_png_rgb(png)
-            w, h = (decoded[0], decoded[1]) if decoded is not None else (0, 0)
-            if not check_non_blank_png(png):
-                blank_pngs.append(f"{plat_name}/{png.stem}")
-            elif plat_name == "motion-l1-gpu" and decoded is not None and w >= 5 and h > 0:
-                rgb_bytes = decoded[2]
-                tile_w = w // 5
-                tile_hashes: set[bytes] = set()
-                for t_idx in range(5):
-                    x0 = t_idx * tile_w
-                    h_slice = hashlib.sha256()
-                    for y_row in range(0, h, max(1, h // 64)):
-                        row_off = (y_row * w + x0) * 3
-                        h_slice.update(rgb_bytes[row_off : row_off + tile_w * 3])
-                    tile_hashes.add(h_slice.digest())
-                if len(tile_hashes) < 2:
-                    blank_pngs.append(f"{plat_name}/{png.stem}:static_filmstrip")
-            plat_items.append(
-                {
-                    "name": png.stem,
-                    "file": png.name,
-                    "rel_path": f"platforms/{plat_name}/{png.name}",
-                    "width": w,
-                    "height": h,
-                    "sha256": sha256_file(png),
-                }
-            )
+        for entry, blank_reason in plat_results:
+            if blank_reason is not None:
+                blank_pngs.append(blank_reason)
+            plat_items.append(entry)
         if plat_items:
             platform_goldens[plat_name] = plat_items
 
@@ -722,6 +768,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--fail-on-diff", action="store_true", help="Exit non-zero if any perceptual 'changed' diffs or blank PNGs are found")
     parser.add_argument("--approved", action="store_true", help="Bypass --fail-on-diff (for PR label vrt-approved)")
     parser.add_argument("--require-nonempty", action="store_true", help="Exit non-zero if required component/screen manifests are missing or empty")
+    parser.add_argument("--workers", type=int, default=0, help="Worker processes for PNG inspection (0=auto, max 4)")
     args = parser.parse_args(argv[1:])
 
     platform_dirs: dict[str, Path] = {}
@@ -731,7 +778,15 @@ def main(argv: list[str]) -> int:
             if k.strip() and v.strip():
                 platform_dirs[k.strip()] = Path(v.strip())
 
-    cat = generate_site(args.components, args.baseline, args.out, args.screens, args.screens_baseline, platform_dirs)
+    cat = generate_site(
+        args.components,
+        args.baseline,
+        args.out,
+        args.screens,
+        args.screens_baseline,
+        platform_dirs,
+        workers=args.workers,
+    )
     comp_diff = cat["diff"]
     screens_diff = cat.get("screens_diff") or {"changed": [], "minor_drift": []}
     blank_pngs = cat["blank_pngs"]

@@ -102,8 +102,9 @@ tasks.withType<JavaCompile>().configureEach {
 
 val verifyAppAssetsAndIcons = tasks.register("verifyAppAssetsAndIcons") {
     description = "Verifies adaptive launcher/splash safe-zone scaleX & scaleY and bundled font assets"
+    val drawableDir = layout.projectDirectory.dir("src/main/res/drawable").asFile
+    val fontsDir = layout.projectDirectory.dir("../../assets/fonts").asFile
     doLast {
-        val drawableDir = file("src/main/res/drawable")
         val launcherXmls = drawableDir.listFiles { f ->
             f.name.startsWith("ic_launcher_fg_") ||
                 f.name == "ic_launcher_foreground.xml" ||
@@ -133,7 +134,6 @@ val verifyAppAssetsAndIcons = tasks.register("verifyAppAssetsAndIcons") {
                 "$name exceeds Android 12+ splash safe-zone 0.80 (scaleX=$sx, scaleY=$sy)"
             }
         }
-        val fontsDir = file("../../assets/fonts")
         for (font in listOf(
             "outfit_regular.ttf",
             "outfit_medium.ttf",
