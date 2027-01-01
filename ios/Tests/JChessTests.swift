@@ -327,8 +327,8 @@ final class JChessTests: XCTestCase {
         var stopFulfilled = false
         let epochLock = NSLock()
         var engineEpoch: UInt64 = 0
-        let sawTrailingStop = expectation(description: "Trailing UCI stop behind >64 effects delivered to engine")
-        let expectedMinCommands = 76 // 15 cycles * 5 UCI commands + trailing stop
+        let sawTrailingStop = expectation(description: "Trailing UCI stop behind >1,024 effects delivered to engine")
+        let expectedMinCommands = 1051 // 210 cycles * 5 UCI commands + trailing stop
 
         coord.services.engines.onLifecycle = { ev in
             let parts = ev.split(separator: "|")
@@ -388,9 +388,9 @@ final class JChessTests: XCTestCase {
         _ = jchess_ios_event(handle, 3, 0, -1, -1, 2_000_000_000, false, nil, 0)
         _ = BloodFFI.drainOutboundEffects(handle: handle)
 
-        // 3. P1-3: Queue >64 outbound UCI effects (15 pressure/drain/restart cycles = 75 effects)
+        // 3. P1-3: Queue >1,024 outbound UCI effects (210 pressure/drain/restart cycles = 1,050 effects)
         // WITHOUT draining, leaving engine in Searching, then append lifecycle stop at the tail.
-        for cycle in 0..<15 {
+        for cycle in 0..<210 {
             let baseNs = UInt64(3 + cycle) * 1_000_000_000
             XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "ENGINE_PRESSURE|memory"))
             _ = jchess_ios_event(handle, 3, 0, -1, -1, baseNs, false, nil, 0)

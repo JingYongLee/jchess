@@ -848,6 +848,108 @@ test "ios_export_inbound_feedback_wires_success_cancel_and_failure" {
     assert app.engine_host_note.is_empty()
 }
 
+test "ios_live_option_change_during_patricia_ai_turn_re_dispatches_and_moves" {
+    let (app, rt) = make_test_ios_pair()
+    note_ios_fresh_tick(mut rt, 1_000_000_000u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    // Start Play as Black vs Patricia -> White AI turn dispatches first `go movetime 350`
+    app.update(ui_chess.Msg.PlaySelectOpponent { opp: ui_chess.PlayOpponent.Patricia })
+    app.update(ui_chess.Msg.PlaySelectSide { side: ui_chess.PlaySideChoice.Black })
+    app.update(ui_chess.Msg.PlayStartGame)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    rt.outbound_effects.clear()
+
+    // Live skill change interrupts the active AI search
+    app.update(ui_chess.Msg.StepSkillLevel { delta: -1i32 })
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Stopping { .. }
+    assert app.play.ai_requested_cursor.is_none()
+
+    // Draining bestmove is discarded, option barrier completes with readyok -> Ready
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove d2d4")
+    sync_ios_engine_focus(mut app, mut rt)
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state == engine.State.Ready
+    rt.outbound_effects.clear()
+
+    // Next sync MUST dispatch exactly ONE replacement `go movetime 350` and apply White's move
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    let go_count = 0u64
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go movetime 350" {
+            go_count = go_count + 1u64
+        }
+    }
+    assert go_count == 1u64
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+    assert app.play.pending_ai_move == .Some("e2e4")
+}
+
+test "ios_live_option_change_during_retry_mistakes_re_dispatches_and_completes" {
+    let (app, rt) = make_test_ios_pair()
+    note_ios_fresh_tick(mut rt, 1_000_000_000u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    // Start an active Retry Mistakes evaluation
+    let start_pos = chess.Position.startpos()
+    let legals = chess.legal_moves(start_pos)
+    assert !legals.is_empty()
+    let mv = legals[0u64]
+    let after_pos = chess.apply_move_unchecked(start_pos, mv)
+    app.retry_drill = ui_chess.RetryDrillState.Active {
+        side_filter: ui_chess.RetrySideFilter.Both,
+        km_indices: Vec.new<u64>(),
+        cur: 0u64,
+        hint_shown: false,
+        solved: false,
+        feedback: "",
+    }
+    app.retry_eval_gen = 7u64
+    app.retry_attempt = ui_chess.RetryAttemptState.Evaluating {
+        mv,
+        after_pos: after_pos.clone(),
+        gen: 7u64,
+    }
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    assert rt.retry_eval_active is .Some((7u64, _))
+    rt.outbound_effects.clear()
+
+    // Live skill edit interrupts active retry search
+    app.update(ui_chess.Msg.StepSkillLevel { delta: -1i32 })
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Stopping { .. }
+    assert rt.retry_eval_active.is_none()
+
+    // Drain + readyok -> Ready, then sync dispatches exactly ONE replacement `go nodes 35000`
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e7e5")
+    sync_ios_engine_focus(mut app, mut rt)
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state == engine.State.Ready
+    rt.outbound_effects.clear()
+
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    let go_count = 0u64
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go nodes 35000" {
+            go_count = go_count + 1u64
+        }
+    }
+    assert go_count == 1u64
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|info depth 10 multipv 1 score cp 20 nodes 35000 pv e7e5")
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e7e5")
+    assert rt.retry_eval_active.is_none()
+    assert !(app.retry_attempt is ui_chess.RetryAttemptState.Evaluating { .. })
+}
+
 test "ios_appstore_mit_review_auto_switches_maia2_to_patricia_never_stockfish" {
     let (app, rt) = make_test_ios_pair()
     rt.last_tick_ns = 1_000_000_000u64

@@ -972,13 +972,18 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
     }
     let base = engine.capabilities_for_id(s.active_engine_id)
     let live = s.live_analysis.caps
-    let has_live_engine_caps = !s.live_analysis.engine_name.is_empty() && s.live_analysis.engine_name != "Lichess Cloud"
+    let has_live_opts = !s.live_uci_options_engine_id.is_empty() && s.live_uci_options_engine_id == s.active_engine_id
+    let live_sc = if has_live_opts {
+        engine.strength_controls_for(s.live_uci_options.view_of())
+    } else {
+        engine.StrengthControls {}
+    }
     engine.Capabilities {
         wdl: base.wdl || live.wdl,
         static_eval: base.static_eval || live.static_eval,
         verbose_move_stats: base.verbose_move_stats || live.verbose_move_stats,
-        skill_level: if has_live_engine_caps { live.skill_level } else { base.skill_level || live.skill_level },
-        uci_elo: if has_live_engine_caps { live.uci_elo } else { base.uci_elo || live.uci_elo },
+        skill_level: if has_live_opts { !live_sc.skill_option_name.is_empty() } else { base.skill_level || live.skill_level },
+        uci_elo: if has_live_opts { live_sc.uci_limit_strength && live_sc.uci_elo } else { base.uci_elo || live.uci_elo },
         contempt: base.contempt || live.contempt,
         chess960: base.chess960 || live.chess960,
         syzygy: base.syzygy || live.syzygy,
@@ -5146,10 +5151,11 @@ pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) {
 }
 
 /// Restores the stashed pre-play Analysis document on Play -> Leave (ongoing or post-game).
+/// Parses the stashed PGN before consuming the stash so a failed restore never discards the stash.
 pub fn BoardApp.restore_play_stashed_doc(mut s: BoardApp) {
     let stashed_opt = std.mem.replace(mut s.play_stashed_doc, .None)
     if move stashed_opt is .Some(stashed) {
-        let _ = try {
+        let restored = try {
             let game = parse_session_pgn(stashed.pgn)?
             s.pgn_headers = game.headers
             s.tree = game.tree
@@ -5164,6 +5170,11 @@ pub fn BoardApp.restore_play_stashed_doc(mut s: BoardApp) {
             true
         } catch {
             chess.FenError { .. } | chess.NotationError { .. } => false
+        }
+        if !restored {
+            s.play_stashed_doc = .Some(move stashed)
+            s.banner = StatusBanner.ImportError
+            return
         }
         s.flipped = stashed.flipped
         s.active_tab = stashed.active_tab
@@ -8267,7 +8278,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.SetMoveCommentText { node_id, value, rev, anchor, caret } => {
             if node_id < s.tree.nodes.len() {
+                let prev = s.tree.nodes[node_id].comment.clone()
                 s.tree.nodes[node_id].comment = value.clone()
+                let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                if probe_pgn.len() > 2_097_152u64 {
+                    s.tree.nodes[node_id].comment = prev
+                    s.banner = StatusBanner.ImportError
+                    return
+                }
                 s.note_edit_node_id = node_id
                 s.note_edit_rev = rev
                 s.note_edit_anchor = anchor
@@ -8316,6 +8334,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.detach_transient_sessions(true)
                 let prev_active = s.active_game_tab
                 let cur_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                if cur_pgn.len() > 2_097_152u64 {
+                    s.banner = StatusBanner.ImportError
+                    return
+                }
                 let cur_cursor = s.tree.cursor
                 let cur_cursor_path = s.tree.cursor_path_uci()
                 let cur_title = if s.opening_name.is_empty() { "Game ${prev_active + 1u64}" } else { s.opening_name.clone() }
@@ -8345,16 +8367,21 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             s.detach_transient_sessions(true)
+            let cur_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+            if cur_pgn.len() > 2_097_152u64 {
+                s.banner = StatusBanner.ImportError
+                return
+            }
             if s.game_tabs.is_empty() {
                 s.game_tabs.push(GameTab {
                     title: if s.opening_name.is_empty() { "Game 1" } else { s.opening_name.clone() },
-                    pgn: export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+                    pgn: cur_pgn,
                     cursor: s.tree.cursor,
                     cursor_path: s.tree.cursor_path_uci(),
                 })
                 s.active_game_tab = 0u64
             } else if s.active_game_tab < s.game_tabs.len() {
-                s.game_tabs[s.active_game_tab].pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                s.game_tabs[s.active_game_tab].pgn = cur_pgn
                 s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
                 s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
             }

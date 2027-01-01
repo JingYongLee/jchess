@@ -161,8 +161,9 @@ class BuildIosEnginesTests(unittest.TestCase):
                 "[  4] /build/ios/frameworks/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime(session.o)\n"
                 "[  5] /build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/JChess-AppStoreMit.build/Objects-normal/arm64/JChessApp.o\n"
                 "[  6] /build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos/Sentry.o\n"
-                "[  7] /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/Metal.framework/Metal.tbd\n"
-                "[  8] /Applications/Xcode_16.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a(addtf3.c.o)\n"
+                "[  7] /build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos/SentryCppHelper.o\n"
+                "[  8] /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/Metal.framework/Metal.tbd\n"
+                "[  9] /Applications/Xcode_16.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a(addtf3.c.o)\n"
                 "# Sections:\n",
                 encoding="utf-8",
             )
@@ -205,6 +206,23 @@ class BuildIosEnginesTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unapproved archive/object"):
                 build_ios_engines.verify_link_map_compliance(unexpected_obj_map, "appstore_mit")
 
+            # P1-10: Unexpected object/archive under Sentry build/framework paths MUST also fail
+            for bad_entry in (
+                "/build/Sentry.build/Release-iphoneos/SentryCppHelper.build/Objects-normal/arm64/unexpected_engine.o",
+                "/build/Products/Release-iphoneos/Sentry.framework/libunexpected_engine.a(search.o)",
+            ):
+                sentry_spoof_map = Path(td) / "sentry_spoof.map"
+                sentry_spoof_map.write_text(
+                    "# Object files:\n"
+                    "[  0] linker synthesized\n"
+                    "[  1] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                    f"[  2] {bad_entry}\n"
+                    "# Sections:\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(RuntimeError, "unapproved archive/object"):
+                    build_ios_engines.verify_link_map_compliance(sentry_spoof_map, "appstore_mit")
+
             missing_patricia_map = Path(td) / "nopat.map"
             missing_patricia_map.write_text(
                 "# Object files:\n"
@@ -245,7 +263,7 @@ class BuildIosEnginesTests(unittest.TestCase):
                     }
                 ),
             )
-            with self.assertRaisesRegex(RuntimeError, "missing NSPrivacyCollectedDataTypePurposes"):
+            with self.assertRaisesRegex(RuntimeError, "missing or malformed NSPrivacyCollectedDataTypePurposes"):
                 build_ios_engines.verify_ipa_flavor_compliance(missing_purposes_ipa, "appstore_mit")
 
             # 3. Empty NSPrivacyCollectedDataTypePurposes array MUST also fail loudly
@@ -261,7 +279,7 @@ class BuildIosEnginesTests(unittest.TestCase):
                     }
                 ),
             )
-            with self.assertRaisesRegex(RuntimeError, "missing NSPrivacyCollectedDataTypePurposes"):
+            with self.assertRaisesRegex(RuntimeError, "missing or malformed NSPrivacyCollectedDataTypePurposes"):
                 build_ios_engines.verify_ipa_flavor_compliance(empty_purposes_ipa, "appstore_mit")
 
             # 4. Unexpected tracking domain MUST fail loudly
@@ -279,6 +297,29 @@ class BuildIosEnginesTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "empty NSPrivacyTrackingDomains"):
                 build_ios_engines.verify_ipa_flavor_compliance(tracking_ipa, "appstore_mit")
+
+            # 5. Whitespace-padded and duplicate API reasons MUST fail loudly
+            padded_reason = plistlib.loads(VALID_PRIVACY_XML)
+            padded_reason["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"] = [" CA92.1 "]
+            padded_ipa = _write_ipa(
+                Path(td) / "padded-reason.ipa",
+                _valid_app_entries(
+                    **{"Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(padded_reason, fmt=plistlib.FMT_XML)}
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing or malformed NSPrivacyAccessedAPITypeReasons"):
+                build_ios_engines.verify_ipa_flavor_compliance(padded_ipa, "appstore_mit")
+
+            dup_reason = plistlib.loads(VALID_PRIVACY_XML)
+            dup_reason["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"] = ["CA92.1", "CA92.1"]
+            dup_ipa = _write_ipa(
+                Path(td) / "dup-reason.ipa",
+                _valid_app_entries(
+                    **{"Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(dup_reason, fmt=plistlib.FMT_XML)}
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "duplicate reason code"):
+                build_ios_engines.verify_ipa_flavor_compliance(dup_ipa, "appstore_mit")
 
     def test_verify_ipa_cli_returns_without_rebuilding_frameworks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

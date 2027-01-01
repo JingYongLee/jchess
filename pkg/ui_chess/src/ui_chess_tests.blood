@@ -5377,15 +5377,82 @@ test "active_engine_caps_hides_uci_elo_when_live_engine_omits_limit_strength" {
     // Before live handshake, static Stockfish profile advertises uci_elo
     assert app.active_engine_caps().uci_elo
 
-    // After live handshake advertising UCI_Elo WITHOUT UCI_LimitStrength, active_engine_caps().uci_elo must be false
+    // Production Ready boundary: publish live UCI options with UCI_Elo ONLY (no UCI_LimitStrength)
+    // BEFORE any local PV arrives -> active_engine_caps().uci_elo MUST immediately become false
     let opts = Vec.new<engine.UciOption>()
     opts.push(engine.UciOption {
         name: "UCI_Elo",
-        kind: engine.UciOptionKind.Spin { default_val: 2000i64, min_val: 1320i64, max_val: 3190i64 },
+        kind: engine.UciOptionKind.Spin { default_val: 1800i64, min_val: 1200i64, max_val: 2800i64 },
     })
-    let live_caps = engine.capabilities_for(engine.Kind.Stockfish, opts.view_of())
-    assert !live_caps.uci_elo
-    app.live_analysis.engine_name = "Stockfish-EloOnly"
-    app.live_analysis.caps = live_caps
+    app.set_live_uci_options("stockfish", opts.view_of())
     assert !app.active_engine_caps().uci_elo
+
+    // Cloud Eval overwrites live_analysis.engine_name -> active_engine_caps().uci_elo MUST stay false
+    app.apply_explorer_response(0u64, "CLOUD_EVAL_OK|23|15|e2e4 e7e5", 1_000_000_000u64)
+    assert app.live_analysis.engine_name == "Lichess Cloud"
+    assert !app.active_engine_caps().uci_elo
+
+    // Switching to another engine invalidates old engine's live options
+    app.active_engine_id = "patricia"
+    assert app.active_engine_caps().uci_elo == engine.capabilities_for_id("patricia").uci_elo
+}
+
+test "oversized_move_note_rejected_and_play_stash_preserved_on_restore_failure" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 e5 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    let valid_note = "Keep {this} safe note"
+    app.update(Msg.SetMoveCommentText {
+        node_id: e4_id,
+        value: valid_note.clone(),
+        rev: 1u64,
+        anchor: valid_note.len(),
+        caret: valid_note.len(),
+    })
+    assert app.tree.nodes[e4_id].comment == valid_note
+
+    // Attempt to set a note whose serialized session PGN exceeds 2 MiB (2_097_152 bytes):
+    // must be rejected cleanly while preserving the previous note and leaving tab switch + Play working.
+    let huge_str = "{a}"
+    let i = 0u64
+    while i < 18u64 {
+        huge_str = "${huge_str}${huge_str}"
+        i = i + 1u64
+    }
+    app.update(Msg.SetMoveCommentText {
+        node_id: e4_id,
+        value: huge_str,
+        rev: 2u64,
+        anchor: 0u64,
+        caret: 0u64,
+    })
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes[e4_id].comment == valid_note
+
+    // Tab switch round-trip still succeeds cleanly
+    app.update(Msg.NewGameTab)
+    assert app.active_game_tab == 1u64
+    app.update(Msg.SwitchGameTab { index: 0u64 })
+    assert app.active_game_tab == 0u64
+    let e4_after = app.tree.nodes[0u64].children[0u64]
+    assert app.tree.nodes[e4_after].comment == valid_note
+
+    // Corrupt Play stash must NOT be discarded on restore_play_stashed_doc failure
+    app.play_stashed_doc = .Some(StashedDocument {
+        pgn: "1. Zz9invalid!!!",
+        cursor: 0u64,
+        cursor_path: "",
+        active_tab: PanelTab.Moves,
+        desktop_top_tab: 0u8,
+        flipped: false,
+        storage_dirty: true,
+        cursor_dirty: false,
+        active_game_tab: 0u64,
+        title: "Corrupt",
+    })
+    app.restore_play_stashed_doc()
+    assert app.play_stashed_doc.is_some()
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes[e4_after].comment == valid_note
 }

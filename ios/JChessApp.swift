@@ -57,10 +57,10 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
             return transferred > 0 || services.inboundRing.hasPendingItems
         }
 
-        private static let maxOutboundDrainBatches = 16
-
         func flushOutboundEffects(handle: UInt64) {
-            for _ in 0..<Self.maxOutboundDrainBatches {
+            // Drain all queued outbound effects without truncating a trailing lifecycle stop
+            // even when an extended burst of engine commands precedes suspension.
+            while true {
                 let batch = BloodFFI.drainOutboundEffects(handle: handle)
                 if batch.isEmpty {
                     break

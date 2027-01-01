@@ -93,6 +93,7 @@ APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS: frozenset[str] = frozenset(
         "Sentry.o",
         "SentryPrivate.o",
         "SentryCrash.o",
+        "SentryCppHelper.o",
     }
 )
 
@@ -220,7 +221,12 @@ def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
             "onnxruntime.framework/versions/a/onnxruntime"
         ):
             return True
-        if "/sentry.framework/" in archive_low or "/sentryprivate.framework/" in archive_low:
+        if (
+            archive_low.endswith("/sentry.framework/sentry")
+            or archive_low.endswith("/sentry.framework/versions/a/sentry")
+            or archive_low.endswith("/sentryprivate.framework/sentryprivate")
+            or archive_low.endswith("/sentryprivate.framework/versions/a/sentryprivate")
+        ):
             return True
         if _is_apple_sdk_or_toolchain_path(archive_low) and _APPLE_RUNTIME_ARCHIVE_RE.match(archive_name):
             return True
@@ -232,11 +238,8 @@ def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
         obj_name = Path(entry).name
         if obj_name in APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS:
             return True
-        if "/objects-normal/" in low:
-            if obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS:
-                return True
-            if "/sentry.build/" in low or "/sentryprivate.build/" in low:
-                return True
+        if "/objects-normal/" in low and obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS:
+            return True
     return False
 
 
@@ -329,12 +332,16 @@ def _verify_privacy_manifest_contents(parsed_privacy: dict[object, object], ipa_
             raise RuntimeError(
                 f"IPA {ipa_name} PrivacyInfo.xcprivacy declares unexpected API category {cat!r}"
             )
-        if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r.strip() for r in reasons):
+        if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r and r == r.strip() for r in reasons):
             raise RuntimeError(
-                f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} missing NSPrivacyAccessedAPITypeReasons"
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} missing or malformed NSPrivacyAccessedAPITypeReasons"
+            )
+        if len(reasons) != len(set(reasons)):
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} has duplicate reason code(s)"
             )
         expected_reasons = EXPECTED_PRIVACY_API_REASONS[cat]
-        actual_reasons = frozenset(r.strip() for r in reasons)
+        actual_reasons = frozenset(reasons)
         if actual_reasons != expected_reasons:
             raise RuntimeError(
                 f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} has invalid reason code(s) "
@@ -376,12 +383,16 @@ def _verify_privacy_manifest_contents(parsed_privacy: dict[object, object], ipa_
                 f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Linked=false"
             )
         purposes = entry.get("NSPrivacyCollectedDataTypePurposes")
-        if not isinstance(purposes, list) or not purposes or not all(isinstance(p, str) and p.strip() for p in purposes):
+        if not isinstance(purposes, list) or not purposes or not all(isinstance(p, str) and p and p == p.strip() for p in purposes):
             raise RuntimeError(
-                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} missing NSPrivacyCollectedDataTypePurposes"
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} missing or malformed NSPrivacyCollectedDataTypePurposes"
+            )
+        if len(purposes) != len(set(purposes)):
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} has duplicate purpose(s)"
             )
         expected_purposes = EXPECTED_PRIVACY_COLLECTED_PURPOSES[dtype]
-        actual_purposes = frozenset(p.strip() for p in purposes)
+        actual_purposes = frozenset(purposes)
         if actual_purposes != expected_purposes:
             raise RuntimeError(
                 f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} has invalid purpose(s) "

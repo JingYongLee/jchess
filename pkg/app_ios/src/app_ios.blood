@@ -964,6 +964,11 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
             rt.engine_session.options.view_of(),
         )
         let queued = rt.engine_session.queue_options(move opt_cmds)
+        if !queued.is_empty() || rt.engine_session.state is engine.State.Stopping { .. } {
+            // Option barrier interrupts active/queued bounded Play AI or Retry searches;
+            // release ownership so exactly one replacement search is dispatched after readyok.
+            clear_interrupted_bounded_searches(mut app, mut rt)
+        }
         emit_uci_cmds(mut rt, move queued)
         rt.last_engine_gen = .None
     }
