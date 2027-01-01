@@ -26,9 +26,9 @@ def fail(msg: str) -> None:
 def check_font_face_bindings() -> None:
     used_faces: set[str] = set()
     for p in (ROOT / "pkg/ui_chess/src").glob("*.blood"):
-        used_faces.update(re.findall(r"\bui\.FACE_[A-Z_]+\b", p.read_text()))
+        used_faces.update(re.findall(r"\bui\.FACE_[A-Z_]+\b", p.read_text(encoding="utf-8")))
 
-    android_src = (ROOT / "pkg/app_android/src/app_android.blood").read_text()
+    android_src = (ROOT / "pkg/app_android/src/app_android.blood").read_text(encoding="utf-8")
     bound_faces = set(re.findall(r"\(\s*(ui\.FACE_[A-Z_]+)(?:\s*\+\s*\d+u8)?\s*,\s*\"[^\"]+\"", android_src))
     missing = sorted(used_faces - bound_faces)
     if missing:
@@ -44,7 +44,7 @@ def check_font_face_bindings() -> None:
             fail(f"Missing font asset referenced by app_android.blood: assets/{rel_font}")
 
     # Verify Desktop registers all 11 bundled TTFs into ui.FACE_USER + 0..10
-    desktop_src = (ROOT / "pkg/app_desktop/src/app_desktop.blood").read_text()
+    desktop_src = (ROOT / "pkg/app_desktop/src/app_desktop.blood").read_text(encoding="utf-8")
     desk_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', desktop_src)
     if len(desk_fonts) < 11:
         fail(f"Expected 11 ui.FACE_USER font bindings in pkg/app_desktop/src/app_desktop.blood, found {len(desk_fonts)}")
@@ -54,7 +54,7 @@ def check_font_face_bindings() -> None:
             fail(f"Missing font asset referenced by app_desktop.blood: assets/{rel_font}")
 
     # Verify iOS registers all 11 bundled TTFs into ui.FACE_USER + 0..10
-    ios_src = (ROOT / "pkg/app_ios/src/app_ios.blood").read_text()
+    ios_src = (ROOT / "pkg/app_ios/src/app_ios.blood").read_text(encoding="utf-8")
     ios_fonts = re.findall(r'\(\s*ui\.FACE_USER(?:\s*\+\s*\d+u8)?\s*,\s*"([^"]+)"', ios_src)
     if len(ios_fonts) < 11:
         fail(f"Expected 11 ui.FACE_USER font bindings in pkg/app_ios/src/app_ios.blood, found {len(ios_fonts)}")
@@ -71,7 +71,7 @@ def check_package_caps_manifests() -> None:
     if not manifests:
         fail("No pkg/*/package.blood manifests found")
         return
-    missing = [str(m.relative_to(ROOT)) for m in manifests if not re.search(r"^\s*caps\s*:", m.read_text(), re.MULTILINE)]
+    missing = [str(m.relative_to(ROOT)) for m in manifests if not re.search(r"^\s*caps\s*:", m.read_text(encoding="utf-8"), re.MULTILINE)]
     if missing:
         fail(f"Package manifest(s) missing explicit `caps:` declaration: {', '.join(missing)}")
     else:
@@ -80,13 +80,13 @@ def check_package_caps_manifests() -> None:
 
 def check_ios_oauth_redirect_parity() -> None:
     """Android OAuth scheme is derived from Gradle applicationId; verify iOS Info.plist matches it."""
-    gradle = (ROOT / "android/app/build.gradle.kts").read_text()
+    gradle = (ROOT / "android/app/build.gradle.kts").read_text(encoding="utf-8")
     m = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle)
     if not m:
         fail("Could not parse applicationId from android/app/build.gradle.kts")
         return
     expected_scheme = m.group(1)
-    plist = (ROOT / "ios/Info.plist").read_text()
+    plist = (ROOT / "ios/Info.plist").read_text(encoding="utf-8")
     if f"<string>{expected_scheme}</string>" not in plist:
         fail(f"ios/Info.plist missing CFBundleURLSchemes {expected_scheme}")
     else:
@@ -96,18 +96,18 @@ def check_ios_oauth_redirect_parity() -> None:
 def check_state_machine_invariants() -> None:
     # 1. Zero 999_999_999 magic sentinel literals across Blood sources
     for p in (ROOT / "pkg").rglob("*.blood"):
-        if "999_999_999" in p.read_text():
+        if "999_999_999" in p.read_text(encoding="utf-8"):
             fail(f"Magic sentinel 999_999_999 found in {p.relative_to(ROOT)} (use Option<T> instead)")
 
     # 2. Zero pending_* single-slot side-effect fields on BoardApp
-    ui_src = (ROOT / "pkg/ui_chess/src/ui_chess.blood").read_text()
+    ui_src = (ROOT / "pkg/ui_chess/src/ui_chess.blood").read_text(encoding="utf-8")
     pending_fields = re.findall(r"\bpub\s+(pending_[a-z0-9_]+)\s*:", ui_src)
     if pending_fields:
         fail(f"Single-slot pending_* fields on BoardApp (use FIFO HostEffect queue): {', '.join(pending_fields)}")
 
     # 3. Zero hardcoded active_engine_id == "..." UI switches in ui_chess
     for p in [ROOT / "pkg/ui_chess/src/ui_chess.blood", ROOT / "pkg/ui_chess/src/components.blood"]:
-        hits = re.findall(r'active_engine_id\s*==\s*"[a-z0-9_]+"', p.read_text())
+        hits = re.findall(r'active_engine_id\s*==\s*"[a-z0-9_]+"', p.read_text(encoding="utf-8"))
         if hits:
             fail(f"Hardcoded engine-name UI switch in {p.relative_to(ROOT)}: {', '.join(hits)}")
     print("OK: state-machine invariants (zero magic sentinels, FIFO HostEffect, capability-driven UI)")
@@ -177,7 +177,7 @@ def check_jni_descriptor_parity() -> None:
         fail(f"javap -s failed on {target}: {res.stderr.strip()}")
         return
     javap_out = res.stdout
-    jni_src = (ROOT / "pkg/app_android/android/host/engine_jni.c").read_text()
+    jni_src = (ROOT / "pkg/app_android/android/host/engine_jni.c").read_text(encoding="utf-8")
     pairs = re.findall(r'\{\s*"(native[A-Za-z0-9_]+)"\s*,\s*"([^"]+)"\s*,', jni_src)
     if not pairs:
         fail("No JNINativeMethod entries parsed from engine_jni.c")
@@ -260,7 +260,7 @@ def check_ui_glyph_coverage() -> None:
             if p.name.endswith("_tests.blood"):
                 continue
             is_cyrillic_table = pkg == "i18n" and p.name in ("loc_ru.blood", "loc_uk.blood")
-            for lineno, line in enumerate(p.read_text().splitlines(), 1):
+            for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                 code = line.split("//", 1)[0]
                 for m in str_lit_re.finditer(code):
                     for ch in m.group(1):
@@ -311,7 +311,7 @@ def check_piece_svg_assets() -> None:
 
 def check_vrt_catalog_integrity(require_goldens: bool) -> None:
     """Source-catalog integrity (unique IDs) decoupled from opt-in committed-PNG golden parity."""
-    states_src = (ROOT / "pkg/ui_harness/src/states.blood").read_text()
+    states_src = (ROOT / "pkg/ui_harness/src/states.blood").read_text(encoding="utf-8")
     cat_body = states_src[states_src.find("pub fn build_state_catalog()") :]
     state_ids = re.findall(r'id:\s*"([0-9]+_[^"]+)"', cat_body)
     if not state_ids:

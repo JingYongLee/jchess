@@ -21,7 +21,9 @@ UI_PKGS = {"ui_chess", "ui_kit", "ui_stories", "ui_harness", "app_android", "app
 
 def run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
     print(f"+ {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, cwd=ROOT, text=True, encoding="utf-8", capture_output=capture, check=True)
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    return subprocess.run(cmd, cwd=ROOT, env=env, text=True, encoding="utf-8", capture_output=capture, check=True)
 
 
 def staged_files() -> list[str]:
