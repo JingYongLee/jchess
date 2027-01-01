@@ -299,15 +299,19 @@ test "subprocess_bestmove_before_eof_delivered_once_and_stopping_death_clears" {
     assert ok2
 }
 
-/// Windows-compatible OS subprocess UCI handshake and EOF test using `cmd.exe /c`.
+/// Windows-compatible interactive OS subprocess UCI handshake, bounded search, and EOF test
+/// using `powershell.exe` reading stdin line-by-line (never races child exit).
 test "subprocess_engine_windows_cmd_uci_handshake_and_search" {
     if !(std.os.target() is .Windows) {
         return
     }
+    let ps_script = "while ($$null -ne ($$line = [Console]::In.ReadLine())) { $$t = $$line.Trim(); if ($$t -eq 'uci') { [Console]::Out.WriteLine('id name Stockfish 19'); [Console]::Out.WriteLine('option name Threads type spin default 1 min 1 max 64'); [Console]::Out.WriteLine('option name Hash type spin default 16 min 1 max 2048'); [Console]::Out.WriteLine('option name MultiPV type spin default 1 min 1 max 16'); [Console]::Out.WriteLine('option name UCI_ShowWDL type check default false'); [Console]::Out.WriteLine('uciok'); [Console]::Out.Flush() } elseif ($$t -eq 'isready') { [Console]::Out.WriteLine('readyok'); [Console]::Out.Flush() } elseif ($$t.StartsWith('go')) { [Console]::Out.WriteLine('info depth 14 multipv 1 score cp 45 wdl 550 380 70 pv e2e4 e7e5'); [Console]::Out.WriteLine('bestmove e2e4'); [Console]::Out.Flush() } elseif ($$t -eq 'quit') { break } }"
     let ok = provide { std.sys.SystemProcess } {
         let args = Vec.new<str>()
-        args.push("/c")
-        args.push("echo id name Stockfish 19& echo option name Threads type spin default 1 min 1 max 64& echo option name Hash type spin default 16 min 1 max 2048& echo option name MultiPV type spin default 1 min 1 max 16& echo option name UCI_ShowWDL type check default false& echo uciok& echo readyok")
+        args.push("-NoProfile")
+        args.push("-NonInteractive")
+        args.push("-Command")
+        args.push(ps_script)
         let cfg = Config {
             hash_mb: 32u32,
             threads: 2u32,
@@ -315,17 +319,63 @@ test "subprocess_engine_windows_cmd_uci_handshake_and_search" {
             mobile_profile: true,
         }
         try {
-            let eng = SubprocessEngine.spawn("cmd.exe", args.view_of(), "", move cfg)?
+            let eng = SubprocessEngine.spawn("powershell.exe", args.view_of(), "", move cfg)?
             let run_ok = try {
                 eng.start()?
                 let spins = 0u64
-                while eng.session.state != State.Ready && spins < 80u64 {
-                    let _ = eng.pump(50_000_000u64, 32u64)?
+                while eng.session.state != State.Ready && spins < 120u64 {
+                    let _ = eng.pump(100_000_000u64, 32u64)?
                     spins = spins + 1u64
                 }
                 assert eng.session.state == State.Ready
                 assert eng.session.engine_kind == Kind.Stockfish
                 assert eng.session.caps.wdl
+
+                // Bounded search must deliver info + bestmove while the child stays alive (no EOF yet)
+                eng.request_search(SearchRequest {
+                    gen: 1u64,
+                    root_fen: chess.Position.startpos().to_fen(),
+                    moves_uci: Vec.new<str>(),
+                    side_to_move: chess.Side.White,
+                    movetime_ms: .None,
+                    nodes: .Some(1000u64),
+                })?
+                let saw_bestmove = false
+                let saw_eof_early = false
+                let s_spins = 0u64
+                while !saw_bestmove && s_spins < 120u64 {
+                    match eng.pump_checked(100_000_000u64, 32u64)? {
+                        PumpOutcome.Lines { count } => {
+                            if count > 0u64 && eng.session.snapshot.bestmove == .Some("e2e4") {
+                                saw_bestmove = true
+                            }
+                        },
+                        PumpOutcome.Eof => {
+                            saw_eof_early = true
+                            break
+                        },
+                    }
+                    s_spins = s_spins + 1u64
+                }
+                assert !saw_eof_early
+                assert saw_bestmove
+                assert eng.session.state == State.Ready
+                assert eng.session.snapshot.gen == 1u64
+                assert !eng.session.snapshot.pvs.is_empty()
+                assert eng.session.snapshot.pvs[0u64].score == Score.Cp { white_cp: 45i32 }
+                assert eng.session.snapshot.pvs[0u64].pv_uci[0u64] == "e2e4"
+
+                // Explicit `quit` must exit cleanly and surface EOF separately from bestmove
+                eng.send_raw("quit")?
+                let saw_eof = false
+                let e_spins = 0u64
+                while !saw_eof && e_spins < 120u64 {
+                    if eng.pump_checked(100_000_000u64, 32u64)? == PumpOutcome.Eof {
+                        saw_eof = true
+                    }
+                    e_spins = e_spins + 1u64
+                }
+                assert saw_eof
                 true
             } catch {
                 TransportError { .. } => false

@@ -66,6 +66,74 @@ priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn is_fully_qualified_dir(dir: str, is_windows: bool) -> bool {
+    let t = dir.trim()
+    if t.is_empty() {
+        return false
+    }
+    if is_windows {
+        if !std.path.is_fully_qualified_win(t) {
+            return false
+        }
+        let wp = std.path.parse_win_prefix(std.bytes.of_str(t))
+        match wp.kind {
+            std.path.WinPrefixKind.DriveAbs
+            | std.path.WinPrefixKind.Unc
+            | std.path.WinPrefixKind.VerbatimDrive
+            | std.path.WinPrefixKind.VerbatimUnc => true,
+            _ => false,
+        }
+    } else {
+        std.path.is_abs_in(std.path.PathFlavor.Posix, t)
+    }
+}
+
+priv fn clean_qualified_dir_entry(raw_dir: str, is_windows: bool) -> Option<str> {
+    let trimmed = raw_dir.trim()
+    let dir = if is_windows && trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        trimmed[1u64..(trimmed.len() - 1u64)].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    if !is_fully_qualified_dir(dir, is_windows) {
+        return .None
+    }
+    .Some(dir)
+}
+
+priv fn join_dir_for_platform(base: str, leaf: str, is_windows: bool) -> str {
+    if base.is_empty() {
+        return leaf.clone()
+    }
+    let sep = if is_windows { "\\" } else { "/" }
+    let bytes = std.bytes.of_str(base)
+    if bytes.len() > 0u64 && is_path_sep_byte(bytes[bytes.len() - 1u64]) {
+        "${base}${leaf}"
+    } else {
+        "${base}${sep}${leaf}"
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == std.sys.FileKind.File {
+            return true
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            let resolved = std.sys.Fs.resolve(path)?
+            let rst = std.sys.Fs.stat(resolved)?
+            return rst.kind == std.sys.FileKind.File
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Resolves `desktop_host_helper.py` anchored to explicit override, executable directory,
 /// or `assets_dir`'s parent directory — never falling back to arbitrary CWD.
 priv fn resolve_helper_path(assets_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -107,22 +175,22 @@ priv fn desktop_data_dir_for(
     userprofile: str,
 ) -> str {
     if is_windows {
-        if !local_appdata.is_empty() {
-            return "${local_appdata}\\jchess"
+        if clean_qualified_dir_entry(local_appdata, true) is .Some(d) {
+            return join_dir_for_platform(d, "jchess", true)
         }
-        if !appdata.is_empty() {
-            return "${appdata}\\jchess"
+        if clean_qualified_dir_entry(appdata, true) is .Some(d) {
+            return join_dir_for_platform(d, "jchess", true)
         }
-        if !userprofile.is_empty() {
-            return "${userprofile}\\AppData\\Local\\jchess"
+        if clean_qualified_dir_entry(userprofile, true) is .Some(d) {
+            return join_dir_for_platform(d, "AppData\\Local\\jchess", true)
         }
         return ".jchess-data"
     }
-    if !xdg_data.is_empty() {
-        return "${xdg_data}/jchess"
+    if clean_qualified_dir_entry(xdg_data, false) is .Some(d) {
+        return join_dir_for_platform(d, "jchess", false)
     }
-    if !home.is_empty() {
-        return "${home}/.local/share/jchess"
+    if clean_qualified_dir_entry(home, false) is .Some(d) {
+        return join_dir_for_platform(d, ".local/share/jchess", false)
     }
     "/tmp/jchess"
 }
@@ -210,8 +278,35 @@ priv fn desktop_cache_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn is_windows_store_python_stub(program: str) -> bool {
-    let low = program.lower()
-    low.contains("\\windowsapps\\") || low.contains("/windowsapps/")
+    let norm = program.lower().replace("/", "\\")
+    norm.contains("\\windowsapps\\")
+}
+
+priv fn windows_python_candidates_from_path(program_name: str, path_env: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if program_name.is_empty() || path_env.is_empty() {
+        return out
+    }
+    for raw_dir in path_env.split(";") {
+        if clean_qualified_dir_entry(raw_dir, true) is .Some(dir) {
+            let full = join_dir_for_platform(dir, program_name, true)
+            if !is_windows_store_python_stub(full) {
+                out.push(full)
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_windows_python_paths(program_name: str, path_env: str) -> Vec<str> needs { std.sys.Fs } {
+    let existing = Vec.new<str>()
+    let cands = windows_python_candidates_from_path(program_name, path_env)
+    for cand in cands {
+        if is_regular_file(cand) {
+            existing.push(cand.clone())
+        }
+    }
+    existing
 }
 
 priv fn probe_python_candidate(program: str, base_args: [str]) -> bool needs { std.sys.Process } {
@@ -237,7 +332,7 @@ priv fn probe_python_candidate(program: str, base_args: [str]) -> bool needs { s
     }
 }
 
-priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Process } {
+priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.var("JCHESS_PYTHON_PATH") is .Some(override_py) && !override_py.trim().is_empty() {
         let p = override_py.trim().clone()
         if probe_python_candidate(p, []) {
@@ -249,37 +344,49 @@ priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env
         return .None
     }
     if std.os.target() is .Windows {
-        if probe_python_candidate("python.exe", []) {
-            let pre = Vec.new<str>()
-            pre.push("-X")
-            pre.push("utf8")
-            return .Some(("python.exe", move pre))
+        let path_env = env_or_default("PATH", "")
+        let py_cands = resolve_windows_python_paths("python.exe", path_env)
+        for cand in py_cands {
+            if probe_python_candidate(cand, []) {
+                let pre = Vec.new<str>()
+                pre.push("-X")
+                pre.push("utf8")
+                return .Some((cand.clone(), move pre))
+            }
         }
-        if probe_python_candidate("py.exe", ["-3"]) {
-            let pre = Vec.new<str>()
-            pre.push("-3")
-            pre.push("-X")
-            pre.push("utf8")
-            return .Some(("py.exe", move pre))
+        let launcher_cands = resolve_windows_python_paths("py.exe", path_env)
+        for cand in launcher_cands {
+            if probe_python_candidate(cand, ["-3"]) {
+                let pre = Vec.new<str>()
+                pre.push("-3")
+                pre.push("-X")
+                pre.push("utf8")
+                return .Some((cand.clone(), move pre))
+            }
         }
-        if probe_python_candidate("python3.exe", []) {
-            let pre = Vec.new<str>()
-            pre.push("-X")
-            pre.push("utf8")
-            return .Some(("python3.exe", move pre))
+        let py3_cands = resolve_windows_python_paths("python3.exe", path_env)
+        for cand in py3_cands {
+            if probe_python_candidate(cand, []) {
+                let pre = Vec.new<str>()
+                pre.push("-X")
+                pre.push("utf8")
+                return .Some((cand.clone(), move pre))
+            }
         }
         return .None
     }
-    if probe_python_candidate("python3", []) {
-        let pre = Vec.new<str>()
-        pre.push("-X")
-        pre.push("utf8")
-        return .Some(("python3", move pre))
+    if std.sys.which("python3", std.sys.WhichMode.BinaryOnly) is .Some(found) {
+        if is_fully_qualified_dir(found, false) && is_regular_file(found) && probe_python_candidate(found, []) {
+            let pre = Vec.new<str>()
+            pre.push("-X")
+            pre.push("utf8")
+            return .Some((found, move pre))
+        }
     }
     .None
 }
 
-priv fn resolve_python_cached(mut jobs: DesktopAsyncJobs) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Process } {
+priv fn resolve_python_cached(mut jobs: DesktopAsyncJobs) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !jobs.python_checked {
         jobs.python_checked = true
         match resolve_python_uncached() {
@@ -1783,6 +1890,27 @@ priv fn handle_native_clipboard_paste(
     app.apply_clipboard_payload("CLIP_IN|${trimmed}", jobs.clip_paste_gen)
 }
 
+/// Reports image/PGN export outcome cleanly via `app.banner` without EVER touching
+/// `app.engine_host_note` (which is reserved for engine faults and suppresses PVs).
+priv fn apply_desktop_export_result(mut app: ui_chess.BoardApp, ok: bool) -> bool {
+    let prev = app.banner
+    if ok {
+        app.banner = ui_chess.StatusBanner.ExportComplete
+    } else if app.banner == ui_chess.StatusBanner.ExportComplete {
+        app.banner = ui_chess.StatusBanner.None
+    }
+    prev != app.banner
+}
+
+priv fn write_desktop_pgn_export(out_path: str, pgn: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(out_path, std.bytes.of_str(pgn))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Drains all `ui_chess.HostEffect` variants on Desktop (Linux / macOS / Windows), dispatching
 /// network/OAuth effects off the UI thread via `DesktopAsyncJobs` and routing clipboard through
 /// native `ui.Window.clipboard_write` / `ui.Window.clipboard_read` when windowed.
@@ -1898,11 +2026,17 @@ pub fn drain_desktop_host_effects(
             },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
                 let out_path = desktop_export_path("jchess_export.png")
-                let _ = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path)
+                let ok = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path)
+                if apply_desktop_export_result(mut app, ok) {
+                    changed = true
+                }
             },
             ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
                 let out_path = desktop_export_path("jchess_export.gif")
-                let _ = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path)
+                let ok = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path)
+                if apply_desktop_export_result(mut app, ok) {
+                    changed = true
+                }
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
                 jobs.tablebase_fen = fen.clone()
@@ -2072,14 +2206,8 @@ pub fn drain_desktop_host_effects(
             },
             ui_chess.HostEffect.SafExportPgn { pgn } | ui_chess.HostEffect.SharePgn { pgn } => {
                 let out_path = desktop_export_path("jchess_export.pgn")
-                let wrote = try {
-                    std.sys.Fs.write(out_path, std.bytes.of_str(pgn))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if !wrote {
-                    app.engine_host_note = "Failed to export PGN to ${out_path}"
+                let wrote = write_desktop_pgn_export(out_path, pgn)
+                if apply_desktop_export_result(mut app, wrote) {
                     changed = true
                 }
             },

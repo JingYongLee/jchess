@@ -100,6 +100,7 @@ function Invoke-GuiExeWithEnv {
     [string[]]$Arguments,
     [string]$WorkingDirectory,
     [hashtable]$EnvOverrides,
+    [string[]]$EnvRemove = @(),
     [string]$StdOutPath,
     [string]$StdErrPath,
     [int]$TimeoutSeconds = 90
@@ -112,6 +113,9 @@ function Invoke-GuiExeWithEnv {
   $psi.RedirectStandardError = $true
   foreach ($arg in $Arguments) {
     [void]$psi.ArgumentList.Add($arg)
+  }
+  foreach ($rm in $EnvRemove) {
+    [void]$psi.Environment.Remove($rm)
   }
   foreach ($k in $EnvOverrides.Keys) {
     $psi.Environment[$k] = [string]$EnvOverrides[$k]
@@ -271,19 +275,19 @@ Known Limitations (Windows Preview)
   $SmokePng = Join-Path $VerifyDir "smoke.png"
   $SmokeOutLog = Join-Path $WorkDir "smoke_stdout.log"
   $SmokeErrLog = Join-Path $WorkDir "smoke_stderr.log"
+  # Run without JCHESS_ASSETS_DIR / JCHESS_OPENINGS_PATH / JCHESS_DB_PATH overrides from a different CWD
+  # to prove default exe-anchored asset/opening discovery and %LOCALAPPDATA%\jchess\jchess_state.db creation.
   $smokeEnv = @{
-    "BLOOD_UI_FORCE_WARP"  = "1"
-    "LOCALAPPDATA"         = $IsolatedData
-    "JCHESS_ASSETS_DIR"    = $UnpackedAssets
-    "JCHESS_OPENINGS_PATH" = $UnpackedOpenings
-    "JCHESS_DB_PATH"       = (Join-Path $VerifyDir "smoke.db")
-    "JCHESS_ENGINE_PATH"   = ""
+    "BLOOD_UI_FORCE_WARP" = "1"
+    "LOCALAPPDATA"        = $IsolatedData
+    "JCHESS_ENGINE_PATH"  = ""
   }
   $smokeRc = Invoke-GuiExeWithEnv `
     -ExePath $UnpackedExe `
     -Arguments @("--headless-render", $SmokePng, "--frames", "3") `
     -WorkingDirectory $OtherCwd `
     -EnvOverrides $smokeEnv `
+    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH") `
     -StdOutPath $SmokeOutLog `
     -StdErrPath $SmokeErrLog `
     -TimeoutSeconds 90
@@ -296,6 +300,16 @@ Known Limitations (Windows Preview)
     throw "FAIL: unpacked jchess.exe --headless-render exited with status $smokeRc"
   }
   Assert-ValidPng $SmokePng
+
+  $ExpectedDefaultDb = Join-Path $IsolatedData "jchess\jchess_state.db"
+  if (-not (Test-Path -LiteralPath $ExpectedDefaultDb -PathType Leaf)) {
+    throw "FAIL: default resource discovery did not create %LOCALAPPDATA%\jchess\jchess_state.db at $ExpectedDefaultDb"
+  }
+  $defaultDbSize = (Get-Item -LiteralPath $ExpectedDefaultDb).Length
+  if ($defaultDbSize -le 0) {
+    throw "FAIL: default database $ExpectedDefaultDb is empty ($defaultDbSize bytes)"
+  }
+  Write-Host ("OK: verified default exe-anchored resources & SQLite creation at {0} ({1} bytes)" -f $ExpectedDefaultDb, $defaultDbSize)
 
   if (-not [string]::IsNullOrWhiteSpace($SmokeOutDir)) {
     $SmokeOutAbs = Resolve-FullPath $SmokeOutDir

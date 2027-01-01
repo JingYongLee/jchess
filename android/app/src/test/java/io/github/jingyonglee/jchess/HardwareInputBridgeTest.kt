@@ -176,4 +176,150 @@ class HardwareInputBridgeTest {
         assertEquals(1600, pb.int)
         assertEquals(-320, pb.int)
     }
+
+    @Test
+    fun secondaryPointerTrackerIsolatesDexMouseFromTouchAndHandlesCancelWithMissingId() {
+        val tracker = SecondaryPointerTracker()
+        val dexMouseDevice = 7
+        val touchDevice = 2
+        val mousePid = 3
+
+        // 1. DeX mouse starts secondary drag via ACTION_BUTTON_PRESS
+        val start = tracker.onGenericMotionEvent(
+            actionMasked = MotionEvent.ACTION_BUTTON_PRESS,
+            actionIndex = 0,
+            actionButton = MotionEvent.BUTTON_SECONDARY,
+            deviceId = dexMouseDevice,
+            source = InputDevice.SOURCE_MOUSE,
+            pointerCount = 1,
+            pointerIdAt = { mousePid },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_MOUSE },
+            findPointerIndex = { pid -> if (pid == mousePid) 0 else -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.SEND_DOWN, start.action)
+        assertEquals(0, start.pointerIndex)
+        assertTrue(start.consume)
+        tracker.commitStarted(dexMouseDevice, InputDevice.SOURCE_MOUSE, mousePid)
+        assertTrue(tracker.active)
+
+        // 2. Simultaneous touchscreen finger stream (even with identical pointerId=3!) must NEVER
+        // cancel or steal the DeX mouse secondary gesture.
+        val touchCancel = tracker.onTouchEvent(
+            actionMasked = MotionEvent.ACTION_CANCEL,
+            actionIndex = 0,
+            deviceId = touchDevice,
+            source = InputDevice.SOURCE_TOUCHSCREEN,
+            buttonState = 0,
+            pointerCount = 1,
+            pointerIdAt = { mousePid },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_FINGER },
+            findPointerIndex = { pid -> if (pid == mousePid) 0 else -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.NONE, touchCancel.action)
+        assertFalse(touchCancel.consume)
+        assertTrue(tracker.active)
+
+        // 3. Another mouse device releasing secondary button must not finish or cancel dexMouseDevice's gesture.
+        val otherMouseRelease = tracker.onGenericMotionEvent(
+            actionMasked = MotionEvent.ACTION_BUTTON_RELEASE,
+            actionIndex = 0,
+            actionButton = MotionEvent.BUTTON_SECONDARY,
+            deviceId = dexMouseDevice + 1,
+            source = InputDevice.SOURCE_MOUSE,
+            pointerCount = 1,
+            pointerIdAt = { mousePid },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_MOUSE },
+            findPointerIndex = { pid -> if (pid == mousePid) 0 else -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.NONE, otherMouseRelease.action)
+        assertFalse(otherMouseRelease.consume)
+        assertTrue(tracker.active)
+
+        // 4. Owning DeX mouse ACTION_CANCEL with missing pointer ID MUST cancel cleanly (never strand).
+        val cancelMissingId = tracker.onTouchEvent(
+            actionMasked = MotionEvent.ACTION_CANCEL,
+            actionIndex = 0,
+            deviceId = dexMouseDevice,
+            source = InputDevice.SOURCE_MOUSE,
+            buttonState = 0,
+            pointerCount = 1,
+            pointerIdAt = { 99 },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_UNKNOWN },
+            findPointerIndex = { -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.SEND_CANCEL, cancelMissingId.action)
+        assertTrue(cancelMissingId.consume)
+        assertFalse(tracker.active)
+    }
+
+    @Test
+    fun secondaryPointerTrackerCancelsInsteadOfSubstitutingIndexZeroOnMissingPointerRelease() {
+        val tracker = SecondaryPointerTracker()
+        val dexMouseDevice = 11
+        val mousePid = 5
+
+        // Start via ACTION_DOWN with BUTTON_SECONDARY
+        val down = tracker.onTouchEvent(
+            actionMasked = MotionEvent.ACTION_DOWN,
+            actionIndex = 0,
+            deviceId = dexMouseDevice,
+            source = InputDevice.SOURCE_MOUSE,
+            buttonState = MotionEvent.BUTTON_SECONDARY,
+            pointerCount = 1,
+            pointerIdAt = { mousePid },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_MOUSE },
+            findPointerIndex = { pid -> if (pid == mousePid) 0 else -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.SEND_DOWN, down.action)
+        tracker.commitStarted(dexMouseDevice, InputDevice.SOURCE_MOUSE, mousePid)
+
+        // Button release arrives from owning stream, but owning pointerId=5 disappeared
+        // (index 0 belongs to an unrelated pointer 42): MUST cancel, NEVER SEND_UP at index 0!
+        val missingRelease = tracker.onGenericMotionEvent(
+            actionMasked = MotionEvent.ACTION_BUTTON_RELEASE,
+            actionIndex = 0,
+            actionButton = MotionEvent.BUTTON_SECONDARY,
+            deviceId = dexMouseDevice,
+            source = InputDevice.SOURCE_MOUSE,
+            pointerCount = 1,
+            pointerIdAt = { 42 },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_MOUSE },
+            findPointerIndex = { -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.SEND_CANCEL, missingRelease.action)
+        assertTrue(missingRelease.consume)
+        assertFalse(tracker.active)
+
+        // Re-start and verify release commits at the owning pointer's true non-zero index (index 1)
+        tracker.commitStarted(dexMouseDevice, InputDevice.SOURCE_MOUSE, mousePid)
+        val validRelease = tracker.onGenericMotionEvent(
+            actionMasked = MotionEvent.ACTION_BUTTON_RELEASE,
+            actionIndex = 1,
+            actionButton = MotionEvent.BUTTON_SECONDARY,
+            deviceId = dexMouseDevice,
+            source = InputDevice.SOURCE_MOUSE,
+            pointerCount = 2,
+            pointerIdAt = { idx -> if (idx == 1) mousePid else 42 },
+            toolTypeAt = { MotionEvent.TOOL_TYPE_MOUSE },
+            findPointerIndex = { pid -> if (pid == mousePid) 1 else -1 },
+            editorFocused = false,
+            pointerOverFocusedEditor = false,
+        )
+        assertEquals(SecondaryPointerAction.SEND_UP, validRelease.action)
+        assertEquals(1, validRelease.pointerIndex)
+        assertTrue(validRelease.consume)
+        assertFalse(tracker.active)
+    }
 }

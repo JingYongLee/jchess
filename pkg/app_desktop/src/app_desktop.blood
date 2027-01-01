@@ -710,13 +710,7 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
     }
     let engine_bin = match std.sys.Env.var("JCHESS_ENGINE_PATH") {
         .Some(v) => v,
-        .None => {
-            if std.os.target() is .Windows {
-                resolve_builtin_bin("stockfish", "stockfish", "") ?? "stockfish.exe"
-            } else {
-                "stockfish"
-            }
-        },
+        .None => resolve_builtin_bin("stockfish", "stockfish", "") ?? "",
     }
     let syzygy_path = env_or_default("JCHESS_SYZYGY_PATH", "")
     let e2e_smoke = env_or_default("JCHESS_E2E_SMOKE", "")
@@ -806,22 +800,26 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
         }
     }
     let host_caps = parse_host_caps(run_helper_sync(assets_dir, ["sys_caps"]))
-        let spawned: Option<engine.SubprocessEngine> = try {
-            let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
-            let started = try {
-                eng.start()?
-                true
+        let spawned: Option<engine.SubprocessEngine> = if engine_bin.is_empty() {
+            .None
+        } else {
+            try {
+                let eng = engine.SubprocessEngine.spawn(engine_bin, engine_args.view_of(), "", move cfg)?
+                let started = try {
+                    eng.start()?
+                    true
+                } catch {
+                    engine.TransportError { .. } => false
+                }
+                if started {
+                    .Some(move eng)
+                } else {
+                    eng.shutdown()
+                    .None
+                }
             } catch {
-                engine.TransportError { .. } => false
+                engine.TransportError { .. } => .None
             }
-            if started {
-                .Some(move eng)
-            } else {
-                eng.shutdown()
-                .None
-            }
-        } catch {
-            engine.TransportError { .. } => .None
         }
         let (running_id, running_lbl) = detect_engine_id_and_label(engine_bin)
         if spawned.is_some() {

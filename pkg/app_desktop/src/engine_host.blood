@@ -31,28 +31,30 @@ pub fn parse_host_caps(raw: str) -> engine.HostCaps {
 priv fn windows_engine_candidate_paths(name: str, exe_dir: str, data_dir: str, path_env: str) -> Vec<str> {
     let out = Vec.new<str>()
     let exe_name = if name.lower().ends_with(".exe") { name.clone() } else { "${name}.exe" }
-    if !exe_dir.is_empty() {
-        out.push("${exe_dir}\\engines\\${exe_name}")
-        out.push("${exe_dir}\\${exe_name}")
+    if clean_qualified_dir_entry(exe_dir, true) is .Some(d) {
+        out.push(join_dir_for_platform(join_dir_for_platform(d, "engines", true), exe_name, true))
+        out.push(join_dir_for_platform(d, exe_name, true))
     }
-    if !data_dir.is_empty() {
-        out.push("${data_dir}\\engines\\${exe_name}")
+    if clean_qualified_dir_entry(data_dir, true) is .Some(d) {
+        out.push(join_dir_for_platform(join_dir_for_platform(d, "engines", true), exe_name, true))
     }
     if !path_env.is_empty() {
         for raw_dir in path_env.split(";") {
-            let trimmed = raw_dir.trim()
-            let dir = if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
-                trimmed[1u64..(trimmed.len() - 1u64)].trim().clone()
-            } else {
-                trimmed.clone()
+            if clean_qualified_dir_entry(raw_dir, true) is .Some(dir) {
+                out.push(join_dir_for_platform(dir, exe_name, true))
             }
-            if dir.is_empty() {
-                continue
-            }
-            out.push("${dir}\\${exe_name}")
         }
     }
     out
+}
+
+priv fn first_qualified_regular_file(candidates: [str], is_windows: bool) -> Option<str> needs { std.sys.Fs } {
+    for path in candidates {
+        if is_fully_qualified_dir(path, is_windows) && is_regular_file(path) {
+            return .Some(path.clone())
+        }
+    }
+    .None
 }
 
 priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -62,12 +64,16 @@ priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.E
             .Some(p) => parent_dir_of(p),
             .None => "",
         }
-        let path_env = env_or_default("PATH", "")
-        let cands = windows_engine_candidate_paths(name, exe_dir, desktop_data_dir(), path_env)
-        for path in cands {
-            let ok = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-            if ok {
-                return .Some(path.clone())
+        // App and data directory candidates only (strictly fully-qualified roots & regular files).
+        let app_data_cands = windows_engine_candidate_paths(name, exe_dir, desktop_data_dir(), "")
+        if first_qualified_regular_file(app_data_cands.view_of(), true) is .Some(found) {
+            return .Some(found)
+        }
+        // PATH lookup via Blood's binary-only lookup (never expands relative/CWD/drive-relative entries).
+        let exe_name = if name.lower().ends_with(".exe") { name.clone() } else { "${name}.exe" }
+        if std.sys.which(exe_name, std.sys.WhichMode.BinaryOnly) is .Some(found) {
+            if is_fully_qualified_dir(found, true) && is_regular_file(found) {
+                return .Some(found)
             }
         }
         return .None
@@ -78,20 +84,12 @@ priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.E
         "/usr/local/bin/${name}",
         "/usr/bin/${name}",
     ]
-    for path in candidates {
-        let ok = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-        if ok {
-            return .Some(path.clone())
-        }
+    if first_qualified_regular_file(candidates, false) is .Some(found) {
+        return .Some(found)
     }
-    if std.sys.Env.var("PATH") is .Some(path_env) && !path_env.is_empty() {
-        for dir in path_env.split(":") {
-            if dir.is_empty() { continue }
-            let full = "${dir}/${name}"
-            let ok = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
-            if ok {
-                return .Some(full)
-            }
+    if std.sys.which(name, std.sys.WhichMode.BinaryOnly) is .Some(found) {
+        if is_fully_qualified_dir(found, false) && is_regular_file(found) {
+            return .Some(found)
         }
     }
     .None
@@ -102,45 +100,39 @@ priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.E
 priv fn resolve_builtin_bin(engine_id: str, initial_primary_id: str, fallback_primary_bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if engine_id == "stockfish" {
         let env_bin = env_or_default("JCHESS_ENGINE_STOCKFISH", "")
-        if !env_bin.is_empty() {
-            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
-            if ok { return .Some(env_bin) }
+        if !env_bin.is_empty() && is_regular_file(env_bin) {
+            return .Some(env_bin)
         }
-        if initial_primary_id == "stockfish" && !fallback_primary_bin.is_empty() && fallback_primary_bin != "stockfish" {
-            let ok = try { std.sys.Fs.exists(fallback_primary_bin)? } catch { std.sys.IoError { .. } => false }
-            if ok { return .Some(fallback_primary_bin.clone()) }
+        if initial_primary_id == "stockfish" && !fallback_primary_bin.is_empty() && fallback_primary_bin != "stockfish" && is_regular_file(fallback_primary_bin) {
+            return .Some(fallback_primary_bin.clone())
         }
         return probe_engine_bin("stockfish")
     }
     if engine_id == "lc0" {
         let env_bin = env_or_default("JCHESS_ENGINE_LC0", "")
-        if !env_bin.is_empty() {
-            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
-            if ok { return .Some(env_bin) }
+        if !env_bin.is_empty() && is_regular_file(env_bin) {
+            return .Some(env_bin)
         }
         return probe_engine_bin("lc0")
     }
     if engine_id == "patricia" {
         let env_bin = env_or_default("JCHESS_ENGINE_PATRICIA", "")
-        if !env_bin.is_empty() {
-            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
-            if ok { return .Some(env_bin) }
+        if !env_bin.is_empty() && is_regular_file(env_bin) {
+            return .Some(env_bin)
         }
         return probe_engine_bin("patricia")
     }
     if engine_id == "berserk" {
         let env_bin = env_or_default("JCHESS_ENGINE_BERSERK", "")
-        if !env_bin.is_empty() {
-            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
-            if ok { return .Some(env_bin) }
+        if !env_bin.is_empty() && is_regular_file(env_bin) {
+            return .Some(env_bin)
         }
         return probe_engine_bin("berserk")
     }
     if engine_id == "plentychess" {
         let env_bin = env_or_default("JCHESS_ENGINE_PLENTYCHESS", "")
-        if !env_bin.is_empty() {
-            let ok = try { std.sys.Fs.exists(env_bin)? } catch { std.sys.IoError { .. } => false }
-            if ok { return .Some(env_bin) }
+        if !env_bin.is_empty() && is_regular_file(env_bin) {
+            return .Some(env_bin)
         }
         return probe_engine_bin("plentychess")
     }
@@ -219,6 +211,7 @@ pub struct DesktopEngineSlot {
     pub want_lc0_verbose: bool = true
     pub synced_weights_path: str = ""
     pub want_weights_path: str = ""
+    pub synced_options_initialized: bool = false
     pub pending_opts_sync: bool = false
     pub custom_opts_dirty: bool = false
     pub custom_opts_applied: bool = false
@@ -296,25 +289,18 @@ priv fn has_host_eng(host: DesktopEngineHost, idx: u64) -> bool {
     false
 }
 
-pub fn DesktopEngineHost.new(
-    caps: engine.HostCaps,
+priv fn make_initial_primary_slot(
     launch: PrimaryEngineLaunch,
     move primary_args: Vec<str>,
-    move primary_eng: Option<engine.SubprocessEngine>,
+    has_primary: bool,
     threads: u32,
     hash_mb: u32,
     multipv: u32,
     skill: u32,
     elo_en: bool,
     elo: u32,
-) -> DesktopEngineHost {
-    let slots = Vec.with_capacity<DesktopEngineSlot>(4u64)
-    let has_primary = primary_eng.is_some()
-    let saved_args = Vec.with_capacity<str>(primary_args.len())
-    for pa in primary_args {
-        saved_args.push(pa.clone())
-    }
-    slots.push(DesktopEngineSlot {
+) -> DesktopEngineSlot {
+    DesktopEngineSlot {
         engine_id: launch.id.clone(),
         label: launch.label.clone(),
         role: engine.Role.Primary,
@@ -335,7 +321,40 @@ pub fn DesktopEngineHost.new(
         want_skill: skill,
         want_elo_en: elo_en,
         want_elo: elo,
-    })
+        synced_options_initialized: false,
+        pending_opts_sync: has_primary,
+    }
+}
+
+pub fn DesktopEngineHost.new(
+    caps: engine.HostCaps,
+    launch: PrimaryEngineLaunch,
+    move primary_args: Vec<str>,
+    move primary_eng: Option<engine.SubprocessEngine>,
+    threads: u32,
+    hash_mb: u32,
+    multipv: u32,
+    skill: u32,
+    elo_en: bool,
+    elo: u32,
+) -> DesktopEngineHost {
+    let slots = Vec.with_capacity<DesktopEngineSlot>(4u64)
+    let has_primary = primary_eng.is_some()
+    let saved_args = Vec.with_capacity<str>(primary_args.len())
+    for pa in primary_args {
+        saved_args.push(pa.clone())
+    }
+    slots.push(make_initial_primary_slot(
+        launch,
+        move primary_args,
+        has_primary,
+        threads,
+        hash_mb,
+        multipv,
+        skill,
+        elo_en,
+        elo,
+    ))
     DesktopEngineHost {
         slots: move slots,
         eng0: move primary_eng,
@@ -601,6 +620,7 @@ priv fn sync_primary_slot(
                 host.slots[0u64].synced_skill = 20u32
                 host.slots[0u64].synced_elo_en = false
                 host.slots[0u64].synced_elo = 2000u32
+                host.slots[0u64].synced_options_initialized = false
                 host.slots[0u64].pending_opts_sync = true
                 host.slots[0u64].custom_opts_applied = false
                 host.slots[0u64].custom_opts_dirty = false
@@ -733,6 +753,7 @@ priv fn sync_primary_slot(
             host.slots[0u64].synced_elo = 2000u32
             host.slots[0u64].synced_weights_path = if want_id == "lc0" { app.lc0_weight_path.clone() } else { "" }
             host.slots[0u64].want_weights_path = host.slots[0u64].synced_weights_path.clone()
+            host.slots[0u64].synced_options_initialized = false
             host.slots[0u64].pending_opts_sync = true
             host.slots[0u64].custom_opts_applied = false
             host.slots[0u64].custom_opts_dirty = false
@@ -829,6 +850,8 @@ priv fn maybe_lazy_spawn_slot(
             host.slots[si].want_threads = plan.threads
             host.slots[si].want_hash_mb = plan.hash_mb
             host.slots[si].want_multipv = plan.multipv
+            host.slots[si].synced_options_initialized = false
+            host.slots[si].pending_opts_sync = true
             host.slots[si].status_note = ""
             true
         },
@@ -873,23 +896,23 @@ pub fn build_slot_option_cmds(slot: DesktopEngineSlot, caps: engine.Capabilities
     if !slot.is_custom && slot.engine_id == "lc0" && !slot.want_weights_path.is_empty() && slot.want_weights_path != slot.synced_weights_path {
         pending_cmds.push("setoption name WeightsFile value ${slot.want_weights_path}")
     }
-    if !slot.is_custom && slot.engine_id == "lc0" && slot.want_lc0_verbose != slot.synced_lc0_verbose {
+    if !slot.is_custom && slot.engine_id == "lc0" && caps.verbose_move_stats && ((!slot.synced_options_initialized && slot.want_lc0_verbose) || slot.want_lc0_verbose != slot.synced_lc0_verbose) {
         let v_str = if slot.want_lc0_verbose { "true" } else { "false" }
         pending_cmds.push("setoption name VerboseMoveStats value ${v_str}")
     }
-    if !slot.is_custom && slot.engine_id == "berserk" && slot.want_contempt != slot.synced_contempt {
+    if !slot.is_custom && slot.engine_id == "berserk" && caps.contempt && ((!slot.synced_options_initialized && slot.want_contempt != 0i32) || slot.want_contempt != slot.synced_contempt) {
         pending_cmds.push("setoption name Contempt value ${slot.want_contempt}")
     }
-    if !slot.is_custom && slot.engine_id == "berserk" && caps.normalize && slot.want_normalize != slot.synced_normalize {
+    if !slot.is_custom && slot.engine_id == "berserk" && caps.normalize && ((!slot.synced_options_initialized && !slot.want_normalize) || slot.want_normalize != slot.synced_normalize) {
         let n_str = if slot.want_normalize { "true" } else { "false" }
         pending_cmds.push("setoption name Normalize value ${n_str}")
     }
-    if !slot.is_custom && slot.engine_id == "plentychess" && slot.want_minimal != slot.synced_minimal {
+    if !slot.is_custom && slot.engine_id == "plentychess" && ((!slot.synced_options_initialized && slot.want_minimal) || slot.want_minimal != slot.synced_minimal) {
         let m_str = if slot.want_minimal { "true" } else { "false" }
         pending_cmds.push("setoption name Minimal value ${m_str}")
     }
     if !slot.is_custom && slot.role == engine.Role.Primary {
-        if slot.want_skill != slot.synced_skill {
+        if caps.skill_level && (!slot.synced_options_initialized || slot.want_skill != slot.synced_skill) {
             if slot.engine_id == "patricia" {
                 let pat_skill = std.num.clamp(slot.want_skill.to_i64(), 1i64, 21i64).to_u32()
                 pending_cmds.push("setoption name Skill_Level value ${pat_skill}")
@@ -898,7 +921,7 @@ pub fn build_slot_option_cmds(slot: DesktopEngineSlot, caps: engine.Capabilities
                 pending_cmds.push("setoption name Skill Level value ${sf_skill}")
             }
         }
-        if caps.uci_elo && (slot.want_elo_en != slot.synced_elo_en || slot.want_elo != slot.synced_elo) {
+        if caps.uci_elo && ((!slot.synced_options_initialized && slot.want_elo_en) || slot.want_elo_en != slot.synced_elo_en || (slot.want_elo_en && slot.want_elo != slot.synced_elo)) {
             let lim = if slot.want_elo_en { "true" } else { "false" }
             pending_cmds.push("setoption name UCI_LimitStrength value ${lim}")
             if slot.want_elo_en {
@@ -1010,6 +1033,7 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
     slot.synced_skill = slot.want_skill
     slot.synced_elo_en = slot.want_elo_en
     slot.synced_elo = slot.want_elo
+    slot.synced_options_initialized = true
     slot.pending_opts_sync = false
     slot.custom_opts_dirty = false
     slot.reset_defaults_pending = false
@@ -1257,7 +1281,8 @@ pub fn DesktopEngineHost.step(
         }
         if plan.status == engine.SlotStatus.Active {
             let want_mpv = if si == 0u64 && host.review_multipv_overridden { 1u32 } else { plan.multipv }
-            if host.slots[si].want_threads != plan.threads
+            if !host.slots[si].synced_options_initialized
+                || host.slots[si].want_threads != plan.threads
                 || host.slots[si].want_hash_mb != plan.hash_mb
                 || host.slots[si].want_multipv != want_mpv
                 || host.slots[si].want_contempt != app.engine_contempt
