@@ -5336,3 +5336,56 @@ test "p1_16_export_defers_banner_and_decouples_errors_from_engine_host_note" {
     assert app.banner == StatusBanner.None
     assert app.export_status_detail.is_empty()
 }
+
+test "pinned_active_tab_preserves_edited_note_across_close_other_game_tabs" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    let raw_note = "Keep {pinned} note with [%eval 0.42] verbatim"
+    // Create tab 1 (1. d4), switch back to tab 0, pin tab 0, play 1. e4 and add raw_note
+    assert app.import_pgn("1. d4 d5 *")
+    app.update(Msg.NewGameTab)
+    app.update(Msg.SwitchGameTab { index: 0u64 })
+    app.update(Msg.TogglePinGameTab { index: 0u64 })
+    assert app.game_tabs[0u64].pinned
+    assert app.import_pgn("1. e4 e5 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    app.update(Msg.SetMoveCommentText {
+        node_id: e4_id,
+        value: raw_note.clone(),
+        rev: 1u64,
+        anchor: raw_note.len(),
+        caret: raw_note.len(),
+    })
+    assert app.tree.nodes[e4_id].comment == raw_note
+
+    // Close Other Tabs targeting tab 1 (unpinned) while tab 0 is active AND pinned
+    app.update(Msg.CloseOtherGameTabs { index: 1u64 })
+    assert app.game_tabs.len() == 2u64
+    assert app.active_game_tab == 1u64
+
+    // Switching back to pinned tab 0 MUST preserve the edited raw note verbatim
+    app.update(Msg.SwitchGameTab { index: 0u64 })
+    let e4_after = app.tree.nodes[0u64].children[0u64]
+    assert app.tree.nodes[e4_after].comment == raw_note
+}
+
+test "active_engine_caps_hides_uci_elo_when_live_engine_omits_limit_strength" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    app.active_engine_id = "stockfish"
+    app.uci_elo_enabled = true
+    // Before live handshake, static Stockfish profile advertises uci_elo
+    assert app.active_engine_caps().uci_elo
+
+    // After live handshake advertising UCI_Elo WITHOUT UCI_LimitStrength, active_engine_caps().uci_elo must be false
+    let opts = Vec.new<engine.UciOption>()
+    opts.push(engine.UciOption {
+        name: "UCI_Elo",
+        kind: engine.UciOptionKind.Spin { default_val: 2000i64, min_val: 1320i64, max_val: 3190i64 },
+    })
+    let live_caps = engine.capabilities_for(engine.Kind.Stockfish, opts.view_of())
+    assert !live_caps.uci_elo
+    app.live_analysis.engine_name = "Stockfish-EloOnly"
+    app.live_analysis.caps = live_caps
+    assert !app.active_engine_caps().uci_elo
+}

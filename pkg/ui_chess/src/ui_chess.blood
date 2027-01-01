@@ -972,12 +972,13 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
     }
     let base = engine.capabilities_for_id(s.active_engine_id)
     let live = s.live_analysis.caps
+    let has_live_engine_caps = !s.live_analysis.engine_name.is_empty() && s.live_analysis.engine_name != "Lichess Cloud"
     engine.Capabilities {
         wdl: base.wdl || live.wdl,
         static_eval: base.static_eval || live.static_eval,
         verbose_move_stats: base.verbose_move_stats || live.verbose_move_stats,
-        skill_level: base.skill_level || live.skill_level,
-        uci_elo: base.uci_elo || live.uci_elo,
+        skill_level: if has_live_engine_caps { live.skill_level } else { base.skill_level || live.skill_level },
+        uci_elo: if has_live_engine_caps { live.uci_elo } else { base.uci_elo || live.uci_elo },
         contempt: base.contempt || live.contempt,
         chess960: base.chess960 || live.chess960,
         syzygy: base.syzygy || live.syzygy,
@@ -9526,21 +9527,27 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.detach_transient_sessions(true)
             if index < s.game_tabs.len() {
                 let old_active = s.active_game_tab
-                if index != old_active {
-                    let target_pgn = s.game_tabs[index].pgn.clone()
-                    let target_cur = s.game_tabs[index].cursor
-                    let target_cur_path = s.game_tabs[index].cursor_path.clone()
-                    if !target_pgn.is_empty() {
-                        if !s.import_session_pgn(target_pgn) {
-                            return
+                if old_active < s.game_tabs.len() {
+                    // Snapshot the live active tab BEFORE importing `index` so a pinned active tab
+                    // preserves its edited tree and raw notes after Close Other Tabs.
+                    let live_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                    let live_cur = s.tree.cursor
+                    let live_cur_path = s.tree.cursor_path_uci()
+                    if index != old_active {
+                        let target_pgn = s.game_tabs[index].pgn.clone()
+                        let target_cur = s.game_tabs[index].cursor
+                        let target_cur_path = s.game_tabs[index].cursor_path.clone()
+                        if !target_pgn.is_empty() {
+                            if !s.import_session_pgn(target_pgn) {
+                                return
+                            }
+                            s.restore_tree_cursor(target_cur_path, target_cur)
+                            s.on_position_changed()
                         }
-                        s.restore_tree_cursor(target_cur_path, target_cur)
-                        s.on_position_changed()
                     }
-                } else if old_active < s.game_tabs.len() {
-                    s.game_tabs[old_active].pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                    s.game_tabs[old_active].cursor = s.tree.cursor
-                    s.game_tabs[old_active].cursor_path = s.tree.cursor_path_uci()
+                    s.game_tabs[old_active].pgn = live_pgn
+                    s.game_tabs[old_active].cursor = live_cur
+                    s.game_tabs[old_active].cursor_path = live_cur_path
                 }
                 let kept = Vec.new<GameTab>()
                 let new_active = 0u64
