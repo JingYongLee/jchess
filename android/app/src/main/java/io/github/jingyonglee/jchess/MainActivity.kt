@@ -1,6 +1,7 @@
 package io.github.jingyonglee.jchess
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.ActivityNotFoundException
@@ -950,7 +951,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        cancelSecondaryPointerGesture(bloodView)
+        super.onPause()
+    }
+
     override fun onStop() {
+        cancelSecondaryPointerGesture(bloodView)
         super.onStop()
         unregisterNetworkMonitor()
         applyPendingLauncherIconIfNeeded()
@@ -1406,30 +1413,53 @@ class MainActivity : ComponentActivity() {
     }
 
     private var secondaryPointerActive = false
+    private var secondaryPointerId = MotionEvent.INVALID_POINTER_ID
     private val bloodViewWinLoc = IntArray(2)
+    private val focusedEditorWinLoc = IntArray(2)
 
     private fun isEditorInputFocused(v: BloodView): Boolean {
         return v.isComposingText() || currentFocus is EditText || v.findFocus() is EditText
     }
 
+    private fun isPointerOverFocusedEditText(v: BloodView, ev: MotionEvent): Boolean {
+        val focused = (currentFocus as? EditText) ?: (v.findFocus() as? EditText) ?: return false
+        if (!focused.isAttachedToWindow || focused.visibility != View.VISIBLE) return false
+        focused.getLocationOnScreen(focusedEditorWinLoc)
+        val x = ev.rawX
+        val y = ev.rawY
+        val left = focusedEditorWinLoc[0].toFloat()
+        val top = focusedEditorWinLoc[1].toFloat()
+        return x >= left && x < left + focused.width && y >= top && y < top + focused.height
+    }
+
     private fun cancelSecondaryPointerGesture(v: BloodView?) {
         if (!secondaryPointerActive) return
         secondaryPointerActive = false
+        secondaryPointerId = MotionEvent.INVALID_POINTER_ID
         v?.postEvent(
             HardwareInputBridge.EVENT_CODE_POINTER_SEC,
             HardwareInputBridge.encodePointerSecPayload(HardwareInputBridge.PTR_PHASE_CANCEL, 0, 0, 0),
         )
     }
 
-    private fun postSecondaryPointer(v: BloodView, phase: Int, ev: MotionEvent) {
+    private fun postSecondaryPointer(v: BloodView, phase: Int, ev: MotionEvent, pointerIndex: Int = 0): Boolean {
         v.getLocationOnScreen(bloodViewWinLoc)
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        val localX = ev.rawX - bloodViewWinLoc[0].toFloat()
-        val localY = ev.rawY - bloodViewWinLoc[1].toFloat()
+        val idx = if (pointerIndex in 0 until ev.pointerCount) pointerIndex else 0
+        val localX = if (idx == 0) {
+            ev.rawX - bloodViewWinLoc[0].toFloat()
+        } else {
+            ev.rawX + (ev.getX(idx) - ev.getX(0)) - bloodViewWinLoc[0].toFloat()
+        }
+        val localY = if (idx == 0) {
+            ev.rawY - bloodViewWinLoc[1].toFloat()
+        } else {
+            ev.rawY + (ev.getY(idx) - ev.getY(0)) - bloodViewWinLoc[1].toFloat()
+        }
         val xDp16 = Math.round(localX / density * 16f)
         val yDp16 = Math.round(localY / density * 16f)
         val mods = HardwareInputBridge.pointerModsFromMeta(ev.metaState)
-        v.postEvent(
+        return v.postEvent(
             HardwareInputBridge.EVENT_CODE_POINTER_SEC,
             HardwareInputBridge.encodePointerSecPayload(phase, mods, xDp16, yDp16),
         )
@@ -1450,6 +1480,23 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
+    // androidx.core.app.ComponentActivity is @RestrictTo(LIBRARY_GROUP_PREFIX), which triggers
+    // Lint RestrictedApi when overriding Activity.dispatchKeyEvent on androidx.activity.ComponentActivity.
+    @SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val v = bloodView
+        if (v != null && HardwareInputBridge.shouldSuppressRepeatKey(
+                action = event.action,
+                keyCode = event.keyCode,
+                repeatCount = event.repeatCount,
+                editorFocused = isEditorInputFocused(v),
+            )
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (handleHardwareKeyDown(event)) return true
         return super.onKeyDown(keyCode, event)
@@ -1467,22 +1514,60 @@ class MainActivity : ComponentActivity() {
             val isSecDown = action == MotionEvent.ACTION_DOWN &&
                 (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
             if (isSecDown) {
-                if (!secondaryPointerActive) {
-                    secondaryPointerActive = true
-                    postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                val actionIdx = ev.actionIndex
+                val toolType = if (ev.pointerCount > actionIdx) ev.getToolType(actionIdx) else MotionEvent.TOOL_TYPE_UNKNOWN
+                if (HardwareInputBridge.shouldInterceptSecondaryPointer(
+                        source = ev.source,
+                        toolType = toolType,
+                        editorFocused = isEditorInputFocused(v),
+                        pointerOverFocusedEditor = isPointerOverFocusedEditText(v, ev),
+                    )
+                ) {
+                    if (!secondaryPointerActive) {
+                        val pointerId = if (ev.pointerCount > actionIdx) ev.getPointerId(actionIdx) else MotionEvent.INVALID_POINTER_ID
+                        if (postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev, actionIdx)) {
+                            secondaryPointerActive = true
+                            secondaryPointerId = pointerId
+                        }
+                    }
+                    return true
                 }
-                return true
+                return super.dispatchTouchEvent(ev)
             }
             if (secondaryPointerActive) {
-                when (action) {
-                    MotionEvent.ACTION_MOVE -> postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_MOVE, ev)
-                    MotionEvent.ACTION_UP -> {
-                        secondaryPointerActive = false
-                        postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev)
-                    }
-                    MotionEvent.ACTION_CANCEL -> cancelSecondaryPointerGesture(v)
+                val secIndex = if (secondaryPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    ev.findPointerIndex(secondaryPointerId)
+                } else {
+                    -1
                 }
-                return true
+                val matchesPointer = secIndex >= 0 &&
+                    HardwareInputBridge.isSecondaryPointerToolOrSource(ev.source, ev.getToolType(secIndex))
+                if (matchesPointer) {
+                    when (action) {
+                        MotionEvent.ACTION_MOVE -> {
+                            postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_MOVE, ev, secIndex)
+                            return true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            secondaryPointerActive = false
+                            secondaryPointerId = MotionEvent.INVALID_POINTER_ID
+                            postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev, secIndex)
+                            return true
+                        }
+                        MotionEvent.ACTION_POINTER_UP -> {
+                            if (ev.getPointerId(ev.actionIndex) == secondaryPointerId) {
+                                secondaryPointerActive = false
+                                secondaryPointerId = MotionEvent.INVALID_POINTER_ID
+                                postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev, secIndex)
+                                return true
+                            }
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            cancelSecondaryPointerGesture(v)
+                            return true
+                        }
+                    }
+                }
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -1494,18 +1579,41 @@ class MainActivity : ComponentActivity() {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_BUTTON_PRESS -> {
                     if (ev.actionButton == MotionEvent.BUTTON_SECONDARY) {
-                        if (!secondaryPointerActive) {
-                            secondaryPointerActive = true
-                            postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev)
+                        val actionIdx = ev.actionIndex
+                        val toolType = if (ev.pointerCount > actionIdx) ev.getToolType(actionIdx) else MotionEvent.TOOL_TYPE_UNKNOWN
+                        if (HardwareInputBridge.shouldInterceptSecondaryPointer(
+                                source = ev.source,
+                                toolType = toolType,
+                                editorFocused = isEditorInputFocused(v),
+                                pointerOverFocusedEditor = isPointerOverFocusedEditText(v, ev),
+                            )
+                        ) {
+                            if (!secondaryPointerActive) {
+                                val pointerId = if (ev.pointerCount > actionIdx) ev.getPointerId(actionIdx) else MotionEvent.INVALID_POINTER_ID
+                                if (postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_DOWN, ev, actionIdx)) {
+                                    secondaryPointerActive = true
+                                    secondaryPointerId = pointerId
+                                }
+                            }
+                            return true
                         }
-                        return true
                     }
                 }
                 MotionEvent.ACTION_BUTTON_RELEASE -> {
                     if (ev.actionButton == MotionEvent.BUTTON_SECONDARY && secondaryPointerActive) {
-                        secondaryPointerActive = false
-                        postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev)
-                        return true
+                        val secIndex = if (secondaryPointerId != MotionEvent.INVALID_POINTER_ID) {
+                            ev.findPointerIndex(secondaryPointerId)
+                        } else {
+                            0
+                        }
+                        val idx = if (secIndex >= 0) secIndex else 0
+                        val toolType = if (ev.pointerCount > idx) ev.getToolType(idx) else MotionEvent.TOOL_TYPE_UNKNOWN
+                        if (HardwareInputBridge.isSecondaryPointerToolOrSource(ev.source, toolType)) {
+                            secondaryPointerActive = false
+                            secondaryPointerId = MotionEvent.INVALID_POINTER_ID
+                            postSecondaryPointer(v, HardwareInputBridge.PTR_PHASE_UP, ev, idx)
+                            return true
+                        }
                     }
                 }
             }
@@ -1525,6 +1633,7 @@ class MainActivity : ComponentActivity() {
         menu: Menu?,
         deviceId: Int,
     ) {
-        data.addAll(HardwareInputBridge.buildShortcutGroups())
+        super.onProvideKeyboardShortcuts(data, menu, deviceId)
+        data.addAll(HardwareInputBridge.buildShortcutGroups(this))
     }
 }
