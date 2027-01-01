@@ -1,0 +1,108 @@
+namespace app_desktop
+
+test "desktop_cold_defaults_apply_only_when_unrestored" {
+    // Fresh BoardApp without restored engine prefs gets Desktop 4t / 256MB
+    let cold = ui_chess.BoardApp.new()
+    assert !cold.restored_engine_prefs
+    assert cold.engine_threads == 2u32
+    assert cold.engine_hash_mb == 32u32
+    apply_desktop_cold_defaults(mut cold)
+    assert cold.engine_threads == 4u32
+    assert cold.engine_hash_mb == 256u32
+
+    // Restored engine prefs (even if deliberately 2t / 32MB) are never overwritten
+    let restored = ui_chess.BoardApp.new()
+    restored.restored_engine_prefs = true
+    restored.engine_threads = 2u32
+    restored.engine_hash_mb = 32u32
+    apply_desktop_cold_defaults(mut restored)
+    assert restored.engine_threads == 2u32
+    assert restored.engine_hash_mb == 32u32
+}
+
+test "count_syzygy_entries_filters_rtbw_and_rtbz_case_insensitively" {
+    let entries = Vec.new<std.sys.DirEntry>()
+    entries.push(std.sys.DirEntry { name: "KQvK.rtbw", kind: std.sys.FileKind.File })
+    entries.push(std.sys.DirEntry { name: "KRvK.RTBW", kind: std.sys.FileKind.File })
+    entries.push(std.sys.DirEntry { name: "KQvK.rtbz", kind: std.sys.FileKind.Symlink })
+    entries.push(std.sys.DirEntry { name: "README.txt", kind: std.sys.FileKind.File })
+    entries.push(std.sys.DirEntry { name: "subdir.rtbw", kind: std.sys.FileKind.Dir })
+    assert count_syzygy_entries(entries.view_of()) == 3u32
+}
+
+@tag("native_ui")
+test "count_syzygy_tables_counts_rtbw_and_rtbz_only" {
+    provide { std.sys.MemFs } {
+        let d1 = "/syzygy/wdl"
+        let d2 = "/syzygy/dtz"
+        std.sys.Fs.make_dir_all(d1)?
+        std.sys.Fs.make_dir_all(d2)?
+        std.sys.Fs.write("${d1}/KQvK.rtbw", std.bytes.of_str("x"))?
+        std.sys.Fs.write("${d1}/KRvK.RTBW", std.bytes.of_str("x"))?
+        std.sys.Fs.write("${d1}/README.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write("${d2}/KQvK.rtbz", std.bytes.of_str("x"))?
+
+        assert count_syzygy_tables("") == 0u32
+        assert count_syzygy_tables("/syzygy/missing") == 0u32
+        assert count_syzygy_tables(d1) == 2u32
+        assert count_syzygy_tables("${d1}:${d2}") == 3u32
+    }
+}
+
+test "build_slot_option_cmds_guards_uci_elo_and_emits_berserk_normalize" {
+    // 1. Berserk without uci_elo capability emits Normalize, NEVER UCI_LimitStrength/UCI_Elo
+    let berserk_slot = DesktopEngineSlot {
+        engine_id: "berserk",
+        label: "Berserk",
+        role: engine.Role.Primary,
+        bin_path: "/usr/bin/berserk",
+        args: Vec.new<str>(),
+        synced_normalize: true,
+        want_normalize: false,
+        synced_elo_en: false,
+        want_elo_en: true,
+        synced_elo: 2000u32,
+        want_elo: 2200u32,
+    }
+    let berserk_caps = engine.Capabilities { normalize: true, uci_elo: false }
+    let b_cmds = build_slot_option_cmds(berserk_slot, berserk_caps)
+    let saw_norm = false
+    let saw_elo = false
+    for c in b_cmds {
+        if c == "setoption name Normalize value false" {
+            saw_norm = true
+        }
+        if c.contains("UCI_LimitStrength") || c.contains("UCI_Elo") {
+            saw_elo = true
+        }
+    }
+    assert saw_norm
+    assert !saw_elo
+
+    // 2. Stockfish with uci_elo capability emits UCI_LimitStrength and UCI_Elo
+    let sf_slot = DesktopEngineSlot {
+        engine_id: "stockfish",
+        label: "Stockfish 19",
+        role: engine.Role.Primary,
+        bin_path: "/usr/bin/stockfish",
+        args: Vec.new<str>(),
+        synced_elo_en: false,
+        want_elo_en: true,
+        synced_elo: 2000u32,
+        want_elo: 2200u32,
+    }
+    let sf_caps = engine.Capabilities { uci_elo: true }
+    let sf_cmds = build_slot_option_cmds(sf_slot, sf_caps)
+    let saw_lim = false
+    let saw_val = false
+    for c in sf_cmds {
+        if c == "setoption name UCI_LimitStrength value true" {
+            saw_lim = true
+        }
+        if c == "setoption name UCI_Elo value 2200" {
+            saw_val = true
+        }
+    }
+    assert saw_lim
+    assert saw_val
+}

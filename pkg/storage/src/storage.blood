@@ -1,5 +1,13 @@
 namespace storage
 
+pub struct GameTabSnapshot {
+    pub title: str
+    pub pgn: str
+    pub cursor: u64 = 0u64
+    pub cursor_path: str = ""
+    pub pinned: bool = false
+}
+
 pub struct SessionSnapshot {
     pub pgn: str
     pub cursor_node: u64 = 0u64
@@ -26,6 +34,20 @@ pub struct SessionSnapshot {
     pub show_last_move: bool = true
     pub show_legal_moves: bool = true
     pub show_move_badges: bool = true
+    pub has_engine_prefs: bool = false
+    pub desk_inspector_w: f32 = 420.0
+    pub desk_top_pane_h: f32 = 250.0
+    pub desk_inspector_h: f32 = 240.0
+    pub engine_threads: u32 = 2u32
+    pub engine_hash_mb: u32 = 32u32
+    pub engine_skill_level: u32 = 20u32
+    pub uci_elo_enabled: bool = false
+    pub uci_elo: u32 = 2000u32
+    pub maia_elo: u32 = 1500u32
+    pub maia_elo_oppo: u32 = 1500u32
+    pub allow_lc0_cpu_fallback: bool = false
+    pub game_tabs: Vec<GameTabSnapshot> = Vec.new<GameTabSnapshot>()
+    pub active_game_tab: u64 = 0u64
 }
 
 pub struct NetManifestRow {
@@ -210,6 +232,48 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     }
 }
 
+priv fn parse_u64_clamped(raw: str, fallback: u64, min_v: u64, max_v: u64) -> u64 {
+    let parsed: Option<u64> = try {
+        .Some(std.text.parse_u64(raw.trim())?)
+    } catch {
+        std.Overflow | std.Malformed => .None
+    }
+    match parsed {
+        .Some(v) => std.num.clamp(v, min_v, max_v),
+        .None => fallback,
+    }
+}
+
+priv fn parse_f32_clamped(raw: str, fallback: f32, min_v: f32, max_v: f32) -> f32 {
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(v) => {
+            let f = v.to_f32()
+            if f >= min_v && f <= max_v {
+                f
+            } else if f < min_v {
+                min_v
+            } else if f > max_v {
+                max_v
+            } else {
+                fallback
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn insert_pref(mut db: bsqlite.Database, k: str, v: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+    p.push(text_param(k))
+    p.push(text_param(v))
+    let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p.view_of())?
+}
+
 pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
@@ -225,15 +289,9 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     params.push(bsqlite.OwnedVal.Int(snap.multipv.to_i64()))
     params.push(bsqlite.OwnedVal.Int(if snap.aids_enabled { 1i64 } else { 0i64 }))
     let _ = db.exec_params("INSERT OR REPLACE INTO session_state (id, pgn, cursor_node, board_theme, piece_theme, flipped, engine_id, multipv, aids_enabled) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
-    let p_snd = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
-    p_snd.push(text_param("sound_enabled"))
-    p_snd.push(text_param(if snap.sound_enabled { "1" } else { "0" }))
-    let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_snd.view_of())?
-    let p_hdl = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
-    p_hdl.push(text_param("player_handle"))
-    p_hdl.push(text_param(snap.player_handle))
-    let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_hdl.view_of())?
-    let extra_prefs: [(str, str); 15] = [
+    insert_pref(mut db, "sound_enabled", if snap.sound_enabled { "1" } else { "0" })?
+    insert_pref(mut db, "player_handle", snap.player_handle)?
+    let extra_prefs: [(str, str); 26] = [
         ("cloud_eval_enabled", if snap.cloud_eval_enabled { "1" } else { "0" }),
         ("show_threat", if snap.show_threat { "1" } else { "0" }),
         ("surface_mode", snap.surface_mode.clone()),
@@ -249,15 +307,46 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
         ("show_last_move", if snap.show_last_move { "1" } else { "0" }),
         ("show_legal_moves", if snap.show_legal_moves { "1" } else { "0" }),
         ("show_move_badges", if snap.show_move_badges { "1" } else { "0" }),
+        ("desk_inspector_w", "${snap.desk_inspector_w}"),
+        ("desk_top_pane_h", "${snap.desk_top_pane_h}"),
+        ("desk_inspector_h", "${snap.desk_inspector_h}"),
+        ("engine_threads", "${snap.engine_threads}"),
+        ("engine_hash_mb", "${snap.engine_hash_mb}"),
+        ("engine_skill_level", "${snap.engine_skill_level}"),
+        ("uci_elo_enabled", if snap.uci_elo_enabled { "1" } else { "0" }),
+        ("uci_elo", "${snap.uci_elo}"),
+        ("maia_elo", "${snap.maia_elo}"),
+        ("maia_elo_oppo", "${snap.maia_elo_oppo}"),
+        ("allow_lc0_cpu_fallback", if snap.allow_lc0_cpu_fallback { "1" } else { "0" }),
     ]
     let ep = 0u64
-    while ep < 15u64 {
+    while ep < 26u64 {
         let (ek, ev) = extra_prefs[ep]
-        let p_ex = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
-        p_ex.push(text_param(ek))
-        p_ex.push(text_param(ev))
-        let _ = db.exec_params("INSERT OR REPLACE INTO app_prefs (k, v) VALUES (?1, ?2)", p_ex.view_of())?
+        insert_pref(mut db, ek, ev)?
         ep = ep + 1u64
+    }
+    let _ = db.exec("DELETE FROM app_prefs WHERE k LIKE 'game_tab_%'")?
+    let tab_count = std.num.min(snap.game_tabs.len(), 6u64)
+    let active_tab = if tab_count > 0u64 {
+        std.num.min(snap.active_game_tab, tab_count - 1u64)
+    } else {
+        0u64
+    }
+    insert_pref(mut db, "game_tabs_count", "${tab_count}")?
+    insert_pref(mut db, "game_tabs_active", "${active_tab}")?
+    let ti = 0u64
+    while ti < tab_count {
+        let gt = snap.game_tabs[ti]
+        let safe_title = if gt.title.len() <= 128u64 { gt.title.clone() } else { "Game ${ti + 1u64}" }
+        let safe_pgn = if gt.pgn.len() <= 131_072u64 { gt.pgn.clone() } else { "*" }
+        let safe_cpath = if gt.cursor_path.len() <= 4096u64 { gt.cursor_path.clone() } else { "" }
+        let safe_cur = if gt.pgn.len() <= 131_072u64 { gt.cursor } else { 0u64 }
+        insert_pref(mut db, "game_tab_${ti}_title", safe_title)?
+        insert_pref(mut db, "game_tab_${ti}_pgn", safe_pgn)?
+        insert_pref(mut db, "game_tab_${ti}_cursor", "${safe_cur}")?
+        insert_pref(mut db, "game_tab_${ti}_cursor_path", safe_cpath)?
+        insert_pref(mut db, "game_tab_${ti}_pinned", if gt.pinned { "1" } else { "0" })?
+        ti = ti + 1u64
     }
     let _ = db.exec("COMMIT")?
 }
@@ -311,6 +400,21 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     let show_last_move = true
     let show_legal_moves = true
     let show_move_badges = true
+    let has_engine_prefs = false
+    let desk_inspector_w: f32 = 420.0
+    let desk_top_pane_h: f32 = 250.0
+    let desk_inspector_h: f32 = 240.0
+    let engine_threads: u32 = 2u32
+    let engine_hash_mb: u32 = 32u32
+    let engine_skill_level: u32 = 20u32
+    let uci_elo_enabled = false
+    let uci_elo: u32 = 2000u32
+    let maia_elo: u32 = 1500u32
+    let maia_elo_oppo: u32 = 1500u32
+    let allow_lc0_cpu_fallback = false
+    let game_tabs_count: u64 = 0u64
+    let active_game_tab: u64 = 0u64
+    let tab_kv = Map.new<str, str>()
     let pref_rows = db.query("SELECT k, v FROM app_prefs")?
     let pr = 0u64
     while pr < pref_rows.len() {
@@ -360,8 +464,75 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             show_legal_moves = pv != "0"
         } else if pk == "show_move_badges" {
             show_move_badges = pv != "0"
+        } else if pk == "desk_inspector_w" {
+            desk_inspector_w = parse_f32_clamped(pv, 420.0, 360.0, 560.0)
+        } else if pk == "desk_top_pane_h" {
+            desk_top_pane_h = parse_f32_clamped(pv, 250.0, 120.0, 800.0)
+        } else if pk == "desk_inspector_h" {
+            desk_inspector_h = parse_f32_clamped(pv, 240.0, 176.0, 600.0)
+        } else if pk == "engine_threads" {
+            has_engine_prefs = true
+            engine_threads = parse_u64_clamped(pv, 2u64, 1u64, 16u64).to_u32()
+        } else if pk == "engine_hash_mb" {
+            has_engine_prefs = true
+            engine_hash_mb = parse_u64_clamped(pv, 32u64, 8u64, 2048u64).to_u32()
+        } else if pk == "engine_skill_level" {
+            engine_skill_level = parse_u64_clamped(pv, 20u64, 0u64, 21u64).to_u32()
+        } else if pk == "uci_elo_enabled" {
+            uci_elo_enabled = pv == "1"
+        } else if pk == "uci_elo" {
+            uci_elo = parse_u64_clamped(pv, 2000u64, 1320u64, 3190u64).to_u32()
+        } else if pk == "maia_elo" {
+            maia_elo = parse_u64_clamped(pv, 1500u64, 1100u64, 1900u64).to_u32()
+        } else if pk == "maia_elo_oppo" {
+            maia_elo_oppo = parse_u64_clamped(pv, 1500u64, 1100u64, 1900u64).to_u32()
+        } else if pk == "allow_lc0_cpu_fallback" {
+            allow_lc0_cpu_fallback = pv == "1"
+        } else if pk == "game_tabs_count" {
+            game_tabs_count = parse_u64_clamped(pv, 0u64, 0u64, 6u64)
+        } else if pk == "game_tabs_active" {
+            active_game_tab = parse_u64_clamped(pv, 0u64, 0u64, 5u64)
+        } else if pk.starts_with("game_tab_") {
+            tab_kv.insert(move pk, move pv)
         }
         pr = pr + 1u64
+    }
+    let game_tabs = Vec.with_capacity<GameTabSnapshot>(game_tabs_count)
+    let ti = 0u64
+    while ti < game_tabs_count {
+        let title: str = match tab_kv.get_view("game_tab_${ti}_title") {
+            .Some(v) => if v.len() <= 128u64 && !v.is_empty() { "${v}" } else { "Game ${ti + 1u64}" },
+            .None => "Game ${ti + 1u64}",
+        }
+        let pgn: str = match tab_kv.get_view("game_tab_${ti}_pgn") {
+            .Some(v) => if v.len() <= 131_072u64 && !v.is_empty() { "${v}" } else { "*" },
+            .None => "*",
+        }
+        let cursor = match tab_kv.get_view("game_tab_${ti}_cursor") {
+            .Some(v) => parse_u64_clamped("${v}", 0u64, 0u64, 1_000_000u64),
+            .None => 0u64,
+        }
+        let cpath: str = match tab_kv.get_view("game_tab_${ti}_cursor_path") {
+            .Some(v) => if v.len() <= 4096u64 { "${v}" } else { "" },
+            .None => "",
+        }
+        let pinned = match tab_kv.get_view("game_tab_${ti}_pinned") {
+            .Some(v) => v == "1",
+            .None => false,
+        }
+        game_tabs.push(GameTabSnapshot {
+            title,
+            pgn,
+            cursor,
+            cursor_path: cpath,
+            pinned,
+        })
+        ti = ti + 1u64
+    }
+    let clamped_active_tab = if game_tabs.is_empty() {
+        0u64
+    } else {
+        std.num.min(active_game_tab, game_tabs.len() - 1u64)
     }
     .Some(SessionSnapshot {
         pgn: cell_text(rows, 0u64, 0u64),
@@ -389,6 +560,20 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         show_last_move,
         show_legal_moves,
         show_move_badges,
+        has_engine_prefs,
+        desk_inspector_w,
+        desk_top_pane_h,
+        desk_inspector_h,
+        engine_threads,
+        engine_hash_mb,
+        engine_skill_level,
+        uci_elo_enabled,
+        uci_elo,
+        maia_elo,
+        maia_elo_oppo,
+        allow_lc0_cpu_fallback,
+        game_tabs,
+        active_game_tab: clamped_active_tab,
     })
 }
 

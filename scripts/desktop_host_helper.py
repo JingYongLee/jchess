@@ -1040,7 +1040,10 @@ def cmd_oauth() -> str:
             return
 
     # Bind loopback listener BEFORE launching the browser so the callback can never race.
-    server = ReusableHTTPServer(("127.0.0.1", OAUTH_PORT), Handler)
+    try:
+        server = ReusableHTTPServer(("127.0.0.1", OAUTH_PORT), Handler)
+    except OSError:
+        return "LICHESS_ERR|PORT_BUSY"
     try:
         _open_https_url(auth_url)
         deadline = time.monotonic() + 90.0
@@ -1152,7 +1155,7 @@ WEIGHT_SPECS: dict[str, tuple[str, str, int, str]] = {
     "maia2": (
         "maia2_rapid.onnx",
         "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx",
-        44_040_192,
+        93_353_873,
         "0586eb4c157f10087789d0d94c595e07bbb4063646ea70aa5bfaf48f29f94326",
     ),
     "lc0": (
@@ -1585,6 +1588,26 @@ def _format_maia2_logits_output(req_names: list[str], outputs: list[Any]) -> str
     return f"MAIA2_LOGITS|{has_val}|{val_str}|{logits_csv}"
 
 
+def _parse_macos_vram_mb(ram_mb: int, ioreg_output: str = "") -> int:
+    """Derives macOS GPU/unified-memory VRAM budget in MiB from `ioreg` output or physical RAM."""
+    best_mb = 0
+    for line in ioreg_output.splitlines():
+        m_mb = re.search(r'"VRAM,totalMB"\s*=\s*(\d+)', line)
+        if m_mb:
+            best_mb = max(best_mb, int(m_mb.group(1)))
+            continue
+        m_bytes = re.search(r'"(?:VRAM,totalsize|recommendedMaxWorkingSetSize)"\s*=\s*(\d+)', line)
+        if m_bytes:
+            val = int(m_bytes.group(1))
+            if val >= 1024 * 1024:
+                best_mb = max(best_mb, val // (1024 * 1024))
+    if best_mb > 0:
+        return best_mb
+    if ram_mb >= 1024:
+        return max(512, (ram_mb * 2) // 3)
+    return 0
+
+
 def cmd_sys_caps() -> str:
     cpus = max(1, int(os.cpu_count() or 4))
     ram_mb = 8192
@@ -1626,6 +1649,18 @@ def cmd_sys_caps() -> str:
                 s = line.strip()
                 if s.isdigit():
                     vram_mb = max(vram_mb, int(s))
+    if vram_mb == 0 and sys.platform == "darwin":
+        ioreg_out = ""
+        if shutil.which("ioreg"):
+            res = subprocess.run(
+                ["ioreg", "-rc", "IOAccelerator"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                ioreg_out = res.stdout
+        vram_mb = _parse_macos_vram_mb(ram_mb, ioreg_out)
     return f"{cpus}|{ram_mb}|{vram_mb}"
 
 

@@ -797,6 +797,75 @@ priv fn maybe_lazy_spawn_slot(
     }
 }
 
+/// Builds the capability-gated UCI `setoption` commands for a ready desktop engine slot.
+pub fn build_slot_option_cmds(slot: DesktopEngineSlot, caps: engine.Capabilities) -> Vec<str> {
+    let pending_cmds = Vec.new<str>()
+    if slot.want_threads != slot.synced_threads {
+        let clamped_t = match caps.threads_range {
+            .Some(r) => std.num.clamp(slot.want_threads.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+            .None => slot.want_threads,
+        }
+        if !slot.is_custom || caps.threads_range.is_some() {
+            pending_cmds.push("setoption name Threads value ${clamped_t}")
+        }
+    }
+    if slot.want_hash_mb != slot.synced_hash_mb {
+        let clamped_h = match caps.hash_range {
+            .Some(r) => std.num.clamp(slot.want_hash_mb.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+            .None => slot.want_hash_mb,
+        }
+        if !slot.is_custom || caps.hash_range.is_some() {
+            pending_cmds.push("setoption name Hash value ${clamped_h}")
+        }
+    }
+    if slot.want_multipv != slot.synced_multipv {
+        let clamped_m = match caps.multipv_range {
+            .Some(r) => std.num.clamp(slot.want_multipv.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+            .None => slot.want_multipv,
+        }
+        if !slot.is_custom || caps.multipv_range.is_some() {
+            pending_cmds.push("setoption name MultiPV value ${clamped_m}")
+        }
+    }
+    if !slot.is_custom && slot.engine_id == "lc0" && !slot.want_weights_path.is_empty() && slot.want_weights_path != slot.synced_weights_path {
+        pending_cmds.push("setoption name WeightsFile value ${slot.want_weights_path}")
+    }
+    if !slot.is_custom && slot.engine_id == "lc0" && slot.want_lc0_verbose != slot.synced_lc0_verbose {
+        let v_str = if slot.want_lc0_verbose { "true" } else { "false" }
+        pending_cmds.push("setoption name VerboseMoveStats value ${v_str}")
+    }
+    if !slot.is_custom && slot.engine_id == "berserk" && slot.want_contempt != slot.synced_contempt {
+        pending_cmds.push("setoption name Contempt value ${slot.want_contempt}")
+    }
+    if !slot.is_custom && slot.engine_id == "berserk" && caps.normalize && slot.want_normalize != slot.synced_normalize {
+        let n_str = if slot.want_normalize { "true" } else { "false" }
+        pending_cmds.push("setoption name Normalize value ${n_str}")
+    }
+    if !slot.is_custom && slot.engine_id == "plentychess" && slot.want_minimal != slot.synced_minimal {
+        let m_str = if slot.want_minimal { "true" } else { "false" }
+        pending_cmds.push("setoption name Minimal value ${m_str}")
+    }
+    if !slot.is_custom && slot.role == engine.Role.Primary {
+        if slot.want_skill != slot.synced_skill {
+            if slot.engine_id == "patricia" {
+                let pat_skill = std.num.clamp(slot.want_skill.to_i64(), 1i64, 21i64).to_u32()
+                pending_cmds.push("setoption name Skill_Level value ${pat_skill}")
+            } else {
+                let sf_skill = std.num.min(slot.want_skill, 20u32)
+                pending_cmds.push("setoption name Skill Level value ${sf_skill}")
+            }
+        }
+        if caps.uci_elo && (slot.want_elo_en != slot.synced_elo_en || slot.want_elo != slot.synced_elo) {
+            let lim = if slot.want_elo_en { "true" } else { "false" }
+            pending_cmds.push("setoption name UCI_LimitStrength value ${lim}")
+            if slot.want_elo_en {
+                pending_cmds.push("setoption name UCI_Elo value ${slot.want_elo}")
+            }
+        }
+    }
+    pending_cmds
+}
+
 /// Strictly gates UCI `setoption` commands on `eng.session.state == engine.State.Ready`
 /// so options are never emitted while a search is still stopping/draining `bestmove`.
 priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.SubprocessEngine, app: ui_chess.BoardApp) -> bool {
@@ -814,66 +883,7 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
         // Still draining `bestmove` in `State.Stopping`: wait for Ready!
         return false
     }
-    let pending_cmds = Vec.new<str>()
-    if slot.want_threads != slot.synced_threads {
-        let clamped_t = match eng.session.caps.threads_range {
-            .Some(r) => std.num.clamp(slot.want_threads.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
-            .None => slot.want_threads,
-        }
-        if !slot.is_custom || eng.session.caps.threads_range.is_some() {
-            pending_cmds.push("setoption name Threads value ${clamped_t}")
-        }
-    }
-    if slot.want_hash_mb != slot.synced_hash_mb {
-        let clamped_h = match eng.session.caps.hash_range {
-            .Some(r) => std.num.clamp(slot.want_hash_mb.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
-            .None => slot.want_hash_mb,
-        }
-        if !slot.is_custom || eng.session.caps.hash_range.is_some() {
-            pending_cmds.push("setoption name Hash value ${clamped_h}")
-        }
-    }
-    if slot.want_multipv != slot.synced_multipv {
-        let clamped_m = match eng.session.caps.multipv_range {
-            .Some(r) => std.num.clamp(slot.want_multipv.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
-            .None => slot.want_multipv,
-        }
-        if !slot.is_custom || eng.session.caps.multipv_range.is_some() {
-            pending_cmds.push("setoption name MultiPV value ${clamped_m}")
-        }
-    }
-    if !slot.is_custom && slot.engine_id == "lc0" && !slot.want_weights_path.is_empty() && slot.want_weights_path != slot.synced_weights_path {
-        pending_cmds.push("setoption name WeightsFile value ${slot.want_weights_path}")
-    }
-    if !slot.is_custom && slot.engine_id == "lc0" && slot.want_lc0_verbose != slot.synced_lc0_verbose {
-        let v_str = if slot.want_lc0_verbose { "true" } else { "false" }
-        pending_cmds.push("setoption name VerboseMoveStats value ${v_str}")
-    }
-    if !slot.is_custom && slot.engine_id == "berserk" && slot.want_contempt != slot.synced_contempt {
-        pending_cmds.push("setoption name Contempt value ${slot.want_contempt}")
-    }
-    if !slot.is_custom && slot.engine_id == "plentychess" && slot.want_minimal != slot.synced_minimal {
-        let m_str = if slot.want_minimal { "true" } else { "false" }
-        pending_cmds.push("setoption name Minimal value ${m_str}")
-    }
-    if !slot.is_custom && slot.role == engine.Role.Primary {
-        if slot.want_skill != slot.synced_skill {
-            if slot.engine_id == "patricia" {
-                let pat_skill = std.num.clamp(slot.want_skill.to_i64(), 1i64, 21i64).to_u32()
-                pending_cmds.push("setoption name Skill_Level value ${pat_skill}")
-            } else {
-                let sf_skill = std.num.min(slot.want_skill, 20u32)
-                pending_cmds.push("setoption name Skill Level value ${sf_skill}")
-            }
-        }
-        if slot.want_elo_en != slot.synced_elo_en || slot.want_elo != slot.synced_elo {
-            let lim = if slot.want_elo_en { "true" } else { "false" }
-            pending_cmds.push("setoption name UCI_LimitStrength value ${lim}")
-            if slot.want_elo_en {
-                pending_cmds.push("setoption name UCI_Elo value ${slot.want_elo}")
-            }
-        }
-    }
+    let pending_cmds = build_slot_option_cmds(slot, eng.session.caps)
     // Phase 2: apply validated dynamic UCI option overrides (Primary + Kibitzers) & one-shot button commands
     if slot.custom_opts_dirty {
         let oi = 0u64
@@ -952,6 +962,7 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
     slot.synced_weights_path = slot.want_weights_path.clone()
     slot.synced_lc0_verbose = slot.want_lc0_verbose
     slot.synced_contempt = slot.want_contempt
+    slot.synced_normalize = slot.want_normalize
     slot.synced_minimal = slot.want_minimal
     slot.synced_skill = slot.want_skill
     slot.synced_elo_en = slot.want_elo_en

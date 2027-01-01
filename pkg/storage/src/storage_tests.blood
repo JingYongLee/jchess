@@ -58,12 +58,12 @@ test "sqlite_session_and_net_manifest_roundtrip" {
             engine_id: "maia2",
             sha256: "deadbeef",
             local_path: "nets/maia2_rapid_fp16.onnx",
-            size_bytes: 44040192u64,
+            size_bytes: 93353873u64,
         })?
         let nets = list_net_manifests(db_path)?
         assert nets.len() == 1u64
         assert nets[0u64].id == "maia2-rapid-fp16"
-        assert nets[0u64].size_bytes == 44040192u64
+        assert nets[0u64].size_bytes == 93353873u64
 
         // Local Reference DB exact-position index + Repertoire SRS round-trip
         let ref_db = dir.join("jchess_db.sqlite")?
@@ -338,5 +338,85 @@ test "sqlite_active_match_dedup_and_pagination" {
         assert try_delete_custom_engine(db_path, "custom_1")
         assert try_list_custom_engines(db_path).is_empty()
         assert try_list_custom_engine_options(db_path).is_empty()
+    }
+}
+
+test "sqlite_desktop_scalar_prefs_and_game_tabs_roundtrip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-desk-prefs-")?
+        defer {
+            let cleaned = try {
+                dir.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert cleaned
+        }
+        let db_path = dir.join("desk.sqlite")?
+
+        let tabs = Vec.new<GameTabSnapshot>()
+        tabs.push(GameTabSnapshot { title: "Sicilian Najdorf", pgn: "1. e4 c5 2. Nf3 d6 *", cursor: 4u64, cursor_path: "e2e4 c7c5 g1f3 d7d6", pinned: true })
+        tabs.push(GameTabSnapshot { title: "Ruy Lopez", pgn: "1. e4 e5 2. Nf3 Nc6 3. Bb5 *", cursor: 5u64, cursor_path: "e2e4 e7e5 g1f3 b8c6 f1b5", pinned: false })
+
+        let snap = SessionSnapshot {
+            pgn: "1. e4 e5 2. Nf3 Nc6 3. Bb5 *",
+            cursor_node: 5u64,
+            has_engine_prefs: true,
+            desk_inspector_w: 488.0,
+            desk_top_pane_h: 312.0,
+            desk_inspector_h: 276.0,
+            engine_threads: 8u32,
+            engine_hash_mb: 512u32,
+            engine_skill_level: 14u32,
+            uci_elo_enabled: true,
+            uci_elo: 2350u32,
+            maia_elo: 1700u32,
+            maia_elo_oppo: 1600u32,
+            allow_lc0_cpu_fallback: true,
+            game_tabs: tabs,
+            active_game_tab: 1u64,
+        }
+        save_session(db_path, snap)?
+
+        let loaded = load_session(db_path)?
+        assert loaded is .Some(_)
+        if loaded is .Some(r) {
+            assert r.has_engine_prefs
+            assert r.desk_inspector_w == 488.0
+            assert r.desk_top_pane_h == 312.0
+            assert r.desk_inspector_h == 276.0
+            assert r.engine_threads == 8u32
+            assert r.engine_hash_mb == 512u32
+            assert r.engine_skill_level == 14u32
+            assert r.uci_elo_enabled
+            assert r.uci_elo == 2350u32
+            assert r.maia_elo == 1700u32
+            assert r.maia_elo_oppo == 1600u32
+            assert r.allow_lc0_cpu_fallback
+            assert r.game_tabs.len() == 2u64
+            assert r.active_game_tab == 1u64
+            assert r.game_tabs[0u64].title == "Sicilian Najdorf"
+            assert r.game_tabs[0u64].pinned
+            assert r.game_tabs[0u64].cursor_path == "e2e4 c7c5 g1f3 d7d6"
+            assert r.game_tabs[1u64].title == "Ruy Lopez"
+            assert !r.game_tabs[1u64].pinned
+        }
+
+        // Shrinking tab list cleans up stale tab keys and clamps active_game_tab
+        let shrunk = Vec.new<GameTabSnapshot>()
+        shrunk.push(GameTabSnapshot { title: "Only Tab", pgn: "1. d4 d5 *", cursor: 2u64, cursor_path: "d2d4 d7d5", pinned: false })
+        save_session(db_path, SessionSnapshot {
+            pgn: "1. d4 d5 *",
+            game_tabs: shrunk,
+            active_game_tab: 5u64,
+        })?
+        let loaded2 = load_session(db_path)?
+        assert loaded2 is .Some(_)
+        if loaded2 is .Some(r2) {
+            assert r2.game_tabs.len() == 1u64
+            assert r2.active_game_tab == 0u64
+            assert r2.game_tabs[0u64].title == "Only Tab"
+        }
     }
 }

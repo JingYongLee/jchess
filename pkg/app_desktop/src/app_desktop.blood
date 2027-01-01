@@ -578,6 +578,54 @@ priv fn apply_desktop_build_info_sidecar(
     }
 }
 
+/// Applies Desktop cold defaults (`4` threads, `256` MB hash) when no engine
+/// preferences were restored from SQLite (instead of mobile `2t/32MB`).
+pub fn apply_desktop_cold_defaults(mut app: ui_chess.BoardApp) {
+    if !app.restored_engine_prefs {
+        app.engine_threads = 4u32
+        app.engine_hash_mb = 256u32
+    }
+}
+
+/// Counts Syzygy tablebase entries (`.rtbw` / `.rtbz` files or symlinks) in a directory listing.
+pub fn count_syzygy_entries(entries: [std.sys.DirEntry]) -> u32 {
+    let total: u32 = 0u32
+    for entry in entries {
+        if entry.kind == std.sys.FileKind.File || entry.kind == std.sys.FileKind.Symlink {
+            let low = entry.name.lower()
+            if low.ends_with(".rtbw") || low.ends_with(".rtbz") {
+                if total < 100_000u32 {
+                    total = total + 1u32
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Counts Syzygy tablebase files (`.rtbw` / `.rtbz`) across a path or `:`-separated path list.
+pub fn count_syzygy_tables(syzygy_path: str) -> u32 needs { std.sys.Fs } {
+    let trimmed = syzygy_path.trim()
+    if trimmed.is_empty() {
+        return 0u32
+    }
+    let total: u32 = 0u32
+    for raw_dir in trimmed.split(":") {
+        let dir = raw_dir.trim()
+        if dir.is_empty() {
+            continue
+        }
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        let n = count_syzygy_entries(entries.view_of())
+        total = std.num.min(total + n, 100_000u32)
+    }
+    total
+}
+
 pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let db_path = env_or_default("JCHESS_DB_PATH", "jchess_state.db")
     let openings_path = env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv")
@@ -593,6 +641,7 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
     let syzygy_path = env_or_default("JCHESS_SYZYGY_PATH", "")
     let e2e_smoke = env_or_default("JCHESS_E2E_SMOKE", "")
     let app = ui_chess.BoardApp.bootstrap_with_modality(db_path, openings_path, ui_chess.InputModality.PointerDesktop)
+    apply_desktop_cold_defaults(mut app)
     app.viewport_w = 1280.0
     app.viewport_h = 800.0
     app.inset_top = 8.0
@@ -610,6 +659,7 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
         app.active_game_tab = 0u64
     }
     app.syzygy_path = syzygy_path.clone()
+    app.syzygy_tables_count = count_syzygy_tables(syzygy_path)
     let lc_all = env_or_default("LC_ALL", "")
     let lc_msg = env_or_default("LC_MESSAGES", "")
     let lang = env_or_default("LANG", "")

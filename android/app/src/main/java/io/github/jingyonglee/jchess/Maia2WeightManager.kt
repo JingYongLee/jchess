@@ -8,7 +8,7 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * On-demand SHA-256 verified weight manager for Maia-2 FP16 ONNX models (~42 MB).
+ * On-demand SHA-256 verified weight manager for Maia-2 FP16 ONNX models (~89 MB).
  * Downloads strictly on explicit user opt-in into `filesDir/weights/` using atomic temp rename.
  */
 class Maia2WeightManager(private val weightsDir: File) {
@@ -26,7 +26,7 @@ class Maia2WeightManager(private val weightsDir: File) {
             fileName = "maia2_rapid.onnx",
             url = "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx",
             expectedSha256 = "0586eb4c157f10087789d0d94c595e07bbb4063646ea70aa5bfaf48f29f94326",
-            sizeBytes = 44_040_192L,
+            sizeBytes = 93_353_873L,
         )
     }
 

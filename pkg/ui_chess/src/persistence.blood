@@ -23,6 +23,42 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
             },
         },
     }
+    let snap_tabs = Vec.with_capacity<storage.GameTabSnapshot>(std.num.min(s.game_tabs.len(), 6u64))
+    let ti = 0u64
+    let tab_lim = std.num.min(s.game_tabs.len(), 6u64)
+    while ti < tab_lim {
+        let gt = s.game_tabs[ti]
+        if ti == s.active_game_tab {
+            let live_title = if !gt.title.is_empty() {
+                gt.title.clone()
+            } else if !s.opening_name.is_empty() {
+                s.opening_name.clone()
+            } else {
+                "Game ${ti + 1u64}"
+            }
+            snap_tabs.push(storage.GameTabSnapshot {
+                title: live_title,
+                pgn: doc_pgn.clone(),
+                cursor: doc_cursor,
+                cursor_path: doc_cursor_path.clone(),
+                pinned: gt.pinned,
+            })
+        } else {
+            snap_tabs.push(storage.GameTabSnapshot {
+                title: gt.title.clone(),
+                pgn: gt.pgn.clone(),
+                cursor: gt.cursor,
+                cursor_path: gt.cursor_path.clone(),
+                pinned: gt.pinned,
+            })
+        }
+        ti = ti + 1u64
+    }
+    let snap_active_tab = if snap_tabs.is_empty() {
+        0u64
+    } else {
+        std.num.min(s.active_game_tab, snap_tabs.len() - 1u64)
+    }
     storage.SessionSnapshot {
         pgn: doc_pgn,
         cursor_node: doc_cursor,
@@ -52,6 +88,20 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
         show_last_move: s.show_last_move,
         show_legal_moves: s.show_legal_moves,
         show_move_badges: s.show_move_badges,
+        has_engine_prefs: true,
+        desk_inspector_w: s.desk_inspector_w,
+        desk_top_pane_h: s.desk_top_pane_h,
+        desk_inspector_h: s.desk_inspector_h,
+        engine_threads: s.engine_threads,
+        engine_hash_mb: s.engine_hash_mb,
+        engine_skill_level: s.engine_skill_level,
+        uci_elo_enabled: s.uci_elo_enabled,
+        uci_elo: s.uci_elo,
+        maia_elo: s.maia_elo,
+        maia_elo_oppo: s.maia_elo_oppo,
+        allow_lc0_cpu_fallback: s.allow_lc0_cpu_fallback,
+        game_tabs: snap_tabs,
+        active_game_tab: snap_active_tab,
     }
 }
 
@@ -119,6 +169,40 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.show_last_move = snap.show_last_move
     s.show_legal_moves = snap.show_legal_moves
     s.show_move_badges = snap.show_move_badges
+    s.desk_inspector_w = std.num.clamp(snap.desk_inspector_w, 360.0f32, 560.0f32)
+    s.desk_top_pane_h = std.num.clamp(snap.desk_top_pane_h, 120.0f32, 800.0f32)
+    s.desk_inspector_h = std.num.clamp(snap.desk_inspector_h, 176.0f32, 600.0f32)
+    let max_thr: u32 = if s.input_modality == InputModality.TouchMobile { 4u32 } else { 16u32 }
+    let max_hash: u32 = if s.input_modality == InputModality.TouchMobile { 128u32 } else { 2048u32 }
+    if snap.has_engine_prefs {
+        s.engine_threads = std.num.clamp(snap.engine_threads, 1u32, max_thr)
+        s.engine_hash_mb = std.num.clamp(snap.engine_hash_mb, 8u32, max_hash)
+        s.restored_engine_prefs = true
+    }
+    s.engine_skill_level = std.num.clamp(snap.engine_skill_level, 0u32, 21u32)
+    s.uci_elo_enabled = snap.uci_elo_enabled
+    s.uci_elo = std.num.clamp(snap.uci_elo, 1320u32, 3190u32)
+    s.maia_elo = std.num.clamp(snap.maia_elo, 1100u32, 1900u32)
+    s.maia_elo_oppo = std.num.clamp(snap.maia_elo_oppo, 1100u32, 1900u32)
+    s.allow_lc0_cpu_fallback = snap.allow_lc0_cpu_fallback
+    if s.input_modality == InputModality.PointerDesktop && !snap.game_tabs.is_empty() {
+        let restored_tabs = Vec.with_capacity<GameTab>(std.num.min(snap.game_tabs.len(), 6u64))
+        let ti = 0u64
+        let lim = std.num.min(snap.game_tabs.len(), 6u64)
+        while ti < lim {
+            let gt = snap.game_tabs[ti]
+            restored_tabs.push(GameTab {
+                title: if gt.title.is_empty() { "Game ${ti + 1u64}" } else { gt.title.clone() },
+                pgn: if gt.pgn.is_empty() { "*" } else { gt.pgn.clone() },
+                cursor: gt.cursor,
+                cursor_path: gt.cursor_path.clone(),
+                pinned: gt.pinned,
+            })
+            ti = ti + 1u64
+        }
+        s.game_tabs = restored_tabs
+        s.active_game_tab = std.num.min(snap.active_game_tab, s.game_tabs.len() - 1u64)
+    }
     if !snap.player_handle.is_empty() {
         s.player_handle = snap.player_handle.clone()
     }
@@ -161,6 +245,19 @@ pub fn BoardApp.apply_prefs_from_db(
         s.show_last_move = snap.show_last_move
         s.show_legal_moves = snap.show_legal_moves
         s.show_move_badges = snap.show_move_badges
+        let max_thr: u32 = if s.input_modality == InputModality.TouchMobile { 4u32 } else { 16u32 }
+        let max_hash: u32 = if s.input_modality == InputModality.TouchMobile { 128u32 } else { 2048u32 }
+        if snap.has_engine_prefs {
+            s.engine_threads = std.num.clamp(snap.engine_threads, 1u32, max_thr)
+            s.engine_hash_mb = std.num.clamp(snap.engine_hash_mb, 8u32, max_hash)
+            s.restored_engine_prefs = true
+        }
+        s.engine_skill_level = std.num.clamp(snap.engine_skill_level, 0u32, 21u32)
+        s.uci_elo_enabled = snap.uci_elo_enabled
+        s.uci_elo = std.num.clamp(snap.uci_elo, 1320u32, 3190u32)
+        s.maia_elo = std.num.clamp(snap.maia_elo, 1100u32, 1900u32)
+        s.maia_elo_oppo = std.num.clamp(snap.maia_elo_oppo, 1100u32, 1900u32)
+        s.allow_lc0_cpu_fallback = snap.allow_lc0_cpu_fallback
         if !snap.player_handle.is_empty() {
             s.player_handle = snap.player_handle.clone()
         }

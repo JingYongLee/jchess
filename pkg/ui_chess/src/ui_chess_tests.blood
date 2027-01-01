@@ -1156,11 +1156,11 @@ test "running_engine_label_download_lifecycle_and_lichess_settings_deeplink" {
     app.update(Msg.RequestMaia2Download)
     assert app.maia2_dl.is_active()
     assert app.tick_downloads(33i64)
-    assert app.apply_download_status("maia2", "DOWNLOADING|10485760|44040192|4194304|")
+    assert app.apply_download_status("maia2", "DOWNLOADING|10485760|93353873|4194304|")
     assert app.maia2_dl.is_active()
-    assert app.apply_download_status("maia2", "VERIFYING|44040192|44040192|0|")
+    assert app.apply_download_status("maia2", "VERIFYING|93353873|93353873|0|")
     assert app.maia2_dl.is_active()
-    assert app.apply_download_status("maia2", "READY|/tmp/maia2_rapid.onnx|44040192|0|")
+    assert app.apply_download_status("maia2", "READY|/tmp/maia2_rapid.onnx|93353873|0|")
     assert app.maia2_dl.is_installed()
     assert app.maia2.is_ready()
 
@@ -4809,4 +4809,69 @@ test "broadcast_slices_a_b_c_clocks_windows_and_compact_dismiss" {
     app.update(Msg.BroadcastSelectBoard { index: 0u64 })
     assert app.sheet == SheetState.Closed
     assert app.broadcast.session is BroadcastSession.LoadingBoard { .. }
+}
+
+test "desktop_scalar_prefs_and_game_tabs_snapshot_roundtrip_and_modality_firewall" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    app.desk_inspector_w = 504.0
+    app.desk_top_pane_h = 310.0
+    app.desk_inspector_h = 280.0
+    app.engine_threads = 6u32
+    app.engine_hash_mb = 512u32
+    app.engine_skill_level = 15u32
+    app.uci_elo_enabled = true
+    app.uci_elo = 2400u32
+    app.maia_elo = 1800u32
+    app.maia_elo_oppo = 1700u32
+    app.allow_lc0_cpu_fallback = true
+    app.game_tabs.clear()
+    app.game_tabs.push(GameTab { title: "Opening Prep", pgn: "1. d4 Nf6 2. c4 *", cursor: 3u64, cursor_path: "d2d4 g8f6 c2c4", pinned: true })
+    app.game_tabs.push(GameTab { title: "Endgame Study", pgn: "1. e4 e5 *", cursor: 2u64, cursor_path: "e2e4 e7e5", pinned: false })
+    app.active_game_tab = 1u64
+    assert app.import_pgn("1. e4 e5 2. Nf3 *")
+    assert app.tree.go_to(0u64)
+    assert app.tree.step_forward()
+
+    let snap = app.to_storage_snapshot()
+    assert snap.has_engine_prefs
+    assert snap.desk_inspector_w == 504.0
+    assert snap.desk_top_pane_h == 310.0
+    assert snap.desk_inspector_h == 280.0
+    assert snap.engine_threads == 6u32
+    assert snap.engine_hash_mb == 512u32
+    assert snap.engine_skill_level == 15u32
+    assert snap.uci_elo_enabled && snap.uci_elo == 2400u32
+    assert snap.maia_elo == 1800u32 && snap.maia_elo_oppo == 1700u32
+    assert snap.allow_lc0_cpu_fallback
+    assert snap.game_tabs.len() == 2u64
+    assert snap.active_game_tab == 1u64
+    assert snap.game_tabs[0u64].pinned
+
+    // Desktop restore preserves all scalar prefs and tabs
+    let desk_restored = BoardApp.new()
+    desk_restored.input_modality = InputModality.PointerDesktop
+    desk_restored.apply_storage_snapshot(snap)
+    assert desk_restored.restored_engine_prefs
+    assert desk_restored.desk_inspector_w == 504.0
+    assert desk_restored.desk_top_pane_h == 310.0
+    assert desk_restored.desk_inspector_h == 280.0
+    assert desk_restored.engine_threads == 6u32
+    assert desk_restored.engine_hash_mb == 512u32
+    assert desk_restored.engine_skill_level == 15u32
+    assert desk_restored.uci_elo_enabled && desk_restored.uci_elo == 2400u32
+    assert desk_restored.maia_elo == 1800u32 && desk_restored.maia_elo_oppo == 1700u32
+    assert desk_restored.allow_lc0_cpu_fallback
+    assert desk_restored.game_tabs.len() == 2u64
+    assert desk_restored.active_game_tab == 1u64
+    assert desk_restored.game_tabs[0u64].title == "Opening Prep" && desk_restored.game_tabs[0u64].pinned
+
+    // TouchMobile firewall: never restores Desktop game_tabs, and clamps threads/hash to mobile bounds
+    let mob_restored = BoardApp.new()
+    mob_restored.input_modality = InputModality.TouchMobile
+    mob_restored.apply_storage_snapshot(app.to_storage_snapshot())
+    assert mob_restored.game_tabs.len() == 1u64
+    assert mob_restored.game_tabs[0u64].title == "Game 1"
+    assert mob_restored.engine_threads == 4u32
+    assert mob_restored.engine_hash_mb == 128u32
 }
