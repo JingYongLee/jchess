@@ -123,6 +123,11 @@ APPSTORE_MIT_ALLOWED_APP_OBJECTS: frozenset[str] = frozenset(
 
 _LINK_MAP_OBJ_LINE_RE = re.compile(r"^\[\s*\d+\]\s+(.+)$")
 _LINK_MAP_ARCHIVE_MEMBER_RE = re.compile(r"^(.+)\(([^()]+)\)$")
+_APPSTORE_MIT_APP_OBJ_RE = re.compile(r"/jchess-appstoremit\.build/objects-normal/[^/]+/([^/]+\.o)$")
+_APPSTORE_MIT_DIRECT_PRODUCT_OBJ_RE = re.compile(r"/build/products/[^/]+/([^/]+\.o)$")
+_APPSTORE_MIT_SENTRY_TARGET_OBJ_RE = re.compile(
+    r"/(?:sentry|sentryprivate|sentrycrash|sentrycpphelper)\.build/objects-normal/[^/]+/([^/]+\.o)$"
+)
 _APPLE_TOOLCHAIN_PREFIXES: tuple[str, ...] = (
     "/applications/xcode",
     "/library/developer/",
@@ -237,17 +242,11 @@ def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
     if low.endswith(".o"):
         obj_name = Path(entry).name
         if obj_name in APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS and (
-            "/build/products/" in low
-            or "/sentry.build/" in low
-            or "/sentryprivate.build/" in low
-            or "/sentrycpphelper.build/" in low
+            _APPSTORE_MIT_DIRECT_PRODUCT_OBJ_RE.search(low) is not None
+            or _APPSTORE_MIT_SENTRY_TARGET_OBJ_RE.search(low) is not None
         ):
             return True
-        if (
-            "/objects-normal/" in low
-            and obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS
-            and ("/jchess-appstoremit.build/" in low or "/jchess.build/" in low)
-        ):
+        if obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS and _APPSTORE_MIT_APP_OBJ_RE.search(low) is not None:
             return True
     return False
 

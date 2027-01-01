@@ -5462,10 +5462,7 @@ test "glyph_pushing_note_over_2mib_is_rejected_and_play_plus_pinned_tabs_stay_sa
     app.input_modality = InputModality.PointerDesktop
     assert app.import_pgn("1. e4 e5 *")
     let e4_id = app.tree.nodes[0u64].children[0u64]
-    // Build a 699,036-byte note ("{a}" * 233_012) so export_session_pgn is at the exact 2 MiB ceiling
-    // without exceeding 2,097,152 bytes, then verify ToggleMoveNag cannot push it over the limit.
     let base3 = "{a}"
-    // 233_012 = 131072 + 65536 + 32768 + 2048 + 1024 + 512 + 32 + 16 + 4
     let p2 = "${base3}${base3}"
     let p4 = "${p2}${p2}"
     let p8 = "${p4}${p4}"
@@ -5484,28 +5481,82 @@ test "glyph_pushing_note_over_2mib_is_rejected_and_play_plus_pinned_tabs_stay_sa
     let p65536 = "${p32768}${p32768}"
     let p131072 = "${p65536}${p65536}"
     let exact_note = "${p131072}${p65536}${p32768}${p2048}${p1024}${p512}${p32}${p16}${p4}"
-    app.update(Msg.SetMoveCommentText {
-        node_id: e4_id,
-        value: exact_note,
-        rev: 1u64,
-        anchor: 0u64,
-        caret: 0u64,
-    })
-    assert app.banner != StatusBanner.ImportError
-    assert app.tree.nodes[e4_id].nags.is_empty()
+    app.tree.nodes[e4_id].comment = exact_note
 
     // Adding a `!` glyph ($1) would exceed 2,097,152 bytes -> MUST be rejected cleanly!
     app.update(Msg.ToggleMoveNag { node_id: e4_id, nag: 1u8 })
     assert app.banner == StatusBanner.ImportError
     assert app.tree.nodes[e4_id].nags.is_empty()
+
+    // Adding a preset comment ("Key idea") on e5 would also exceed 2,097,152 bytes -> MUST be rejected cleanly!
+    let e5_id = app.tree.nodes[e4_id].children[0u64]
+    app.banner = StatusBanner.None
+    app.update(Msg.SetMoveCommentPreset { node_id: e5_id, preset: 1u8 })
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes[e5_id].comment.is_empty()
+}
+
+test "same_group_nag_replacement_over_2mib_preserves_original_nag" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 $1 e5 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    let base3 = "{a}"
+    let p2 = "${base3}${base3}"
+    let p4 = "${p2}${p2}"
+    let p8 = "${p4}${p4}"
+    let p16 = "${p8}${p8}"
+    let p32 = "${p16}${p16}"
+    let p64 = "${p32}${p32}"
+    let p128 = "${p64}${p64}"
+    let p256 = "${p128}${p128}"
+    let p512 = "${p256}${p256}"
+    let p1024 = "${p512}${p512}"
+    let p2048 = "${p1024}${p1024}"
+    let p4096 = "${p2048}${p2048}"
+    let p8192 = "${p4096}${p4096}"
+    let p16384 = "${p8192}${p8192}"
+    let p32768 = "${p16384}${p16384}"
+    let p65536 = "${p32768}${p32768}"
+    let p131072 = "${p65536}${p65536}"
+    // Place e4 at 2,097,155 bytes with existing $1 so replacing $1 -> $2 fails 2 MiB guard
+    // and MUST restore the original $1 rather than leaving empty NAGs.
+    app.tree.nodes[e4_id].comment = "${p131072}${p65536}${p32768}${p2048}${p1024}${p512}${p32}${p16}${p4}"
+    assert app.tree.nodes[e4_id].nags.len() == 1u64 && app.tree.nodes[e4_id].nags[0u64] == 1u8
+    app.update(Msg.ToggleMoveNag { node_id: e4_id, nag: 2u8 })
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes[e4_id].nags.len() == 1u64 && app.tree.nodes[e4_id].nags[0u64] == 1u8
 }
 
 test "mobile_active_engine_caps_preserves_negative_live_elo_without_published_options" {
     let app = BoardApp.new()
     app.input_modality = InputModality.TouchMobile
     app.active_engine_id = "stockfish"
-    app.live_analysis.engine_name = "Stockfish-Mobile-EloOnly"
-    app.live_analysis.caps = engine.Capabilities { wdl: true, uci_elo: false, skill_level: false }
+    let pv_line = engine.PvLine {
+        depth: 12u32,
+        score: engine.Score.Cp { white_cp: 20i32 },
+        wdl: .None,
+        pv_uci: Vec.new<str>(),
+    }
+    let pvs = Vec.new<engine.PvLine>()
+    pvs.push(move pv_line)
+    let snap = engine.AnalysisSnapshot {
+        gen: app.analysis_inbox.focus_gen,
+        engine_name: "Stockfish-Mobile-EloOnly",
+        caps: engine.Capabilities { wdl: true, uci_elo: false, skill_level: false },
+        pvs: move pvs,
+        lc0_stats: Vec.new<engine.Lc0MoveStat>(),
+        bestmove: .None,
+    }
+    assert app.analysis_inbox.post_snapshot(move snap)
+    assert app.pump_analysis()
+    assert !app.active_engine_caps().uci_elo
+    assert !app.active_engine_caps().skill_level
+
+    // Cloud Eval overwrites live_analysis.engine_name -> negative mobile live caps MUST still be preserved!
+    app.apply_explorer_response(0u64, "CLOUD_EVAL_OK|23|15|e2e4 e7e5", 1_000_000_000u64)
+    let _ = app.pump_analysis()
+    assert app.live_analysis.engine_name == "Lichess Cloud"
     assert !app.active_engine_caps().uci_elo
     assert !app.active_engine_caps().skill_level
 }

@@ -797,6 +797,8 @@ pub struct BoardApp {
     pub dev_alerts: DevAlertState = DevAlertState {}
     pub live_uci_options: Vec<engine.UciOption> = Vec.new<engine.UciOption>()
     pub live_uci_options_engine_id: str = ""
+    pub live_local_caps: engine.Capabilities = engine.Capabilities {}
+    pub live_local_caps_engine_id: str = ""
     pub custom_option_overrides: Vec<storage.CustomOptionOverrideRow> = Vec.new<storage.CustomOptionOverrideRow>()
     pub uci_opt_expanded: bool = false
     pub uci_opt_filter: str = ""
@@ -973,6 +975,7 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
     let base = engine.capabilities_for_id(s.active_engine_id)
     let live = s.live_analysis.caps
     let has_live_opts = !s.live_uci_options_engine_id.is_empty() && s.live_uci_options_engine_id == s.active_engine_id
+    let has_live_local_caps = !s.live_local_caps_engine_id.is_empty() && s.live_local_caps_engine_id == s.active_engine_id
     let has_live_local_snap = !s.live_analysis.engine_name.is_empty() && s.live_analysis.engine_name != "Lichess Cloud"
     let live_sc = if has_live_opts {
         engine.strength_controls_for(s.live_uci_options.view_of())
@@ -985,6 +988,8 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
         verbose_move_stats: base.verbose_move_stats || live.verbose_move_stats,
         skill_level: if has_live_opts {
             !live_sc.skill_option_name.is_empty()
+        } else if has_live_local_caps {
+            s.live_local_caps.skill_level
         } else if has_live_local_snap {
             live.skill_level
         } else {
@@ -992,6 +997,8 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
         },
         uci_elo: if has_live_opts {
             live_sc.uci_limit_strength && live_sc.uci_elo
+        } else if has_live_local_caps {
+            s.live_local_caps.uci_elo
         } else if has_live_local_snap {
             live.uci_elo
         } else {
@@ -3512,8 +3519,10 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         let tc = s.play_draft.tc
         let bm_code = tc.bonus_mode.code()
         let hdl = s.safe_player_handle()
+        if !s.stash_doc_for_play() {
+            return
+        }
         s.push_effect(HostEffect.BleCommand { cmd: "READY:${match_id}|${host_side_s}|${var_s}|${hdl}|${tc.base_ms}|${tc.bonus_ms}|${bm_code}" })
-        s.stash_doc_for_play()
         s.play.opponent = PlayOpponent.BluetoothPeer
         s.play.side_choice = s.play_draft.side_choice
         s.play.tc = tc
@@ -3539,7 +3548,6 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.play.clock = ClockState.for_tc(s.play.tc)
         s.play.clock_history.clear()
         s.flipped = !host_is_white
-        s.stash_doc_for_play()
     s.chess960 = s.play_draft.chess960
         s.new_game_960_num = s.play_draft.chess960_num
         s.tree = if s.chess960 { chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num)) } else { chess.MoveTree.startpos() }
@@ -3571,7 +3579,9 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             s.play.custom_bonus_sec = (inc_ms / 1000i64).to_u32()
         }
         let guest_is_white = host_side_s == "black"
-        s.stash_doc_for_play()
+        if !s.stash_doc_for_play() {
+            return
+        }
         s.play.opponent = PlayOpponent.BluetoothPeer
         s.play.human_side = if guest_is_white { chess.Side.White } else { chess.Side.Black }
         s.play.mode = AppMode.Playing
@@ -3645,7 +3655,9 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
     } else if payload.starts_with("BLE_START|") {
         let side_s = payload.replace("BLE_START|", "")
         let role = if side_s == "black" { BleRole.Guest } else { BleRole.Host }
-        s.stash_doc_for_play()
+        if !s.stash_doc_for_play() {
+            return
+        }
         s.play.opponent = PlayOpponent.BluetoothPeer
         s.play.human_side = if side_s == "black" { chess.Side.Black } else { chess.Side.White }
         s.play.mode = AppMode.Playing
@@ -3946,6 +3958,10 @@ pub fn BoardApp.refresh_pv_cache(mut s: BoardApp) {
 pub fn BoardApp.pump_analysis(mut s: BoardApp) -> bool {
     let pos = s.current_position()
     let updated = s.analysis_inbox.drain_frame(pos, mut s.live_analysis)
+    if updated && !s.live_analysis.engine_name.is_empty() && s.live_analysis.engine_name != "Lichess Cloud" {
+        s.live_local_caps_engine_id = s.active_engine_id.clone()
+        s.live_local_caps = s.live_analysis.caps
+    }
     if updated && !s.live_analysis.pvs.is_empty() {
         let pv_sans = Vec.with_capacity<str>(s.live_analysis.pvs.len())
         let psi = 0u64
@@ -5135,12 +5151,21 @@ priv fn BoardApp.restore_tree_cursor(mut s: BoardApp, cursor_path: str, cursor: 
 
 /// Stashes the user's durable analysis document before entering a transient broadcast board session.
 /// Captures the user's durable Analysis document once on Analysis -> Play entry (idempotent across rematches).
-pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) {
+pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) -> bool {
     if s.play_stashed_doc.is_some() {
-        return
+        return true
     }
     if s.broadcast.is_active() {
         s.detach_broadcast_session(true)
+        if s.broadcast.stashed_doc.is_some() {
+            // Broadcast stash failed to restore; keep it intact and abort Play entry.
+            return false
+        }
+    }
+    let pgn = export_session_pgn(s.tree, s.pgn_headers, "*")
+    if pgn.len() > 2_097_152u64 {
+        s.banner = StatusBanner.ImportError
+        return false
     }
     let tab_title = if s.active_game_tab < s.game_tabs.len() {
         s.game_tabs[s.active_game_tab].title.clone()
@@ -5150,7 +5175,7 @@ pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) {
         "Game 1"
     }
     s.play_stashed_doc = .Some(StashedDocument {
-        pgn: export_session_pgn(s.tree, s.pgn_headers, "*"),
+        pgn,
         cursor: s.tree.cursor,
         cursor_path: s.tree.cursor_path_uci(),
         active_tab: s.active_tab,
@@ -5161,6 +5186,7 @@ pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) {
         active_game_tab: s.active_game_tab,
         title: tab_title,
     })
+    true
 }
 
 /// Restores the stashed pre-play Analysis document on Play -> Leave (ongoing or post-game).
@@ -5201,12 +5227,17 @@ pub fn BoardApp.restore_play_stashed_doc(mut s: BoardApp) {
     }
 }
 
-pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
+pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) -> bool {
     if s.broadcast.stashed_doc.is_some() {
-        return
+        return true
+    }
+    let pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+    if pgn.len() > 2_097_152u64 {
+        s.banner = StatusBanner.ImportError
+        return false
     }
     s.broadcast.stashed_doc = .Some(StashedDocument {
-        pgn: export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+        pgn,
         cursor: s.tree.cursor,
         cursor_path: s.tree.cursor_path_uci(),
         active_tab: s.active_tab,
@@ -5215,6 +5246,7 @@ pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
         storage_dirty: s.storage_dirty,
         cursor_dirty: s.cursor_dirty,
     })
+    true
 }
 
 priv fn map_get_or(m: Map<str, str>, key: str, fallback: str) -> str {
@@ -5355,9 +5387,13 @@ pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
     s.broadcast.session_epoch = s.broadcast.session_epoch + 1u64
     let stash = std.mem.replace(mut s.broadcast.stashed_doc, .None)
     if restore_stash && was_active {
-        if stash is .Some(doc) {
+        if move stash is .Some(doc) {
             if !doc.pgn.is_empty() {
-                let _ = s.import_session_pgn(doc.pgn)
+                if !s.import_session_pgn(doc.pgn.clone()) {
+                    s.broadcast.stashed_doc = .Some(move doc)
+                    s.banner = StatusBanner.ImportError
+                    return
+                }
             } else {
                 s.tree = chess.MoveTree.startpos()
                 s.pgn_headers = Map.new<str, str>()
@@ -5393,7 +5429,9 @@ pub fn BoardApp.enter_broadcast_board(mut s: BoardApp, round_id: str, board_id: 
             round_name: "",
         }
     }
-    s.stash_doc_for_broadcast()
+    if !s.stash_doc_for_broadcast() {
+        return s.broadcast.next_req(BroadcastReqKind.BoardPgn, round_id, board_id)
+    }
     // Snapshot active-board player/clock metadata independently of `s.broadcast.boards`
     let found_meta: Option<BroadcastActiveMeta> = .None
     for brd in s.broadcast.boards {
@@ -7158,12 +7196,8 @@ priv fn BoardApp.apply_external_uci_move_with_clocks(mut s: BoardApp, uci: str, 
 }
 
 priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
-    if s.play_stashed_doc.is_none() {
-        let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, "*")
-        if probe_pgn.len() > 2_097_152u64 {
-            s.banner = StatusBanner.ImportError
-            return
-        }
+    if !s.stash_doc_for_play() {
+        return
     }
     s.detach_transient_sessions(true)
     s.play.opponent = s.play_draft.opponent
@@ -7210,7 +7244,7 @@ priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
         },
         _ => {},
     }
-    s.stash_doc_for_play()
+    let _ = s.stash_doc_for_play()
     s.chess960 = s.play_draft.chess960
     s.new_game_960_num = s.play_draft.chess960_num
     s.tree = if s.chess960 {
@@ -7728,6 +7762,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.clear_node_evals()
                     s.live_uci_options.clear()
                     s.live_uci_options_engine_id = ""
+                    s.live_local_caps_engine_id = ""
                 }
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
@@ -8265,14 +8300,20 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.ToggleMoveNag { node_id, nag } => {
-            s.tree.toggle_nag(node_id, nag)
-            let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-            if probe_pgn.len() > 2_097_152u64 {
+            if node_id < s.tree.nodes.len() {
+                let prev_nags = Vec.with_capacity<u8>(s.tree.nodes[node_id].nags.len())
+                for g in s.tree.nodes[node_id].nags {
+                    prev_nags.push(g)
+                }
                 s.tree.toggle_nag(node_id, nag)
-                s.banner = StatusBanner.ImportError
-                return
+                let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                if probe_pgn.len() > 2_097_152u64 {
+                    s.tree.nodes[node_id].nags = move prev_nags
+                    s.banner = StatusBanner.ImportError
+                    return
+                }
+                s.storage_dirty = true
             }
-            s.storage_dirty = true
         },
         Msg.SetMoveCommentPreset { node_id, preset } => {
             if node_id < s.tree.nodes.len() {
@@ -8291,7 +8332,14 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 } else {
                     ""
                 }
+                let prev = s.tree.nodes[node_id].comment.clone()
                 s.tree.nodes[node_id].comment = txt.clone()
+                let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                if probe_pgn.len() > 2_097_152u64 {
+                    s.tree.nodes[node_id].comment = prev
+                    s.banner = StatusBanner.ImportError
+                    return
+                }
                 let clen = txt.len()
                 s.note_edit_node_id = node_id
                 s.note_edit_rev = s.note_edit_rev + 1u64
@@ -10245,7 +10293,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.push_effect(HostEffect.ClearActiveMatch)
                     return
                 }
-                s.stash_doc_for_play()
+                if !s.stash_doc_for_play() {
+                    return
+                }
                 s.tree = tree
                 s.chess960 = am.resume_data == "960"
                 s.new_game_960_num = am.chess960_num

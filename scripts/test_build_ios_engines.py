@@ -162,8 +162,9 @@ class BuildIosEnginesTests(unittest.TestCase):
                 "[  5] /build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/JChess-AppStoreMit.build/Objects-normal/arm64/JChessApp.o\n"
                 "[  6] /build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos/Sentry.o\n"
                 "[  7] /build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos/SentryCppHelper.o\n"
-                "[  8] /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/Metal.framework/Metal.tbd\n"
-                "[  9] /Applications/Xcode_16.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a(addtf3.c.o)\n"
+                "[  8] /build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/Sentry.build/Release-iphoneos/SentryCrash.build/Objects-normal/arm64/SentryCrash.o\n"
+                "[  9] /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/Metal.framework/Metal.tbd\n"
+                "[ 10] /Applications/Xcode_16.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a(addtf3.c.o)\n"
                 "# Sections:\n",
                 encoding="utf-8",
             )
@@ -213,6 +214,11 @@ class BuildIosEnginesTests(unittest.TestCase):
                 "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/OtherEngine.build/Release-iphoneos/OtherEngine.build/Objects-normal/arm64/SentryCppHelper.o",
                 "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/OtherEngine.build/Release-iphoneos/OtherEngine.build/Objects-normal/arm64/master.o",
                 "/build/Products/Release-iphoneos/otheronnxruntime.framework/onnxruntime(search.o)",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/JChess-SideloadFull.build/Objects-normal/arm64/master.o",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/JChess-SideloadFull.build/Objects-normal/arm64/EngineSupervisor.o",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/OtherEngine.build/Objects-normal/arm64/master.o",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/Sentry.build/Release-iphoneos/OtherEngine.build/Objects-normal/arm64/SentryCppHelper.o",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos/OtherEngine.framework/SentryCppHelper.o",
             ):
                 sentry_spoof_map = Path(td) / "sentry_spoof.map"
                 sentry_spoof_map.write_text(
