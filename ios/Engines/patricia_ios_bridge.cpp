@@ -528,9 +528,9 @@ static void uci_loop_main() {
                 thread_info->max_time = INT32_MAX / 2;
                 thread_info->opt_time = INT32_MAX / 2;
             } else if (!fixed_movetime) {
-                time_ms = std::max(2, time_ms - thread_data.move_overhead);
-                thread_info->max_time = time_ms * 8 / 10;
-                thread_info->opt_time = (time_ms / 20 + inc_ms) * 6 / 10;
+                int64_t safe_time = std::max<int64_t>(2, static_cast<int64_t>(time_ms) - thread_data.move_overhead);
+                thread_info->max_time = static_cast<int>(std::min<int64_t>(INT32_MAX / 2, (safe_time * 8) / 10));
+                thread_info->opt_time = static_cast<int>(std::min<int64_t>(INT32_MAX / 2, ((safe_time / 20) + inc_ms) * 6 / 10));
             }
             launch_search_thread(position, *thread_info, search_thr);
         }
