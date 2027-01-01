@@ -242,14 +242,39 @@ class VrtArchiveTests(unittest.TestCase):
             base = Path(td)
             r1 = _make_review_site(base / "review")
             arch = base / "archive"
-            overhead = assemble_pages.measure_shell_overhead_bytes(r1)
+            # Minimal Zola-style docs_dist fixture (including root index.html which MUST be ignored)
+            docs_dist = base / "docs_dist"
+            (docs_dist / "docs").mkdir(parents=True)
+            (docs_dist / "changelog").mkdir(parents=True)
+            (docs_dist / "docs-assets").mkdir(parents=True)
+            (docs_dist / "index.html").write_text("SHOULD_NOT_OVERWRITE_LANDING", encoding="utf-8")
+            (docs_dist / "docs" / "index.html").write_text("<html><body><h1>Docs</h1></body></html>", encoding="utf-8")
+            (docs_dist / "changelog" / "index.html").write_text("<html><body><h1>Changelog</h1></body></html>", encoding="utf-8")
+            (docs_dist / "docs-assets" / "docs.css").write_text("body{}\n", encoding="utf-8")
+            (docs_dist / "search_index.en.json").write_text(
+                json.dumps(
+                    [
+                        {"url": "https://jingyonglee.github.io/jchess/docs/install/", "title": "Install"},
+                        {"url": "https://jingyonglee.github.io/jchess/", "title": "RootIgnored"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            overhead = assemble_pages.measure_shell_overhead_bytes(r1, docs_dist)
             self.assertGreater(overhead, 100_000)
             e1, m1 = vrt_archive.ingest_ui_review_site(
                 r1, arch, kind="main", commit="9" * 40, captured_at="2027-01-01T10:00:00Z", run_id=1, run_attempt=1
             )
             vrt_archive.merge_and_prune_archive(arch, [], {}, e1, m1, overhead_bytes=overhead)
-            total = assemble_pages.assemble_site(base / "_site", archive_dir=arch, review_dir=r1, require_installer=True)
+            site_out = base / "_site"
+            total = assemble_pages.assemble_site(
+                site_out, archive_dir=arch, review_dir=r1, docs_dist=docs_dist, require_installer=True
+            )
             self.assertGreaterEqual(total, overhead)
+            self.assertNotIn("SHOULD_NOT_OVERWRITE_LANDING", (site_out / "index.html").read_text(encoding="utf-8"))
+            filtered_idx = json.loads((site_out / "docs-assets" / "search_index.en.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(filtered_idx), 1)
+            self.assertEqual(filtered_idx[0]["title"], "Install")
 
 
 if __name__ == "__main__":

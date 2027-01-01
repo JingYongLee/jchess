@@ -19,6 +19,7 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from html.parser import HTMLParser
@@ -27,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MAX_SITE_BYTES = 786_432_000  # 750 MiB
 CLIENT_VRT_ROUTES = {"diff", "screens", "components", "platforms", "foundations"}
+ALLOWED_DOCS_DIRS = ("docs", "changelog", "docs-assets")
 
 
 class _HtmlLinkCollector(HTMLParser):
@@ -82,8 +84,22 @@ def _validate_installer(path: Path) -> None:
         raise ValueError(f"{path}: must start with #!/bin/sh")
 
 
-def measure_shell_overhead_bytes(review_dir: Path | None = None) -> int:
-    """Measure exact byte size of static shell assets + installer + optional latest metadata."""
+def _filter_search_index_bytes(src: Path) -> bytes:
+    """Filter Zola fuse_json search index to published /docs/ and /changelog/ entries only."""
+    data = json.loads(src.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError(f"expected JSON array in {src}")
+    kept = [
+        item
+        for item in data
+        if isinstance(item, dict)
+        and ("/docs/" in str(item.get("url", "")) or "/changelog/" in str(item.get("url", "")))
+    ]
+    return (json.dumps(kept, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def measure_shell_overhead_bytes(review_dir: Path | None = None, docs_dist: Path | None = None) -> int:
+    """Measure exact byte size of static shell assets + installer + optional latest metadata + docs."""
     total = 0
     files: list[Path] = [
         ROOT / "site" / "index.html",
@@ -102,6 +118,14 @@ def measure_shell_overhead_bytes(review_dir: Path | None = None) -> int:
             cand = review_dir / rel
             if cand.is_file():
                 files.append(cand)
+    if docs_dist is not None and docs_dist.is_dir():
+        for sub in ALLOWED_DOCS_DIRS:
+            sub_dir = docs_dist / sub
+            if sub_dir.is_dir():
+                files.extend(p for p in sub_dir.rglob("*") if p.is_file() and not p.is_symlink())
+        for idx_file in sorted(docs_dist.glob("search_index.*.json")):
+            if idx_file.is_file() and not idx_file.is_symlink():
+                total += len(_filter_search_index_bytes(idx_file))
     for f in files:
         if f.is_file():
             total += f.stat().st_size
@@ -167,6 +191,7 @@ def assemble_site(
     *,
     archive_dir: Path | None = None,
     review_dir: Path | None = None,
+    docs_dist: Path | None = None,
     require_installer: bool = False,
     max_site_bytes: int = MAX_SITE_BYTES,
 ) -> int:
@@ -209,6 +234,21 @@ def assemble_site(
             if src.is_file():
                 _copy_file(src, out_dir / "vrt" / "latest" / rel)
 
+    # 6. Optional Zola docs & changelog dist (strictly allowlisted subtrees ONLY; never touches /, /vrt/, /install.sh, /assets/)
+    if docs_dist is not None:
+        if not docs_dist.is_dir():
+            raise ValueError(f"docs_dist directory missing: {docs_dist}")
+        for sub in ALLOWED_DOCS_DIRS:
+            sub_dir = docs_dist / sub
+            if sub_dir.is_dir():
+                _copy_dir_files(sub_dir, out_dir / sub)
+        for idx_file in sorted(docs_dist.glob("search_index.*.json")):
+            if idx_file.is_symlink() or not idx_file.is_file():
+                raise ValueError(f"unsafe search index file: {idx_file}")
+            dst_idx = out_dir / "docs-assets" / idx_file.name
+            dst_idx.parent.mkdir(parents=True, exist_ok=True)
+            dst_idx.write_bytes(_filter_search_index_bytes(idx_file))
+
     total_bytes = validate_assembled_site(out_dir, max_site_bytes=max_site_bytes)
     return total_bytes
 
@@ -218,13 +258,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out", type=Path, default=None, help="Output _site directory")
     parser.add_argument("--archive-dir", type=Path, default=None, help="Data-only VRT archive directory")
     parser.add_argument("--review-dir", type=Path, default=None, help="Optional ui-review-site dir for vrt/latest metadata")
+    parser.add_argument("--docs-dist", type=Path, default=None, help="Optional Zola build output directory (mounts docs/, changelog/, docs-assets/)")
     parser.add_argument("--require-installer", action="store_true")
-    parser.add_argument("--measure-overhead", action="store_true", help="Print measured static shell + latest overhead bytes and exit")
+    parser.add_argument("--measure-overhead", action="store_true", help="Print measured static shell + latest + docs overhead bytes and exit")
     parser.add_argument("--max-site-bytes", type=int, default=MAX_SITE_BYTES)
     args = parser.parse_args(argv[1:])
 
     if args.measure_overhead:
-        print(measure_shell_overhead_bytes(args.review_dir))
+        print(measure_shell_overhead_bytes(args.review_dir, args.docs_dist))
         return 0
 
     if args.out is None:
@@ -234,6 +275,7 @@ def main(argv: list[str]) -> int:
         args.out,
         archive_dir=args.archive_dir,
         review_dir=args.review_dir,
+        docs_dist=args.docs_dist,
         require_installer=args.require_installer,
         max_site_bytes=args.max_site_bytes,
     )

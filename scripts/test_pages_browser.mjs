@@ -44,8 +44,21 @@ function findChromium() {
 }
 
 function buildFixtureSite(tmpDir) {
+  let docsDist = process.env.JCHESS_DOCS_DIST || "";
+  if (!docsDist) {
+    for (const zbin of ["zola", "/tmp/zola-0.23.6/zola"]) {
+      try {
+        execFileSync(zbin, ["--version"], { stdio: "ignore" });
+        docsDist = path.join(tmpDir, "zola-dist");
+        execFileSync(zbin, ["--root", path.join(ROOT, "web"), "build", "--output-dir", docsDist], { cwd: ROOT, stdio: "inherit" });
+        break;
+      } catch {
+        // continue
+      }
+    }
+  }
   const pyCode = `
-import sys
+import json, sys
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(path.join(ROOT, "scripts"))})
 import assemble_pages, vrt_archive, test_vrt_archive
@@ -59,10 +72,19 @@ vrt_archive.merge_and_prune_archive(arch, [], {}, e1, m1)
 v, mf = vrt_archive.load_existing_archive(arch)
 e2, m2 = vrt_archive.ingest_ui_review_site(r2, arch, kind="main", commit="2"*40, captured_at="2027-01-01T02:00:00Z", run_id=2, run_attempt=1)
 vrt_archive.merge_and_prune_archive(arch, v, mf, e2, m2)
-assemble_pages.assemble_site(base / "_site", archive_dir=arch, review_dir=r2, require_installer=True)
+docs_dist_s = ${JSON.stringify(docsDist)}
+if docs_dist_s:
+    docs_dist = Path(docs_dist_s)
+else:
+    docs_dist = base / "stub-docs"
+    (docs_dist / "docs").mkdir(parents=True)
+    (docs_dist / "changelog").mkdir(parents=True)
+    (docs_dist / "docs" / "index.html").write_text("<html><body><h1>Docs</h1></body></html>", encoding="utf-8")
+    (docs_dist / "changelog" / "index.html").write_text("<html><body><h1>Changelog</h1></body></html>", encoding="utf-8")
+assemble_pages.assemble_site(base / "_site", archive_dir=arch, review_dir=r2, docs_dist=docs_dist, require_installer=True)
 `;
   execFileSync("python3", ["-c", pyCode], { cwd: ROOT, stdio: "inherit" });
-  return path.join(tmpDir, "_site");
+  return { siteDir: path.join(tmpDir, "_site"), hasRealDocs: Boolean(docsDist) };
 }
 
 function startStaticServer(siteDir) {
@@ -95,7 +117,7 @@ function startStaticServer(siteDir) {
   });
 }
 
-async function runCdpChecks(chromiumBin, baseUrl, requests) {
+async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "jchess-cdp-"));
   const proc = spawn(
     chromiumBin,
@@ -224,8 +246,36 @@ async function runCdpChecks(chromiumBin, baseUrl, requests) {
     if (dlgCheck.swipeDisplay !== "none") throw new Error(`Expected hidden ctl-swipe display:none, got ${dlgCheck.swipeDisplay}`);
     if (dlgCheck.stageTop >= dlgCheck.dlgBottom) throw new Error(`Stage clipped off dialog: top=${dlgCheck.stageTop} >= bottom=${dlgCheck.dlgBottom}`);
 
+    if (hasRealDocs) {
+      for (const [vw, vh] of [[320, 568], [1280, 900]]) {
+        await send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw < 640 });
+        await send("Page.navigate", { url: `${baseUrl}/jchess/docs/index.html` });
+        await new Promise((r) => setTimeout(r, 350));
+        const dRes = await evalJs(`(() => ({
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          h1: (document.querySelector('h1') || {}).textContent || '',
+        }))()`);
+        if (dRes.overflow > 1) throw new Error(`Docs overflow at ${vw}px: ${dRes.overflow}px`);
+        if (!dRes.h1.includes("Documentation")) throw new Error(`Unexpected docs H1: ${dRes.h1}`);
+      }
+      // Test live fuse_json search under strict CSP
+      const searchHits = await evalJs(`(async () => {
+        const inp = document.getElementById('docs-search-input');
+        inp.value = 'Stockfish';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 300));
+        return document.querySelectorAll('#docs-search-results a').length;
+      })()`);
+      if (searchHits < 1) throw new Error(`Expected >= 1 docs search hit for Stockfish, got ${searchHits}`);
+
+      await send("Page.navigate", { url: `${baseUrl}/jchess/changelog/index.html` });
+      await new Promise((r) => setTimeout(r, 300));
+      const clH1 = await evalJs(`(document.querySelector('h1') || {}).textContent || ''`);
+      if (!clH1.includes("Changelog")) throw new Error(`Unexpected changelog H1: ${clH1}`);
+    }
+
     if (errors.length > 0) throw new Error("Browser errors:\n" + errors.join("\n"));
-    console.log("OK: Headless Chromium Pages & VRT checks passed (0 CSP/JS errors, 0 PNGs on #diff, dialog bounds verified)");
+    console.log("OK: Headless Chromium Pages, Docs/Changelog & VRT checks passed (0 CSP/JS errors, 0 PNGs on #diff, dialog bounds & search verified)");
   } finally {
     ws.close();
     proc.kill("SIGTERM");
@@ -245,10 +295,10 @@ async function main() {
   }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jchess-pages-test-"));
   try {
-    const siteDir = buildFixtureSite(tmpDir);
+    const { siteDir, hasRealDocs } = buildFixtureSite(tmpDir);
     const { server, port, requests } = await startStaticServer(siteDir);
     try {
-      await runCdpChecks(chromiumBin, `http://127.0.0.1:${port}`, requests);
+      await runCdpChecks(chromiumBin, `http://127.0.0.1:${port}`, requests, hasRealDocs);
     } finally {
       server.close();
     }

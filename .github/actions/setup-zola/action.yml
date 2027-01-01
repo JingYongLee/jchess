@@ -1,0 +1,47 @@
+name: "Setup Zola"
+description: "Download, SHA-256 verify, cache, and install pinned Zola static site generator (Linux x86_64 musl)"
+inputs:
+  version:
+    description: "Zola release version (e.g. 0.23.6)"
+    required: false
+    default: "0.23.6"
+  sha256:
+    description: "Expected SHA-256 checksum for zola-v<version>-x86_64-unknown-linux-musl.tar.gz"
+    required: false
+    default: "7d77a4220a4f699cba2fc0e0c7859f780e887e269159ad4fab90e11ea16c906f"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cache compressed Zola release tarball
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.zola-cache
+        key: zola-tgz-linux-x86_64-${{ inputs.version }}-${{ inputs.sha256 }}
+
+    - name: Verify tarball SHA-256 & install Zola
+      shell: bash
+      env:
+        ZOLA_VERSION: ${{ inputs.version }}
+        ZOLA_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.zola-cache" "$HOME/.zola-bin"
+        TGZ="$HOME/.zola-cache/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+        if [ -f "$TGZ" ]; then
+          if ! printf '%s  %s\n' "$ZOLA_SHA256" "$TGZ" | sha256sum -c -; then
+            rm -f "$TGZ"
+          fi
+        fi
+        if [ ! -f "$TGZ" ]; then
+          URL="https://github.com/getzola/zola/releases/download/v${ZOLA_VERSION}/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          TMP_TGZ="$(mktemp "${TMPDIR:-/tmp}/zola.XXXXXX.tar.gz")"
+          trap 'rm -f "$TMP_TGZ"' EXIT
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 180 -fsSL "$URL" -o "$TMP_TGZ"
+          printf '%s  %s\n' "$ZOLA_SHA256" "$TMP_TGZ" | sha256sum -c -
+          mv "$TMP_TGZ" "$TGZ"
+          trap - EXIT
+        fi
+        tar -xzf "$TGZ" -C "$HOME/.zola-bin"
+        test -x "$HOME/.zola-bin/zola"
+        echo "$HOME/.zola-bin" >> "$GITHUB_PATH"

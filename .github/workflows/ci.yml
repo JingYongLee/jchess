@@ -604,8 +604,32 @@ jobs:
           path: vrt-out/android-fold/
           retention-days: 14
 
+  build-docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Zola (SHA-256 verified)
+        uses: ./.github/actions/setup-zola
+
+      - name: Build Zola docs & changelog portal
+        run: zola --root web build --output-dir build/docs-dist
+
+      - name: Upload built docs artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-site
+          path: build/docs-dist/
+          retention-days: 14
+          if-no-files-found: error
+
   assemble-pages:
-    needs: [ui-review]
+    needs: [ui-review, build-docs]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -623,6 +647,12 @@ jobs:
           name: ui-review-site
           path: review-in
 
+      - name: Download built Zola docs & changelog portal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-site
+          path: docs-dist
+
       - name: Restore prior deployed VRT archive checkpoint and ingest latest snapshot
         env:
           GH_TOKEN: ${{ github.token }}
@@ -633,7 +663,7 @@ jobs:
         run: |
           set -euo pipefail
           CAPTURED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          OVERHEAD_BYTES="$(python3 scripts/assemble_pages.py --measure-overhead --review-dir review-in)"
+          OVERHEAD_BYTES="$(python3 scripts/assemble_pages.py --measure-overhead --review-dir review-in --docs-dist docs-dist)"
           python3 scripts/vrt_archive.py restore \
             --repo "${REPO}" \
             --dest vrt-archive \
@@ -664,6 +694,7 @@ jobs:
             --out _site \
             --archive-dir vrt-archive \
             --review-dir review-in \
+            --docs-dist docs-dist \
             --require-installer
 
       - name: Upload Pages artifact
