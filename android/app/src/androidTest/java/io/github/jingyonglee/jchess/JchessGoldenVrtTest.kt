@@ -75,8 +75,9 @@ class JchessGoldenVrtTest {
                     parseGen(line) >= minGen
             }
             if (hit != null) {
-                // Allow SwiftShader software Vulkan (~4-4.5s Qsri fence on CI) + SurfaceFlinger to latch the buffer
-                Thread.sleep(5_000L)
+                // Allow SwiftShader software Vulkan + SurfaceFlinger to finish rasterizing & latch the buffer.
+                // Sheet frames (backdrop blur + scrim) need extra software-Vulkan pipeline/raster settle time on CI.
+                Thread.sleep(if (expectSheetOpen) 8_000L else 5_500L)
                 return parseGen(hit)
             }
             Thread.sleep(250L)
@@ -132,7 +133,8 @@ class JchessGoldenVrtTest {
         val g3 = launchPreset("g03", "menu_sheet", expectSheetOpen = true, minGen = lastGen + 1L)
         capture("03_menu_sheet")
         device.click(device.displayWidth / 2, 140)
-        lastGen = waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 15_000L)
+        lastGen = waitForVrtFrame("g03", "menu_sheet", expectSheetOpen = false, minGen = g3 + 1L, timeoutMs = 20_000L)
+        Thread.sleep(1_000L)
 
         // 4. Portrait Settings Dark
         lastGen = launchPreset("g04", "settings_dark", expectSheetOpen = true, minGen = lastGen + 1L)
