@@ -68,12 +68,20 @@ class JchessGoldenVrtTest {
         return m.groupValues[1].toLongOrNull() ?: -1L
     }
 
+    private fun parseDims(line: String): Pair<Int, Int>? {
+        val m = Regex("""\|dims=(\d+)x(\d+)""").find(line) ?: return null
+        val w = m.groupValues[1].toIntOrNull() ?: return null
+        val h = m.groupValues[2].toIntOrNull() ?: return null
+        return w to h
+    }
+
     private fun waitForVrtFrame(
         launchId: String,
         preset: String,
         expectSheetOpen: Boolean,
         minGen: Long = 1L,
         timeoutMs: Long = 20_000L,
+        requireLandscape: Boolean = false,
     ): Long {
         val wantSheet = if (expectSheetOpen) "sheet=1" else "sheet=0"
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -81,11 +89,14 @@ class JchessGoldenVrtTest {
         while (System.currentTimeMillis() < deadline) {
             lastLog = device.executeShellCommand("logcat -d -s jchess_inv")
             val hit = lastLog.lineSequence().lastOrNull { line ->
+                val dims = parseDims(line)
+                val dimsOk = dims != null && if (requireLandscape) dims.first > dims.second else dims.second > dims.first
                 line.contains("JCHESS_VRT_FRAME|") &&
                     line.contains("launch=$launchId|") &&
                     line.contains("preset=$preset|") &&
                     line.contains("|atlas=1|") &&
                     line.contains("|$wantSheet|") &&
+                    dimsOk &&
                     parseGen(line) >= minGen
             }
             if (hit != null) {
@@ -97,8 +108,8 @@ class JchessGoldenVrtTest {
             Thread.sleep(250L)
         }
         error(
-            "Timed out waiting for JCHESS_VRT_FRAME(launch=$launchId, preset=$preset, atlas=1, $wantSheet, gen>=$minGen). " +
-                "Recent jchess_inv logcat:\n${lastLog.takeLast(1600)}",
+            "Timed out waiting for JCHESS_VRT_FRAME(launch=$launchId, preset=$preset, atlas=1, $wantSheet, " +
+                "landscape=$requireLandscape, gen>=$minGen). Recent jchess_inv logcat:\n${lastLog.takeLast(1600)}",
         )
     }
 
@@ -108,6 +119,7 @@ class JchessGoldenVrtTest {
         expectSheetOpen: Boolean,
         freshTask: Boolean = false,
         minGen: Long = 1L,
+        requireLandscape: Boolean = false,
     ): Long {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val intent = if (freshTask) {
@@ -125,7 +137,13 @@ class JchessGoldenVrtTest {
         intent.putExtra("vrt_state", preset)
         intent.putExtra("vrt_launch_id", launchId)
         ctx.startActivity(intent)
-        return waitForVrtFrame(launchId, preset, expectSheetOpen, minGen = minGen)
+        return waitForVrtFrame(
+            launchId,
+            preset,
+            expectSheetOpen,
+            minGen = minGen,
+            requireLandscape = requireLandscape,
+        )
     }
 
     private fun inspectRemotePng(remotePath: String): CaptureInspection? {
@@ -189,6 +207,7 @@ class JchessGoldenVrtTest {
         initialGen: Long,
         forbiddenHashes: Set<Long>,
         maxAttempts: Int = 4,
+        requireLandscape: Boolean = false,
     ): CaptureResult {
         var curGen = initialGen
         var activeLaunchId = launchId
@@ -203,11 +222,19 @@ class JchessGoldenVrtTest {
                         "invalid frame: $lastInfo",
                 )
                 Thread.sleep(1_000L)
-                curGen = launchPreset(retryId, preset, expectSheetOpen, minGen = curGen + 1L)
+                curGen = launchPreset(
+                    retryId,
+                    preset,
+                    expectSheetOpen,
+                    minGen = curGen + 1L,
+                    requireLandscape = requireLandscape,
+                )
             }
             val info = captureRaw(name)
             lastInfo = info
-            if (info != null && info.isNonUniform && info.interiorHash !in forbiddenHashes) {
+            val orientOk = info != null &&
+                if (requireLandscape) info.width > info.height else info.height > info.width
+            if (info != null && info.isNonUniform && orientOk && info.interiorHash !in forbiddenHashes) {
                 Log.i(
                     tag,
                     "Verified $name on attempt ${attempt + 1}: ${info.width}x${info.height} " +
@@ -217,8 +244,8 @@ class JchessGoldenVrtTest {
             }
         }
         error(
-            "Failed to capture a valid non-blank, non-stale frame for $name ($preset) after " +
-                "$maxAttempts attempts. Last inspection=$lastInfo, forbiddenHashes=$forbiddenHashes",
+            "Failed to capture a valid non-blank, non-stale frame for $name ($preset, landscape=$requireLandscape) " +
+                "after $maxAttempts attempts. Last inspection=$lastInfo, forbiddenHashes=$forbiddenHashes",
         )
     }
 
@@ -274,10 +301,26 @@ class JchessGoldenVrtTest {
         seenHashes.add(r2.interiorHash)
 
         // 7. Landscape Analysis (real Android cutout + nav-bar insets)
-        val g7 = launchPreset("g07", "landscape_analysis", expectSheetOpen = false, minGen = lastGen + 1L)
+        // Rotate first so BloodView receives the landscape surface before launching the preset,
+        // preventing a portrait buffer from being stretched across a rotated SurfaceFlinger display.
         device.setOrientationLeft()
-        val g7Land = waitForVrtFrame("g07", "landscape_analysis", expectSheetOpen = false, minGen = g7 + 1L, timeoutMs = 8_000L)
-        captureVerified("07_landscape_analysis", "g07", "landscape_analysis", false, g7Land, seenHashes)
+        Thread.sleep(500L)
+        val g7 = launchPreset(
+            "g07",
+            "landscape_analysis",
+            expectSheetOpen = false,
+            minGen = lastGen + 1L,
+            requireLandscape = true,
+        )
+        captureVerified(
+            "07_landscape_analysis",
+            "g07",
+            "landscape_analysis",
+            false,
+            g7,
+            seenHashes,
+            requireLandscape = true,
+        )
         device.setOrientationNatural()
 
         val logcat = device.executeShellCommand("logcat -d -s jchess_inv")
