@@ -652,6 +652,14 @@ priv fn maia2_cache_store(mut jobs: DesktopAsyncJobs, key: str, val: str) {
 
 /// Translates `ui_chess` `HostEffect.BleCommand` strings into `jchess-ble-bridge` stdin lines,
 /// matching Android's `MainActivity.dispatchBleCmd` wire format 1:1.
+priv fn desktop_ble_unavailable_payload(is_macos: bool) -> str {
+    if is_macos {
+        "BLE_PREFLIGHT|Nearby Match is not yet available on macOS (planned with signed .app bundle)"
+    } else {
+        "BLE_STATUS|Desktop BLE bridge unavailable (install jchess-ble-bridge)"
+    }
+}
+
 priv fn translate_desktop_ble_wire_cmd(cmd: str) -> str {
     if cmd == "PREFLIGHT" || cmd == "CHECK_PREFLIGHT" || cmd == "REQ_PERM" {
         "CHECK_PREFLIGHT"
@@ -1697,7 +1705,7 @@ pub fn drain_desktop_host_effects(
                     let wire_cmd = translate_desktop_ble_wire_cmd(cmd)
                     if !send_ble_bridge_line(mut jobs, assets_dir, wire_cmd) {
                         if cmd != "STOP" && cmd != "DISCONNECT" {
-                            app.apply_ble_payload("BLE_STATUS|Desktop BLE bridge unavailable (install jchess-ble-bridge)")
+                            app.apply_ble_payload(desktop_ble_unavailable_payload(std.os.target() is .MacOs))
                             changed = true
                         }
                     }
@@ -1962,4 +1970,16 @@ pub fn poll_desktop_downloads(mut app: ui_chess.BoardApp) -> bool needs { std.sy
         }
     }
     dirty
+}
+
+test "desktop_ble_unavailable_payload_matches_platform_honesty" {
+    let mac_app = ui_chess.BoardApp.new()
+    mac_app.apply_ble_payload(desktop_ble_unavailable_payload(true))
+    assert mac_app.ble is ui_chess.BleSessionState.Error { msg }
+        && msg == "Nearby Match is not yet available on macOS (planned with signed .app bundle)"
+
+    let linux_app = ui_chess.BoardApp.new()
+    linux_app.apply_ble_payload(desktop_ble_unavailable_payload(false))
+    assert linux_app.ble is ui_chess.BleSessionState.Error { msg }
+        && msg == "Desktop BLE bridge unavailable (install jchess-ble-bridge)"
 }

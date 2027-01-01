@@ -130,13 +130,19 @@ if [ -n "$SMOKE_OUT_DIR" ]; then
   BLOOD_CC="$WRAPPER_CC" blood build app_desktop.dev.main -o "$WORK_DIR/jchess-desktop-vrt"
 fi
 
-if [ -f "native/bluez_ble_bridge.c" ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libsystemd; then
-  echo "=== 3b. Build native/bluez_ble_bridge.c (sd-bus BlueZ GATT helper) ==="
-  # shellcheck disable=SC2046
-  "$BASE_CC" -std=c11 -O2 -D_FORTIFY_SOURCE=2 -fPIE -pie -fstack-protector-strong \
-    -Wl,-z,relro,-z,now,-z,noexecstack -Wall -Wextra -Werror native/bluez_ble_bridge.c \
-    $(pkg-config --cflags --libs libsystemd) -o "$STAGE_DIR/bin/jchess-ble-bridge"
+echo "=== 3b. Build native/bluez_ble_bridge.c (mandatory sd-bus BlueZ GATT helper) ==="
+if [ ! -f "native/bluez_ble_bridge.c" ]; then
+  echo "FAIL: native/bluez_ble_bridge.c is missing" >&2
+  exit 1
 fi
+if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists libsystemd; then
+  echo "FAIL: libsystemd development files (pkg-config libsystemd) are required to build mandatory bin/jchess-ble-bridge; install libsystemd-dev" >&2
+  exit 1
+fi
+# shellcheck disable=SC2046
+"$BASE_CC" -std=c11 -O2 -D_FORTIFY_SOURCE=2 -fPIE -pie -fstack-protector-strong \
+  -Wl,-z,relro,-z,now,-z,noexecstack -Wall -Wextra -Werror native/bluez_ble_bridge.c \
+  $(pkg-config --cflags --libs libsystemd) -o "$STAGE_DIR/bin/jchess-ble-bridge"
 
 echo "=== 4. Stage relocatable tarball (jchess-desktop + lib/libwgpu_native.so + assets + scripts + notices) ==="
 install -m 755 "$WGPU_SO" "$STAGE_DIR/lib/libwgpu_native.so"
@@ -160,9 +166,10 @@ tar -xzf "$TARBALL" -C "$VERIFY_DIR"
 
 BIN="$VERIFY_DIR/jchess-desktop"
 BUNDLED_SO="$VERIFY_DIR/lib/libwgpu_native.so"
+BLE_BRIDGE="$VERIFY_DIR/bin/jchess-ble-bridge"
 
-if [ ! -x "$BIN" ] || [ ! -f "$BUNDLED_SO" ]; then
-  echo "FAIL: unpacked tarball missing jchess-desktop or lib/libwgpu_native.so" >&2
+if [ ! -x "$BIN" ] || [ ! -f "$BUNDLED_SO" ] || [ ! -x "$BLE_BRIDGE" ]; then
+  echo "FAIL: unpacked tarball missing jchess-desktop, lib/libwgpu_native.so, or mandatory bin/jchess-ble-bridge" >&2
   exit 1
 fi
 
@@ -198,8 +205,29 @@ fi
 echo "=== 5b. Verify ELF64 hardening (PIE, NX stack, full RELRO, exact \$ORIGIN/lib RUNPATH, zero RPATH) ==="
 # shellcheck disable=SC2016
 python3 "$REPO_ROOT/scripts/engine_build_lib.py" "$BIN" --check-hardening --expected-runpath '$ORIGIN/lib'
-if [ -x "$VERIFY_DIR/bin/jchess-ble-bridge" ]; then
-  python3 "$REPO_ROOT/scripts/engine_build_lib.py" "$VERIFY_DIR/bin/jchess-ble-bridge" --check-hardening
+python3 "$REPO_ROOT/scripts/engine_build_lib.py" "$BLE_BRIDGE" --check-hardening
+
+echo "=== 5c. Smoke-check unpacked bin/jchess-ble-bridge (CHECK_PREFLIGHT + STOP) ==="
+BLE_LDD_OUT="$(ldd "$BLE_BRIDGE")"
+if printf '%s\n' "$BLE_LDD_OUT" | grep -q 'not found'; then
+  echo "FAIL: unpacked bin/jchess-ble-bridge has unresolved shared library dependencies" >&2
+  echo "$BLE_LDD_OUT" >&2
+  exit 1
+fi
+set +e
+BLE_SMOKE_OUT="$(printf 'CHECK_PREFLIGHT\nSTOP\n' | timeout 10s "$BLE_BRIDGE" 2>&1)"
+BLE_SMOKE_RC=$?
+set -e
+echo "$BLE_SMOKE_OUT"
+if ! printf '%s\n' "$BLE_SMOKE_OUT" | grep -q '^BLE_PREFLIGHT|'; then
+  echo "FAIL: unpacked bin/jchess-ble-bridge did not emit BLE_PREFLIGHT| on CHECK_PREFLIGHT/STOP smoke (rc=$BLE_SMOKE_RC)" >&2
+  exit 1
+fi
+if [ "$BLE_SMOKE_RC" -ne 0 ]; then
+  if [ "$BLE_SMOKE_RC" -ne 1 ] || ! printf '%s\n' "$BLE_SMOKE_OUT" | grep -q '^BLE_PREFLIGHT|System D-Bus unavailable'; then
+    echo "FAIL: unpacked bin/jchess-ble-bridge exited unexpectedly with status $BLE_SMOKE_RC" >&2
+    exit 1
+  fi
 fi
 
 echo "=== 6. Real-renderer smoke check (Mesa software Vulkan lavapipe + wgpu-native) ==="

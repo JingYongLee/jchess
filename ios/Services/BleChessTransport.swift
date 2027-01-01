@@ -16,6 +16,11 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     static let rxTxCharUUID = CBUUID(string: "9b2d0002-6a63-6865-7373-626c65676174")
     static let challengeCharUUID = CBUUID(string: "9b2d0003-6a63-6865-7373-626c65676174")
 
+    private static let defaultHostChallenge = "Player|5+0|std|white"
+    private static let fallbackGuestChallenge = "Nearby Host|5+0|std|white"
+    private static let maxWirePayloadBytes = 511
+    private static let maxQueuedPackets = 64
+
     var onEvent: ((String) -> Void)?
 
     private var central: CBCentralManager?
@@ -24,18 +29,36 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     private var connectedPeripheral: CBPeripheral?
     private var rxTxChar: CBCharacteristic?
     private var hostRxTxChar: CBMutableCharacteristic?
-    private var hostChallengeInfo: String = "Nearby Host|5+0|std|white"
+    private var hostChallengeInfo: String = defaultHostChallenge
+    private var lastNotifyValue: Data = Data()
+
+    private var pendingEnableBt: Bool = false
+    private var pendingReqPerm: Bool = false
     private var pendingHostStart: Bool = false
     private var pendingScanStart: Bool = false
+    private var isHosting: Bool = false
+
     private var subscribedCentrals: [CBCentral] = []
+    private var pendingNotifyQueue: [Data] = []
+    private var pendingWriteQueue: [Data] = []
+    private var writeInFlight: Bool = false
+
+    private var challengeEmitted: Bool = false
+    private var challengeFallbackWork: DispatchWorkItem?
 
     func handleCommand(_ cmd: String) {
         if cmd == "PREFLIGHT" || cmd == "CHECK_PREFLIGHT" {
             ensureCentral()
-            emitPreflight()
+            handlePreflightRequest()
+        } else if cmd == "REQ_PERM" {
+            ensureCentral()
+            handlePermissionRequest()
+        } else if cmd == "ENABLE_BT" {
+            ensureCentral()
+            handleEnableBluetoothRequest()
         } else if cmd.hasPrefix("HOST:") || cmd.hasPrefix("HOST|") {
             let info = String(cmd.dropFirst(5))
-            if !info.isEmpty { hostChallengeInfo = info }
+            hostChallengeInfo = info.isEmpty ? Self.defaultHostChallenge : info
             startHosting()
         } else if cmd == "SCAN" {
             startScanning()
@@ -44,7 +67,26 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
             if let idx = Int(idxStr), idx >= 0, idx < discovered.count {
                 connectPeer(index: idx)
             }
-        } else if cmd.hasPrefix("J2:") || cmd.hasPrefix("BLE_MOVE") {
+        } else if cmd.hasPrefix("J2:") {
+            sendPacket(String(cmd.dropFirst(3)))
+        } else if cmd.hasPrefix("ACCEPT:") {
+            sendPacket("BLE_ACCEPT|\(cmd.dropFirst(7))")
+        } else if cmd.hasPrefix("READY:") {
+            sendPacket("BLE_READY|\(cmd.dropFirst(6))")
+        } else if cmd == "DECLINE" {
+            sendPacket("BLE_DECLINE")
+            stop()
+        } else if cmd == "DRAW_OFFER"
+            || cmd == "DRAW_ACCEPT"
+            || cmd == "DRAW_DECLINE"
+            || cmd == "DRAW_REVOKE"
+            || cmd == "TAKEBACK_REQ"
+            || cmd == "TAKEBACK_ACCEPT"
+            || cmd == "RESIGN"
+            || cmd == "REMATCH"
+        {
+            sendPacket("BLE_\(cmd)")
+        } else if cmd.hasPrefix("BLE_MOVE") {
             sendPacket(cmd)
         } else if cmd == "STOP" || cmd == "DISCONNECT" {
             stop()
@@ -52,17 +94,33 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     }
 
     func sendPacket(_ payload: String) {
-        let data = Data((payload + "\n").utf8)
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let data = Data(trimmed.utf8)
+        guard data.count <= Self.maxWirePayloadBytes else {
+            onEvent?("BLE_STATUS|Packet too large for BLE MTU (\(data.count) > \(Self.maxWirePayloadBytes))")
+            return
+        }
+
         if let p = connectedPeripheral, let ch = rxTxChar {
-            let maxLen = max(20, p.maximumWriteValueLength(for: .withResponse))
-            var offset = 0
-            while offset < data.count {
-                let end = min(offset + maxLen, data.count)
-                p.writeValue(data.subdata(in: offset..<end), for: ch, type: .withResponse)
-                offset = end
+            let maxLen = p.maximumWriteValueLength(for: .withResponse)
+            if maxLen > 0 && data.count > maxLen {
+                onEvent?("BLE_STATUS|Packet too large for BLE MTU (\(data.count) > \(maxLen))")
+                return
             }
-        } else if let pm = peripheralMgr, let ch = hostRxTxChar, !subscribedCentrals.isEmpty {
-            _ = pm.updateValue(data, for: ch, onSubscribedCentrals: nil)
+            if pendingWriteQueue.count >= Self.maxQueuedPackets {
+                pendingWriteQueue.removeFirst()
+            }
+            pendingWriteQueue.append(data)
+            drainWriteQueue(peripheral: p, characteristic: ch)
+        } else if let pm = peripheralMgr, let ch = hostRxTxChar {
+            lastNotifyValue = data
+            guard !subscribedCentrals.isEmpty else { return }
+            if pendingNotifyQueue.count >= Self.maxQueuedPackets {
+                pendingNotifyQueue.removeFirst()
+            }
+            pendingNotifyQueue.append(data)
+            drainNotifyQueue(peripheralManager: pm, characteristic: ch)
         }
     }
 
@@ -71,49 +129,174 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         if let p = connectedPeripheral {
             central?.cancelPeripheralConnection(p)
         }
+        cancelChallengeFallback()
         connectedPeripheral = nil
         rxTxChar = nil
+        challengeEmitted = false
+        pendingWriteQueue.removeAll()
+        writeInFlight = false
+
         peripheralMgr?.stopAdvertising()
         peripheralMgr?.removeAllServices()
+        hostRxTxChar = nil
         subscribedCentrals.removeAll()
+        pendingNotifyQueue.removeAll()
+        lastNotifyValue = Data()
+        isHosting = false
         pendingHostStart = false
         pendingScanStart = false
     }
 
+    // MARK: - Preflight & Manager Setup
+
     private func ensureCentral() {
         if central == nil {
-            central = CBCentralManager(delegate: self, queue: .main)
+            central = CBCentralManager(
+                delegate: self,
+                queue: .main,
+                options: [CBCentralManagerOptionShowPowerAlertKey: false]
+            )
         }
     }
 
-    private func emitPreflight() {
-        guard let c = central else { return }
-        switch c.state {
-        case .poweredOn: onEvent?("BLE_PREFLIGHT|READY")
-        case .poweredOff: onEvent?("BLE_PREFLIGHT|BT_OFF")
-        case .unauthorized: onEvent?("BLE_PREFLIGHT|PERM")
-        case .unsupported: onEvent?("BLE_PREFLIGHT|UNSUPPORTED")
-        default: onEvent?("BLE_PREFLIGHT|BT_OFF")
+    private func ensurePeripheralManager() {
+        if peripheralMgr == nil {
+            peripheralMgr = CBPeripheralManager(
+                delegate: self,
+                queue: .main,
+                options: [CBPeripheralManagerOptionShowPowerAlertKey: false]
+            )
         }
     }
+
+    private func isAuthorizationDenied() -> Bool {
+        let auth = CBManager.authorization
+        return auth == .denied || auth == .restricted
+    }
+
+    private func handlePreflightRequest() {
+        if isAuthorizationDenied() {
+            onEvent?("BLE_PREFLIGHT|PERM")
+            return
+        }
+        guard let c = central else { return }
+        if c.state == .unknown || c.state == .resetting {
+            // Defer emission until centralManagerDidUpdateState reports a settled state.
+            return
+        }
+        emitPreflight(for: c.state)
+    }
+
+    private func handlePermissionRequest() {
+        if isAuthorizationDenied() {
+            pendingReqPerm = false
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+            return
+        }
+        guard let c = central else { return }
+        if c.state == .unknown || c.state == .resetting {
+            pendingReqPerm = true
+            return
+        }
+        pendingReqPerm = false
+        emitPreflight(for: c.state)
+        if c.state == .unauthorized {
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+        }
+    }
+
+    private func handleEnableBluetoothRequest() {
+        if isAuthorizationDenied() {
+            pendingEnableBt = false
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+            return
+        }
+        guard let c = central else { return }
+        if c.state == .unknown || c.state == .resetting {
+            pendingEnableBt = true
+            return
+        }
+        pendingEnableBt = false
+        switch c.state {
+        case .poweredOn:
+            onEvent?("BLE_PREFLIGHT|READY")
+        case .poweredOff:
+            onEvent?("BLE_PREFLIGHT|BT_OFF")
+            onEvent?("BLE_STATUS|Turn on Bluetooth first")
+        case .unauthorized:
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+        case .unsupported:
+            onEvent?("BLE_PREFLIGHT|No Bluetooth adapter found")
+            onEvent?("BLE_STATUS|No Bluetooth adapter found")
+        default:
+            break
+        }
+    }
+
+    private func emitPreflight(for state: CBManagerState) {
+        switch state {
+        case .poweredOn:
+            onEvent?("BLE_PREFLIGHT|READY")
+        case .poweredOff:
+            onEvent?("BLE_PREFLIGHT|BT_OFF")
+        case .unauthorized:
+            onEvent?("BLE_PREFLIGHT|PERM")
+        case .unsupported:
+            onEvent?("BLE_PREFLIGHT|No Bluetooth adapter found")
+        case .unknown, .resetting:
+            // Wait for settled CoreBluetooth state before emitting preflight.
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    // MARK: - Hosting & Scanning
 
     private func startHosting() {
         stop()
+        if isAuthorizationDenied() {
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+            return
+        }
         pendingHostStart = true
-        if peripheralMgr == nil {
-            peripheralMgr = CBPeripheralManager(delegate: self, queue: .main)
-        } else if peripheralMgr?.state == .poweredOn {
-            publishServiceAndAdvertise()
+        ensurePeripheralManager()
+        guard let pm = peripheralMgr else { return }
+        switch pm.state {
+        case .poweredOn:
+            pendingHostStart = false
+            publishService()
+        case .poweredOff:
+            pendingHostStart = false
+            onEvent?("BLE_PREFLIGHT|BT_OFF")
+            onEvent?("BLE_STATUS|Turn on Bluetooth first")
+        case .unauthorized:
+            pendingHostStart = false
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+        case .unsupported:
+            pendingHostStart = false
+            onEvent?("BLE_PREFLIGHT|No Bluetooth adapter found")
+            onEvent?("BLE_STATUS|BLE advertising unsupported")
+        case .unknown, .resetting:
+            break
+        @unknown default:
+            break
         }
     }
 
-    private func publishServiceAndAdvertise() {
+    private func publishService() {
         guard let pm = peripheralMgr, pm.state == .poweredOn else { return }
+        pm.removeAllServices()
         let rxTx = CBMutableCharacteristic(
             type: Self.rxTxCharUUID,
-            properties: [.write, .writeWithoutResponse, .notify],
+            properties: [.read, .write, .notify],
             value: nil,
-            permissions: [.writeable]
+            permissions: [.readable, .writeable]
         )
         let challenge = CBMutableCharacteristic(
             type: Self.challengeCharUUID,
@@ -124,117 +307,373 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         let svc = CBMutableService(type: Self.serviceUUID, primary: true)
         svc.characteristics = [rxTx, challenge]
         hostRxTxChar = rxTx
+        isHosting = true
         pm.add(svc)
-        pm.startAdvertising([
-            CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID],
-            CBAdvertisementDataLocalNameKey: "JChess",
-        ])
-        onEvent?("BLE_HOSTING|\(hostChallengeInfo)")
     }
 
     private func startScanning() {
+        stop()
+        if isAuthorizationDenied() {
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+            return
+        }
         ensureCentral()
         discovered.removeAll()
         pendingScanStart = true
-        if central?.state == .poweredOn {
-            central?.scanForPeripherals(withServices: [Self.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        guard let c = central else { return }
+        switch c.state {
+        case .poweredOn:
+            pendingScanStart = false
+            beginCentralScan(c)
+        case .poweredOff:
+            pendingScanStart = false
+            onEvent?("BLE_PREFLIGHT|BT_OFF")
+            onEvent?("BLE_STATUS|Turn on Bluetooth first")
+        case .unauthorized:
+            pendingScanStart = false
+            onEvent?("BLE_PREFLIGHT|PERM")
+            onEvent?("BLE_STATUS|Bluetooth permission denied")
+        case .unsupported:
+            pendingScanStart = false
+            onEvent?("BLE_PREFLIGHT|No Bluetooth adapter found")
+            onEvent?("BLE_STATUS|BLE scanner unavailable")
+        case .unknown, .resetting:
+            break
+        @unknown default:
+            break
         }
     }
 
+    private func beginCentralScan(_ c: CBCentralManager) {
+        c.scanForPeripherals(
+            withServices: [Self.serviceUUID],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+        )
+        onEvent?("BLE_STATUS|Scanning nearby...")
+    }
+
     private func connectPeer(index: Int) {
-        guard let c = central, index < discovered.count else { return }
+        guard let c = central, index >= 0, index < discovered.count else { return }
         c.stopScan()
+        cancelChallengeFallback()
+        challengeEmitted = false
+        rxTxChar = nil
+        pendingWriteQueue.removeAll()
+        writeInFlight = false
         let p = discovered[index].peripheral
         p.delegate = self
         connectedPeripheral = p
+        onEvent?("BLE_STATUS|Connecting...")
         c.connect(p, options: nil)
+    }
+
+    // MARK: - Queue Draining & Challenge Fallback
+
+    private func drainWriteQueue(peripheral: CBPeripheral, characteristic: CBCharacteristic) {
+        guard !writeInFlight, !pendingWriteQueue.isEmpty else { return }
+        writeInFlight = true
+        let next = pendingWriteQueue.removeFirst()
+        peripheral.writeValue(next, for: characteristic, type: .withResponse)
+    }
+
+    private func drainNotifyQueue(peripheralManager: CBPeripheralManager, characteristic: CBMutableCharacteristic) {
+        while !pendingNotifyQueue.isEmpty {
+            let next = pendingNotifyQueue[0]
+            let sent = peripheralManager.updateValue(next, for: characteristic, onSubscribedCentrals: nil)
+            if sent {
+                pendingNotifyQueue.removeFirst()
+            } else {
+                // CoreBluetooth transmit queue is full; wait for peripheralManagerIsReady(toUpdateSubscribers:).
+                break
+            }
+        }
+    }
+
+    private func scheduleChallengeFallback() {
+        cancelChallengeFallback()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.emitChallengeOnce(Self.fallbackGuestChallenge)
+        }
+        challengeFallbackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    private func cancelChallengeFallback() {
+        challengeFallbackWork?.cancel()
+        challengeFallbackWork = nil
+    }
+
+    private func emitChallengeOnce(_ info: String) {
+        guard !challengeEmitted else { return }
+        challengeEmitted = true
+        cancelChallengeFallback()
+        let value = info.trimmingCharacters(in: .whitespacesAndNewlines)
+        onEvent?("BLE_CHALLENGE|\(value.isEmpty ? Self.fallbackGuestChallenge : value)")
     }
 
     // MARK: - CBCentralManagerDelegate
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        emitPreflight()
-        if central.state == .poweredOn && pendingScanStart {
+        if central.state == .unknown || central.state == .resetting {
+            return
+        }
+
+        if central.state == .poweredOff && connectedPeripheral != nil {
+            onEvent?("BLE_PREFLIGHT|BT_OFF")
+            onEvent?("BLE_LINK_LOST|bt_off")
+            stop()
+            return
+        }
+
+        if pendingEnableBt {
+            handleEnableBluetoothRequest()
+        } else if pendingReqPerm {
+            handlePermissionRequest()
+        } else {
+            emitPreflight(for: central.state)
+        }
+
+        if pendingScanStart {
             pendingScanStart = false
-            central.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
+            if central.state == .poweredOn {
+                beginCentralScan(central)
+            } else if central.state == .poweredOff {
+                onEvent?("BLE_STATUS|Turn on Bluetooth first")
+            } else if central.state == .unauthorized {
+                onEvent?("BLE_STATUS|Bluetooth permission denied")
+            } else if central.state == .unsupported {
+                onEvent?("BLE_STATUS|BLE scanner unavailable")
+            }
         }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         if discovered.contains(where: { $0.peripheral.identifier == peripheral.identifier }) { return }
-        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "Nearby Player"
-        let idx = discovered.count
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "Nearby Table"
+        let rawId = peripheral.identifier.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let suffix = String(rawId.suffix(5))
         discovered.append((peripheral, name))
-        onEvent?("BLE_PEER|\(idx)|\(name)|\(RSSI.intValue)")
+        onEvent?("BLE_PEER|\(name) (\(suffix))")
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         peripheral.discoverServices([Self.serviceUUID])
     }
 
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if connectedPeripheral?.identifier == peripheral.identifier {
+            connectedPeripheral = nil
+            rxTxChar = nil
+            pendingWriteQueue.removeAll()
+            writeInFlight = false
+            cancelChallengeFallback()
+        }
+        onEvent?("BLE_STATUS|Connect failed: \(error?.localizedDescription ?? "unknown")")
+    }
+
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        let reason = error?.localizedDescription ?? "disconnected"
+        guard connectedPeripheral?.identifier == peripheral.identifier else { return }
+        connectedPeripheral = nil
+        rxTxChar = nil
+        pendingWriteQueue.removeAll()
+        writeInFlight = false
+        cancelChallengeFallback()
+        let reason = (central.state == .poweredOff) ? "bt_off" : "gatt_disc"
         onEvent?("BLE_LINK_LOST|\(reason)")
     }
 
     // MARK: - CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let svcs = peripheral.services else { return }
-        for s in svcs where s.uuid == Self.serviceUUID {
-            peripheral.discoverCharacteristics([Self.rxTxCharUUID, Self.challengeCharUUID], for: s)
+        guard error == nil, let svcs = peripheral.services, let svc = svcs.first(where: { $0.uuid == Self.serviceUUID }) else {
+            onEvent?("BLE_STATUS|Chess service not found")
+            return
         }
+        peripheral.discoverCharacteristics([Self.rxTxCharUUID, Self.challengeCharUUID], for: svc)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let chars = service.characteristics else { return }
+        guard error == nil, let chars = service.characteristics else {
+            onEvent?("BLE_STATUS|Chess service not found")
+            return
+        }
+        var foundChallenge: CBCharacteristic?
         for ch in chars {
             if ch.uuid == Self.rxTxCharUUID {
                 rxTxChar = ch
                 peripheral.setNotifyValue(true, for: ch)
-                onEvent?("BLE_CONNECTED|\(peripheral.name ?? "Nearby Host")")
             } else if ch.uuid == Self.challengeCharUUID {
-                peripheral.readValue(for: ch)
+                foundChallenge = ch
             }
+        }
+        if let ch = foundChallenge {
+            scheduleChallengeFallback()
+            peripheral.readValue(for: ch)
+        } else if rxTxChar != nil {
+            emitChallengeOnce(Self.fallbackGuestChallenge)
+        } else {
+            onEvent?("BLE_STATUS|Chess service not found")
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        writeInFlight = false
+        if let error {
+            onEvent?("BLE_STATUS|Write failed: \(error.localizedDescription)")
+        }
+        if let p = connectedPeripheral, let ch = rxTxChar, p.identifier == peripheral.identifier {
+            drainWriteQueue(peripheral: p, characteristic: ch)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard let data = characteristic.value, let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty else { return }
         if characteristic.uuid == Self.challengeCharUUID {
-            onEvent?("BLE_CHALLENGE|\(msg)")
-        } else {
-            onEvent?(msg)
+            if error != nil {
+                emitChallengeOnce(Self.fallbackGuestChallenge)
+                return
+            }
+            let msg = characteristic.value.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            emitChallengeOnce(msg)
+            return
         }
+
+        guard error == nil,
+              let data = characteristic.value,
+              let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !msg.isEmpty
+        else { return }
+        onEvent?(msg)
     }
 
     // MARK: - CBPeripheralManagerDelegate
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        if peripheral.state == .poweredOn && pendingHostStart {
-            pendingHostStart = false
-            publishServiceAndAdvertise()
+        if peripheral.state == .unknown || peripheral.state == .resetting {
+            return
         }
+
+        if peripheral.state == .poweredOff {
+            let hadLink = !subscribedCentrals.isEmpty
+            let wasHosting = isHosting
+            onEvent?("BLE_PREFLIGHT|BT_OFF")
+            if hadLink {
+                onEvent?("BLE_LINK_LOST|bt_off")
+            }
+            if wasHosting || hadLink || pendingHostStart {
+                if pendingHostStart {
+                    onEvent?("BLE_STATUS|Turn on Bluetooth first")
+                }
+                stop()
+            }
+            return
+        }
+
+        if pendingHostStart {
+            pendingHostStart = false
+            switch peripheral.state {
+            case .poweredOn:
+                publishService()
+            case .unauthorized:
+                onEvent?("BLE_PREFLIGHT|PERM")
+                onEvent?("BLE_STATUS|Bluetooth permission denied")
+            case .unsupported:
+                onEvent?("BLE_PREFLIGHT|No Bluetooth adapter found")
+                onEvent?("BLE_STATUS|BLE advertising unsupported")
+            default:
+                break
+            }
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        if let error {
+            onEvent?("BLE_STATUS|GATT register failed: \(error.localizedDescription)")
+            stop()
+            return
+        }
+        peripheral.startAdvertising([
+            CBAdvertisementDataServiceUUIDsKey: [Self.serviceUUID],
+            CBAdvertisementDataLocalNameKey: "JChess",
+        ])
+    }
+
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        if let error {
+            onEvent?("BLE_STATUS|BLE advertise failed: \(error.localizedDescription)")
+            stop()
+            return
+        }
+        onEvent?("BLE_STATUS|Hosting · Waiting for challenger")
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        guard characteristic.uuid == Self.rxTxCharUUID else { return }
         if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) {
             subscribedCentrals.append(central)
         }
-        onEvent?("BLE_CONNECTED|Nearby Guest")
+        onEvent?("BLE_LINK_RECONNECTED")
+        onEvent?("BLE_STATUS|Challenger connected · Waiting for accept")
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        guard characteristic.uuid == Self.rxTxCharUUID else { return }
+        let before = subscribedCentrals.count
         subscribedCentrals.removeAll { $0.identifier == central.identifier }
-        onEvent?("BLE_DISCONNECTED")
+        if before > 0 && subscribedCentrals.isEmpty {
+            pendingNotifyQueue.removeAll()
+            onEvent?("BLE_LINK_LOST|gatt_disc")
+        }
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        guard let ch = hostRxTxChar, !subscribedCentrals.isEmpty else { return }
+        drainNotifyQueue(peripheralManager: peripheral, characteristic: ch)
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        if request.characteristic.uuid == Self.rxTxCharUUID {
+            if request.offset > lastNotifyValue.count {
+                peripheral.respond(to: request, withResult: .invalidOffset)
+                return
+            }
+            request.value = lastNotifyValue.subdata(in: request.offset..<lastNotifyValue.count)
+            peripheral.respond(to: request, withResult: .success)
+        } else if request.characteristic.uuid == Self.challengeCharUUID {
+            let challengeData = Data(hostChallengeInfo.utf8)
+            if request.offset > challengeData.count {
+                peripheral.respond(to: request, withResult: .invalidOffset)
+                return
+            }
+            request.value = challengeData.subdata(in: request.offset..<challengeData.count)
+            peripheral.respond(to: request, withResult: .success)
+        } else {
+            peripheral.respond(to: request, withResult: .attributeNotFound)
+        }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        guard let first = requests.first else { return }
         for req in requests {
-            if let data = req.value, let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+            if req.characteristic.uuid != Self.rxTxCharUUID {
+                peripheral.respond(to: first, withResult: .attributeNotFound)
+                return
+            }
+            if req.offset != 0 {
+                peripheral.respond(to: first, withResult: .invalidOffset)
+                return
+            }
+        }
+        for req in requests {
+            if let data = req.value,
+               let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !msg.isEmpty
+            {
                 onEvent?(msg)
             }
-            peripheral.respond(to: req, withResult: .success)
         }
+        // CoreBluetooth requires calling respond(to:withResult:) exactly once per callback with requests[0].
+        peripheral.respond(to: first, withResult: .success)
     }
 }
