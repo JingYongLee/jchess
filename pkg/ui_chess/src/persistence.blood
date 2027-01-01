@@ -697,10 +697,26 @@ pub fn BoardApp.persist_srs_card(mut s: BoardApp, card: storage.SrsCardRow) -> b
     false
 }
 
-/// Updates an existing Repertoire SRS card's level in SQLite and refreshes `s.repertoire_cards`.
+/// Updates an existing Repertoire SRS card's level and schedule in SQLite and refreshes `s.repertoire_cards`.
 pub fn BoardApp.persist_srs_level(mut s: BoardApp, id: i64, srs_level: u32) -> bool needs { std.sys.Fs } {
     if s.storage_db_path is .Some(path) {
-        if storage.try_update_srs_card_level(path, id, srs_level) {
+        let due_at_ms = 0i64
+        let interval_days = storage.srs_interval_days_for_level(srs_level)
+        let found = for c in s.repertoire_cards {
+            if c.id == id {
+                due_at_ms = c.due_at_ms
+                interval_days = c.interval_days
+                break true
+            }
+        } else {
+            false
+        }
+        let ok = if found {
+            storage.try_update_srs_card_schedule(path, id, srs_level, due_at_ms, interval_days)
+        } else {
+            storage.try_update_srs_card_level(path, id, srs_level)
+        }
+        if ok {
             let _ = s.refresh_srs_cards()
             return true
         }
@@ -708,7 +724,7 @@ pub fn BoardApp.persist_srs_level(mut s: BoardApp, id: i64, srs_level: u32) -> b
     false
 }
 
-/// Loads Repertoire SRS cards from SQLite into `s.repertoire_cards`.
+/// Loads Repertoire SRS cards from SQLite into `s.repertoire_cards` (ordered due-first).
 pub fn BoardApp.refresh_srs_cards(mut s: BoardApp) -> bool needs { std.sys.Fs } {
     if s.storage_db_path is .Some(path) {
         let rows = storage.try_list_srs_cards(path)
@@ -722,6 +738,8 @@ pub fn BoardApp.refresh_srs_cards(mut s: BoardApp) -> bool needs { std.sys.Fs } 
                 line_name: r.line_name.clone(),
                 for_white: r.for_white,
                 srs_level: r.srs_level,
+                due_at_ms: r.due_at_ms,
+                interval_days: r.interval_days,
             })
         }
         s.repertoire_cards = next

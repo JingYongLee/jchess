@@ -4875,3 +4875,110 @@ test "desktop_scalar_prefs_and_game_tabs_snapshot_roundtrip_and_modality_firewal
     assert mob_restored.engine_threads == 4u32
     assert mob_restored.engine_hash_mb == 128u32
 }
+
+test "slice2_free_text_notes_clear_comment_only_and_small_fixes" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 e5 2. Nf3 *")
+    app.update(Msg.StepEnd)
+    let nid = app.tree.cursor
+    assert nid > 0u64
+
+    // 1. Add NAG + free-text comment, then ClearMoveComment preserves NAG
+    app.update(Msg.ToggleMoveNag { node_id: nid, nag: 1u8 })
+    app.update(Msg.SetMoveCommentText {
+        node_id: nid,
+        value: "Controls d4 and attacks e5",
+        rev: 1u64,
+        anchor: 25u64,
+        caret: 25u64,
+    })
+    assert app.tree.nodes[nid].comment == "Controls d4 and attacks e5"
+    let pgn = chess.export_pgn_with_headers(app.tree, app.pgn_headers, "*")
+    assert pgn.contains("Controls d4 and attacks e5")
+    app.update(Msg.ClearMoveComment { node_id: nid })
+    assert app.tree.nodes[nid].comment.is_empty()
+    assert app.tree.nodes[nid].nags.contains(1u8)
+
+    // 2. OpenMoveContext refreshes position (cursor moves + analysis gen bumps)
+    let first_move_id = app.tree.nodes[0u64].children[0u64]
+    let gen_before = app.live_analysis.gen
+    app.update(Msg.OpenMoveContext { node_id: first_move_id })
+    assert app.tree.cursor == first_move_id
+    assert app.live_analysis.gen > gen_before
+
+    // 3. ConfirmAction.NewLine honors Chess960 toggle
+    app.chess960 = true
+    app.new_game_960_num = 123u32
+    app.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.NewLine }
+    app.update(Msg.ConfirmProceed)
+    assert app.current_position().chess960
+    assert app.current_position().to_fen() == chess.chess960_startpos(123u32).to_fen()
+
+    // 4. Empty clipboard & SAF PGN export feedback + modal close
+    app.open_sheet_root(SheetKind.ImportExport)
+    assert app.apply_clipboard_payload("CLIP_ERR|EMPTY", 0u64)
+    assert app.banner == StatusBanner.ImportClipboardEmpty
+    assert app.sheet == SheetState.Closed
+
+    app.open_sheet_root(SheetKind.ImportExport)
+    app.update(Msg.RequestSafExportPgn)
+    assert app.banner == StatusBanner.ExportComplete
+    assert app.sheet == SheetState.Closed
+}
+
+test "slice2_srs_due_date_grading_and_due_first_sorting" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    app.last_tick_ns = 1_700_000_000_000_000_000u64
+    let now_ms = app.srs_now_ms()
+    assert now_ms == 1_700_000_000_000i64
+
+    // Card 1 is due now; Card 2 is due in 1 day
+    app.repertoire_cards.push(RepertoireCard {
+        id: 1i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "e2e4",
+        expected_san: "e4",
+        line_name: "King Pawn",
+        for_white: true,
+        srs_level: 1u32,
+        due_at_ms: now_ms,
+        interval_days: 0u32,
+    })
+    app.repertoire_cards.push(RepertoireCard {
+        id: 2i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "d2d4",
+        expected_san: "d4",
+        line_name: "Queen Pawn",
+        for_white: true,
+        srs_level: 1u32,
+        due_at_ms: now_ms + storage.SRS_DAY_MS,
+        interval_days: 1u32,
+    })
+
+    // Practice Card 1 and answer correctly -> Lv.2 (3 days), sorted AFTER Card 2 (due in 1 day)
+    app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    let _ = app.drain_host_effects()
+    let e2 = chess.Square { file: 4u8, rank: 1u8 }
+    let e4 = chess.Square { file: 4u8, rank: 3u8 }
+    app.update(Msg.TapSquare { sq: e2 })
+    app.update(Msg.TapSquare { sq: e4 })
+    assert app.repertoire_cards[0u64].id == 2i64
+    assert app.repertoire_cards[1u64].id == 1i64
+    assert app.repertoire_cards[1u64].srs_level == 2u32
+    assert app.repertoire_cards[1u64].interval_days == 3u32
+    assert app.repertoire_cards[1u64].due_at_ms == now_ms + 3i64 * storage.SRS_DAY_MS
+
+    // Practice Card 1 again (now at index 1) and play wrong move d2d4 -> resets to Lv.1, due now, sorted FIRST
+    app.update(Msg.PracticeRepertoireCard { index: 1u64 })
+    let d2 = chess.Square { file: 3u8, rank: 1u8 }
+    let d4 = chess.Square { file: 3u8, rank: 3u8 }
+    app.update(Msg.TapSquare { sq: d2 })
+    app.update(Msg.TapSquare { sq: d4 })
+    assert app.repertoire_cards[0u64].id == 1i64
+    assert app.repertoire_cards[0u64].srs_level == 1u32
+    assert app.repertoire_cards[0u64].interval_days == 0u32
+    assert app.repertoire_cards[0u64].due_at_ms == now_ms
+}

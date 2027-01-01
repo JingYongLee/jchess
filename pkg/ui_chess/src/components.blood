@@ -1793,7 +1793,9 @@ priv fn draw_explorer_status(
 }
 
 /// Shared Masters Opening Explorer tab content (droidchess-inspired single-state OAuth + auto-fetch + W/D/L bars).
-pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp) {
+/// When `wrap_scroll` is false (e.g., already mounted inside Desktop `desk_top_scroll` / `dci_exp_scroll`),
+/// renders a plain `col` to eliminate nested vertical scrollables.
+pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: BoardApp, wrap_scroll: bool) {
     let eco_lbl = if !s.opening_eco.is_empty() {
         "${s.opening_eco} · ${s.opening_name}"
     } else if !s.opening_name.is_empty() {
@@ -1807,8 +1809,29 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
     let is_touch = s.input_modality == InputModality.TouchMobile
     let act_h: f32 = if is_touch { 44.0 } else { 38.0 }
 
-    // Bounded scrollable container prevents Explorer content from ever overflowing into the engine strip below.
-    v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+    if wrap_scroll {
+        // Bounded scrollable container prevents Explorer content from ever overflowing into the engine strip below.
+        v.scroll("ms_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            draw_masters_content_inner(mut v, kit, pal, s, eco_lbl, bar_w_st, bar_d_st, bar_b_st, act_h)
+        }
+    } else {
+        v.col("ms_scroll", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            draw_masters_content_inner(mut v, kit, pal, s, eco_lbl, bar_w_st, bar_d_st, bar_b_st, act_h)
+        }
+    }
+}
+
+priv fn draw_masters_content_inner(
+    mut v: ui.View<Msg>,
+    kit: UiKit,
+    pal: Palette,
+    s: BoardApp,
+    eco_lbl: str,
+    bar_w_st: ui.StyleId,
+    bar_d_st: ui.StyleId,
+    bar_b_st: ui.StyleId,
+    act_h: f32,
+) {
         // Offline ECO header is always visible above all Explorer sources (including Chess.com).
         v.text_box("ms_eco", eco_lbl, .Fill, .Hug, kit.text_primary_wrap)
 
@@ -2194,7 +2217,6 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
             },
         }
         }
-    }
 }
 
 /// Shared 18dp partial-arc loading spinner (delegated to `ui_kit.loading_spinner`).

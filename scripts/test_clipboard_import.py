@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import http.server
 import os
+import sys
 import tempfile
 import threading
+import unittest
+from pathlib import Path
 from typing import Any
 
-import desktop_host_helper as helper
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import desktop_host_helper as helper  # noqa: E402
 
 
 class _StubPgnServer:
@@ -167,6 +174,57 @@ def test_http_errors_429_cooldown_html_and_oversized() -> None:
                 os.environ["XDG_DATA_HOME"] = old_xdg
 
 
+def test_clipboard_empty_and_xsel_fallback() -> None:
+    import shutil
+    import subprocess
+    from unittest import mock
+
+    # 1. Empty clipboard emits CLIP_ERR|EMPTY
+    with mock.patch.object(shutil, "which", return_value=None):
+        assert helper.cmd_clip_paste() == "CLIP_ERR|EMPTY"
+
+    # 2. Falls back to xsel when wl-paste and xclip are absent
+    def fake_which(name: str) -> str | None:
+        return "/usr/bin/xsel" if name == "xsel" else None
+
+    fake_res = subprocess.CompletedProcess(
+        args=["xsel", "-o", "-b"],
+        returncode=0,
+        stdout="1. e4 e5 *\n",
+        stderr="",
+    )
+    with (
+        mock.patch.object(shutil, "which", side_effect=fake_which),
+        mock.patch.object(subprocess, "run", return_value=fake_res) as run_mock,
+    ):
+        assert helper.cmd_clip_paste() == "CLIP_IN|1. e4 e5 *"
+        run_mock.assert_called_once()
+        assert run_mock.call_args[0][0] == ["xsel", "-o", "-b"]
+
+
+class ClipboardImportTests(unittest.TestCase):
+    def test_lichess_game_url_variants(self) -> None:
+        test_lichess_game_url_variants()
+
+    def test_lichess_study_url_variants_and_no_backtrack(self) -> None:
+        test_lichess_study_url_variants_and_no_backtrack()
+
+    def test_pgn_fen_first_guard_zero_http(self) -> None:
+        test_pgn_fen_first_guard_zero_http()
+
+    def test_reserved_routes_deceptive_hosts_and_multi_url_rejected(self) -> None:
+        test_reserved_routes_deceptive_hosts_and_multi_url_rejected()
+
+    def test_chesscom_links_tos_safe_zero_http(self) -> None:
+        test_chesscom_links_tos_safe_zero_http()
+
+    def test_http_errors_429_cooldown_html_and_oversized(self) -> None:
+        test_http_errors_429_cooldown_html_and_oversized()
+
+    def test_clipboard_empty_and_xsel_fallback(self) -> None:
+        test_clipboard_empty_and_xsel_fallback()
+
+
 def main() -> int:
     test_lichess_game_url_variants()
     test_lichess_study_url_variants_and_no_backtrack()
@@ -174,7 +232,8 @@ def main() -> int:
     test_reserved_routes_deceptive_hosts_and_multi_url_rejected()
     test_chesscom_links_tos_safe_zero_http()
     test_http_errors_429_cooldown_html_and_oversized()
-    print("OK: test_clipboard_import.py passed (6/6)")
+    test_clipboard_empty_and_xsel_fallback()
+    print("OK: test_clipboard_import.py passed (7/7)")
     return 0
 
 

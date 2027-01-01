@@ -422,3 +422,66 @@ test "sqlite_desktop_scalar_prefs_and_game_tabs_roundtrip" {
         }
     }
 }
+
+test "srs_due_date_intervals_migration_and_due_first_ordering" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-srs-mig-")?
+        defer {
+            let cleaned = try {
+                dir.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            assert cleaned
+        }
+        let ref_db = dir.join("legacy_ref.sqlite")?
+        // 1. Simulate legacy repertoire_srs table without due_at_ms / interval_days
+        {
+            let db = bsqlite.Database.open_rw(ref_db)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE repertoire_srs (id INTEGER PRIMARY KEY AUTOINCREMENT, fen TEXT NOT NULL, expected_uci TEXT NOT NULL, expected_san TEXT NOT NULL, line_name TEXT NOT NULL, for_white INTEGER NOT NULL, srs_level INTEGER NOT NULL)")?
+            let _ = db.exec("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level) VALUES ('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', 'e2e4', 'e4', 'Legacy Line', 1, 2)")?
+        }
+
+        // 2. Listing migrates schema cleanly with defaults due_at_ms=0, interval_days=0
+        let migrated = list_srs_cards(ref_db)?
+        assert migrated.len() == 1u64
+        assert migrated[0u64].line_name == "Legacy Line"
+        assert migrated[0u64].srs_level == 2u32
+        assert migrated[0u64].due_at_ms == 0i64
+        assert migrated[0u64].interval_days == 0u32
+
+        // 3. Interval ladder & due-date math
+        assert srs_interval_days_for_level(0u32) == 0u32
+        assert srs_interval_days_for_level(1u32) == 1u32
+        assert srs_interval_days_for_level(2u32) == 3u32
+        assert srs_interval_days_for_level(3u32) == 7u32
+        assert srs_interval_days_for_level(4u32) == 14u32
+        assert srs_interval_days_for_level(5u32) == 30u32
+        assert srs_interval_days_for_level(6u32) == 60u32
+        let base_ms = 1_700_000_000_000i64
+        assert srs_next_due_ms(base_ms, 3u32) == base_ms + 3i64 * SRS_DAY_MS
+
+        // 4. Promote legacy card into the future and add a newer card due sooner -> due-first ordering
+        update_srs_card_schedule(ref_db, migrated[0u64].id, 3u32, srs_next_due_ms(base_ms, 7u32), 7u32)?
+        save_srs_card(ref_db, SrsCardRow {
+            id: 0i64,
+            fen: chess.Position.startpos().to_fen(),
+            expected_uci: "d2d4",
+            expected_san: "d4",
+            line_name: "Due Sooner",
+            for_white: true,
+            srs_level: 1u32,
+            due_at_ms: srs_next_due_ms(base_ms, 1u32),
+            interval_days: 1u32,
+        })?
+        let ordered = list_srs_cards(ref_db)?
+        assert ordered.len() == 2u64
+        assert ordered[0u64].line_name == "Due Sooner"
+        assert ordered[0u64].interval_days == 1u32
+        assert ordered[1u64].line_name == "Legacy Line"
+        assert ordered[1u64].srs_level == 3u32
+        assert ordered[1u64].interval_days == 7u32
+    }
+}

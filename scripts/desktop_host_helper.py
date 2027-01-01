@@ -1108,19 +1108,29 @@ def resolve_clipboard_text(text: str) -> str:
 
 def cmd_clip_paste() -> str:
     text = ""
-    for cmd in (["wl-paste", "--no-newline"], ["xclip", "-o", "-selection", "clipboard"], ["pbpaste"]):
+    for cmd in (
+        ["wl-paste", "--no-newline"],
+        ["xclip", "-o", "-selection", "clipboard"],
+        ["xsel", "-o", "-b"],
+        ["pbpaste"],
+    ):
         if shutil.which(cmd[0]):
             res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if res.returncode == 0 and res.stdout.strip():
                 text = res.stdout.strip()
                 break
     if not text:
-        return ""
+        return "CLIP_ERR|EMPTY"
     return resolve_clipboard_text(text)
 
 
 def cmd_clip_copy(text: str) -> None:
-    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["pbcopy"]):
+    for cmd in (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "-i", "-b"],
+        ["pbcopy"],
+    ):
         if shutil.which(cmd[0]):
             res = subprocess.run(cmd, input=text, text=True, check=False)
             if res.returncode == 0:

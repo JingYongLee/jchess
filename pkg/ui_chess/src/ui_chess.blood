@@ -100,9 +100,11 @@ pub enum StatusBanner {
     MastersSignedOut
     MastersRateLimited
     ImportError
+    ImportClipboardEmpty
     ImportChessComHint
     ImportFetchFailed
     ImportRateLimited
+    ExportComplete
     MatchDisputed
 }
 
@@ -245,6 +247,8 @@ pub enum Msg {
     OpenMoveNote { node_id: u64 }
     ToggleMoveNag { node_id: u64, nag: u8 }
     SetMoveCommentPreset { node_id: u64, preset: u8 }
+    SetMoveCommentText { node_id: u64, value: str, rev: u64, anchor: u64, caret: u64 }
+    ClearMoveComment { node_id: u64 }
     ClearMoveAnnotations { node_id: u64 }
     ToggleAnnotDrawMode
     SetAnnotColor { color: chess.AnnotColor }
@@ -473,6 +477,10 @@ pub struct BoardApp {
     pub annot_draw_mode: bool = false
     pub annot_color: chess.AnnotColor = chess.AnnotColor.Green
     pub annot_drag_from: Option<chess.Square> = .None
+    pub note_edit_node_id: u64 = 0u64
+    pub note_edit_rev: u64 = 0u64
+    pub note_edit_anchor: u64 = 0u64
+    pub note_edit_caret: u64 = 0u64
     pub game_tabs: Vec<GameTab> = Vec.new<GameTab>()
     pub active_game_tab: u64 = 0u64
     pub kibitzers: Vec<KibitzerSlot> = Vec.new<KibitzerSlot>()
@@ -4218,9 +4226,11 @@ pub fn BoardApp.banner_text(s: BoardApp) -> str {
         StatusBanner.MastersSignedOut => "Connect Lichess for Explorer",
         StatusBanner.MastersRateLimited => "Explorer paused (60s)",
         StatusBanner.ImportError => "Invalid FEN or PGN",
+        StatusBanner.ImportClipboardEmpty => "Clipboard is empty",
         StatusBanner.ImportChessComHint => i18n.t_common(loc, i18n.CommonKey.BannerImportChesscom),
         StatusBanner.ImportFetchFailed => i18n.t_common(loc, i18n.CommonKey.BannerImportFetchFailed),
         StatusBanner.ImportRateLimited => i18n.t_common(loc, i18n.CommonKey.BannerImportRateLimited),
+        StatusBanner.ExportComplete => "Exported successfully",
         StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
         StatusBanner.None => "",
     }
@@ -4273,6 +4283,11 @@ pub fn BoardApp.apply_clipboard_payload(mut s: BoardApp, payload: str, req_gen: 
     let trimmed = payload.trim()
     if trimmed.is_empty() {
         return false
+    }
+    if trimmed == "CLIP_ERR|EMPTY" {
+        s.banner = StatusBanner.ImportClipboardEmpty
+        s.close_all_sheets()
+        return true
     }
     if trimmed == "CLIP_ERR|CHESSCOM_LINK" {
         s.banner = StatusBanner.ImportChessComHint
@@ -4894,29 +4909,99 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
         s.interaction = BoardInteraction.Idle
         s.after_move_played(pos.side, played_uci, was_capture, was_castle)
         if !s.play.is_active() && !s.active_srs_expected_uci.is_empty() {
+            let now_ms = s.srs_now_ms()
             if played_uci == s.active_srs_expected_uci {
                 let next_lv = 2u32
+                let next_days = storage.srs_interval_days_for_level(next_lv)
                 let ci = 0u64
                 while ci < s.repertoire_cards.len() {
                     if s.repertoire_cards[ci].id == s.active_srs_card_id && s.repertoire_cards[ci].expected_uci == played_uci {
-                        s.repertoire_cards[ci].srs_level = s.repertoire_cards[ci].srs_level + 1u32
-                        next_lv = s.repertoire_cards[ci].srs_level
+                        next_lv = s.repertoire_cards[ci].srs_level + 1u32
+                        next_days = storage.srs_interval_days_for_level(next_lv)
+                        s.repertoire_cards[ci].srs_level = next_lv
+                        s.repertoire_cards[ci].interval_days = next_days
+                        s.repertoire_cards[ci].due_at_ms = storage.srs_next_due_ms(now_ms, next_days)
                         break
                     }
                     ci = ci + 1u64
                 }
-                s.active_srs_feedback = "Correct! Promoted to Lv.${next_lv}"
+                sort_repertoire_cards_due_first(mut s.repertoire_cards)
+                s.active_srs_feedback = "Correct! Promoted to Lv.${next_lv} (next review in ${next_days}d)"
                 s.active_srs_expected_uci = ""
                 if s.active_srs_card_id > 0i64 {
                     s.push_effect(HostEffect.UpdateSrsLevel { id: s.active_srs_card_id, srs_level: next_lv })
                 }
                 s.active_srs_card_id = 0i64
             } else {
-                s.active_srs_feedback = "Not the repertoire move (expected ${s.active_srs_expected_uci})"
+                let ci = 0u64
+                while ci < s.repertoire_cards.len() {
+                    if s.repertoire_cards[ci].id == s.active_srs_card_id && s.repertoire_cards[ci].expected_uci == s.active_srs_expected_uci {
+                        s.repertoire_cards[ci].srs_level = 1u32
+                        s.repertoire_cards[ci].interval_days = 0u32
+                        s.repertoire_cards[ci].due_at_ms = now_ms
+                        break
+                    }
+                    ci = ci + 1u64
+                }
+                sort_repertoire_cards_due_first(mut s.repertoire_cards)
+                if s.active_srs_card_id > 0i64 {
+                    s.push_effect(HostEffect.UpdateSrsLevel { id: s.active_srs_card_id, srs_level: 1u32 })
+                }
+                s.active_srs_feedback = "Not the repertoire move (expected ${s.active_srs_expected_uci}) — reset to Lv.1"
             }
         }
     }
     played
+}
+
+/// Returns current monotonic wall-clock timestamp in milliseconds for SRS due-date scheduling.
+pub fn BoardApp.srs_now_ms(s: BoardApp) -> i64 {
+    if s.last_tick_ns > 0u64 {
+        (s.last_tick_ns / 1_000_000u64).to_i64()
+    } else {
+        0i64
+    }
+}
+
+priv fn clone_repertoire_card(c: RepertoireCard) -> RepertoireCard {
+    RepertoireCard {
+        id: c.id,
+        fen: c.fen.clone(),
+        expected_uci: c.expected_uci.clone(),
+        expected_san: c.expected_san.clone(),
+        line_name: c.line_name.clone(),
+        for_white: c.for_white,
+        srs_level: c.srs_level,
+        due_at_ms: c.due_at_ms,
+        interval_days: c.interval_days,
+    }
+}
+
+/// Sorts Repertoire SRS cards due-first (`due_at_ms ASC`, then `srs_level ASC`, then `id ASC`).
+pub fn sort_repertoire_cards_due_first(mut cards: Vec<RepertoireCard>) {
+    let n = cards.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let swap_needed = if cards[j].due_at_ms != cards[j - 1u64].due_at_ms {
+                cards[j].due_at_ms < cards[j - 1u64].due_at_ms
+            } else if cards[j].srs_level != cards[j - 1u64].srs_level {
+                cards[j].srs_level < cards[j - 1u64].srs_level
+            } else {
+                cards[j].id < cards[j - 1u64].id
+            }
+            if !swap_needed {
+                break
+            }
+            let left_c = clone_repertoire_card(cards[j - 1u64])
+            let right_c = clone_repertoire_card(cards[j])
+            cards[j - 1u64] = right_c
+            cards[j] = left_c
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
 }
 
 priv fn BoardApp.restore_tree_cursor(mut s: BoardApp, cursor_path: str, cursor: u64) {
@@ -7928,6 +8013,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.RequestCopyPgn => {
             s.push_effect(HostEffect.CopyPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
+            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
         },
         Msg.RequestExportPng => {
@@ -7937,6 +8023,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 piece_theme: s.piece_theme.id(),
                 flipped: s.flipped,
             })
+            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
         },
         Msg.RequestExportGif => {
@@ -7951,6 +8038,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 piece_theme: s.piece_theme.id(),
                 flipped: s.flipped,
             })
+            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
         },
         Msg.NewGameSet960 { enabled } => {
@@ -8008,7 +8096,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if s.is_node_reachable(node_id, false) {
-                let _ = s.tree.go_to(node_id)
+                if s.tree.cursor != node_id {
+                    let _ = s.tree.go_to(node_id)
+                    s.on_position_changed()
+                }
                 s.open_sheet_root(SheetKind.MoveContext { node_id })
             }
         },
@@ -8038,7 +8129,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.SetMoveCommentPreset { node_id, preset } => {
             if node_id < s.tree.nodes.len() {
-                s.tree.nodes[node_id].comment = if preset == 1u8 {
+                let txt = if preset == 1u8 {
                     "Key idea"
                 } else if preset == 2u8 {
                     "Critical moment"
@@ -8053,12 +8144,51 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 } else {
                     ""
                 }
+                s.tree.nodes[node_id].comment = txt.clone()
+                let clen = txt.len()
+                s.note_edit_node_id = node_id
+                s.note_edit_rev = s.note_edit_rev + 1u64
+                s.note_edit_anchor = clen
+                s.note_edit_caret = clen
+                s.move_list_content_rev = s.move_list_content_rev + 1u64
                 s.storage_dirty = true
+                s.cursor_dirty = true
+            }
+        },
+        Msg.SetMoveCommentText { node_id, value, rev, anchor, caret } => {
+            if node_id < s.tree.nodes.len() {
+                s.tree.nodes[node_id].comment = value.clone()
+                s.note_edit_node_id = node_id
+                s.note_edit_rev = rev
+                s.note_edit_anchor = anchor
+                s.note_edit_caret = caret
+                s.move_list_content_rev = s.move_list_content_rev + 1u64
+                s.storage_dirty = true
+                s.cursor_dirty = true
+            }
+        },
+        Msg.ClearMoveComment { node_id } => {
+            if node_id < s.tree.nodes.len() {
+                s.tree.nodes[node_id].comment = ""
+                s.note_edit_node_id = node_id
+                s.note_edit_rev = s.note_edit_rev + 1u64
+                s.note_edit_anchor = 0u64
+                s.note_edit_caret = 0u64
+                s.move_list_content_rev = s.move_list_content_rev + 1u64
+                s.storage_dirty = true
+                s.cursor_dirty = true
             }
         },
         Msg.ClearMoveAnnotations { node_id } => {
             s.tree.clear_annotations(node_id)
+            if s.note_edit_node_id == node_id {
+                s.note_edit_rev = s.note_edit_rev + 1u64
+                s.note_edit_anchor = 0u64
+                s.note_edit_caret = 0u64
+            }
+            s.move_list_content_rev = s.move_list_content_rev + 1u64
             s.storage_dirty = true
+            s.cursor_dirty = true
         },
         Msg.ToggleAnnotDrawMode => {
             s.annot_draw_mode = !s.annot_draw_mode
@@ -8423,6 +8553,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     let uci = mv.to_uci(p_pos.chess960)
                     let san = nd.san.clone()
                     let for_w = p_pos.side == chess.Side.White
+                    let due_ms = s.srs_now_ms()
                     s.repertoire_cards.push(RepertoireCard {
                         id: 0i64,
                         fen: fen.clone(),
@@ -8431,7 +8562,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         line_name: ln.clone(),
                         for_white: for_w,
                         srs_level: 1u32,
+                        due_at_ms: due_ms,
+                        interval_days: 0u32,
                     })
+                    sort_repertoire_cards_due_first(mut s.repertoire_cards)
                     s.push_effect(HostEffect.SaveSrsCard {
                         card: storage.SrsCardRow {
                             id: 0i64,
@@ -8441,6 +8575,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             line_name: ln,
                             for_white: for_w,
                             srs_level: 1u32,
+                            due_at_ms: due_ms,
+                            interval_days: 0u32,
                         },
                     })
                 }
@@ -8762,7 +8898,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if act is ConfirmDialogState.Pending { action } {
                 match action {
                     ConfirmAction.NewLine => {
-                        s.tree = chess.MoveTree.startpos()
+                        s.tree = if s.chess960 {
+                            chess.MoveTree.new(chess.chess960_startpos(s.new_game_960_num))
+                        } else {
+                            chess.MoveTree.startpos()
+                        }
                         s.clear_node_evals()
                         s.interaction = BoardInteraction.Idle
                         s.review_state = ReviewState.Idle
@@ -10587,6 +10727,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.RequestSafExportPgn => {
             s.push_effect(HostEffect.SafExportPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
+            s.banner = StatusBanner.ExportComplete
+            s.close_all_sheets()
         },
         Msg.RequestSharePgn => {
             s.push_effect(HostEffect.SharePgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
@@ -11301,7 +11443,7 @@ priv fn format_ply_san(ply: u64, san: str, force_num: bool) -> str {
     }
 }
 
-priv fn review_badge_for_ply(s: BoardApp, ply: u64) -> str {
+pub fn review_badge_for_ply(s: BoardApp, ply: u64) -> str {
     if s.review_state is ReviewState.Complete { summary: rev, .. } {
         let p32 = ply.to_u32()
         for km in rev.key_moments {
@@ -11507,8 +11649,9 @@ priv fn draw_desktop_split_workbench(
                 let split_top_h = clamp_desktop_top_pane_h(s.desk_top_pane_h, s.viewport_h)
                 v.scroll("desk_top_scroll", ui.Box { w: .Fill, h: .Fixed(split_top_h), gap: 0.0 }) { mut v =>
                 if top_tab == 0u8 {
+                    let eng_faulted = !s.engine_host_note.is_empty()
                     let cfg_pvs: u64 = std.num.clamp(s.multipv.to_i64(), 1i64, 5i64).to_u64()
-                    let pv_count = std.num.min(s.live_analysis.pvs.len(), cfg_pvs)
+                    let pv_count = if eng_faulted { 0u64 } else { std.num.min(s.live_analysis.pvs.len(), cfg_pvs) }
                     v.col("desk_eng_pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
                     v.col("desk_eng_pane", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.desk_card }) { mut v =>
                         if !s.has_any_local_uci_engine() {
@@ -11523,14 +11666,16 @@ priv fn draw_desktop_split_workbench(
                                 }
                             }
                         } else {
-                        // 52dp Engine Summary: theme-radiant eval pill + engine title/telemetry + inline Pause & Settings
-                        v.row("de_sum", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 12.0, align: .Center }) { mut v =>
-                            let bc_srv_ev: Option<engine.Score> = if pv_count == 0u64 {
+                        // Engine Summary: theme-radiant eval pill + engine title/telemetry + inline Pause & Settings
+                        v.row("de_sum", ui.Box { w: .Fill, h: if eng_faulted { .Hug } else { .Fixed(46.0) }, min_h: 46.0, gap: 12.0, align: .Center }) { mut v =>
+                            let bc_srv_ev: Option<engine.Score> = if pv_count == 0u64 && !eng_faulted {
                                 s.active_broadcast_server_eval()
                             } else {
                                 .None
                             }
-                            let hero_ev = if pv_count > 0u64 {
+                            let hero_ev = if eng_faulted {
+                                "—"
+                            } else if pv_count > 0u64 {
                                 format_desktop_eval_2dp(s.live_analysis.pvs[0u64].score)
                             } else if bc_srv_ev is .Some(sc) {
                                 format_desktop_eval_2dp(sc)
@@ -11545,7 +11690,7 @@ priv fn draw_desktop_split_workbench(
                             v.col("de_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                 let eng_nm = s.running_engine_label()
                                 v.text("de_nm", eng_nm, kit.text_heading)
-                                let meta_s = if !s.engine_host_note.is_empty() {
+                                let meta_s = if eng_faulted {
                                     s.engine_host_note
                                 } else if s.engine_paused {
                                     if bc_srv_ev is .Some(_) { "Paused · Broadcast eval" } else { "Paused" }
@@ -11563,9 +11708,13 @@ priv fn draw_desktop_split_workbench(
                                 } else {
                                     "Analyzing..."
                                 }
-                                v.text("de_sub", meta_s, if !s.engine_host_note.is_empty() { kit.text_destructive } else { kit.desk_move_num })
+                                if eng_faulted {
+                                    v.text_box("de_sub", meta_s, .Fill, .Hug, kit.text_destructive_wrap)
+                                } else {
+                                    v.text("de_sub", meta_s, kit.desk_move_num)
+                                }
                             }
-                            if !s.engine_host_note.is_empty() {
+                            if eng_faulted {
                                 v.button_styled("de_retry", "Retry", kit.desk_tab_active, Msg.RetryEngine)
                                 v.button_styled("de_switch", "Switch", kit.desk_tab_idle, Msg.OpenSheet { kind: SheetKind.Engines })
                             } else {
@@ -11643,13 +11792,15 @@ priv fn draw_desktop_split_workbench(
                             }
                         }
                         // Hide redundant de_maia strip on Desktop when Human Lens card is visible (Maia-2 single home).
-                        if !maia_strip.is_empty() && !s.maia2.is_ready() {
-                            v.row("de_maia", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v =>
-                                v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
-                                v.text("de_mt", maia_strip, kit.desk_move_num)
+                        if !eng_faulted {
+                            if !maia_strip.is_empty() && !s.maia2.is_ready() {
+                                v.row("de_maia", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v =>
+                                    v.on_click(Msg.OpenSheet { kind: SheetKind.MaiaBreakdown })
+                                    v.text("de_mt", maia_strip, kit.desk_move_num)
+                                }
                             }
+                            draw_desktop_lc0_visit_bars(mut v, kit, s)
                         }
-                        draw_desktop_lc0_visit_bars(mut v, kit, s)
                         draw_desktop_human_lens_card(mut v, kit, s, pos)
                         draw_desktop_add_engine_popover(mut v, kit, s)
                         draw_desktop_kibitzer_dock(mut v, kit, s)
@@ -11658,7 +11809,7 @@ priv fn draw_desktop_split_workbench(
                     }
                 } else if top_tab == 1u8 {
                     v.col("desk_exp_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
-                        draw_masters_content(mut v, kit, pal, s)
+                        draw_masters_content(mut v, kit, pal, s, false)
                     }
                 } else if top_tab == 2u8 {
                     let rpt_w = std.num.max(220.0f32, pane_w - 29.0)
@@ -11667,7 +11818,7 @@ priv fn draw_desktop_split_workbench(
                     }
                 } else {
                     v.col("desk_ann_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        draw_desktop_inline_annotate(mut v, kit, s)
+                        draw_desktop_inline_annotate(mut v, kit, s, false)
                     }
                 }
                 }
@@ -11762,7 +11913,7 @@ priv fn draw_desktop_split_workbench(
                     let (ord_nids, ord_scores) = sparkline_ordered_series(s)
                     if ord_scores.len() >= 2u64 {
                         // Account for 1dp left sep + 20dp desk_moves_pad + 24dp desk_card pad + 1dp border
-                        let sp_w = std.num.max(240.0f32, s.desk_inspector_w - 46.0)
+                        let sp_w = std.num.max(240.0f32, pane_w - 46.0)
                         let sp_cur = 0u64
                         let oi = 0u64
                         while oi < ord_nids.len() {
@@ -11937,7 +12088,7 @@ priv fn draw_two_tab_workspace(
         }
 
         if is_masters {
-            draw_masters_content(mut v, kit, pal, s)
+            draw_masters_content(mut v, kit, pal, s, true)
         } else if is_report {
             let rpt_w = if s.viewport_w > s.viewport_h { s.viewport_w * 0.44 } else { s.viewport_w - 24.0 }
             v.scroll("rpt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
@@ -14400,13 +14551,21 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         let cat_idx: u64 = if s.settings_category <= 8u8 { s.settings_category.to_u64() } else { 0u64 }
                         v.rect("tp_sep_top", ui.Box { w: .Fill, h: .Fixed(1.0), style: kit.desk_hairline_soft })
                         if tpm.use_top_pills {
-                            v.row("tp_pills", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 4.0), style: kit.base.desk_overlay_nav }) { mut v =>
-                                let ci = 0u64
-                                while ci < 9u64 {
-                                    let cid = cat_order[ci]
-                                    let active = s.settings_category == cid
-                                    v.button_styled("tp_p_${cid}", cat_names[cid.to_u64()], if active { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SelectSettingsCategory { cat: cid })
-                                    ci = ci + 1u64
+                            let per_row: u64 = if s.viewport_w >= 580.0 { 5u64 } else { 3u64 }
+                            v.col("tp_pills", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(12.0, 6.0), style: kit.base.desk_overlay_nav }) { mut v =>
+                                let row_start = 0u64
+                                while row_start < 9u64 {
+                                    let row_end = std.num.min(row_start + per_row, 9u64)
+                                    v.row("tp_pr_${row_start}", ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: 4.0, align: .Center }) { mut v =>
+                                        let ci = row_start
+                                        while ci < row_end {
+                                            let cid = cat_order[ci]
+                                            let active = s.settings_category == cid
+                                            v.button_styled("tp_p_${cid}", cat_names[cid.to_u64()], if active { kit.desk_icon_btn_active } else { kit.desk_tab_idle }, Msg.SelectSettingsCategory { cat: cid })
+                                            ci = ci + 1u64
+                                        }
+                                    }
+                                    row_start = row_end
                                 }
                             }
                         }
@@ -15623,8 +15782,35 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                 }
                             }
                             v.text("mn_s2", "Study Note", kit.text_side_muted)
-                            v.row("mn_cur", ui.Box { w: .Fill, h: .Hug, style: kit.metric_tile }) { mut v =>
-                                v.text("mn_ct", if nd.comment.is_empty() { "No note yet — tap a quick note below." } else { nd.comment }, if nd.comment.is_empty() { kit.text_muted } else { kit.text_primary })
+                            v.row("mn_cur", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                                let cur_c = nd.comment.clone()
+                                let c_len = cur_c.len()
+                                let cur_rev = if s.note_edit_node_id == node_id { s.note_edit_rev } else { node_id }
+                                let cur_anc = if s.note_edit_node_id == node_id { std.num.min(s.note_edit_anchor, c_len) } else { c_len }
+                                let cur_car = if s.note_edit_node_id == node_id { std.num.min(s.note_edit_caret, c_len) } else { c_len }
+                                let f_model = ui.TextField {
+                                    value: cur_c.clone(),
+                                    rev: cur_rev,
+                                    selection: ui.doc.Selection { anchor: cur_anc, caret: cur_car },
+                                }
+                                v.text_field("mn_note_field", "Write a study note…", f_model, ui.FieldSpec { h: .Fixed(32.0), style: kit.desk_pv_alt }, |move c| {
+                                    let nf = ui.TextField {
+                                        value: cur_c.clone(),
+                                        rev: cur_rev,
+                                        selection: ui.doc.Selection { anchor: cur_anc, caret: cur_car },
+                                    }
+                                    let _ = nf.apply_change(c)
+                                    Msg.SetMoveCommentText {
+                                        node_id,
+                                        value: nf.value,
+                                        rev: nf.rev,
+                                        anchor: nf.selection.anchor,
+                                        caret: nf.selection.caret,
+                                    }
+                                })
+                                if !nd.comment.is_empty() {
+                                    v.button_styled("mn_clr_note", "Clear note", kit.tape_chip, Msg.ClearMoveComment { node_id })
+                                }
                             }
                             v.row("mn_q1", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
                                 v.button_styled("mn_p1", "Key idea", kit.tape_chip, Msg.SetMoveCommentPreset { node_id, preset: 1u8 })

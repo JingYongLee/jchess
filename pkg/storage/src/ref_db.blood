@@ -12,6 +12,35 @@ pub struct RefGameRow {
     pub pgn: str = ""
 }
 
+/// Milliseconds in one SRS review day (24h).
+pub const SRS_DAY_MS: i64 = 86_400_000i64
+
+/// Computes the spaced-repetition interval (in days) for a mastery level.
+/// Level 0 -> 0d (due immediately), 1 -> 1d, 2 -> 3d, 3 -> 7d, 4 -> 14d, 5 -> 30d, 6+ -> 60d.
+pub fn srs_interval_days_for_level(level: u32) -> u32 {
+    if level == 0u32 {
+        0u32
+    } else if level == 1u32 {
+        1u32
+    } else if level == 2u32 {
+        3u32
+    } else if level == 3u32 {
+        7u32
+    } else if level == 4u32 {
+        14u32
+    } else if level == 5u32 {
+        30u32
+    } else {
+        60u32
+    }
+}
+
+/// Computes the next review timestamp (ms) from `now_ms` and `interval_days`.
+pub fn srs_next_due_ms(now_ms: i64, interval_days: u32) -> i64 {
+    let base = if now_ms < 0i64 { 0i64 } else { now_ms }
+    base + interval_days.to_i64() * SRS_DAY_MS
+}
+
 /// Persisted Spaced-Repetition System (SRS) Repertoire card.
 pub struct SrsCardRow {
     pub id: i64
@@ -21,6 +50,8 @@ pub struct SrsCardRow {
     pub line_name: str
     pub for_white: bool = true
     pub srs_level: u32 = 1u32
+    pub due_at_ms: i64 = 0i64
+    pub interval_days: u32 = 0u32
 }
 
 /// Initializes the Local Reference DB (with exact EPD/position index) and Repertoire SRS schema.
@@ -28,7 +59,22 @@ pub fn init_ref_db_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS ref_games (id INTEGER PRIMARY KEY AUTOINCREMENT, white TEXT NOT NULL, black TEXT NOT NULL, white_elo INTEGER NOT NULL, black_elo INTEGER NOT NULL, eco TEXT NOT NULL, result TEXT NOT NULL, pgn TEXT NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS ref_positions (epd TEXT NOT NULL, game_id INTEGER NOT NULL)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_ref_positions_epd ON ref_positions(epd)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS repertoire_srs (id INTEGER PRIMARY KEY AUTOINCREMENT, fen TEXT NOT NULL, expected_uci TEXT NOT NULL, expected_san TEXT NOT NULL, line_name TEXT NOT NULL, for_white INTEGER NOT NULL, srs_level INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS repertoire_srs (id INTEGER PRIMARY KEY AUTOINCREMENT, fen TEXT NOT NULL, expected_uci TEXT NOT NULL, expected_san TEXT NOT NULL, line_name TEXT NOT NULL, for_white INTEGER NOT NULL, srs_level INTEGER NOT NULL, due_at_ms INTEGER NOT NULL DEFAULT 0, interval_days INTEGER NOT NULL DEFAULT 0)")?
+    // Backward-compatible migration for existing repertoire_srs tables created before due_at_ms / interval_days.
+    let cols = db.query("PRAGMA table_info(repertoire_srs)")?
+    let present = Map.new<str, bool>()
+    let ci = 0u64
+    while ci < cols.len() {
+        let cname = cell_text(cols, ci, 1u64)
+        present.insert(move cname, true)
+        ci = ci + 1u64
+    }
+    if present.get_view("due_at_ms").is_none() {
+        let _ = db.exec("ALTER TABLE repertoire_srs ADD COLUMN due_at_ms INTEGER NOT NULL DEFAULT 0")?
+    }
+    if present.get_view("interval_days").is_none() {
+        let _ = db.exec("ALTER TABLE repertoire_srs ADD COLUMN interval_days INTEGER NOT NULL DEFAULT 0")?
+    }
 }
 
 /// Imports one PGN game into `jchess_db.sqlite` and indexes every mainline position EPD for instant lookup.
@@ -107,27 +153,29 @@ pub fn query_ref_db_by_epd(path: str, epd: str) -> Vec<RefGameRow> needs { std.s
     out
 }
 
-/// Persists a Repertoire SRS card (Chessable-style level-based spaced repetition).
+/// Persists a Repertoire SRS card (spaced repetition with due-date intervals).
 pub fn save_srs_card(path: str, card: SrsCardRow) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_ref_db_schema(mut db)?
-    let params = Vec.with_capacity<bsqlite.OwnedVal>(6u64)
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(8u64)
     params.push(text_param(card.fen))
     params.push(text_param(card.expected_uci))
     params.push(text_param(card.expected_san))
     params.push(text_param(card.line_name))
     params.push(bsqlite.OwnedVal.Int(if card.for_white { 1i64 } else { 0i64 }))
     params.push(bsqlite.OwnedVal.Int(card.srs_level.to_i64()))
-    let _ = db.exec_params("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params.view_of())?
+    params.push(bsqlite.OwnedVal.Int(card.due_at_ms))
+    params.push(bsqlite.OwnedVal.Int(card.interval_days.to_i64()))
+    let _ = db.exec_params("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level, due_at_ms, interval_days) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
 }
 
-/// Lists saved Repertoire SRS cards ordered by lowest mastery level first.
+/// Lists saved Repertoire SRS cards ordered due-first (`due_at_ms ASC`), then lowest mastery level.
 pub fn list_srs_cards(path: str) -> Vec<SrsCardRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_ref_db_schema(mut db)?
-    let rows = db.query("SELECT id, fen, expected_uci, expected_san, line_name, for_white, srs_level FROM repertoire_srs ORDER BY srs_level ASC, id ASC LIMIT 50")?
+    let rows = db.query("SELECT id, fen, expected_uci, expected_san, line_name, for_white, srs_level, due_at_ms, interval_days FROM repertoire_srs ORDER BY due_at_ms ASC, srs_level ASC, id ASC LIMIT 50")?
     let out = Vec.with_capacity<SrsCardRow>(rows.len())
     let i = 0u64
     while i < rows.len() {
@@ -139,21 +187,37 @@ pub fn list_srs_cards(path: str) -> Vec<SrsCardRow> needs { std.sys.Fs } fails {
             line_name: cell_text(rows, i, 4u64),
             for_white: cell_i64(rows, i, 5u64) != 0i64,
             srs_level: std.num.max(cell_i64(rows, i, 6u64), 1i64).to_u32(),
+            due_at_ms: std.num.max(cell_i64(rows, i, 7u64), 0i64),
+            interval_days: std.num.max(cell_i64(rows, i, 8u64), 0i64).to_u32(),
         })
         i = i + 1u64
     }
     out
 }
 
-/// Updates an existing Repertoire SRS card's mastery level.
+/// Updates an existing Repertoire SRS card's mastery level, due timestamp, and interval.
+pub fn update_srs_card_schedule(path: str, id: i64, srs_level: u32, due_at_ms: i64, interval_days: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    init_ref_db_schema(mut db)?
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(4u64)
+    params.push(bsqlite.OwnedVal.Int(srs_level.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(due_at_ms))
+    params.push(bsqlite.OwnedVal.Int(interval_days.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(id))
+    let _ = db.exec_params("UPDATE repertoire_srs SET srs_level = ?1, due_at_ms = ?2, interval_days = ?3 WHERE id = ?4", params.view_of())?
+}
+
+/// Updates an existing Repertoire SRS card's mastery level (preserving compatibility with level-only callers).
 pub fn update_srs_card_level(path: str, id: i64, srs_level: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_ref_db_schema(mut db)?
-    let params = Vec.with_capacity<bsqlite.OwnedVal>(2u64)
+    let params = Vec.with_capacity<bsqlite.OwnedVal>(3u64)
     params.push(bsqlite.OwnedVal.Int(srs_level.to_i64()))
+    params.push(bsqlite.OwnedVal.Int(srs_interval_days_for_level(srs_level).to_i64()))
     params.push(bsqlite.OwnedVal.Int(id))
-    let _ = db.exec_params("UPDATE repertoire_srs SET srs_level = ?1 WHERE id = ?2", params.view_of())?
+    let _ = db.exec_params("UPDATE repertoire_srs SET srs_level = ?1, interval_days = ?2 WHERE id = ?3", params.view_of())?
 }
 
 pub fn try_index_pgn_into_ref_db(path: str, pgn: str) -> bool needs { std.sys.Fs } {
@@ -186,6 +250,15 @@ pub fn try_list_srs_cards(path: str) -> Vec<SrsCardRow> needs { std.sys.Fs } {
         list_srs_cards(path)?
     } catch {
         bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => Vec.new<SrsCardRow>()
+    }
+}
+
+pub fn try_update_srs_card_schedule(path: str, id: i64, srs_level: u32, due_at_ms: i64, interval_days: u32) -> bool needs { std.sys.Fs } {
+    try {
+        update_srs_card_schedule(path, id, srs_level, due_at_ms, interval_days)?
+        true
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint | bsqlite.Error.Mismatch | bsqlite.Error.Transaction | bsqlite.Error.UnseededRandom => false
     }
 }
 
