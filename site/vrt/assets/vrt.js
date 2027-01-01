@@ -1218,7 +1218,8 @@
       el.selB.textContent = "";
       reg.versions.forEach(function (v) {
         const tagOrKind = v.kind === "release" && v.tag ? "release " + v.tag : "main";
-        const label = v.id + " · " + tagOrKind + " (" + String(v.captured_at || "").slice(0, 10) + ")";
+        const isoTs = String(v.captured_at || "").trim();
+        const label = v.id + " · " + tagOrKind + (isoTs ? " (" + isoTs + ")" : "");
         [el.selA, el.selB].forEach(function (sel) {
           const o = document.createElement("option");
           o.value = v.id;

@@ -432,19 +432,23 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
     const vrtThemeCheck = await evalJs(`(() => {
       const initTheme = document.documentElement.getAttribute('data-theme');
       const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const verOpts = Array.from(document.querySelectorAll('#sel-ver-a option')).map(o => o.textContent || '');
       const btn = document.querySelector('[data-theme-toggle]');
       btn.click();
       const lightTheme = document.documentElement.getAttribute('data-theme');
       btn.click();
       const darkAgain = document.documentElement.getAttribute('data-theme');
       localStorage.removeItem('jchess.theme');
-      return { initTheme, overflow, lightTheme, darkAgain };
+      return { initTheme, overflow, lightTheme, darkAgain, verOpts };
     })()`);
     if (vrtThemeCheck.initTheme !== "dark" || vrtThemeCheck.lightTheme !== "light" || vrtThemeCheck.darkAgain !== "dark") {
       throw new Error(`VRT theme toggle check failed: ${JSON.stringify(vrtThemeCheck)}`);
     }
     if (vrtThemeCheck.overflow > 1) {
       throw new Error(`VRT portal overflow at 320px: ${vrtThemeCheck.overflow}px`);
+    }
+    if (!vrtThemeCheck.verOpts.some((t) => t.includes("2027-01-01T01:00:00Z")) || !vrtThemeCheck.verOpts.some((t) => t.includes("2027-01-01T02:00:00Z"))) {
+      throw new Error(`Expected full ISO captured_at timestamps in VRT version pickers, got ${JSON.stringify(vrtThemeCheck.verOpts)}`);
     }
 
     const filterCheck = await evalJs(`(async () => {
