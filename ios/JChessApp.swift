@@ -32,7 +32,7 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
                 }
             }
             #endif
-            for msg in services.inboundRing.drain() {
+            services.inboundRing.drainWithBackpressure(maxBatch: 128) { msg in
                 BloodFFI.pushInbound(handle: handle, payload: msg)
             }
             for eff in BloodFFI.drainOutboundEffects(handle: handle) {

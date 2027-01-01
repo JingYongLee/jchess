@@ -3,7 +3,8 @@ import Network
 import UIKit
 
 /// System platform services: Clipboard, Share Sheet (with iPad popover anchor),
-/// alternate AppIcon synchronization, and polled `HostEffect` dispatcher.
+/// alternate AppIcon synchronization, local UCI engine supervision, Maia-2 ORT,
+/// and polled `HostEffect` dispatcher.
 final class SystemServices {
     let lichess = LichessService()
     let chessCom = ChessComService()
@@ -17,6 +18,15 @@ final class SystemServices {
     private let pathQueue = DispatchQueue(label: "io.github.jingyonglee.jchess.netpath")
 
     init() {
+        engines.onLine = { [weak self] line in
+            self?.inboundRing.enqueue(line)
+        }
+        engines.onLifecycle = { [weak self] ev in
+            self?.inboundRing.enqueue(ev)
+        }
+        engines.onFault = { [weak self] ev in
+            self?.inboundRing.enqueue(ev)
+        }
         ble.onEvent = { [weak self] ev in
             self?.inboundRing.enqueue("BLE|\(ev)")
         }
@@ -26,6 +36,10 @@ final class SystemServices {
         pathMonitor.start(queue: pathQueue)
         if let preferred = Locale.preferredLanguages.first, !preferred.isEmpty {
             inboundRing.enqueue("LOCALE|\(preferred)")
+        }
+        // Launch-time installed-model probe so Maia-2 restores Ready state across cold starts.
+        if maia2.isInstalled {
+            inboundRing.enqueue("MAIA2|MAIA2_READY")
         }
     }
 
@@ -47,6 +61,7 @@ final class SystemServices {
 
     deinit {
         pathMonitor.cancel()
+        engines.shutdown()
     }
 
     func dispatch(effectLine: String, assetsDir: String, presenter: UIViewController?) {
@@ -179,8 +194,21 @@ final class SystemServices {
             if arg == "maia2" {
                 maia2.cancelDownload()
             }
+        case "ENGINE_START":
+            let target = arg.isEmpty ? (EngineSupervisor.allowedEngineIds().first ?? "patricia") : arg
+            engines.loadEngineAsync(target)
+        case "ENGINE_STOP":
+            engines.shutdownAsync()
+        case "UCI_CMD":
+            let f = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if f.count == 2, let ep = UInt64(f[0]), !f[1].isEmpty {
+                engines.sendCommandAsync(f[1], epoch: ep)
+            } else if !arg.isEmpty {
+                engines.sendCommandAsync(arg, epoch: nil)
+            }
         case "ENGINE_RETRY":
-            _ = engines.loadEngine(EngineSupervisor.allowedEngineIds().first ?? "patricia")
+            let target = arg.isEmpty ? (EngineSupervisor.allowedEngineIds().first ?? "patricia") : arg
+            engines.loadEngineAsync(target)
         case "BLE_CMD":
             ble.handleCommand(arg)
         case "BLE_MOVE":

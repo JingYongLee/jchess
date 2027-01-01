@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build, fetch & verify embedded iOS `.xcframework` dependencies:
-- MIT Patricia 5.1 (`JChessPatricia.xcframework`, dynamic, dlopen-loaded by EngineSupervisor)
+- MIT Patricia 5.1 (`JChessPatricia.xcframework`, static `libjchess_patricia.a` for AppStoreMit)
 - MIT Microsoft ONNX Runtime 1.30.0 (`onnxruntime.xcframework`, static, linked by Maia2OrtBridge)
+- Build-time Patricia `exit()`/`std::exit()` patch & grep gate
 - Flavor license compliance checks (`AppStoreMit` vs `SideloadFull`).
 """
 
@@ -32,7 +33,9 @@ FLAVOR_ENGINES: dict[str, list[str]] = {
     "sideload_full": ["patricia", "stockfish", "berserk", "plentychess", "lc0"],
 }
 
-APPSTORE_MIT_ALLOWED_FRAMEWORKS: frozenset[str] = frozenset({"JChessPatricia.framework"})
+# AppStoreMit statically links both libjchess_patricia.a and onnxruntime.xcframework (embed: false),
+# removing dlopen and nested dynamic framework signing from AppStoreMit IPAs altogether.
+APPSTORE_MIT_ALLOWED_FRAMEWORKS: frozenset[str] = frozenset()
 
 GPL_IOS_FRAMEWORK_MARKERS: tuple[str, ...] = (
     "JChessStockfish.framework",
@@ -54,7 +57,29 @@ PATRICIA_EXPORTED_SYMBOLS: tuple[str, ...] = (
     "_jchess_uci_send",
     "_jchess_uci_read",
     "_jchess_uci_stop",
+    "_jchess_uci_running",
+    "_jchess_uci_last_fault",
 )
+
+PATRICIA_REACHABLE_SOURCES: tuple[str, ...] = (
+    "bitboard.h",
+    "defs.h",
+    "human.h",
+    "incbin.h",
+    "movegen.h",
+    "movepick.h",
+    "nnue.h",
+    "params.h",
+    "position.h",
+    "search.h",
+    "simd.h",
+    "tm.h",
+    "utils.h",
+    "fathom/src/tbprobe.c",
+    "fathom/src/tbprobe.h",
+)
+
+_EXIT_CALL_RE = re.compile(r"\b(?:std::)?exit\s*\(")
 
 
 def verify_flavor_licenses(flavor: str) -> list[str]:
@@ -241,8 +266,113 @@ def _write_framework_plist(plist_path: Path, name: str, bundle_id: str, version:
     )
 
 
+def _strip_c_comments(text: str) -> str:
+    """Remove // and /* */ comments so exit() grep checks inspect executable code only."""
+    no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", no_block)
+
+
+def patch_patricia_sources_for_ios(src_dir: Path) -> int:
+    """Patch reachable exit()/std::exit() calls out of staged Patricia 5.1 sources so
+    malformed FENs or tablebase allocation errors never terminate the iOS host process.
+    Returns total patched call sites."""
+    patched_sites = 0
+
+    bitboard_h = src_dir / "bitboard.h"
+    if bitboard_h.is_file():
+        raw = bitboard_h.read_bytes().decode("utf-8")
+        new_raw, count = re.subn(r"\bexit\s*\(\s*1\s*\)\s*;", "return;", raw)
+        if count > 0:
+            bitboard_h.write_bytes(new_raw.encode("utf-8"))
+            patched_sites += count
+
+    position_h = src_dir / "position.h"
+    if position_h.is_file():
+        raw = position_h.read_bytes().decode("utf-8")
+        # 1. set_board() (void) -> return;
+        raw, c1 = re.subn(
+            r'(printf\("Error parsing FEN: %s\\n",\s*f\.c_str\(\)\);\s*\r?\n\s*)std::exit\s*\(\s*1\s*\)\s*;',
+            r"\1return;",
+            raw,
+        )
+        # 2. export_fen() (std::string) -> return "";
+        raw, c2 = re.subn(
+            r'(print_board\(position\);\s*\r?\n\s*)std::exit\s*\(\s*1\s*\)\s*;',
+            r'\1return "";',
+            raw,
+        )
+        if c1 + c2 > 0:
+            position_h.write_bytes(raw.encode("utf-8"))
+            patched_sites += c1 + c2
+
+    tbprobe_c = src_dir / "fathom/src/tbprobe.c"
+    if tbprobe_c.is_file():
+        raw = tbprobe_c.read_bytes().decode("utf-8")
+        # 1. map_tb() -> close_tb(fd); return NULL;
+        raw, c1 = re.subn(
+            r'(fprintf\(stderr,\s*"Could not map %s%s into memory\.\\n",\s*name,\s*suffix\);\s*\r?\n\s*)exit\s*\(\s*EXIT_FAILURE\s*\)\s*;',
+            r"\1close_tb(fd); return NULL;",
+            raw,
+        )
+        # 2. tb_init_impl() -> free partial allocations and return false;
+        raw, c2 = re.subn(
+            r'(fprintf\(stderr,\s*"Out of memory\.\\n"\);\s*\r?\n\s*)exit\s*\(\s*EXIT_FAILURE\s*\)\s*;',
+            r"\1free(pieceEntry); free(pawnEntry); pieceEntry = NULL; pawnEntry = NULL; return false;",
+            raw,
+        )
+        if c1 + c2 > 0:
+            tbprobe_c.write_bytes(raw.encode("utf-8"))
+            patched_sites += c1 + c2
+
+    return patched_sites
+
+
+def verify_patricia_no_exit_calls(src_dir: Path) -> None:
+    """Build-time grep gate: hard-fail if any reachable Patricia source compiled into
+    libjchess_patricia.a still contains an exit() or std::exit() call."""
+    violations: list[str] = []
+    for rel in PATRICIA_REACHABLE_SOURCES:
+        fpath = src_dir / rel
+        if not fpath.is_file():
+            continue
+        code = _strip_c_comments(fpath.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(code.splitlines(), 1):
+            if _EXIT_CALL_RE.search(line):
+                violations.append(f"{rel}:{lineno}: {line.strip()}")
+    if violations:
+        raise RuntimeError(
+            f"Reachable exit()/std::exit() call(s) found in Patricia iOS sources: {violations[:6]}"
+        )
+
+
+def _write_patricia_bridge_header(header_path: Path) -> None:
+    header_path.parent.mkdir(parents=True, exist_ok=True)
+    header_path.write_text(
+        "#ifndef JCHESS_PATRICIA_BRIDGE_H\n"
+        "#define JCHESS_PATRICIA_BRIDGE_H\n\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n\n"
+        "#ifdef __cplusplus\n"
+        'extern "C" {\n'
+        "#endif\n\n"
+        "int32_t  jchess_uci_start(const char *nnue_dir);\n"
+        "int32_t  jchess_uci_send(const char *line);\n"
+        "intptr_t jchess_uci_read(char *buf, size_t max_len);\n"
+        "void     jchess_uci_stop(void);\n"
+        "bool     jchess_uci_running(void);\n"
+        "intptr_t jchess_uci_last_fault(char *buf, size_t max_len);\n\n"
+        "#ifdef __cplusplus\n"
+        "}\n"
+        "#endif\n\n"
+        "#endif // JCHESS_PATRICIA_BRIDGE_H\n",
+        encoding="utf-8",
+    )
+
+
 def build_patricia_ios_xcframework(out_dir: Path) -> Path:
-    """Compile Patricia 5.1 (MIT) with patricia_ios_bridge.cpp into JChessPatricia.xcframework."""
+    """Compile Patricia 5.1 (MIT) with patricia_ios_bridge.cpp into a static library
+    XCFramework (`JChessPatricia.xcframework` containing `libjchess_patricia.a`)."""
     if platform.system() != "Darwin":
         raise RuntimeError("build_patricia_ios_xcframework requires macOS with Xcode command-line tools")
 
@@ -264,11 +394,18 @@ def build_patricia_ios_xcframework(out_dir: Path) -> Path:
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
-    exports_list = stage / "jchess_uci.exp"
-    exports_list.write_text("\n".join(PATRICIA_EXPORTED_SYMBOLS) + "\n", encoding="utf-8")
-    patricia_version = str(pins["version"])
 
-    slices: list[Path] = []
+    # Copy Patricia src/ into stage before patching so the verified tarball extract stays pristine.
+    patched_src = stage / "src"
+    shutil.copytree(src_root / "src", patched_src)
+    patched_count = patch_patricia_sources_for_ios(patched_src)
+    verify_patricia_no_exit_calls(patched_src)
+    print(f"OK: patched {patched_count} Patricia exit() site(s) and verified 0 reachable exit() calls", flush=True)
+
+    headers_dir = stage / "headers"
+    _write_patricia_bridge_header(headers_dir / "jchess_patricia_bridge.h")
+
+    libs: list[Path] = []
     for sdk, target_triple in (
         ("iphoneos", "arm64-apple-ios16.0"),
         ("iphonesimulator", "arm64-apple-ios16.0-simulator"),
@@ -276,13 +413,15 @@ def build_patricia_ios_xcframework(out_dir: Path) -> Path:
         sdk_path = subprocess.check_output(["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True).strip()
         cc = subprocess.check_output(["xcrun", "--sdk", sdk, "--find", "clang"], text=True).strip()
         cxx = subprocess.check_output(["xcrun", "--sdk", sdk, "--find", "clang++"], text=True).strip()
+        libtool = subprocess.check_output(["xcrun", "--sdk", sdk, "--find", "libtool"], text=True).strip()
 
-        fw_dir = stage / sdk / "JChessPatricia.framework"
-        fw_dir.mkdir(parents=True, exist_ok=True)
-        tb_obj = stage / f"tbprobe-{sdk}.o"
-        out_dylib = fw_dir / "JChessPatricia"
+        slice_dir = stage / sdk
+        slice_dir.mkdir(parents=True, exist_ok=True)
+        tb_obj = slice_dir / "tbprobe.o"
+        bridge_obj = slice_dir / "patricia_ios_bridge.o"
+        out_lib = slice_dir / "libjchess_patricia.a"
 
-        print(f"Building JChessPatricia.framework ({sdk} / {target_triple})...", flush=True)
+        print(f"Building static libjchess_patricia.a ({sdk} / {target_triple})...", flush=True)
         subprocess.run(
             [
                 cc,
@@ -294,7 +433,7 @@ def build_patricia_ios_xcframework(out_dir: Path) -> Path:
                 "-isysroot",
                 sdk_path,
                 "-c",
-                str(src_root / "src/fathom/src/tbprobe.c"),
+                str(patched_src / "fathom/src/tbprobe.c"),
                 "-o",
                 str(tb_obj),
             ],
@@ -313,39 +452,42 @@ def build_patricia_ios_xcframework(out_dir: Path) -> Path:
                 "-isysroot",
                 sdk_path,
                 "-I",
-                str(src_root / "src"),
-                "-dynamiclib",
-                "-install_name",
-                "@rpath/JChessPatricia.framework/JChessPatricia",
-                "-Wl,-exported_symbols_list",
-                str(exports_list),
+                str(patched_src),
+                "-c",
                 str(bridge_cpp),
-                str(tb_obj),
                 "-o",
-                str(out_dylib),
+                str(bridge_obj),
             ],
             cwd=src_root,
             check=True,
         )
-        _write_framework_plist(
-            fw_dir / "Info.plist",
-            "JChessPatricia",
-            "io.github.jingyonglee.jchess.patricia",
-            patricia_version,
-            sdk,
+        subprocess.run(
+            [
+                libtool,
+                "-static",
+                "-o",
+                str(out_lib),
+                str(bridge_obj),
+                str(tb_obj),
+            ],
+            cwd=stage,
+            check=True,
         )
-        slices.append(fw_dir)
+        libs.append(out_lib)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     xcfw = out_dir / "JChessPatricia.xcframework"
     if xcfw.exists():
         shutil.rmtree(xcfw)
     cmd = ["xcodebuild", "-create-xcframework"]
-    for s in slices:
-        cmd.extend(["-framework", str(s)])
+    for lib_path in libs:
+        cmd.extend(["-library", str(lib_path), "-headers", str(headers_dir)])
     cmd.extend(["-output", str(xcfw)])
     subprocess.run(cmd, check=True)
-    print(f"OK: packaged {xcfw}")
+    built_slices = sorted(xcfw.glob("*/libjchess_patricia.a"))
+    if len(built_slices) < 2:
+        raise RuntimeError(f"packaged {xcfw} missing expected static libjchess_patricia.a slices: {built_slices}")
+    print(f"OK: packaged static {xcfw} ({len(built_slices)} slices)")
     return xcfw
 
 
@@ -370,7 +512,7 @@ def main(argv: list[str]) -> int:
 
     fetch_onnxruntime_ios_xcframework(args.output_dir)
     build_patricia_ios_xcframework(args.output_dir)
-    print(f"OK: staged MIT iOS frameworks for {args.flavor} (onnxruntime + patricia)")
+    print(f"OK: staged static MIT iOS xcframeworks for {args.flavor} (onnxruntime + libjchess_patricia.a)")
     return 0
 
 

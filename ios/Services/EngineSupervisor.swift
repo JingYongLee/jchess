@@ -1,30 +1,45 @@
+#if JCHESS_FLAVOR_SIDELOAD_FULL
 import Darwin
+#endif
 import Foundation
 import UIKit
 
-/// Embedded `.framework` lazy-loading UCI engine supervisor for iOS.
-/// - `AppStoreMit`: strictly MIT engines only (`patricia` + `maia2`). Zero GPL symbols referenced.
-/// - `SideloadFull`: lazily `dlopen(..., RTLD_LOCAL | RTLD_NOW)` embedded frameworks for
-///   Stockfish 19, Berserk 14, PlentyChess 8, Lc0, and Patricia 5.1 with disk-loaded NNUEs.
-/// - Keeps loaded Mach-O handles resident (never calls unsafe `dlclose` on Apple `dyld4`).
-/// - Validates `jchess_uci_start` return code, pumps `jchess_uci_read` on a dedicated reader thread
-///   with epoch tagging, and stops active searches before trimming Hash on memory warnings or backgrounding.
+/// In-process UCI engine supervisor for iOS.
+/// - `AppStoreMit`: calls the statically linked MIT Patricia 5.1 C API (`libjchess_patricia.a`)
+///   directly — zero `dlopen`/`dlsym`, zero nested dynamic framework signing, zero GPL symbols.
+/// - `SideloadFull`: calls static Patricia directly and lazily `dlopen(..., RTLD_LOCAL | RTLD_NOW)`
+///   optional GPL engine frameworks (never calls unsafe `dlclose` on Apple `dyld4`).
+/// - Serializes `loadEngine`/`sendCommand`/`shutdown` on a dedicated `engineControlQueue` (never
+///   blocks the main thread), pumps `jchess_uci_read` with a 16 KiB buffer and epoch tagging,
+///   emits `ENGINE_FAULT` on EOF/start/send failures, and routes memory-warning & background
+///   notifications into Blood so `engine.Session.queue_options` enforces `stop -> bestmove -> setoption`.
 final class EngineSupervisor {
     typealias UciStartFn = @convention(c) (UnsafePointer<CChar>?) -> Int32
     typealias UciSendFn = @convention(c) (UnsafePointer<CChar>?) -> Int32
     typealias UciReadFn = @convention(c) (UnsafeMutablePointer<CChar>?, Int) -> Int
     typealias UciStopFn = @convention(c) () -> Void
 
+    private static let uciReadBufferBytes = 16_385
+
     private let lock = NSLock()
+    private let engineControlQueue = DispatchQueue(
+        label: "io.github.jingyonglee.jchess.engine.ctrl",
+        qos: .userInitiated
+    )
+    #if JCHESS_FLAVOR_SIDELOAD_FULL
     /// Resident framework handles keyed by framework name (never `dlclose`d on dyld4).
     private var loadedHandles: [String: UnsafeMutableRawPointer] = [:]
+    #endif
     private var activeEngineId: String = ""
     private var epoch: UInt64 = 0
     private var readerRunning: Bool = false
     private var sendFn: UciSendFn?
     private var readFn: UciReadFn?
     private var stopFn: UciStopFn?
+
     var onLine: ((String) -> Void)?
+    var onLifecycle: ((String) -> Void)?
+    var onFault: ((String) -> Void)?
 
     init() {
         NotificationCenter.default.addObserver(
@@ -43,7 +58,7 @@ final class EngineSupervisor {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        shutdown()
+        shutdownSync()
     }
 
     static func allowedEngineIds() -> [String] {
@@ -54,29 +69,111 @@ final class EngineSupervisor {
         #endif
     }
 
-    private static func frameworkName(for engineId: String) -> String? {
+    #if JCHESS_FLAVOR_SIDELOAD_FULL
+    private static func dynamicFrameworkName(for engineId: String) -> String? {
         guard allowedEngineIds().contains(engineId) else { return nil }
         switch engineId {
-        case "patricia": return "JChessPatricia"
-        #if JCHESS_FLAVOR_SIDELOAD_FULL
         case "stockfish": return "JChessStockfish"
         case "berserk": return "JChessBerserk"
         case "plentychess": return "JChessPlentyChess"
         case "lc0": return "JChessLc0"
-        #endif
         default: return nil
         }
     }
+    #endif
 
+    /// Asynchronous non-blocking load entry point for `SystemServices` on main thread.
+    func loadEngineAsync(_ engineId: String) {
+        engineControlQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.loadEngineSync(engineId)
+        }
+    }
+
+    /// Synchronous load helper (runs on `engineControlQueue` in production or directly in unit tests).
+    @discardableResult
     func loadEngine(_ engineId: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let fwName = Self.frameworkName(for: engineId),
-              let fwRoot = Bundle.main.privateFrameworksPath else {
+        if DispatchQueue.getSpecific(key: Self.ctrlQueueKey) != nil {
+            return loadEngineSync(engineId)
+        }
+        return engineControlQueue.sync {
+            self.loadEngineSync(engineId)
+        }
+    }
+
+    private static let ctrlQueueKey = DispatchSpecificKey<UInt8>()
+
+    private func ensureControlQueueTagged() {
+        if engineControlQueue.getSpecific(key: Self.ctrlQueueKey) == nil {
+            engineControlQueue.setSpecific(key: Self.ctrlQueueKey, value: 1)
+        }
+    }
+
+    private func loadEngineSync(_ engineId: String) -> Bool {
+        ensureControlQueueTagged()
+        guard Self.allowedEngineIds().contains(engineId), engineId != "maia2" else {
+            let ep = nextFaultEpoch()
+            onFault?("ENGINE_FAULT|\(ep)|SpawnFailed|Engine \(engineId) is not a local UCI engine")
             return false
         }
-        shutdownLocked()
 
+        // Stop any running engine outside the state lock (never holds lock across thread join).
+        stopActiveEngineOnControlQueue()
+
+        let resolved: (start: UciStartFn, send: UciSendFn, read: UciReadFn, stop: UciStopFn)?
+        if engineId == "patricia" {
+            // Static link directly into libjchess_patricia.a (zero dlopen / dlsym).
+            resolved = (
+                start: { dir in jchess_uci_start(dir) },
+                send: { line in jchess_uci_send(line) },
+                read: { buf, len in jchess_uci_read(buf, len) },
+                stop: { jchess_uci_stop() }
+            )
+        } else {
+            #if JCHESS_FLAVOR_SIDELOAD_FULL
+            resolved = resolveDynamicFramework(engineId)
+            #else
+            resolved = nil
+            #endif
+        }
+
+        guard let fns = resolved else {
+            let ep = nextFaultEpoch()
+            onFault?("ENGINE_FAULT|\(ep)|SpawnFailed|Engine \(engineId) is unavailable in this build")
+            return false
+        }
+
+        let nnueDir = Bundle.main.resourceURL?.appendingPathComponent("assets/nnue").path ?? ""
+        let startRc = nnueDir.withCString { fns.start($0) }
+        guard startRc == 0 else {
+            fns.stop()
+            let ep = nextFaultEpoch()
+            let detail = readLastFaultDetail(engineId: engineId) ?? "jchess_uci_start returned \(startRc)"
+            onFault?("ENGINE_FAULT|\(ep)|SpawnFailed|\(detail)")
+            return false
+        }
+
+        lock.lock()
+        self.sendFn = fns.send
+        self.readFn = fns.read
+        self.stopFn = fns.stop
+        self.activeEngineId = engineId
+        self.epoch += 1
+        let myEpoch = self.epoch
+        self.readerRunning = true
+        lock.unlock()
+
+        onLifecycle?("ENGINE_STARTED|\(myEpoch)|\(engineId)")
+        startReaderThread(epoch: myEpoch, engineId: engineId, readFn: fns.read)
+        return true
+    }
+
+    #if JCHESS_FLAVOR_SIDELOAD_FULL
+    private func resolveDynamicFramework(_ engineId: String) -> (start: UciStartFn, send: UciSendFn, read: UciReadFn, stop: UciStopFn)? {
+        guard let fwName = Self.dynamicFrameworkName(for: engineId),
+              let fwRoot = Bundle.main.privateFrameworksPath else {
+            return nil
+        }
         let handle: UnsafeMutableRawPointer
         if let existing = loadedHandles[fwName] {
             handle = existing
@@ -84,45 +181,49 @@ final class EngineSupervisor {
             let dylibPath = "\(fwRoot)/\(fwName).framework/\(fwName)"
             guard FileManager.default.fileExists(atPath: dylibPath),
                   let opened = dlopen(dylibPath, RTLD_LOCAL | RTLD_NOW) else {
-                return false
+                return nil
             }
             loadedHandles[fwName] = opened
             handle = opened
         }
-
         guard let startSym = dlsym(handle, "jchess_uci_start"),
               let sendSym = dlsym(handle, "jchess_uci_send"),
               let readSym = dlsym(handle, "jchess_uci_read"),
               let stopSym = dlsym(handle, "jchess_uci_stop") else {
-            return false
+            return nil
         }
+        return (
+            start: unsafeBitCast(startSym, to: UciStartFn.self),
+            send: unsafeBitCast(sendSym, to: UciSendFn.self),
+            read: unsafeBitCast(readSym, to: UciReadFn.self),
+            stop: unsafeBitCast(stopSym, to: UciStopFn.self)
+        )
+    }
+    #endif
 
-        let startFn = unsafeBitCast(startSym, to: UciStartFn.self)
-        let sFn = unsafeBitCast(sendSym, to: UciSendFn.self)
-        let rFn = unsafeBitCast(readSym, to: UciReadFn.self)
-        let stFn = unsafeBitCast(stopSym, to: UciStopFn.self)
-
-        let nnueDir = Bundle.main.resourceURL?.appendingPathComponent("assets/nnue").path ?? ""
-        let startRc = nnueDir.withCString { startFn($0) }
-        guard startRc == 0 else {
-            stFn()
-            return false
-        }
-
-        self.sendFn = sFn
-        self.readFn = rFn
-        self.stopFn = stFn
-        self.activeEngineId = engineId
-        self.epoch += 1
-        let myEpoch = self.epoch
-        self.readerRunning = true
-        startReaderThread(epoch: myEpoch, readFn: rFn)
-        return true
+    private func nextFaultEpoch() -> UInt64 {
+        lock.lock()
+        epoch += 1
+        let ep = epoch
+        lock.unlock()
+        return ep
     }
 
-    private func startReaderThread(epoch myEpoch: UInt64, readFn: @escaping UciReadFn) {
+    private func readLastFaultDetail(engineId: String) -> String? {
+        guard engineId == "patricia" else { return nil }
+        var buf = [CChar](repeating: 0, count: 256)
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            guard let base = ptr.baseAddress else { return -1 }
+            return jchess_uci_last_fault(base, ptr.count)
+        }
+        guard n > 0 else { return nil }
+        let s = String(cString: buf).replacingOccurrences(of: "|", with: " ")
+        return s.isEmpty ? nil : s
+    }
+
+    private func startReaderThread(epoch myEpoch: UInt64, engineId: String, readFn: @escaping UciReadFn) {
         let thread = Thread { [weak self] in
-            var buf = [CChar](repeating: 0, count: 4096)
+            var buf = [CChar](repeating: 0, count: Self.uciReadBufferBytes)
             while true {
                 guard let self else { break }
                 self.lock.lock()
@@ -132,21 +233,36 @@ final class EngineSupervisor {
 
                 let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
                     guard let base = ptr.baseAddress else { return -1 }
-                    return readFn(base, ptr.count - 1)
+                    return readFn(base, ptr.count)
                 }
-                if n < 0 { break }
+                if n < 0 {
+                    self.lock.lock()
+                    let unexpected = self.readerRunning && self.epoch == myEpoch
+                    if unexpected {
+                        self.readerRunning = false
+                    }
+                    self.lock.unlock()
+                    if unexpected {
+                        let detail = self.readLastFaultDetail(engineId: engineId) ?? "uci_reader_eof"
+                        self.onFault?("ENGINE_FAULT|\(myEpoch)|UnexpectedEof|\(detail)")
+                    }
+                    break
+                }
                 if n == 0 {
                     Thread.sleep(forTimeInterval: 0.005)
                     continue
                 }
-                buf[min(n, buf.count - 1)] = 0
-                let line = String(cString: buf)
-                if !line.isEmpty {
-                    self.lock.lock()
-                    let stillAlive = self.readerRunning && self.epoch == myEpoch
-                    self.lock.unlock()
-                    if !stillAlive { break }
-                    self.onLine?("UCI_LINE|\(myEpoch)|\(line)")
+                autoreleasepool {
+                    buf[min(n, buf.count - 1)] = 0
+                    let line = String(cString: buf)
+                    if !line.isEmpty {
+                        self.lock.lock()
+                        let stillAlive = self.readerRunning && self.epoch == myEpoch
+                        self.lock.unlock()
+                        if stillAlive {
+                            self.onLine?("UCI_LINE|\(myEpoch)|\(line)")
+                        }
+                    }
                 }
             }
         }
@@ -155,37 +271,79 @@ final class EngineSupervisor {
         thread.start()
     }
 
-    func sendCommand(_ line: String) {
+    /// Serialized command send on `engineControlQueue` so `ENGINE_START` completes before `UCI_CMD`.
+    func sendCommandAsync(_ line: String, epoch expectedEpoch: UInt64? = nil) {
+        engineControlQueue.async { [weak self] in
+            self?.sendCommandSync(line, epoch: expectedEpoch)
+        }
+    }
+
+    func sendCommand(_ line: String, epoch expectedEpoch: UInt64? = nil) {
+        sendCommandAsync(line, epoch: expectedEpoch)
+    }
+
+    private func sendCommandSync(_ line: String, epoch expectedEpoch: UInt64?) {
         lock.lock()
-        defer { lock.unlock() }
-        guard let fn = sendFn else { return }
-        _ = line.withCString { fn($0) }
+        let curEpoch = self.epoch
+        let curEngine = self.activeEngineId
+        let fn = self.sendFn
+        let running = self.readerRunning
+        lock.unlock()
+
+        if let expectedEpoch, expectedEpoch != curEpoch {
+            return
+        }
+        guard running, let fn else { return }
+        let wire = line.hasSuffix("\n") ? line : "\(line)\n"
+        let rc = wire.withCString { fn($0) }
+        if rc < 0 {
+            let detail = readLastFaultDetail(engineId: curEngine) ?? "uci_send_failed"
+            onFault?("ENGINE_FAULT|\(curEpoch)|BrokenPipe|\(detail)")
+        }
     }
 
     @objc private func handleMemoryWarning() {
-        // UCI spec forbids setoption while searching: stop active search only.
-        sendCommand("stop\n")
+        // Route memory pressure into Blood so engine.Session.queue_options enforces
+        // strict `stop -> bestmove -> setoption name Hash value 16 -> isready` ordering.
+        onLifecycle?("ENGINE_PRESSURE|memory")
     }
 
     @objc private func handleDidEnterBackground() {
-        sendCommand("stop\n")
+        onLifecycle?("APP_BACKGROUND")
+    }
+
+    func shutdownAsync() {
+        engineControlQueue.async { [weak self] in
+            self?.stopActiveEngineOnControlQueue()
+        }
     }
 
     func shutdown() {
-        lock.lock()
-        shutdownLocked()
-        lock.unlock()
+        shutdownAsync()
     }
 
-    private func shutdownLocked() {
+    private func shutdownSync() {
+        if DispatchQueue.getSpecific(key: Self.ctrlQueueKey) != nil {
+            stopActiveEngineOnControlQueue()
+        } else {
+            engineControlQueue.sync {
+                self.stopActiveEngineOnControlQueue()
+            }
+        }
+    }
+
+    private func stopActiveEngineOnControlQueue() {
+        lock.lock()
         readerRunning = false
         epoch += 1
-        if let stopFn {
-            stopFn()
-        }
+        let stFn = stopFn
         sendFn = nil
         readFn = nil
         stopFn = nil
         activeEngineId = ""
+        lock.unlock()
+
+        // Invoke blocking stop/join outside lock so reader thread never deadlocks.
+        stFn?()
     }
 }

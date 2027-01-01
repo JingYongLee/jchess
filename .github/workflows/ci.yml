@@ -480,16 +480,26 @@ jobs:
             -derivedDataPath build/ios-dd \
             CODE_SIGNING_ALLOWED=NO \
             build
-          test -s build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Frameworks/JChessPatricia.framework/JChessPatricia
+          test -s build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a
+          test ! -e build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Frameworks/JChessPatricia.framework
+          nm -gU build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/JChess | grep -q '_jchess_uci_start'
+          plutil -lint build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/PrivacyInfo.xcprivacy
           plutil -extract UILaunchScreen raw build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Info.plist >/dev/null
           plutil -extract CFBundleIdentifier raw build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Info.plist >/dev/null
           plutil -extract CFBundleExecutable raw build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Info.plist >/dev/null
+          plutil -extract ITSAppUsesNonExemptEncryption raw build/ios-dd/Build/Products/Debug-iphoneos/JChess.app/Info.plist >/dev/null
           SIM_UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 16/{print $2; exit}')"
           if [ -z "$SIM_UDID" ]; then
             SIM_UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')"
           fi
           echo "Using iOS Simulator UDID: ${SIM_UDID}"
           xcrun simctl boot "$SIM_UDID" || true
+          xcodebuild \
+            -project ios/JChess.xcodeproj \
+            -scheme JChess-AppStoreMit \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -only-testing:JChessTests \
+            test
           mkdir -p vrt-out/ios-sim vrt-out/ios-fold
           rm -rf vrt-out/ios-sim/JChessUITests.xcresult /tmp/ios_vrt /tmp/ios_fold_vrt
           set +e

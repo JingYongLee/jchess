@@ -63,31 +63,30 @@ class BuildIosEnginesTests(unittest.TestCase):
             ):
                 build_ios_engines.verify_flavor_licenses("appstore_mit")
 
-    def test_appstore_mit_ipa_positive_allowlist_passes(self) -> None:
+    def test_appstore_mit_ipa_static_linking_passes_with_zero_embedded_frameworks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ipa = _write_ipa(
                 Path(td) / "JChess-AppStoreMit.ipa",
                 {
-                    "Payload/JChess.app/JChess": b"macho",
+                    "Payload/JChess.app/JChess": b"macho-static-patricia-and-ort",
                     "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
-                    "Payload/JChess.app/Frameworks/JChessPatricia.framework/JChessPatricia": b"dylib",
-                    "Payload/JChess.app/Frameworks/JChessPatricia.framework/Info.plist": b"<plist/>",
+                    "Payload/JChess.app/Info.plist": b"<plist/>",
                 },
             )
             build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
 
-    def test_appstore_mit_ipa_rejects_unexpected_framework(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ipa = _write_ipa(
-                Path(td) / "JChess-AppStoreMit.ipa",
-                {
-                    "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
-                    "Payload/JChess.app/Frameworks/JChessPatricia.framework/JChessPatricia": b"dylib",
-                    "Payload/JChess.app/Frameworks/UnexpectedThirdParty.framework/UnexpectedThirdParty": b"dylib",
-                },
-            )
-            with self.assertRaisesRegex(RuntimeError, "non-allowlisted framework"):
-                build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
+    def test_appstore_mit_ipa_rejects_nested_dynamic_frameworks(self) -> None:
+        for fw in ("JChessPatricia.framework", "UnexpectedThirdParty.framework"):
+            with self.subTest(fw=fw), tempfile.TemporaryDirectory() as td:
+                ipa = _write_ipa(
+                    Path(td) / "JChess-AppStoreMit.ipa",
+                    {
+                        "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
+                        f"Payload/JChess.app/Frameworks/{fw}/bin": b"dylib",
+                    },
+                )
+                with self.assertRaisesRegex(RuntimeError, "non-allowlisted framework"):
+                    build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
 
     def test_appstore_mit_ipa_rejects_gpl_framework_markers(self) -> None:
         for marker in build_ios_engines.GPL_IOS_FRAMEWORK_MARKERS:
@@ -121,7 +120,6 @@ class BuildIosEnginesTests(unittest.TestCase):
                 Path(td) / "missing.ipa",
                 {
                     "Payload/JChess.app/JChess": b"macho",
-                    "Payload/JChess.app/Frameworks/JChessPatricia.framework/JChessPatricia": b"dylib",
                 },
             )
             with self.assertRaisesRegex(RuntimeError, "missing Payload/<App>.app/PrivacyInfo.xcprivacy"):
@@ -135,6 +133,49 @@ class BuildIosEnginesTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "invalid PrivacyInfo.xcprivacy XML"):
                 build_ios_engines.verify_ipa_flavor_compliance(bad_xml_ipa, "appstore_mit")
+
+    def test_patch_patricia_sources_and_exit_grep_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            (src / "fathom/src").mkdir(parents=True)
+            # Mirror real Patricia 5.1 CRLF line endings in bitboard.h and position.h
+            (src / "bitboard.h").write_text(
+                'default:\r\n  printf("Unexpected error!\\n");\r\n  exit(1);\r\n',
+                encoding="utf-8",
+                newline="",
+            )
+            (src / "position.h").write_text(
+                'default:\r\n  printf("Error parsing FEN: %s\\n", f.c_str());\r\n  std::exit(1);\r\n'
+                'default:\r\n  print_board(position);\r\n  std::exit(1);\r\n',
+                encoding="utf-8",
+                newline="",
+            )
+            (src / "fathom/src/tbprobe.c").write_text(
+                'if (data == NULL) {\n  fprintf(stderr, "Could not map %s%s into memory.\\n", name, suffix);\n'
+                '  exit(EXIT_FAILURE);\n}\n'
+                'if (!pieceEntry || !pawnEntry) {\n  fprintf(stderr, "Out of memory.\\n");\n'
+                '  exit(EXIT_FAILURE);\n}\n',
+                encoding="utf-8",
+                newline="",
+            )
+
+            # Negative control: unpatched sources MUST fail the grep gate loudly
+            with self.assertRaisesRegex(RuntimeError, "Reachable exit\\(\\)/std::exit\\(\\)"):
+                build_ios_engines.verify_patricia_no_exit_calls(src)
+
+            patched = build_ios_engines.patch_patricia_sources_for_ios(src)
+            self.assertEqual(patched, 5)
+            # Patched sources must pass the grep gate cleanly
+            build_ios_engines.verify_patricia_no_exit_calls(src)
+            self.assertIn("return;", (src / "bitboard.h").read_text(encoding="utf-8"))
+            self.assertIn('return "";', (src / "position.h").read_text(encoding="utf-8"))
+            self.assertIn("close_tb(fd); return NULL;", (src / "fathom/src/tbprobe.c").read_text(encoding="utf-8"))
+            self.assertIn("return false;", (src / "fathom/src/tbprobe.c").read_text(encoding="utf-8"))
+
+            # Negative control 2: injecting a stray exit() in search.h must still fail the gate
+            (src / "search.h").write_text("void oops() { std::exit(2); }\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "search\\.h"):
+                build_ios_engines.verify_patricia_no_exit_calls(src)
 
     def test_write_framework_plist_parameterized_version_and_platform(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -102,6 +102,14 @@ bool     jchess_ios_ort_infer(
     size_t err_cap
 );
 
+// Patricia 5.1 (MIT) static UCI C-ABI bridge (libjchess_patricia.a in JChessPatricia.xcframework)
+int32_t  jchess_uci_start(const char *nnue_dir);
+int32_t  jchess_uci_send(const char *line);
+intptr_t jchess_uci_read(char *buf, size_t max_len);
+void     jchess_uci_stop(void);
+bool     jchess_uci_running(void);
+intptr_t jchess_uci_last_fault(char *buf, size_t max_len);
+
 #ifdef __cplusplus
 }
 #endif

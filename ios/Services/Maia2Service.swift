@@ -4,7 +4,9 @@ import UIKit
 
 /// On-device Maia-2 ONNX Runtime Mobile (CoreML EP with CPU fallback) companion service.
 /// Caches one OrtEnv + OrtSession via Maia2OrtBridge.mm on a dedicated serial queue, evicts on
-/// memory warning, enforces generation staleness cancellation, and stream-verifies model SHA-256.
+/// memory warning, enforces generation staleness cancellation, stream-verifies model SHA-256,
+/// treats user download cancellation as idle (not Failed/WeightMissing), and routes runtime
+/// inference errors to `MAIA2_ERROR|` without corrupting installed `Ready` state.
 final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     static let modelFileName = "maia2_rapid.onnx"
     static let modelURL = URL(string: "https://huggingface.co/renatospc/maia2-rapid/resolve/main/maia2-rapid.onnx")!
@@ -31,6 +33,7 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        closeSession()
     }
 
     @objc private func handleMemoryWarning() {
@@ -52,7 +55,25 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     }
 
     var isInstalled: Bool {
-        FileManager.default.fileExists(atPath: modelFileURL.path)
+        let path = modelFileURL.path
+        guard FileManager.default.fileExists(atPath: path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? NSNumber else {
+            return false
+        }
+        return size.int64Value > 0
+    }
+
+    private static func sanitizeError(_ raw: String) -> String {
+        let clean = raw
+            .replacingOccurrences(of: "|", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.count > 160 {
+            return String(clean.prefix(160))
+        }
+        return clean.isEmpty ? "unknown_error" : clean
     }
 
     func startDownload(onInbound: @escaping (String) -> Void) {
@@ -68,13 +89,21 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     }
 
     func cancelDownload() {
+        let hadTask = downloadTask != nil
         downloadTask?.cancel()
         downloadTask = nil
+        if hadTask {
+            onInbound?("MAIA2|MAIA2_IDLE")
+        }
     }
 
     func infer(gen: String, eloSelf: UInt32, eloOppo: UInt32, fen: String, legalCsv: String, onInbound: @escaping (String) -> Void) {
         guard isInstalled else {
-            onInbound("MAIA2|\(gen)|MAIA2_ERR|Maia-2 weights not installed")
+            onInbound("MAIA2|\(gen)|MAIA2_ERROR|weights_not_installed")
+            return
+        }
+        guard jchess_ios_ort_available() else {
+            onInbound("MAIA2|\(gen)|MAIA2_ERROR|ort_unavailable")
             return
         }
         let genNum = UInt64(gen) ?? 0
@@ -100,7 +129,7 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
                     }
                 }
                 guard encodedCount == 1152 else {
-                    return "MAIA2|\(gen)|MAIA2_ERR|encode_failed"
+                    return "MAIA2|\(gen)|MAIA2_ERROR|encode_failed"
                 }
                 return self.runOrtSession(gen: gen, fen: fen, eloSelf: eloSelf, eloOppo: eloOppo, legalCsv: legalCsv, boardTensor: boardTensor)
             }
@@ -138,8 +167,8 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
             }
         }
         guard ok else {
-            let errMsg = String(cString: errBuf)
-            return "MAIA2|\(gen)|MAIA2_ERR|\(errMsg.isEmpty ? "ort_infer_failed" : errMsg)"
+            let errMsg = Self.sanitizeError(String(cString: errBuf))
+            return "MAIA2|\(gen)|MAIA2_ERROR|\(errMsg.isEmpty ? "ort_infer_failed" : errMsg)"
         }
 
         let fenBytes = Array(fen.utf8)
@@ -157,7 +186,7 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
         if written > 0, let decoded = String(bytes: outBuf.prefix(Int(written)), encoding: .utf8) {
             return "MAIA2|\(gen)|\(decoded)"
         }
-        return "MAIA2|\(gen)|MAIA2_ERR|decode_failed"
+        return "MAIA2|\(gen)|MAIA2_ERROR|decode_failed"
     }
 
     // MARK: - Streaming SHA-256 (avoids 89 MiB RAM spike)
@@ -213,13 +242,18 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
             closeSession()
             onInbound?("MAIA2|MAIA2_READY")
         } catch {
-            onInbound?("MAIA2|MAIA2_ERR|\(error.localizedDescription)")
+            onInbound?("MAIA2|MAIA2_ERR|\(Self.sanitizeError(error.localizedDescription))")
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            onInbound?("MAIA2|MAIA2_ERR|\(error.localizedDescription)")
+        downloadTask = nil
+        guard let error else { return }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            onInbound?("MAIA2|MAIA2_IDLE")
+            return
         }
+        onInbound?("MAIA2|MAIA2_ERR|\(Self.sanitizeError(error.localizedDescription))")
     }
 }

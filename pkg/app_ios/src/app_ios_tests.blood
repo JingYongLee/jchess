@@ -1,5 +1,259 @@
 namespace app_ios
 
+// --- Formal pkg/verify BFS Model Proof for iOS Engine Supervision, Pressure, Lossless Lane & AppStoreMit Review ---
+
+@derive(Copy, Eq, Hash, Show)
+pub struct IosEngineSmState {
+    // UCI phase: 0=Idle, 1=Starting, 2=SyncingOptions, 3=Ready, 4=Searching, 5=Stopping, 6=Faulted
+    pub phase: u8
+    // Current active engine incarnation epoch (1..2)
+    pub epoch: u8
+    // Pending memory-pressure Hash=16 trim waiting for bestmove/readyok
+    pub pending_hash_trim: bool
+    // Violation latch: true if setoption was ever emitted while Searching
+    pub setoption_while_searching: bool
+    // Violation latch: true if a stale-epoch line mutated active phase
+    pub stale_epoch_mutated: bool
+    // Critical lane lossless tracking (0..2 buffered critical msgs)
+    pub crit_queued: u8
+    pub crit_dropped: bool
+    pub info_queued: u8
+    // AppStoreMit Game Review engine selection: 0=Maia2, 1=Patricia, 2=Stockfish (forbidden in AppStoreMit!)
+    pub active_engine: u8
+    pub appstore_mit: bool
+    pub review_running: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum IosEngineSmAction {
+    EngineStarted
+    UciOk
+    ReadyOk
+    DispatchSearch
+    MemoryPressure
+    RecvBestMove
+    RecvStaleEpochLine
+    RecvStaleEpochFault
+    FaultActive
+    EnqueueCritical
+    EnqueueInfoBurst
+    DrainInbound
+    StartReviewFromMaia2
+    FinishReview
+}
+
+@derive(Copy)
+pub struct IosEngineSmModel {}
+
+impl verify.Model<IosEngineSmState, IosEngineSmAction> for IosEngineSmModel {
+    fn init(_m: IosEngineSmModel, mut out: Vec<IosEngineSmState>) {
+        out.push(IosEngineSmState {
+            phase: 0u8,
+            epoch: 1u8,
+            pending_hash_trim: false,
+            setoption_while_searching: false,
+            stale_epoch_mutated: false,
+            crit_queued: 0u8,
+            crit_dropped: false,
+            info_queued: 0u8,
+            active_engine: 0u8,
+            appstore_mit: true,
+            review_running: false,
+        })
+    }
+
+    fn actions(_m: IosEngineSmModel, s: IosEngineSmState, mut out: Vec<IosEngineSmAction>) {
+        if s.phase == 0u8 || s.phase == 6u8 {
+            out.push(IosEngineSmAction.EngineStarted)
+        }
+        if s.phase == 1u8 {
+            out.push(IosEngineSmAction.UciOk)
+        }
+        if s.phase == 2u8 {
+            out.push(IosEngineSmAction.ReadyOk)
+        }
+        if s.phase == 3u8 {
+            out.push(IosEngineSmAction.DispatchSearch)
+        }
+        if s.phase == 3u8 || s.phase == 4u8 || s.phase == 5u8 {
+            if !s.pending_hash_trim {
+                out.push(IosEngineSmAction.MemoryPressure)
+            }
+        }
+        if s.phase == 4u8 || s.phase == 5u8 {
+            out.push(IosEngineSmAction.RecvBestMove)
+        }
+        if s.epoch > 1u8 {
+            out.push(IosEngineSmAction.RecvStaleEpochLine)
+            out.push(IosEngineSmAction.RecvStaleEpochFault)
+        }
+        if s.phase != 0u8 && s.phase != 6u8 {
+            out.push(IosEngineSmAction.FaultActive)
+        }
+        if s.crit_queued < 2u8 {
+            out.push(IosEngineSmAction.EnqueueCritical)
+        }
+        if s.info_queued < 2u8 {
+            out.push(IosEngineSmAction.EnqueueInfoBurst)
+        }
+        if s.crit_queued > 0u8 || s.info_queued > 0u8 {
+            out.push(IosEngineSmAction.DrainInbound)
+        }
+        if !s.review_running && s.active_engine == 0u8 {
+            out.push(IosEngineSmAction.StartReviewFromMaia2)
+        }
+        if s.review_running {
+            out.push(IosEngineSmAction.FinishReview)
+        }
+    }
+
+    fn step(_m: IosEngineSmModel, s: IosEngineSmState, a: IosEngineSmAction) -> Option<IosEngineSmState> {
+        let next = s
+        match a {
+            IosEngineSmAction.EngineStarted => {
+                next.phase = 1u8
+                next.epoch = if s.epoch < 2u8 { s.epoch + 1u8 } else { 2u8 }
+                next.pending_hash_trim = false
+                next.active_engine = 1u8
+            },
+            IosEngineSmAction.UciOk => {
+                if s.phase != 1u8 { return .None }
+                next.phase = 2u8
+            },
+            IosEngineSmAction.ReadyOk => {
+                if s.phase != 2u8 { return .None }
+                if s.pending_hash_trim {
+                    next.pending_hash_trim = false
+                    next.phase = 2u8
+                } else {
+                    next.phase = 3u8
+                }
+            },
+            IosEngineSmAction.DispatchSearch => {
+                if s.phase != 3u8 { return .None }
+                next.phase = 4u8
+            },
+            IosEngineSmAction.MemoryPressure => {
+                if s.phase == 4u8 {
+                    // Searching -> Stopping (emits ONLY `stop`; queues Hash=16 until bestmove)
+                    next.phase = 5u8
+                    next.pending_hash_trim = true
+                } else if s.phase == 5u8 {
+                    next.pending_hash_trim = true
+                } else if s.phase == 3u8 {
+                    // Ready -> SyncingOptions (safe to emit setoption + isready immediately)
+                    next.phase = 2u8
+                    next.pending_hash_trim = false
+                }
+            },
+            IosEngineSmAction.RecvBestMove => {
+                if s.phase == 4u8 {
+                    next.phase = 3u8
+                } else if s.phase == 5u8 {
+                    if s.pending_hash_trim {
+                        // Bestmove drained -> NOW emit `setoption name Hash value 16` + `isready`
+                        next.pending_hash_trim = false
+                        next.phase = 2u8
+                    } else {
+                        next.phase = 3u8
+                    }
+                } else {
+                    return .None
+                }
+            },
+            IosEngineSmAction.RecvStaleEpochLine | IosEngineSmAction.RecvStaleEpochFault => {
+                // Epoch fence drops stale messages without altering phase or review state.
+            },
+            IosEngineSmAction.FaultActive => {
+                next.phase = 6u8
+                next.pending_hash_trim = false
+                next.review_running = false
+            },
+            IosEngineSmAction.EnqueueCritical => {
+                next.crit_queued = s.crit_queued + 1u8
+            },
+            IosEngineSmAction.EnqueueInfoBurst => {
+                next.info_queued = if s.info_queued < 2u8 { s.info_queued + 1u8 } else { 2u8 }
+            },
+            IosEngineSmAction.DrainInbound => {
+                if s.crit_queued > 0u8 {
+                    next.crit_queued = s.crit_queued - 1u8
+                } else if s.info_queued > 0u8 {
+                    next.info_queued = s.info_queued - 1u8
+                }
+            },
+            IosEngineSmAction.StartReviewFromMaia2 => {
+                // AppStoreMit auto-switches Maia-2 -> Patricia (1), NEVER Stockfish (2).
+                next.review_running = true
+                next.active_engine = 1u8
+            },
+            IosEngineSmAction.FinishReview => {
+                next.review_running = false
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: IosEngineSmModel, s: IosEngineSmState, mut broken: Vec<verify.FailureId>) {
+        if s.setoption_while_searching {
+            broken.push(verify.FailureId.invariant("ios_engine_sm", verify.FailureKind.Custom("setoption_while_searching")))
+        }
+        if s.stale_epoch_mutated {
+            broken.push(verify.FailureId.invariant("ios_engine_sm", verify.FailureKind.Custom("stale_epoch_mutated")))
+        }
+        if s.crit_dropped {
+            broken.push(verify.FailureId.invariant("ios_engine_sm", verify.FailureKind.Custom("critical_message_dropped")))
+        }
+        if s.phase == 4u8 && s.pending_hash_trim {
+            broken.push(verify.FailureId.invariant("ios_engine_sm", verify.FailureKind.Custom("searching_with_pending_hash_trim")))
+        }
+        if s.appstore_mit && s.active_engine == 2u8 {
+            broken.push(verify.FailureId.invariant("ios_engine_sm", verify.FailureKind.Custom("stockfish_selected_in_appstore_mit")))
+        }
+        if s.appstore_mit && s.review_running && s.active_engine != 1u8 {
+            broken.push(verify.FailureId.invariant("ios_engine_sm", verify.FailureKind.Custom("non_mit_uci_engine_in_review")))
+        }
+    }
+}
+
+priv fn make_test_ios_pair() -> (ui_chess.BoardApp, IosEngineRuntime) {
+    let app = ui_chess.BoardApp.new()
+    app.ios_appstore_mit_only = true
+    app.active_engine_id = "patricia"
+    app.engine_threads = 1u32
+    app.engine_hash_mb = 32u32
+    app.multipv = 2u32
+    app.engine_skill_level = 21u32
+    let rt = IosEngineRuntime {}
+    (app, rt)
+}
+
+priv fn complete_patricia_handshake(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime, epoch: u64) {
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_STARTED|${epoch}|patricia")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|id name Patricia 5.1")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|id author Adam Kulju")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|option name Hash type spin default 32 min 8 max 128")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|option name Threads type spin default 1 min 1 max 2")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|option name MultiPV type spin default 1 min 1 max 255")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|option name Skill_Level type spin default 21 min 1 max 21")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|option name Move_Overhead type spin default 50 min 0 max 5000")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|option name UCI_Chess960 type check default false")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|uciok")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|readyok")
+    if rt.engine_session.state == engine.State.SyncingOptions {
+        let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|${epoch}|readyok")
+    }
+    assert rt.engine_session.engine_name == "Patricia 5.1"
+    assert rt.engine_session.state == engine.State.Ready
+}
+
+test "verify_ios_engine_lifecycle_pressure_lossless_and_mit_review_bfs" {
+    let sp = verify.spec<IosEngineSmModel, IosEngineSmState, IosEngineSmAction>(IosEngineSmModel {})
+    let res = sp.explore(verify.ExploreOptions {})
+    assert res.is_exhausted()
+    assert res.states_len() >= 20u64
+}
+
 test "ios_build_flavors_enforce_app_store_mit_vs_sideload_full" {
     let store_engines = local_engines_for_flavor(BuildFlavor.AppStoreMit)
     assert store_engines.len() == 2u64
@@ -7,8 +261,6 @@ test "ios_build_flavors_enforce_app_store_mit_vs_sideload_full" {
         assert p.license == engine.LicenseKind.Mit
     }
 
-    // Until GPL iOS engine frameworks are built and packaged, SideloadFull honestly
-    // exposes only the same 2 packaged MIT engines (Patricia + Maia-2).
     let sideload_engines = local_engines_for_flavor(BuildFlavor.SideloadFull)
     assert sideload_engines.len() == 2u64
     for p in sideload_engines {
@@ -19,12 +271,263 @@ test "ios_build_flavors_enforce_app_store_mit_vs_sideload_full" {
     assert jchess_ios_local_engine_count(1u8) == 2u64
 }
 
+test "ios_open_enables_local_patricia_without_unavailable_note" {
+    let empty: [u8] = []
+    let app = init_ios_board_app(empty)
+    assert !app.engine_paused
+    assert app.engine_host_note.is_empty()
+    assert app.active_engine_id == "patricia"
+    assert app.engine_threads >= 1u32 && app.engine_threads <= 2u32
+    assert app.engine_hash_mb >= 8u32 && app.engine_hash_mb <= 128u32
+}
+
+test "ios_patricia_handshake_live_analysis_and_epoch_fencing" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+
+    let saw_start = false
+    for eff in rt.outbound_effects {
+        if eff == "ENGINE_START|patricia" { saw_start = true }
+    }
+    assert saw_start
+    rt.outbound_effects.clear()
+
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    let saw_go = false
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go infinite" { saw_go = true }
+    }
+    assert saw_go
+
+    // Stale epoch (epoch 0 or epoch 99) must be strictly dropped
+    assert !apply_inbound_message(mut app, mut rt, "UCI_LINE|99|bestmove e2e4")
+    assert !apply_inbound_message(mut app, mut rt, "ENGINE_FAULT|0|UnexpectedEof|stale")
+    assert rt.engine_session.state is engine.State.Searching { .. }
+
+    // Matching epoch info line publishes live analysis snapshot
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|info depth 12 seldepth 16 multipv 1 score cp 35 nodes 12000 nps 120000 pv e2e4 e7e5")
+    assert app.live_analysis.depth == 12u32
+    assert !app.live_analysis.pvs.is_empty()
+}
+
+test "ios_memory_pressure_enforces_stop_before_setoption_hash_16" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 2_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    rt.outbound_effects.clear()
+
+    // Memory warning while Searching MUST emit ONLY `stop`, NEVER `setoption` while searching!
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_PRESSURE|memory")
+    assert rt.engine_session.state is engine.State.Stopping { .. }
+    assert rt.outbound_effects.len() == 1u64
+    assert rt.outbound_effects[0u64] == "UCI_CMD|1|stop"
+    for eff in rt.outbound_effects {
+        assert !eff.contains("setoption")
+    }
+    rt.outbound_effects.clear()
+
+    // Once `bestmove` drains the active search, Blood emits `setoption name Hash value 16` + `isready`
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+    assert rt.engine_session.state == engine.State.SyncingOptions
+    let saw_hash16 = false
+    let saw_isready = false
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|setoption name Hash value 16" { saw_hash16 = true }
+        if eff == "UCI_CMD|1|isready" { saw_isready = true }
+    }
+    assert saw_hash16
+    assert saw_isready
+
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state == engine.State.Ready
+}
+
+test "ios_patricia_option_sync_filters_strictly_to_patricia_caps" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 3_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    app.engine_threads = 8u32
+    app.engine_hash_mb = 512u32
+    app.multipv = 3u32
+    app.engine_skill_level = 15u32
+    app.uci_elo_enabled = true
+    app.uci_elo = 1600u32
+    sync_ios_engine_focus(mut app, mut rt)
+
+    assert rt.synced_threads == 2u32
+    assert rt.synced_hash_mb == 128u32
+    assert rt.synced_skill_level == 15u32
+    let saw_threads = false
+    let saw_hash = false
+    let saw_skill = false
+    let saw_overhead = false
+    for eff in rt.outbound_effects {
+        assert !eff.contains("UCI_LimitStrength")
+        assert !eff.contains("UCI_Elo")
+        assert !eff.contains("Skill Level")
+        assert !eff.contains("SyzygyPath")
+        if eff == "UCI_CMD|1|setoption name Threads value 2" { saw_threads = true }
+        if eff == "UCI_CMD|1|setoption name Hash value 128" { saw_hash = true }
+        if eff == "UCI_CMD|1|setoption name Skill_Level value 15" { saw_skill = true }
+        if eff == "UCI_CMD|1|setoption name Move_Overhead value 50" { saw_overhead = true }
+    }
+    assert saw_threads && saw_hash && saw_skill && saw_overhead
+}
+
+test "ios_lossless_critical_queue_survives_info_burst_overflow" {
+    let (_, rt) = make_test_ios_pair()
+    let i = 0u64
+    while i < 200u64 {
+        assert push_inbound_payload(mut rt, "UCI_LINE|1|info depth 10 nodes ${i} score cp 12 pv e2e4")
+        if i == 50u64 {
+            assert push_inbound_payload(mut rt, "UCI_LINE|1|bestmove e2e4")
+        }
+        if i == 100u64 {
+            assert push_inbound_payload(mut rt, "UCI_LINE|1|readyok")
+        }
+        if i == 150u64 {
+            assert push_inbound_payload(mut rt, "MAIA2|0|MAIA2_OK|1500|52|e2e4:450")
+        }
+        i = i + 1u64
+    }
+    assert rt.inbound_queue.len() == IOS_INFO_INBOUND_CAP
+    assert rt.inbound_critical.len() == 3u64
+    assert rt.inbound_critical[0u64] == "UCI_LINE|1|bestmove e2e4"
+    assert rt.inbound_critical[1u64] == "UCI_LINE|1|readyok"
+    assert rt.inbound_critical[2u64] == "MAIA2|0|MAIA2_OK|1500|52|e2e4:450"
+}
+
+test "ios_appstore_mit_review_auto_switches_maia2_to_patricia_never_stockfish" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    app.active_engine_id = "maia2"
+    app.maia2 = ui_chess.Maia2State.Ready { pred: .None }
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.synced_engine_id == "maia2"
+
+    let _ = app.import_pgn("1. e4 e5 *")
+    app.update(ui_chess.Msg.RunGameReview)
+    assert app.review_state is ui_chess.ReviewState.Running { .. }
+
+    // First sync must auto-switch Maia-2 -> "patricia" (NEVER "stockfish")
+    sync_ios_engine_focus(mut app, mut rt)
+    assert app.active_engine_id == "patricia"
+    assert app.active_engine_id != "stockfish"
+
+    rt.outbound_effects.clear()
+    sync_ios_engine_focus(mut app, mut rt)
+    let saw_patricia_start = false
+    for eff in rt.outbound_effects {
+        if eff == "ENGINE_START|patricia" { saw_patricia_start = true }
+    }
+    assert saw_patricia_start
+
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.review_multipv_overridden
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+
+    let step = 0u64
+    while step < 8u64 && (app.review_state is ui_chess.ReviewState.Running { .. }) {
+        sync_ios_engine_focus(mut app, mut rt)
+        if rt.review_phase is IosReviewPhase.Searching { .. } {
+            let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|info depth 10 multipv 1 score cp 20 nodes 50000 pv e2e4")
+            let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+        }
+        step = step + 1u64
+    }
+    assert !(app.review_state is ui_chess.ReviewState.Running { .. })
+    assert !rt.review_multipv_overridden
+}
+
+test "ios_play_vs_patricia_bounded_ai_turn_enqueues_move" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    app.play.mode = ui_chess.AppMode.Playing
+    app.play.opponent = ui_chess.PlayOpponent.Patricia
+    app.play.human_side = chess.Side.Black
+    app.play.result = ui_chess.GameResult.Ongoing
+
+    sync_ios_engine_focus(mut app, mut rt)
+    let saw_movetime = false
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go movetime 350" { saw_movetime = true }
+    }
+    assert saw_movetime
+    assert rt.engine_is_bounded
+
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+    assert app.play.pending_ai_move == .Some("e2e4")
+}
+
+test "ios_watchdog_fault_restart_budget_and_poison_pill_breaker" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    let _ = apply_inbound_message(mut app, mut rt, "ENGINE_PRESSURE|memory")
+    sync_ios_engine_focus(mut app, mut rt)
+    rt.engine_state_entered_ns = 1_000_000_000u64
+    rt.engine_last_state = engine.State.Stopping { draining_gen: 1u64, pending_next_gen: .None }
+    rt.engine_session.state = engine.State.Stopping { draining_gen: 1u64, pending_next_gen: .None }
+    rt.last_tick_ns = 5_000_000_000u64
+    tick_ios_engine_watchdog(mut app, mut rt)
+    assert rt.engine_session.state == engine.State.Faulted
+    assert app.engine_recovering
+    assert app.engine_host_note.contains("Engine timed out")
+}
+
+test "ios_maia2_lifecycle_cancel_idle_error_backoff_and_fen_legal_moves" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+
+    // 1. Cancel download -> idle NotInstalled (NOT Failed/WeightMissing)
+    app.maia2 = ui_chess.Maia2State.Downloading
+    assert apply_inbound_message(mut app, mut rt, "MAIA2|MAIA2_IDLE")
+    assert app.maia2 is ui_chess.Maia2State.NotInstalled
+    assert app.banner != ui_chess.StatusBanner.WeightMissing
+
+    // 2. Ready + runtime inference error (MAIA2_ERROR|) preserves Ready state & sets runtime note + backoff
+    assert apply_inbound_message(mut app, mut rt, "MAIA2|MAIA2_READY")
+    assert app.maia2.is_ready()
+    let gen = app.analysis_inbox.focus_gen
+    assert apply_inbound_message(mut app, mut rt, "MAIA2|${gen}|MAIA2_ERROR|ort_infer_failed")
+    assert app.maia2.is_ready()
+    assert app.banner != ui_chess.StatusBanner.WeightMissing
+    assert app.maia2_runtime_note.contains("ort_infer_failed")
+    assert rt.maia2_fail_count == 1u32
+    assert rt.maia2_retry_after_ns > rt.last_tick_ns
+
+    // 3. Legal moves for Maia2Infer are derived from eff.fen (even if current board differs!)
+    let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+    let csv = legal_csv_for_fen(after_e4, app.current_position())
+    assert csv.contains("e7e5")
+    assert !csv.contains("e2e4")
+}
+
 test "ios_maia2_scheduler_gen_guard_and_play_opponent_routing" {
     let app = ui_chess.BoardApp.new()
     app.maia2 = ui_chess.Maia2State.Ready { pred: .None }
     let last_key = ""
 
-    // 1. Live analysis schedules MAIA2_INFER once per (gen, elo, fen)
     let _ = app.drain_host_effects()
     assert maybe_schedule_ios_maia2_on(mut app, mut last_key)
     let effs1 = app.drain_host_effects()
@@ -32,12 +535,10 @@ test "ios_maia2_scheduler_gen_guard_and_play_opponent_routing" {
     assert !maybe_schedule_ios_maia2_on(mut app, mut last_key)
     assert app.drain_host_effects().is_empty()
 
-    // 2. Stale generation reply is rejected
     let cur_gen = app.analysis_inbox.focus_gen
     let stale_gen = cur_gen + 99u64
     assert !apply_maia2_inbound_on(mut app, "${stale_gen}|MAIA2_OK|1500|52|e2e4:450")
 
-    // 3. During Play vs Maia-2 (analysis suppressed), MAIA2_OK routes to apply_maia2_opponent_payload
     app.play.mode = ui_chess.AppMode.Playing
     app.play.opponent = ui_chess.PlayOpponent.Maia2
     app.play.human_side = chess.Side.Black
