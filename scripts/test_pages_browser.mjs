@@ -26,6 +26,10 @@ const MIME = {
   ".js": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
   ".svg": "image/svg+xml",
   ".woff2": "font/woff2",
   ".mp4": "video/mp4",
@@ -268,25 +272,126 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       throw new Error(`Theme toggle failed: ${JSON.stringify(toggleRes)}`);
     }
 
-    // Verify 0 media bytes fetched pre-click, and click-to-play demo modal opens & closes cleanly
-    const preMediaReqs = requests.filter((u) => u.endsWith(".mp4") || u.endsWith(".vtt"));
-    if (preMediaReqs.length !== 0) {
-      throw new Error(`Expected 0 media requests before clicking demo, got ${JSON.stringify(preMediaReqs)}`);
+    // Verify 0 showcase asset bytes fetched pre-click (MP4, VTT, AND deferred poster JPEG!)
+    const showcaseMeta = await evalJs(`(() => {
+      const v = document.getElementById('demo-video');
+      const staticTx = document.getElementById('demo-transcript-static');
+      const resolvePath = (attr) => {
+        const raw = v ? v.getAttribute(attr) : null;
+        return raw ? new URL(raw, window.location.href).pathname : null;
+      };
+      return {
+        hasPosterAttr: Boolean(v && v.hasAttribute('poster')),
+        hasSrcAttr: Boolean(v && v.hasAttribute('src')),
+        urls: [resolvePath('data-src'), resolvePath('data-track-src'), resolvePath('data-poster')].filter(Boolean),
+        hasStaticTranscript: Boolean(staticTx && !staticTx.closest('dialog')),
+      };
+    })()`);
+    if (showcaseMeta.hasPosterAttr || showcaseMeta.hasSrcAttr) {
+      throw new Error(`Demo video must defer poster & src pre-click: ${JSON.stringify(showcaseMeta)}`);
     }
-    const demoOpen = await evalJs(`(async () => {
+    if (!showcaseMeta.hasStaticTranscript) {
+      throw new Error("Expected static descriptive transcript outside <dialog>");
+    }
+    if (showcaseMeta.urls.length !== 3) {
+      throw new Error(`Expected 3 deferred showcase URLs (mp4/vtt/poster), got ${JSON.stringify(showcaseMeta.urls)}`);
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    const showcaseSet = new Set(showcaseMeta.urls);
+    const preShowcaseReqs = requests.filter((u) => showcaseSet.has(u));
+    if (preShowcaseReqs.length !== 0) {
+      throw new Error(`Expected 0 showcase asset requests pre-click, got ${JSON.stringify(preShowcaseReqs)}`);
+    }
+
+    // Real pointer activation -> verify playback, 1920x1080 decoded video, 17 in-range VTT cues, Escape close + focus return
+    const btnRect = await evalJs(`(() => {
       const b = document.getElementById('btn-watch-demo');
+      b.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const r = b.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: btnRect.x, y: btnRect.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: btnRect.x, y: btnRect.y, button: "left", clickCount: 1 });
+
+    const playbackCheck = await evalJs(`(async () => {
       const d = document.getElementById('demo-dialog');
       const v = document.getElementById('demo-video');
-      b.click();
-      await new Promise(r => setTimeout(r, 250));
-      const isOpen = Boolean(d && d.open);
-      const hasSrc = Boolean(v && v.getAttribute('src'));
-      document.getElementById('btn-close-demo').click();
-      await new Promise(r => setTimeout(r, 100));
-      return { isOpen, hasSrc, closed: !d.open };
+      const deadline = Date.now() + 6000;
+      let cues = null;
+      while (Date.now() < deadline) {
+        const track = v.textTracks && v.textTracks[0];
+        if (track && track.mode === 'disabled') track.mode = 'showing';
+        const cLen = track && track.cues ? track.cues.length : 0;
+        if (v.readyState >= 2 && v.videoWidth > 0 && v.currentTime > 0.05 && cLen > 0) {
+          cues = Array.from(track.cues).map((c) => ({ s: c.startTime, e: c.endTime }));
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return {
+        isOpen: Boolean(d && d.open),
+        activeId: document.activeElement ? document.activeElement.id : null,
+        hasSrc: Boolean(v.getAttribute('src')),
+        hasPoster: Boolean(v.getAttribute('poster')),
+        trackCount: v.querySelectorAll('track[kind="captions"]').length,
+        readyState: v.readyState,
+        vw: v.videoWidth,
+        vh: v.videoHeight,
+        duration: v.duration,
+        currentTime: v.currentTime,
+        cues,
+      };
     })()`);
-    if (!demoOpen.isOpen || !demoOpen.hasSrc || !demoOpen.closed) {
-      throw new Error(`Demo dialog check failed: ${JSON.stringify(demoOpen)}`);
+    if (!playbackCheck.isOpen || !playbackCheck.hasSrc || !playbackCheck.hasPoster) {
+      throw new Error(`Demo dialog failed to open/wire: ${JSON.stringify(playbackCheck)}`);
+    }
+    if (playbackCheck.activeId !== "btn-close-demo") {
+      throw new Error(`Expected focus on btn-close-demo, got ${playbackCheck.activeId}`);
+    }
+    if (playbackCheck.trackCount !== 1 || !playbackCheck.cues || playbackCheck.cues.length !== 17) {
+      throw new Error(`Expected 1 captions track with 17 cues, got ${JSON.stringify(playbackCheck)}`);
+    }
+    if (playbackCheck.vw !== 1920 || playbackCheck.vh !== 1080 || Math.abs(playbackCheck.duration - 45) > 0.5) {
+      throw new Error(`Unexpected decoded video dims/duration: ${JSON.stringify(playbackCheck)}`);
+    }
+    if (!(playbackCheck.currentTime > 0.05)) {
+      throw new Error(`Video did not advance during normal playback: ${JSON.stringify(playbackCheck)}`);
+    }
+    for (const c of playbackCheck.cues) {
+      if (c.s < 0 || c.e > playbackCheck.duration + 0.05 || c.e <= c.s) {
+        throw new Error(`Out-of-range VTT cue: ${JSON.stringify(c)} (duration=${playbackCheck.duration})`);
+      }
+    }
+
+    // Escape closes dialog, pauses video, and returns focus to opener
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await new Promise((r) => setTimeout(r, 150));
+    const afterEsc = await evalJs(`(() => {
+      const d = document.getElementById('demo-dialog');
+      const v = document.getElementById('demo-video');
+      return { open: Boolean(d.open), paused: Boolean(v.paused), activeId: document.activeElement ? document.activeElement.id : null };
+    })()`);
+    if (afterEsc.open || !afterEsc.paused || afterEsc.activeId !== "btn-watch-demo") {
+      throw new Error(`Escape close/focus return failed: ${JSON.stringify(afterEsc)}`);
+    }
+
+    // Reduced-motion mode: re-opening must NOT autoplay, and backdrop click closes cleanly
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await evalJs(`(() => { const v = document.getElementById('demo-video'); v.currentTime = 0; })()`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: btnRect.x, y: btnRect.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: btnRect.x, y: btnRect.y, button: "left", clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 300));
+    const rmCheck = await evalJs(`(() => {
+      const d = document.getElementById('demo-dialog');
+      const v = document.getElementById('demo-video');
+      const res = { open: Boolean(d.open), paused: Boolean(v.paused), trackCount: v.querySelectorAll('track').length };
+      d.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      return { ...res, closedByBackdrop: !d.open };
+    })()`);
+    await send("Emulation.setEmulatedMedia", { features: [] });
+    if (!rmCheck.open || !rmCheck.paused || rmCheck.trackCount !== 1 || !rmCheck.closedByBackdrop) {
+      throw new Error(`Reduced-motion / backdrop check failed: ${JSON.stringify(rmCheck)}`);
     }
 
     // 2. Check VRT Portal #diff — ZERO PNG blob requests + Obsidian Ruby dark-first + Light toggle + Visual vs Noise!

@@ -11,14 +11,17 @@
     }
   }
 
-  // Click-to-play 24s demo modal (0 media bytes fetched until user clicks)
+  // Click-to-play 45s demo modal (0 media or poster bytes fetched until user clicks)
   var btnDemo = document.getElementById("btn-watch-demo");
   var demoDlg = document.getElementById("demo-dialog");
   var btnCloseDemo = document.getElementById("btn-close-demo");
   var demoVideo = document.getElementById("demo-video");
   var demoOpener = null;
   var demoWired = false;
-  var reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
 
   function closeDemo() {
     if (demoDlg && demoDlg.open) demoDlg.close();
@@ -29,6 +32,8 @@
       demoOpener = document.activeElement;
       if (!demoWired) {
         demoWired = true;
+        var poster = demoVideo.getAttribute("data-poster");
+        if (poster) demoVideo.setAttribute("poster", poster);
         var src = demoVideo.getAttribute("data-src");
         if (src) demoVideo.setAttribute("src", src);
         var trackSrc = demoVideo.getAttribute("data-track-src");
@@ -44,7 +49,7 @@
       }
       demoDlg.showModal();
       if (btnCloseDemo) btnCloseDemo.focus();
-      if (!reducedMotion && typeof demoVideo.play === "function") {
+      if (!prefersReducedMotion() && typeof demoVideo.play === "function") {
         demoVideo.play().catch(function () {});
       }
     });
