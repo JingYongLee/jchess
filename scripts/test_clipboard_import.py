@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import io
 import os
 import sys
 import tempfile
@@ -202,6 +203,20 @@ def test_clipboard_empty_and_xsel_fallback() -> None:
         assert run_mock.call_args[0][0] == ["xsel", "-o", "-b"]
 
 
+def test_clip_copy_fails_when_no_clipboard_tool_available() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        old_path = os.environ.get("PATH", "")
+        old_stdin = sys.stdin
+        try:
+            os.environ["PATH"] = td
+            assert helper.cmd_clip_copy("1. e4 e5 *") is False
+            sys.stdin = io.StringIO("1. e4 e5 *")
+            assert helper.main(["desktop_host_helper.py", "clip_copy"]) == 1
+        finally:
+            os.environ["PATH"] = old_path
+            sys.stdin = old_stdin
+
+
 class ClipboardImportTests(unittest.TestCase):
     def test_lichess_game_url_variants(self) -> None:
         test_lichess_game_url_variants()
@@ -224,6 +239,9 @@ class ClipboardImportTests(unittest.TestCase):
     def test_clipboard_empty_and_xsel_fallback(self) -> None:
         test_clipboard_empty_and_xsel_fallback()
 
+    def test_clip_copy_fails_when_no_clipboard_tool_available(self) -> None:
+        test_clip_copy_fails_when_no_clipboard_tool_available()
+
 
 def main() -> int:
     test_lichess_game_url_variants()
@@ -233,7 +251,8 @@ def main() -> int:
     test_chesscom_links_tos_safe_zero_http()
     test_http_errors_429_cooldown_html_and_oversized()
     test_clipboard_empty_and_xsel_fallback()
-    print("OK: test_clipboard_import.py passed (7/7)")
+    test_clip_copy_fails_when_no_clipboard_tool_available()
+    print("OK: test_clipboard_import.py passed (8/8)")
     return 0
 
 

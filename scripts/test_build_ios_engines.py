@@ -192,6 +192,19 @@ class BuildIosEnginesTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unapproved archive/object"):
                 build_ios_engines.verify_link_map_compliance(unexpected_map, "appstore_mit")
 
+            # P1-10: An unexpected standalone .o inside JChess's own Objects-normal dir MUST also fail
+            unexpected_obj_map = Path(td) / "unexpected_obj.map"
+            unexpected_obj_map.write_text(
+                "# Object files:\n"
+                "[  0] linker synthesized\n"
+                "[  1] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "[  2] /build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/JChess-AppStoreMit.build/Objects-normal/arm64/unexpected_engine.o\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "unapproved archive/object"):
+                build_ios_engines.verify_link_map_compliance(unexpected_obj_map, "appstore_mit")
+
             missing_patricia_map = Path(td) / "nopat.map"
             missing_patricia_map.write_text(
                 "# Object files:\n"

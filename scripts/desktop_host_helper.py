@@ -1187,17 +1187,23 @@ def cmd_clip_paste() -> str:
     return resolve_clipboard_text(text)
 
 
-def cmd_clip_copy(text: str) -> None:
-    for cmd in (
-        ["wl-copy"],
-        ["xclip", "-selection", "clipboard"],
-        ["xsel", "-i", "-b"],
-        ["pbcopy"],
-    ):
+def cmd_clip_copy(text: str) -> bool:
+    candidates: tuple[list[str], ...] = (
+        (["clip"],)
+        if os.name == "nt"
+        else (
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "-i", "-b"],
+            ["pbcopy"],
+        )
+    )
+    for cmd in candidates:
         if shutil.which(cmd[0]):
             res = subprocess.run(cmd, input=text, text=True, check=False)
             if res.returncode == 0:
-                return
+                return True
+    return False
 
 
 def ensure_sfx_wav(name: str) -> Path:
@@ -1849,7 +1855,8 @@ def main(argv: list[str]) -> int:
         raw_clip = argv[2] if len(argv) >= 3 else sys.stdin.read()
         sys.stdout.write(resolve_clipboard_text(raw_clip))
     elif cmd == "clip_copy":
-        cmd_clip_copy(sys.stdin.read())
+        if not cmd_clip_copy(sys.stdin.read()):
+            return 1
     elif cmd == "sfx" and len(argv) >= 3:
         cmd_sfx(argv[2])
     elif cmd == "download_start" and len(argv) >= 3:

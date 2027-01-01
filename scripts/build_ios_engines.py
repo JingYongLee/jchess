@@ -96,6 +96,30 @@ APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS: frozenset[str] = frozenset(
     }
 )
 
+APPSTORE_MIT_ALLOWED_APP_OBJECTS: frozenset[str] = frozenset(
+    {
+        "AudioHapticsService.o",
+        "BleChessTransport.o",
+        "BloodFFI.o",
+        "ChessComService.o",
+        "ClipboardClassifier.o",
+        "EngineSupervisor.o",
+        "JChess.o",
+        "JChess-AppStoreMit.o",
+        "JChess-AppStoreMit_vers.o",
+        "JChess-Swift.o",
+        "JChessApp.o",
+        "JChessSurfaceHost.o",
+        "JChess_vers.o",
+        "LichessService.o",
+        "Maia2OrtBridge.o",
+        "Maia2Service.o",
+        "SentryService.o",
+        "SystemServices.o",
+        "master.o",
+    }
+)
+
 _LINK_MAP_OBJ_LINE_RE = re.compile(r"^\[\s*\d+\]\s+(.+)$")
 _LINK_MAP_ARCHIVE_MEMBER_RE = re.compile(r"^(.+)\(([^()]+)\)$")
 _APPLE_TOOLCHAIN_PREFIXES: tuple[str, ...] = (
@@ -208,8 +232,11 @@ def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
         obj_name = Path(entry).name
         if obj_name in APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS:
             return True
-        if "/objects-normal/" in low and ("jchess" in low or "sentry" in low):
-            return True
+        if "/objects-normal/" in low:
+            if obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS:
+                return True
+            if "/sentry.build/" in low or "/sentryprivate.build/" in low:
+                return True
     return False
 
 
