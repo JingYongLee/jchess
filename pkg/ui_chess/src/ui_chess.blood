@@ -973,6 +973,7 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
     let base = engine.capabilities_for_id(s.active_engine_id)
     let live = s.live_analysis.caps
     let has_live_opts = !s.live_uci_options_engine_id.is_empty() && s.live_uci_options_engine_id == s.active_engine_id
+    let has_live_local_snap = !s.live_analysis.engine_name.is_empty() && s.live_analysis.engine_name != "Lichess Cloud"
     let live_sc = if has_live_opts {
         engine.strength_controls_for(s.live_uci_options.view_of())
     } else {
@@ -982,8 +983,20 @@ pub fn BoardApp.active_engine_caps(s: BoardApp) -> engine.Capabilities {
         wdl: base.wdl || live.wdl,
         static_eval: base.static_eval || live.static_eval,
         verbose_move_stats: base.verbose_move_stats || live.verbose_move_stats,
-        skill_level: if has_live_opts { !live_sc.skill_option_name.is_empty() } else { base.skill_level || live.skill_level },
-        uci_elo: if has_live_opts { live_sc.uci_limit_strength && live_sc.uci_elo } else { base.uci_elo || live.uci_elo },
+        skill_level: if has_live_opts {
+            !live_sc.skill_option_name.is_empty()
+        } else if has_live_local_snap {
+            live.skill_level
+        } else {
+            base.skill_level || live.skill_level
+        },
+        uci_elo: if has_live_opts {
+            live_sc.uci_limit_strength && live_sc.uci_elo
+        } else if has_live_local_snap {
+            live.uci_elo
+        } else {
+            base.uci_elo || live.uci_elo
+        },
         contempt: base.contempt || live.contempt,
         chess960: base.chess960 || live.chess960,
         syzygy: base.syzygy || live.syzygy,
@@ -7145,6 +7158,13 @@ priv fn BoardApp.apply_external_uci_move_with_clocks(mut s: BoardApp, uci: str, 
 }
 
 priv fn BoardApp.start_play_game_from_draft(mut s: BoardApp) {
+    if s.play_stashed_doc.is_none() {
+        let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, "*")
+        if probe_pgn.len() > 2_097_152u64 {
+            s.banner = StatusBanner.ImportError
+            return
+        }
+    }
     s.detach_transient_sessions(true)
     s.play.opponent = s.play_draft.opponent
     s.play.side_choice = s.play_draft.side_choice
@@ -8246,6 +8266,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.ToggleMoveNag { node_id, nag } => {
             s.tree.toggle_nag(node_id, nag)
+            let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+            if probe_pgn.len() > 2_097_152u64 {
+                s.tree.toggle_nag(node_id, nag)
+                s.banner = StatusBanner.ImportError
+                return
+            }
             s.storage_dirty = true
         },
         Msg.SetMoveCommentPreset { node_id, preset } => {
@@ -9558,6 +9584,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     // Snapshot the live active tab BEFORE importing `index` so a pinned active tab
                     // preserves its edited tree and raw notes after Close Other Tabs.
                     let live_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                    if live_pgn.len() > 2_097_152u64 {
+                        s.banner = StatusBanner.ImportError
+                        return
+                    }
                     let live_cur = s.tree.cursor
                     let live_cur_path = s.tree.cursor_path_uci()
                     if index != old_active {
@@ -9635,7 +9665,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.game_tabs = kept
                         s.active_game_tab = succ_idx
                     } else {
-                        kept[new_active].pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                        let live_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                        if live_pgn.len() > 2_097_152u64 {
+                            s.banner = StatusBanner.ImportError
+                            return
+                        }
+                        kept[new_active].pgn = live_pgn
                         kept[new_active].cursor = s.tree.cursor
                         kept[new_active].cursor_path = s.tree.cursor_path_uci()
                         s.game_tabs = kept

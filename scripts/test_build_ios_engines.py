@@ -206,10 +206,13 @@ class BuildIosEnginesTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unapproved archive/object"):
                 build_ios_engines.verify_link_map_compliance(unexpected_obj_map, "appstore_mit")
 
-            # P1-10: Unexpected object/archive under Sentry build/framework paths MUST also fail
+            # P1-10: Unexpected object/archive under Sentry or sibling target paths MUST fail
             for bad_entry in (
                 "/build/Sentry.build/Release-iphoneos/SentryCppHelper.build/Objects-normal/arm64/unexpected_engine.o",
                 "/build/Products/Release-iphoneos/Sentry.framework/libunexpected_engine.a(search.o)",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/OtherEngine.build/Release-iphoneos/OtherEngine.build/Objects-normal/arm64/SentryCppHelper.o",
+                "/build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/OtherEngine.build/Release-iphoneos/OtherEngine.build/Objects-normal/arm64/master.o",
+                "/build/Products/Release-iphoneos/otheronnxruntime.framework/onnxruntime(search.o)",
             ):
                 sentry_spoof_map = Path(td) / "sentry_spoof.map"
                 sentry_spoof_map.write_text(
@@ -320,6 +323,38 @@ class BuildIosEnginesTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "duplicate reason code"):
                 build_ios_engines.verify_ipa_flavor_compliance(dup_ipa, "appstore_mit")
+
+            # 6. Whitespace-padded and duplicate collected-data purposes MUST also fail loudly
+            padded_purpose = plistlib.loads(VALID_PRIVACY_XML)
+            padded_purpose["NSPrivacyCollectedDataTypes"][0]["NSPrivacyCollectedDataTypePurposes"] = [
+                " NSPrivacyCollectedDataTypePurposeAppFunctionality "
+            ]
+            padded_purpose_ipa = _write_ipa(
+                Path(td) / "padded-purpose.ipa",
+                _valid_app_entries(
+                    **{
+                        "Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(
+                            padded_purpose, fmt=plistlib.FMT_XML
+                        )
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing or malformed NSPrivacyCollectedDataTypePurposes"):
+                build_ios_engines.verify_ipa_flavor_compliance(padded_purpose_ipa, "appstore_mit")
+
+            dup_purpose = plistlib.loads(VALID_PRIVACY_XML)
+            dup_purpose["NSPrivacyCollectedDataTypes"][0]["NSPrivacyCollectedDataTypePurposes"] = [
+                "NSPrivacyCollectedDataTypePurposeAppFunctionality",
+                "NSPrivacyCollectedDataTypePurposeAppFunctionality",
+            ]
+            dup_purpose_ipa = _write_ipa(
+                Path(td) / "dup-purpose.ipa",
+                _valid_app_entries(
+                    **{"Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(dup_purpose, fmt=plistlib.FMT_XML)}
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "duplicate purpose"):
+                build_ios_engines.verify_ipa_flavor_compliance(dup_purpose_ipa, "appstore_mit")
 
     def test_verify_ipa_cli_returns_without_rebuilding_frameworks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

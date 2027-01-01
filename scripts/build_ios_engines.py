@@ -217,8 +217,8 @@ def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
         archive_name = Path(archive_path).name
         if archive_name in APPSTORE_MIT_ALLOWED_STATIC_ARCHIVES:
             return True
-        if archive_low.endswith("onnxruntime.framework/onnxruntime") or archive_low.endswith(
-            "onnxruntime.framework/versions/a/onnxruntime"
+        if archive_low.endswith("/onnxruntime.framework/onnxruntime") or archive_low.endswith(
+            "/onnxruntime.framework/versions/a/onnxruntime"
         ):
             return True
         if (
@@ -236,9 +236,18 @@ def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
         return True
     if low.endswith(".o"):
         obj_name = Path(entry).name
-        if obj_name in APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS:
+        if obj_name in APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS and (
+            "/build/products/" in low
+            or "/sentry.build/" in low
+            or "/sentryprivate.build/" in low
+            or "/sentrycpphelper.build/" in low
+        ):
             return True
-        if "/objects-normal/" in low and obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS:
+        if (
+            "/objects-normal/" in low
+            and obj_name in APPSTORE_MIT_ALLOWED_APP_OBJECTS
+            and ("/jchess-appstoremit.build/" in low or "/jchess.build/" in low)
+        ):
             return True
     return False
 

@@ -5456,3 +5456,56 @@ test "oversized_move_note_rejected_and_play_stash_preserved_on_restore_failure" 
     assert app.banner == StatusBanner.ImportError
     assert app.tree.nodes[e4_after].comment == valid_note
 }
+
+test "glyph_pushing_note_over_2mib_is_rejected_and_play_plus_pinned_tabs_stay_safe" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 e5 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    // Build a 699,036-byte note ("{a}" * 233_012) so export_session_pgn is at the exact 2 MiB ceiling
+    // without exceeding 2,097,152 bytes, then verify ToggleMoveNag cannot push it over the limit.
+    let base3 = "{a}"
+    // 233_012 = 131072 + 65536 + 32768 + 2048 + 1024 + 512 + 32 + 16 + 4
+    let p2 = "${base3}${base3}"
+    let p4 = "${p2}${p2}"
+    let p8 = "${p4}${p4}"
+    let p16 = "${p8}${p8}"
+    let p32 = "${p16}${p16}"
+    let p64 = "${p32}${p32}"
+    let p128 = "${p64}${p64}"
+    let p256 = "${p128}${p128}"
+    let p512 = "${p256}${p256}"
+    let p1024 = "${p512}${p512}"
+    let p2048 = "${p1024}${p1024}"
+    let p4096 = "${p2048}${p2048}"
+    let p8192 = "${p4096}${p4096}"
+    let p16384 = "${p8192}${p8192}"
+    let p32768 = "${p16384}${p16384}"
+    let p65536 = "${p32768}${p32768}"
+    let p131072 = "${p65536}${p65536}"
+    let exact_note = "${p131072}${p65536}${p32768}${p2048}${p1024}${p512}${p32}${p16}${p4}"
+    app.update(Msg.SetMoveCommentText {
+        node_id: e4_id,
+        value: exact_note,
+        rev: 1u64,
+        anchor: 0u64,
+        caret: 0u64,
+    })
+    assert app.banner != StatusBanner.ImportError
+    assert app.tree.nodes[e4_id].nags.is_empty()
+
+    // Adding a `!` glyph ($1) would exceed 2,097,152 bytes -> MUST be rejected cleanly!
+    app.update(Msg.ToggleMoveNag { node_id: e4_id, nag: 1u8 })
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes[e4_id].nags.is_empty()
+}
+
+test "mobile_active_engine_caps_preserves_negative_live_elo_without_published_options" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.TouchMobile
+    app.active_engine_id = "stockfish"
+    app.live_analysis.engine_name = "Stockfish-Mobile-EloOnly"
+    app.live_analysis.caps = engine.Capabilities { wdl: true, uci_elo: false, skill_level: false }
+    assert !app.active_engine_caps().uci_elo
+    assert !app.active_engine_caps().skill_level
+}
