@@ -46,8 +46,17 @@ pub const IOS_PATRICIA_MAX_HASH_MB: i64 = 128i64
 pub const IOS_MEMORY_PRESSURE_HASH_MB: u32 = 16u32
 pub const IOS_PATRICIA_MOVE_OVERHEAD_MS: u32 = 50u32
 
-/// Pure, VM-testable iOS runtime state (engine session, epoch fencing, lossless 2-lane queues,
-/// review driver, watchdog, restart budget, poison-pill breaker, and Maia-2 scheduler).
+/// Ordered inbound queue entry preserving emission order across control and info lines.
+pub struct IosInboundItem {
+    pub payload: str
+    pub critical: bool
+    pub multipv: u64 = 1u64
+    pub has_score: bool = false
+}
+
+/// Pure, VM-testable iOS runtime state (engine session, epoch fencing, single order-preserving
+/// inbound queue, review driver, watchdog, suspension gating, restart budget, poison-pill
+/// breaker, and Maia-2 scheduler).
 pub struct IosEngineRuntime {
     pub engine_session: engine.Session = engine.Session.new(engine.Config {
         hash_mb: 32u32,
@@ -58,6 +67,8 @@ pub struct IosEngineRuntime {
     pub active_engine_epoch: u64 = 0u64
     pub engine_waiting_for_start: bool = true
     pub engine_boot_requested: bool = false
+    pub app_suspended: bool = false
+    pub watchdog_needs_rebase: bool = false
     pub restart_budget: engine.RestartBudget = engine.RestartBudget {}
     pub poison_breaker: engine.PoisonPillBreaker = engine.PoisonPillBreaker {}
     pub engine_state_entered_ns: u64 = 0u64
@@ -79,8 +90,9 @@ pub struct IosEngineRuntime {
     pub last_tick_ns: u64 = 0u64
     pub dirty: bool = false
     pub outbound_effects: Vec<str> = Vec.new<str>()
-    pub inbound_critical: Vec<str> = Vec.new<str>()
-    pub inbound_queue: Vec<str> = Vec.new<str>()
+    pub inbound_queue: Vec<IosInboundItem> = Vec.new<IosInboundItem>()
+    pub inbound_critical_count: u64 = 0u64
+    pub inbound_info_count: u64 = 0u64
     pub maia2_last_key: str = ""
     pub maia2_fail_count: u32 = 0u32
     pub maia2_retry_after_ns: u64 = 0u64
@@ -130,29 +142,126 @@ pub fn is_critical_ios_inbound(raw: str) -> bool {
     true
 }
 
+priv fn parse_ios_uci_info_meta(raw: str) -> (u64, bool) {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("UCI_LINE|") {
+        return (1u64, false)
+    }
+    let rest = trimmed[9u64..trimmed.len()].clone()
+    let pipe = try { rest.find("|")? } catch { std.NotFound => return (1u64, false) }
+    let line = rest[pipe + 1u64..rest.len()].clone()
+    let toks = line.split(" ")
+    let mpv = 1u64
+    let has_score = false
+    let i = 0u64
+    while i < toks.len() {
+        let tok = toks[i]
+        if tok == "multipv" && i + 1u64 < toks.len() {
+            let parsed = std.num.parse_u64(toks[i + 1u64]) ?? 1u64
+            if parsed > 0u64 {
+                mpv = parsed
+            }
+            i = i + 2u64
+            continue
+        }
+        if tok == "score" {
+            has_score = true
+        }
+        i = i + 1u64
+    }
+    (mpv, has_score)
+}
+
+priv fn is_ios_bestmove_payload(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("UCI_LINE|") {
+        return false
+    }
+    let rest = trimmed[9u64..trimmed.len()]
+    let pipe = try { rest.find("|")? } catch { std.NotFound => return false }
+    let line = rest[pipe + 1u64..rest.len()]
+    line.starts_with("bestmove")
+}
+
+priv fn evict_one_ios_info(mut rt: IosEngineRuntime) {
+    let seen_pvs = Vec.new<u64>()
+    let oldest_non_score: Option<u64> = .None
+    let oldest_superseded: Option<u64> = .None
+    let oldest_info: Option<u64> = .None
+    let idx = rt.inbound_queue.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let item = rt.inbound_queue[idx]
+        if item.critical {
+            if is_ios_bestmove_payload(item.payload) {
+                seen_pvs.clear()
+            }
+            continue
+        }
+        oldest_info = .Some(idx)
+        if !item.has_score {
+            oldest_non_score = .Some(idx)
+        } else {
+            let already_seen = false
+            for pv in seen_pvs {
+                if pv == item.multipv {
+                    already_seen = true
+                    break
+                }
+            }
+            if already_seen {
+                oldest_superseded = .Some(idx)
+            } else {
+                seen_pvs.push(item.multipv)
+            }
+        }
+    }
+    let victim: Option<u64> = match oldest_non_score {
+        .Some(v) => .Some(v),
+        .None => match oldest_superseded {
+            .Some(v) => .Some(v),
+            .None => oldest_info,
+        },
+    }
+    if victim is .Some(v) {
+        let removed = try { rt.inbound_queue.remove(v)?; true } catch { std.NotFound => false }
+        if removed && rt.inbound_info_count > 0u64 {
+            rt.inbound_info_count = rt.inbound_info_count - 1u64
+        }
+    }
+}
+
 priv fn push_inbound_payload(mut rt: IosEngineRuntime, text: str) -> bool {
     if text.is_empty() {
         return false
     }
     if is_critical_ios_inbound(text) {
-        if rt.inbound_critical.len() < IOS_CRITICAL_INBOUND_CAP {
-            rt.inbound_critical.push(text.clone())
-            rt.dirty = true
-            return true
+        if rt.inbound_critical_count >= IOS_CRITICAL_INBOUND_CAP {
+            return false
         }
-        return false
-    }
-    if rt.inbound_queue.len() < IOS_INFO_INBOUND_CAP {
-        rt.inbound_queue.push(text.clone())
+        rt.inbound_queue.push(IosInboundItem {
+            payload: text.clone(),
+            critical: true,
+            multipv: 0u64,
+            has_score: false,
+        })
+        rt.inbound_critical_count = rt.inbound_critical_count + 1u64
         rt.dirty = true
-        true
-    } else {
-        // Bound info lane without ever dropping critical messages; evict oldest info line.
-        let _ = try { rt.inbound_queue.remove(0u64)?; true } catch { std.NotFound => false }
-        rt.inbound_queue.push(text.clone())
-        rt.dirty = true
-        true
+        return true
     }
+    while rt.inbound_info_count >= IOS_INFO_INBOUND_CAP {
+        evict_one_ios_info(mut rt)
+    }
+    let (mpv, has_score) = parse_ios_uci_info_meta(text)
+    rt.inbound_queue.push(IosInboundItem {
+        payload: text.clone(),
+        critical: false,
+        multipv: mpv,
+        has_score,
+    })
+    rt.inbound_info_count = rt.inbound_info_count + 1u64
+    rt.dirty = true
+    true
 }
 
 priv fn push_outbound_effect(mut rt: IosEngineRuntime, line: str) {
@@ -312,6 +421,12 @@ priv fn handle_ios_engine_started(mut app: ui_chess.BoardApp, mut rt: IosEngineR
     rt.active_engine_epoch = epoch
     rt.engine_waiting_for_start = false
     rt.engine_boot_requested = true
+    if rt.synced_engine_id.is_empty() {
+        rt.synced_threads = std.num.clamp(app.engine_threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
+        rt.synced_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, IOS_PATRICIA_MAX_HASH_MB).to_u32()
+        rt.synced_multipv = std.num.clamp(app.multipv.to_i64(), 1i64, 5i64).to_u32()
+        rt.synced_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 1i64, 21i64).to_u32()
+    }
     if !engine_id.is_empty() {
         rt.synced_engine_id = engine_id.clone()
     }
@@ -327,6 +442,44 @@ priv fn handle_ios_engine_started(mut app: ui_chess.BoardApp, mut rt: IosEngineR
     rt.engine_state_entered_ns = rt.last_tick_ns
     rt.engine_last_state = engine.State.Starting
     true
+}
+
+priv fn clear_interrupted_bounded_searches(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) {
+    if app.play.pending_ai_move.is_none() && app.play.ai_requested_cursor.is_some() {
+        app.play.ai_requested_cursor = .None
+    }
+    if rt.retry_eval_active.is_some() {
+        rt.retry_eval_active = .None
+    }
+    if rt.review_phase is IosReviewPhase.Searching { .. } || rt.review_phase is IosReviewPhase.Pending { .. } {
+        rt.review_phase = IosReviewPhase.Idle
+        match std.mem.replace(mut app.review_state, ui_chess.ReviewState.Idle) {
+            ui_chess.ReviewState.Running { queue, idx, .. } => {
+                app.review_state = ui_chess.ReviewState.Running { queue: move queue, idx, sent_idx: .None }
+            },
+            other => {
+                app.review_state = move other
+            },
+        }
+    }
+    rt.engine_is_bounded = false
+}
+
+priv fn rebase_ios_watchdogs(mut rt: IosEngineRuntime, now_ns: u64) {
+    rt.engine_state_entered_ns = now_ns
+    rt.review_phase = match rt.review_phase {
+        IosReviewPhase.WaitingForStart { .. } => IosReviewPhase.WaitingForStart { started_ns: now_ns },
+        IosReviewPhase.Searching { run_id, epoch, idx, nid, gen, .. } => IosReviewPhase.Searching {
+            run_id,
+            epoch,
+            idx,
+            nid,
+            gen,
+            dispatched_ns: now_ns,
+        },
+        other => other,
+    }
+    rt.watchdog_needs_rebase = false
 }
 
 priv fn handle_ios_engine_fault(
@@ -382,10 +535,9 @@ priv fn handle_ios_engine_fault(
         app.review_engine_starting = false
         rt.engine_is_bounded = false
     }
-    rt.retry_eval_active = .None
+    clear_interrupted_bounded_searches(mut app, mut rt)
     rt.engine_waiting_for_start = true
     rt.last_engine_gen = .None
-    rt.engine_is_bounded = false
 
     if cls == engine.FaultClass.SpawnFailed || poison_open {
         app.engine_recovering = false
@@ -418,6 +570,7 @@ priv fn handle_ios_memory_pressure(mut app: ui_chess.BoardApp, mut rt: IosEngine
     if app.engine_hash_mb > IOS_MEMORY_PRESSURE_HASH_MB {
         app.engine_hash_mb = IOS_MEMORY_PRESSURE_HASH_MB
     }
+    clear_interrupted_bounded_searches(mut app, mut rt)
     // Enforce strict UCI `stop -> bestmove -> setoption name Hash value 16 -> isready` ordering
     // via `engine.Session.queue_options` — NEVER emits `setoption` while `State.Searching`.
     let opts = Vec.new<str>()
@@ -428,10 +581,20 @@ priv fn handle_ios_memory_pressure(mut app: ui_chess.BoardApp, mut rt: IosEngine
     true
 }
 
-priv fn handle_ios_app_background(mut rt: IosEngineRuntime) -> bool {
+priv fn handle_ios_app_background(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) -> bool {
+    rt.app_suspended = true
+    clear_interrupted_bounded_searches(mut app, mut rt)
     let stop_cmds = rt.engine_session.request_stop()
     emit_uci_cmds(mut rt, move stop_cmds)
     rt.last_engine_gen = .None
+    true
+}
+
+priv fn handle_ios_app_resume(mut rt: IosEngineRuntime) -> bool {
+    rt.app_suspended = false
+    rt.watchdog_needs_rebase = true
+    rt.last_engine_gen = .None
+    rt.dirty = true
     true
 }
 
@@ -467,10 +630,11 @@ priv fn handle_ios_uci_line(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime
         rt.restart_budget.record_healthy_progress(rt.last_tick_ns)
     }
 
-    // Apply Patricia-specific startup extras (Skill_Level + Move_Overhead) strictly after handshake reaches Ready.
+    // Queue advertised Patricia options (Skill_Level + Move_Overhead) during handshake on uciok
+    // BEFORE readyok can dispatch any queued pending search.
     if !rt.patricia_startup_extras_synced
         && rt.synced_engine_id == "patricia"
-        && rt.engine_session.state == engine.State.Ready
+        && rt.engine_session.uciok_received
     {
         rt.patricia_startup_extras_synced = true
         let extra = engine.build_patricia_options(
@@ -664,6 +828,15 @@ priv fn handle_ios_uci_line(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime
 }
 
 priv fn tick_ios_engine_watchdog(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) {
+    if rt.app_suspended {
+        return
+    }
+    if rt.watchdog_needs_rebase {
+        if rt.last_tick_ns > 0u64 {
+            rebase_ios_watchdogs(mut rt, rt.last_tick_ns)
+        }
+        return
+    }
     if rt.engine_session.state != rt.engine_last_state {
         rt.engine_last_state = rt.engine_session.state
         rt.engine_state_entered_ns = rt.last_tick_ns
@@ -689,6 +862,9 @@ priv fn tick_ios_engine_watchdog(mut app: ui_chess.BoardApp, mut rt: IosEngineRu
 }
 
 priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) {
+    if rt.app_suspended {
+        return
+    }
     // 0. Ensure active engine is valid for flavor and boot initial local UCI engine.
     if app.ios_appstore_mit_only
         && app.active_engine_id != "patricia"
@@ -1101,10 +1277,13 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
                 return
             }
         }
-        if !is_ios_local_uci_engine(app, rt.synced_engine_id) || rt.engine_waiting_for_start {
+        if !is_ios_local_uci_engine(app, rt.synced_engine_id)
+            || rt.engine_waiting_for_start
+            || rt.engine_session.state != engine.State.Ready
+        {
             return
         }
-        if app.play.ai_requested_cursor != .Some(app.tree.cursor) {
+        if app.play.pending_ai_move.is_none() && app.play.ai_requested_cursor != .Some(app.tree.cursor) {
             let base_req = app.current_search_request()
             let ai_req = engine.SearchRequest {
                 gen: base_req.gen,
@@ -1208,7 +1387,10 @@ priv fn apply_inbound_message(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
         return handle_ios_memory_pressure(mut app, mut rt)
     }
     if trimmed == "APP_BACKGROUND" {
-        return handle_ios_app_background(mut rt)
+        return handle_ios_app_background(mut app, mut rt)
+    }
+    if trimmed == "APP_FOREGROUND" {
+        return handle_ios_app_resume(mut rt)
     }
     if trimmed.starts_with("CLIP_IN|") || trimmed.starts_with("CLIP_ERR|") {
         return app.apply_clipboard_payload(trimmed, 0u64)
@@ -1335,20 +1517,14 @@ priv fn apply_inbound_message(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
 }
 
 priv fn drain_ios_inbound(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) {
-    // Always drain lossless critical lane FIRST so bestmove/readyok/uciok/MAIA2_OK/ENGINE_FAULT
-    // are processed ahead of any buffered UCI `info` lines.
-    if !rt.inbound_critical.is_empty() {
-        let crit = std.mem.replace(mut rt.inbound_critical, Vec.new<str>())
-        for item in move crit {
-            if apply_inbound_message(mut app, mut rt, item) {
-                rt.dirty = true
-            }
-        }
-    }
+    // Preserve exact original emission order across control lines (bestmove/readyok/uciok)
+    // and info lines so scores always arrive before their terminating bestmove.
     if !rt.inbound_queue.is_empty() {
-        let queued = std.mem.replace(mut rt.inbound_queue, Vec.new<str>())
+        let queued = std.mem.replace(mut rt.inbound_queue, Vec.new<IosInboundItem>())
+        rt.inbound_critical_count = 0u64
+        rt.inbound_info_count = 0u64
         for item in move queued {
-            if apply_inbound_message(mut app, mut rt, item) {
+            if apply_inbound_message(mut app, mut rt, item.payload) {
                 rt.dirty = true
             }
         }
@@ -1866,11 +2042,22 @@ pub fn jchess_ios_flush_lifecycle(handle: u64) -> bool {
         return false
     }
     let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
-        let _ = handle_ios_app_background(mut s.rt)
+        let _ = handle_ios_app_background(mut s.app, mut s.rt)
         provide { std.sys.SystemFs } {
             let _ = s.app.flush_auto_save()
             true
         }
+    }
+    ok ?? false
+}
+
+@export("jchess_ios_resume_lifecycle")
+pub fn jchess_ios_resume_lifecycle(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    let ok = std.hot.try_with_box_mut<IosSession, bool>(handle) { mut s =>
+        handle_ios_app_resume(mut s.rt)
     }
     ok ?? false
 }
@@ -2016,6 +2203,9 @@ pub fn jchess_ios_event(
                 0i64
             }
             s.rt.last_tick_ns = t_ns
+            if s.rt.watchdog_needs_rebase && t_ns > 0u64 {
+                rebase_ios_watchdogs(mut s.rt, t_ns)
+            }
             if ui_chess.android_tick_state(mut s.app, t_ns, dt_ms) {
                 s.rt.dirty = true
             }

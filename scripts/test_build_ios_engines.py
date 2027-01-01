@@ -15,16 +15,26 @@ from unittest import mock
 
 import build_ios_engines
 
-VALID_PRIVACY_XML = (
-    b'<?xml version="1.0" encoding="UTF-8"?>\n'
-    b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-    b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-    b'<plist version="1.0">\n'
-    b"<dict>\n"
-    b"  <key>NSPrivacyTracking</key><false/>\n"
-    b"</dict>\n"
-    b"</plist>\n"
+VALID_PRIVACY_XML = (Path(__file__).resolve().parent.parent / "ios/PrivacyInfo.xcprivacy").read_bytes()
+
+VALID_INFO_PLIST = plistlib.dumps(
+    {
+        "CFBundleExecutable": "JChess",
+        "CFBundleIdentifier": "io.github.jingyonglee.jchess",
+        "CFBundleName": "JChess",
+    },
+    fmt=plistlib.FMT_XML,
 )
+
+
+def _valid_app_entries(**extra: bytes) -> dict[str, bytes]:
+    entries = {
+        "Payload/JChess.app/JChess": b"\xcf\xfa\xed\xfemacho-static-patricia-and-ort",
+        "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
+        "Payload/JChess.app/Info.plist": VALID_INFO_PLIST,
+    }
+    entries.update(extra)
+    return entries
 
 
 def _write_ipa(path: Path, entries: dict[str, bytes]) -> Path:
@@ -67,23 +77,141 @@ class BuildIosEnginesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ipa = _write_ipa(
                 Path(td) / "JChess-AppStoreMit.ipa",
-                {
-                    "Payload/JChess.app/JChess": b"macho-static-patricia-and-ort",
-                    "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
-                    "Payload/JChess.app/Info.plist": b"<plist/>",
-                },
+                _valid_app_entries(),
             )
             build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
+
+    def test_appstore_mit_ipa_rejects_empty_archive_and_missing_bundle_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Empty plist privacy-only archive MUST fail (P1-10)
+            empty_privacy_ipa = _write_ipa(
+                Path(td) / "empty-privacy-only.ipa",
+                {
+                    "Payload/JChess.app/PrivacyInfo.xcprivacy": (
+                        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                        b'<plist version="1.0"><dict/></plist>\n'
+                    ),
+                },
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing Payload/JChess.app/Info.plist"):
+                build_ios_engines.verify_ipa_flavor_compliance(empty_privacy_ipa, "appstore_mit")
+
+            # Missing declared executable MUST fail
+            missing_exec_ipa = _write_ipa(
+                Path(td) / "missing-exec.ipa",
+                {
+                    "Payload/JChess.app/Info.plist": VALID_INFO_PLIST,
+                    "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
+                },
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing non-empty declared executable"):
+                build_ios_engines.verify_ipa_flavor_compliance(missing_exec_ipa, "appstore_mit")
+
+            # Zero-byte executable MUST fail
+            zero_exec_ipa = _write_ipa(
+                Path(td) / "zero-exec.ipa",
+                {
+                    "Payload/JChess.app/JChess": b"",
+                    "Payload/JChess.app/Info.plist": VALID_INFO_PLIST,
+                    "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
+                },
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing non-empty declared executable"):
+                build_ios_engines.verify_ipa_flavor_compliance(zero_exec_ipa, "appstore_mit")
+
+            # Empty PrivacyInfo dict even with Info.plist + executable MUST fail
+            empty_privacy_dict_ipa = _write_ipa(
+                Path(td) / "empty-privacy-dict.ipa",
+                _valid_app_entries(
+                    **{
+                        "Payload/JChess.app/PrivacyInfo.xcprivacy": (
+                            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                            b'<plist version="1.0"><dict/></plist>\n'
+                        )
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "NSPrivacyTracking"):
+                build_ios_engines.verify_ipa_flavor_compliance(empty_privacy_dict_ipa, "appstore_mit")
+
+            # Multiple Payload/*.app roots MUST fail
+            two_apps_ipa = _write_ipa(
+                Path(td) / "two-apps.ipa",
+                _valid_app_entries(**{"Payload/Other.app/Info.plist": VALID_INFO_PLIST}),
+            )
+            with self.assertRaisesRegex(RuntimeError, "exactly one Payload/<App>.app root"):
+                build_ios_engines.verify_ipa_flavor_compliance(two_apps_ipa, "appstore_mit")
+
+    def test_verify_link_map_compliance_accepts_mit_and_rejects_gpl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            good_map = Path(td) / "good.map"
+            good_map.write_text(
+                "# Path: /Build/Products/Release-iphoneos/JChess.app/JChess\n"
+                "# Arch: arm64\n"
+                "# Object files:\n"
+                "[  0] linker synthesized\n"
+                "[  1] /build/ios/device-arm64/libjchess_ios.a(app_ios.o)\n"
+                "[  2] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "[  3] /build/ios/frameworks/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime(session.o)\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            build_ios_engines.verify_link_map_compliance(good_map, "appstore_mit")
+
+            bad_map = Path(td) / "bad.map"
+            bad_map.write_text(
+                "# Object files:\n"
+                "[  1] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "[  2] /build/ios/frameworks/libstockfish.a(search.o)\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "forbidden engine inputs"):
+                build_ios_engines.verify_link_map_compliance(bad_map, "appstore_mit")
+
+            missing_patricia_map = Path(td) / "nopat.map"
+            missing_patricia_map.write_text(
+                "# Object files:\n"
+                "[  1] /build/ios/device-arm64/libjchess_ios.a(app_ios.o)\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "does not reference static Patricia bridge"):
+                build_ios_engines.verify_link_map_compliance(missing_patricia_map, "appstore_mit")
+
+    def test_verify_ipa_cli_returns_without_rebuilding_frameworks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ipa = _write_ipa(Path(td) / "JChess-AppStoreMit.ipa", _valid_app_entries())
+            out_dir = Path(td) / "frameworks"
+            out_dir.mkdir()
+            sentinel = out_dir / "staged.marker"
+            sentinel.write_text("unchanged", encoding="utf-8")
+            with (
+                mock.patch.object(build_ios_engines, "fetch_onnxruntime_ios_xcframework") as fetch_mock,
+                mock.patch.object(build_ios_engines, "build_patricia_ios_xcframework") as build_mock,
+            ):
+                rc = build_ios_engines.main(
+                    [
+                        "build_ios_engines.py",
+                        "--flavor",
+                        "appstore_mit",
+                        "--output-dir",
+                        str(out_dir),
+                        "--verify-ipa",
+                        str(ipa),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            fetch_mock.assert_not_called()
+            build_mock.assert_not_called()
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
 
     def test_appstore_mit_ipa_rejects_nested_dynamic_frameworks(self) -> None:
         for fw in ("JChessPatricia.framework", "UnexpectedThirdParty.framework"):
             with self.subTest(fw=fw), tempfile.TemporaryDirectory() as td:
                 ipa = _write_ipa(
                     Path(td) / "JChess-AppStoreMit.ipa",
-                    {
-                        "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
-                        f"Payload/JChess.app/Frameworks/{fw}/bin": b"dylib",
-                    },
+                    _valid_app_entries(**{f"Payload/JChess.app/Frameworks/{fw}/bin": b"dylib"}),
                 )
                 with self.assertRaisesRegex(RuntimeError, "non-allowlisted framework"):
                     build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
@@ -93,10 +221,7 @@ class BuildIosEnginesTests(unittest.TestCase):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as td:
                 ipa = _write_ipa(
                     Path(td) / "JChess-AppStoreMit.ipa",
-                    {
-                        "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
-                        f"Payload/JChess.app/Frameworks/{marker}/bin": b"dylib",
-                    },
+                    _valid_app_entries(**{f"Payload/JChess.app/Frameworks/{marker}/bin": b"dylib"}),
                 )
                 with self.assertRaises(RuntimeError):
                     build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
@@ -106,10 +231,7 @@ class BuildIosEnginesTests(unittest.TestCase):
             with self.subTest(ext=ext), tempfile.TemporaryDirectory() as td:
                 ipa = _write_ipa(
                     Path(td) / "JChess-AppStoreMit.ipa",
-                    {
-                        "Payload/JChess.app/PrivacyInfo.xcprivacy": VALID_PRIVACY_XML,
-                        f"Payload/JChess.app/assets/model{ext}": b"weights",
-                    },
+                    _valid_app_entries(**{f"Payload/JChess.app/assets/model{ext}": b"weights"}),
                 )
                 with self.assertRaisesRegex(RuntimeError, "disallowed engine/weight artifacts"):
                     build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
@@ -120,6 +242,7 @@ class BuildIosEnginesTests(unittest.TestCase):
                 Path(td) / "missing.ipa",
                 {
                     "Payload/JChess.app/JChess": b"macho",
+                    "Payload/JChess.app/Info.plist": VALID_INFO_PLIST,
                 },
             )
             with self.assertRaisesRegex(RuntimeError, "missing Payload/<App>.app/PrivacyInfo.xcprivacy"):
@@ -127,9 +250,7 @@ class BuildIosEnginesTests(unittest.TestCase):
 
             bad_xml_ipa = _write_ipa(
                 Path(td) / "bad.ipa",
-                {
-                    "Payload/JChess.app/PrivacyInfo.xcprivacy": b"<plist><unclosed",
-                },
+                _valid_app_entries(**{"Payload/JChess.app/PrivacyInfo.xcprivacy": b"<plist><unclosed"}),
             )
             with self.assertRaisesRegex(RuntimeError, "invalid PrivacyInfo.xcprivacy XML"):
                 build_ios_engines.verify_ipa_flavor_compliance(bad_xml_ipa, "appstore_mit")
@@ -159,20 +280,36 @@ class BuildIosEnginesTests(unittest.TestCase):
                 newline="",
             )
 
+            (src / "search.h").write_text(
+                "  // Tell threads to start\r\n"
+                "  idle_barrier.arrive_and_wait();\r\n"
+                "\r\n"
+                "  thread_data.stop = false;\r\n"
+                "  iterative_deepen(position, thread_info, TT);\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+
             # Negative control: unpatched sources MUST fail the grep gate loudly
             with self.assertRaisesRegex(RuntimeError, "Reachable exit\\(\\)/std::exit\\(\\)"):
                 build_ios_engines.verify_patricia_no_exit_calls(src)
 
             patched = build_ios_engines.patch_patricia_sources_for_ios(src)
-            self.assertEqual(patched, 5)
+            self.assertEqual(patched, 6)
             # Patched sources must pass the grep gate cleanly
             build_ios_engines.verify_patricia_no_exit_calls(src)
             self.assertIn("return;", (src / "bitboard.h").read_text(encoding="utf-8"))
             self.assertIn('return "";', (src / "position.h").read_text(encoding="utf-8"))
             self.assertIn("close_tb(fd); return NULL;", (src / "fathom/src/tbprobe.c").read_text(encoding="utf-8"))
             self.assertIn("return false;", (src / "fathom/src/tbprobe.c").read_text(encoding="utf-8"))
+            self.assertNotIn("thread_data.stop = false;", (src / "search.h").read_text(encoding="utf-8"))
 
-            # Negative control 2: injecting a stray exit() in search.h must still fail the gate
+            # Negative control 2: drifted search.h without pinned snippet MUST fail loudly
+            (src / "search.h").write_text("void search_position() { /* changed */ }\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "did not match expected pinned post-barrier stop reset"):
+                build_ios_engines.patch_patricia_sources_for_ios(src)
+
+            # Negative control 3: injecting a stray exit() in search.h must still fail the gate
             (src / "search.h").write_text("void oops() { std::exit(2); }\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "search\\.h"):
                 build_ios_engines.verify_patricia_no_exit_calls(src)

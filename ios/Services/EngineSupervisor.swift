@@ -19,9 +19,19 @@ final class EngineSupervisor {
     typealias UciReadFn = @convention(c) (UnsafeMutablePointer<CChar>?, Int) -> Int
     typealias UciStopFn = @convention(c) () -> Void
 
+    internal typealias EngineStartFn = (UnsafePointer<CChar>?) -> Int32
+    internal typealias EngineSendFn = (UnsafePointer<CChar>?) -> Int32
+    internal typealias EngineReadFn = (UnsafeMutablePointer<CChar>?, Int) -> Int
+    internal typealias EngineStopFn = () -> Void
+
     private static let uciReadBufferBytes = 16_385
 
     private let lock = NSLock()
+    /// Serializes epoch-check + nonblocking dequeue against engine teardown/restart so a
+    /// preempted previous-epoch reader can NEVER dequeue from a newly started engine instance.
+    private let readLock = NSLock()
+    private let readerWakeCondition = NSCondition()
+    private var activeReaderGroup: DispatchGroup?
     private let engineControlQueue = DispatchQueue(
         label: "io.github.jingyonglee.jchess.engine.ctrl",
         qos: .userInitiated
@@ -33,25 +43,22 @@ final class EngineSupervisor {
     private var activeEngineId: String = ""
     private var epoch: UInt64 = 0
     private var readerRunning: Bool = false
-    private var sendFn: UciSendFn?
-    private var readFn: UciReadFn?
-    private var stopFn: UciStopFn?
+    private var sendFn: EngineSendFn?
+    private var readFn: EngineReadFn?
+    private var stopFn: EngineStopFn?
 
     var onLine: ((String) -> Void)?
     var onLifecycle: ((String) -> Void)?
     var onFault: ((String) -> Void)?
+    /// Internal test hook invoked right before acquiring `readLock` to deterministically
+    /// pause an old reader immediately before dequeue during restart tests.
+    internal var onBeforeReaderDequeueForTesting: ((UInt64) -> Void)?
 
     init() {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleMemoryWarning),
             name: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleDidEnterBackground),
-            name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
     }
@@ -120,7 +127,7 @@ final class EngineSupervisor {
         // Stop any running engine outside the state lock (never holds lock across thread join).
         stopActiveEngineOnControlQueue()
 
-        let resolved: (start: UciStartFn, send: UciSendFn, read: UciReadFn, stop: UciStopFn)?
+        let resolved: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn)?
         if engineId == "patricia" {
             // Static link directly into libjchess_patricia.a (zero dlopen / dlsym).
             resolved = (
@@ -131,7 +138,16 @@ final class EngineSupervisor {
             )
         } else {
             #if JCHESS_FLAVOR_SIDELOAD_FULL
-            resolved = resolveDynamicFramework(engineId)
+            if let dyn = resolveDynamicFramework(engineId) {
+                resolved = (
+                    start: { dir in dyn.start(dir) },
+                    send: { line in dyn.send(line) },
+                    read: { buf, len in dyn.read(buf, len) },
+                    stop: { dyn.stop() }
+                )
+            } else {
+                resolved = nil
+            }
             #else
             resolved = nil
             #endif
@@ -143,6 +159,33 @@ final class EngineSupervisor {
             return false
         }
 
+        return activateEngineOnControlQueue(engineId: engineId, fns: fns)
+    }
+
+    @discardableResult
+    internal func loadEngineForTesting(
+        engineId: String = "patricia",
+        start: @escaping EngineStartFn,
+        send: @escaping EngineSendFn,
+        read: @escaping EngineReadFn,
+        stop: @escaping EngineStopFn
+    ) -> Bool {
+        let fns: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn) = (start, send, read, stop)
+        if DispatchQueue.getSpecific(key: Self.ctrlQueueKey) != nil {
+            stopActiveEngineOnControlQueue()
+            return activateEngineOnControlQueue(engineId: engineId, fns: fns)
+        }
+        return engineControlQueue.sync {
+            self.ensureControlQueueTagged()
+            self.stopActiveEngineOnControlQueue()
+            return self.activateEngineOnControlQueue(engineId: engineId, fns: fns)
+        }
+    }
+
+    private func activateEngineOnControlQueue(
+        engineId: String,
+        fns: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn)
+    ) -> Bool {
         let nnueDir = Bundle.main.resourceURL?.appendingPathComponent("assets/nnue").path ?? ""
         let startRc = nnueDir.withCString { fns.start($0) }
         guard startRc == 0 else {
@@ -153,6 +196,10 @@ final class EngineSupervisor {
             return false
         }
 
+        let readerGroup = DispatchGroup()
+        readerGroup.enter()
+
+        readLock.lock()
         lock.lock()
         self.sendFn = fns.send
         self.readFn = fns.read
@@ -161,10 +208,12 @@ final class EngineSupervisor {
         self.epoch += 1
         let myEpoch = self.epoch
         self.readerRunning = true
+        self.activeReaderGroup = readerGroup
         lock.unlock()
+        readLock.unlock()
 
         onLifecycle?("ENGINE_STARTED|\(myEpoch)|\(engineId)")
-        startReaderThread(epoch: myEpoch, engineId: engineId, readFn: fns.read)
+        startReaderThread(epoch: myEpoch, engineId: engineId, readFn: fns.read, group: readerGroup)
         return true
     }
 
@@ -221,20 +270,35 @@ final class EngineSupervisor {
         return s.isEmpty ? nil : s
     }
 
-    private func startReaderThread(epoch myEpoch: UInt64, engineId: String, readFn: @escaping UciReadFn) {
+    private func startReaderThread(
+        epoch myEpoch: UInt64,
+        engineId: String,
+        readFn: @escaping EngineReadFn,
+        group: DispatchGroup
+    ) {
         let thread = Thread { [weak self] in
+            defer { group.leave() }
             var buf = [CChar](repeating: 0, count: Self.uciReadBufferBytes)
             while true {
                 guard let self else { break }
+                self.onBeforeReaderDequeueForTesting?(myEpoch)
+
+                // Atomically verify epoch + perform nonblocking dequeue under readLock so a
+                // superseded reader can NEVER pop a line belonging to a restarted engine.
+                self.readLock.lock()
                 self.lock.lock()
                 let alive = self.readerRunning && self.epoch == myEpoch
                 self.lock.unlock()
-                if !alive { break }
-
+                if !alive {
+                    self.readLock.unlock()
+                    break
+                }
                 let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
                     guard let base = ptr.baseAddress else { return -1 }
                     return readFn(base, ptr.count)
                 }
+                self.readLock.unlock()
+
                 if n < 0 {
                     self.lock.lock()
                     let unexpected = self.readerRunning && self.epoch == myEpoch
@@ -249,7 +313,14 @@ final class EngineSupervisor {
                     break
                 }
                 if n == 0 {
-                    Thread.sleep(forTimeInterval: 0.005)
+                    self.readerWakeCondition.lock()
+                    self.lock.lock()
+                    let stillRunning = self.readerRunning && self.epoch == myEpoch
+                    self.lock.unlock()
+                    if stillRunning {
+                        _ = self.readerWakeCondition.wait(until: Date().addingTimeInterval(0.005))
+                    }
+                    self.readerWakeCondition.unlock()
                     continue
                 }
                 autoreleasepool {
@@ -308,10 +379,6 @@ final class EngineSupervisor {
         onLifecycle?("ENGINE_PRESSURE|memory")
     }
 
-    @objc private func handleDidEnterBackground() {
-        onLifecycle?("APP_BACKGROUND")
-    }
-
     func shutdownAsync() {
         engineControlQueue.async { [weak self] in
             self?.stopActiveEngineOnControlQueue()
@@ -322,7 +389,7 @@ final class EngineSupervisor {
         shutdownAsync()
     }
 
-    private func shutdownSync() {
+    internal func shutdownSync() {
         if DispatchQueue.getSpecific(key: Self.ctrlQueueKey) != nil {
             stopActiveEngineOnControlQueue()
         } else {
@@ -333,17 +400,27 @@ final class EngineSupervisor {
     }
 
     private func stopActiveEngineOnControlQueue() {
+        readLock.lock()
         lock.lock()
         readerRunning = false
         epoch += 1
         let stFn = stopFn
+        let prevReaderGroup = activeReaderGroup
         sendFn = nil
         readFn = nil
         stopFn = nil
         activeEngineId = ""
+        activeReaderGroup = nil
         lock.unlock()
+        readLock.unlock()
 
-        // Invoke blocking stop/join outside lock so reader thread never deadlocks.
+        readerWakeCondition.lock()
+        readerWakeCondition.broadcast()
+        readerWakeCondition.unlock()
+
+        // Invoke blocking stop/join outside locks, then wait for the previous Swift reader
+        // thread to exit completely before reusing the singleton queue on restart.
         stFn?()
+        prevReaderGroup?.wait()
     }
 }

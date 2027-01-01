@@ -4,10 +4,21 @@ import SwiftUI
 /// (`libjchess_ios.a` + `libblood_metal_ios.a`).
 @main
 struct JChessApp: App {
+    /// Hosted XCTest unit-test launches set `XCTestConfigurationFilePath` in the app process;
+    /// skip booting the live surface & process-global Patricia supervisor so unit tests own it
+    /// exclusively (UI tests run in a separate runner process without this env var).
+    static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     var body: some Scene {
         WindowGroup {
-            JChessSurfaceContainer()
-                .ignoresSafeArea()
+            if Self.isRunningUnderXCTest {
+                Color.clear
+            } else {
+                JChessSurfaceContainer()
+                    .ignoresSafeArea()
+            }
         }
     }
 }
@@ -19,25 +30,46 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
         weak var controller: JChessSurfaceViewController?
         private var vrtPresetApplied: Bool = false
 
-        func pump(handle: UInt64) {
+        @discardableResult
+        func pumpInbound(handle: UInt64) -> Bool {
+            var transferred = 0
             #if DEBUG
             if !vrtPresetApplied {
                 vrtPresetApplied = true
                 if ProcessInfo.processInfo.environment["JCHESS_AUTOMATION"] == "1" {
-                    BloodFFI.pushInbound(handle: handle, payload: "AUTOMATION|1")
+                    if BloodFFI.pushInbound(handle: handle, payload: "AUTOMATION|1") {
+                        transferred += 1
+                    }
                 }
                 if let preset = ProcessInfo.processInfo.environment["JCHESS_VRT_STATE"], !preset.isEmpty {
-                    BloodFFI.pushInbound(handle: handle, payload: "AUTOMATION|1")
-                    BloodFFI.pushInbound(handle: handle, payload: "VRT_PRESET|0|\(preset)")
+                    if BloodFFI.pushInbound(handle: handle, payload: "AUTOMATION|1") {
+                        transferred += 1
+                    }
+                    if BloodFFI.pushInbound(handle: handle, payload: "VRT_PRESET|0|\(preset)") {
+                        transferred += 1
+                    }
                 }
             }
             #endif
-            services.inboundRing.drainWithBackpressure(maxBatch: 128) { msg in
+            transferred += services.inboundRing.drainWithBackpressure(maxBatch: 128) { msg in
                 BloodFFI.pushInbound(handle: handle, payload: msg)
             }
+            return transferred > 0 || services.inboundRing.hasPendingItems
+        }
+
+        func flushOutboundEffects(handle: UInt64) {
             for eff in BloodFFI.drainOutboundEffects(handle: handle) {
                 services.dispatch(effectLine: eff, assetsDir: assetsPath, presenter: controller)
             }
+        }
+
+        @discardableResult
+        func pump(handle: UInt64) -> Bool {
+            flushOutboundEffects(handle: handle)
+            let transferred = services.inboundRing.drainWithBackpressure(maxBatch: 128) { msg in
+                BloodFFI.pushInbound(handle: handle, payload: msg)
+            }
+            return transferred > 0 || services.inboundRing.hasPendingItems
         }
     }
 
@@ -64,8 +96,14 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
         coord.services.inboundRing.onWake = { [weak vc] in
             vc?.wakeDisplayLink()
         }
+        vc.onPumpInbound = { handle in
+            coord.pumpInbound(handle: handle)
+        }
         vc.onPumpEffects = { handle in
             coord.pump(handle: handle)
+        }
+        vc.onFlushOutboundEffects = { handle in
+            coord.flushOutboundEffects(handle: handle)
         }
         return vc
     }

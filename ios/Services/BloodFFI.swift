@@ -58,20 +58,39 @@ final class BloodFFI {
     }
 }
 
-/// Thread-safe 2-lane FIFO ring for delivering async Swift service results to the main thread.
-/// - Critical lane (lossless): `bestmove`, `readyok`, `uciok`, `id`, `option`, `ENGINE_STARTED`,
-///   `ENGINE_FAULT`, `ENGINE_PRESSURE`, `APP_BACKGROUND`, `MAIA2_OK`, `MAIA2_READY`, `MAIA2_ERROR`,
-///   and all non-`info` host messages are NEVER dropped under UCI `info` bursts.
-/// - Info lane (bounded): `UCI_LINE|<epoch>|info ...` lines are capped at `maxInfoCapacity` and
-///   drop oldest `info` entries only, never starving critical protocol transitions.
+/// Thread-safe single-queue FIFO ring for delivering async Swift service results to the main thread
+/// while preserving exact emission order across control lines (`bestmove`, `readyok`, `uciok`,
+/// `ENGINE_*`, `MAIA2_*`) and `info` lines.
+/// - Critical payloads are NEVER dropped.
+/// - Non-critical `UCI_LINE|<epoch>|info ...` payloads are bounded at `maxInfoCapacity`; under
+///   pressure, oldest non-score or superseded same-PV `info` lines are evicted while retaining the
+///   latest score per PV ahead of its `bestmove`.
 /// - Coalesces `onWake` calls so bursts of engine output trigger one main-queue wakeup at a time.
 final class InboundEventRing {
+    private struct RingItem {
+        let payload: String
+        let critical: Bool
+        let multipv: Int
+        let hasScore: Bool
+    }
+
     private let lock = NSLock()
-    private var criticalItems: [String] = []
-    private var infoItems: [String] = []
+    private var items: [RingItem] = []
+    private var infoCount: Int = 0
     private var wakeScheduled: Bool = false
-    private let maxInfoCapacity = 512
+    private let maxInfoCapacity: Int
     var onWake: (() -> Void)?
+
+    init(maxInfoCapacity: Int = 512) {
+        self.maxInfoCapacity = max(1, maxInfoCapacity)
+    }
+
+    var hasPendingItems: Bool {
+        lock.lock()
+        let pending = !items.isEmpty
+        lock.unlock()
+        return pending
+    }
 
     static func isCriticalPayload(_ payload: String) -> Bool {
         guard payload.hasPrefix("UCI_LINE|") else {
@@ -92,17 +111,82 @@ final class InboundEventRing {
         return true
     }
 
+    private static func isBestMovePayload(_ payload: String) -> Bool {
+        guard payload.hasPrefix("UCI_LINE|") else { return false }
+        let afterPrefix = payload.dropFirst("UCI_LINE|".count)
+        guard let pipeIdx = afterPrefix.firstIndex(of: "|") else { return false }
+        let line = afterPrefix[afterPrefix.index(after: pipeIdx)...]
+        return line.hasPrefix("bestmove")
+    }
+
+    private static func parseInfoMeta(_ payload: String) -> (multipv: Int, hasScore: Bool) {
+        guard payload.hasPrefix("UCI_LINE|") else { return (1, false) }
+        let afterPrefix = payload.dropFirst("UCI_LINE|".count)
+        guard let pipeIdx = afterPrefix.firstIndex(of: "|") else { return (1, false) }
+        let line = afterPrefix[afterPrefix.index(after: pipeIdx)...]
+        let tokens = line.split(separator: " ")
+        var mpv = 1
+        var hasScore = false
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "multipv", idx + 1 < tokens.count, let parsed = Int(tokens[idx + 1]), parsed > 0 {
+                mpv = parsed
+                idx += 2
+                continue
+            }
+            if tok == "score" {
+                hasScore = true
+            }
+            idx += 1
+        }
+        return (mpv, hasScore)
+    }
+
+    private func evictOneInfoLocked() {
+        var seenScorePvs = Set<Int>()
+        var oldestNonScore: Int?
+        var oldestSuperseded: Int?
+        var oldestInfo: Int?
+        for idx in stride(from: items.count - 1, through: 0, by: -1) {
+            let entry = items[idx]
+            if entry.critical {
+                if Self.isBestMovePayload(entry.payload) {
+                    seenScorePvs.removeAll(keepingCapacity: true)
+                }
+                continue
+            }
+            oldestInfo = idx
+            if !entry.hasScore {
+                oldestNonScore = idx
+            } else if seenScorePvs.contains(entry.multipv) {
+                oldestSuperseded = idx
+            } else {
+                seenScorePvs.insert(entry.multipv)
+            }
+        }
+        if let victim = oldestNonScore ?? oldestSuperseded ?? oldestInfo {
+            items.remove(at: victim)
+            if infoCount > 0 {
+                infoCount -= 1
+            }
+        }
+    }
+
     func enqueue(_ payload: String) {
         guard !payload.isEmpty else { return }
         var shouldScheduleWake = false
         lock.lock()
-        if Self.isCriticalPayload(payload) {
-            criticalItems.append(payload)
+        let critical = Self.isCriticalPayload(payload)
+        if critical {
+            items.append(RingItem(payload: payload, critical: true, multipv: 0, hasScore: false))
         } else {
-            if infoItems.count >= maxInfoCapacity {
-                infoItems.removeFirst()
+            while infoCount >= maxInfoCapacity {
+                evictOneInfoLocked()
             }
-            infoItems.append(payload)
+            let meta = Self.parseInfoMeta(payload)
+            items.append(RingItem(payload: payload, critical: false, multipv: meta.multipv, hasScore: meta.hasScore))
+            infoCount += 1
         }
         if !wakeScheduled && onWake != nil {
             wakeScheduled = true
@@ -122,18 +206,21 @@ final class InboundEventRing {
         }
     }
 
-    /// Drains critical items first, then info items, preserving order and returning any unaccepted
-    /// items back to the front of their respective lane when Blood reports backpressure (`push == false`).
-    func drainWithBackpressure(maxBatch: Int = 128, push: (String) -> Bool) {
+    /// Drains items in strict original FIFO order, returning any unaccepted item back to the
+    /// front when Blood reports backpressure (`push == false`). Returns the number of items pushed.
+    @discardableResult
+    func drainWithBackpressure(maxBatch: Int = 128, push: (String) -> Bool) -> Int {
         var processed = 0
         var hasMore = false
         while processed < maxBatch {
-            let nextItem: (payload: String, critical: Bool)?
+            let nextItem: RingItem?
             lock.lock()
-            if !criticalItems.isEmpty {
-                nextItem = (criticalItems.removeFirst(), true)
-            } else if !infoItems.isEmpty {
-                nextItem = (infoItems.removeFirst(), false)
+            if !items.isEmpty {
+                let first = items.removeFirst()
+                if !first.critical && infoCount > 0 {
+                    infoCount -= 1
+                }
+                nextItem = first
             } else {
                 nextItem = nil
             }
@@ -142,10 +229,9 @@ final class InboundEventRing {
             guard let item = nextItem else { break }
             if !push(item.payload) {
                 lock.lock()
-                if item.critical {
-                    criticalItems.insert(item.payload, at: 0)
-                } else {
-                    infoItems.insert(item.payload, at: 0)
+                items.insert(item, at: 0)
+                if !item.critical {
+                    infoCount += 1
                 }
                 hasMore = true
                 lock.unlock()
@@ -156,19 +242,20 @@ final class InboundEventRing {
 
         if !hasMore {
             lock.lock()
-            hasMore = !criticalItems.isEmpty || !infoItems.isEmpty
+            hasMore = !items.isEmpty
             lock.unlock()
         }
         if hasMore {
             scheduleWakeIfNeeded()
         }
+        return processed
     }
 
     func drain() -> [String] {
         lock.lock()
-        let out = criticalItems + infoItems
-        criticalItems.removeAll(keepingCapacity: true)
-        infoItems.removeAll(keepingCapacity: true)
+        let out = items.map(\.payload)
+        items.removeAll(keepingCapacity: true)
+        infoCount = 0
         lock.unlock()
         return out
     }

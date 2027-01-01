@@ -389,7 +389,7 @@ test "ios_lossless_critical_queue_survives_info_burst_overflow" {
     let (_, rt) = make_test_ios_pair()
     let i = 0u64
     while i < 200u64 {
-        assert push_inbound_payload(mut rt, "UCI_LINE|1|info depth 10 nodes ${i} score cp 12 pv e2e4")
+        assert push_inbound_payload(mut rt, "UCI_LINE|1|info depth 10 nodes ${i} score cp ${i} pv e2e4")
         if i == 50u64 {
             assert push_inbound_payload(mut rt, "UCI_LINE|1|bestmove e2e4")
         }
@@ -401,11 +401,266 @@ test "ios_lossless_critical_queue_survives_info_burst_overflow" {
         }
         i = i + 1u64
     }
-    assert rt.inbound_queue.len() == IOS_INFO_INBOUND_CAP
-    assert rt.inbound_critical.len() == 3u64
-    assert rt.inbound_critical[0u64] == "UCI_LINE|1|bestmove e2e4"
-    assert rt.inbound_critical[1u64] == "UCI_LINE|1|readyok"
-    assert rt.inbound_critical[2u64] == "MAIA2|0|MAIA2_OK|1500|52|e2e4:450"
+    assert rt.inbound_info_count == IOS_INFO_INBOUND_CAP
+    assert rt.inbound_critical_count == 3u64
+    let crits = Vec.new<str>()
+    let bm_idx: Option<u64> = .None
+    let last_info_before_bm = false
+    let q_idx = 0u64
+    while q_idx < rt.inbound_queue.len() {
+        let item = rt.inbound_queue[q_idx]
+        if item.critical {
+            crits.push(item.payload.clone())
+            if item.payload == "UCI_LINE|1|bestmove e2e4" {
+                bm_idx = .Some(q_idx)
+            }
+        } else if bm_idx.is_none() && item.payload.contains("nodes 50 score cp 50") {
+            last_info_before_bm = true
+        }
+        q_idx = q_idx + 1u64
+    }
+    assert crits.len() == 3u64
+    assert crits[0u64] == "UCI_LINE|1|bestmove e2e4"
+    assert crits[1u64] == "UCI_LINE|1|readyok"
+    assert crits[2u64] == "MAIA2|0|MAIA2_OK|1500|52|e2e4:450"
+    // Latest score before bestmove MUST remain ordered ahead of bestmove!
+    assert last_info_before_bm
+}
+
+test "ios_delayed_drain_preserves_info_before_bestmove_across_two_searches_in_one_epoch" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    let _ = app.import_pgn("1. e4 e5 *")
+    app.update(ui_chess.Msg.RunGameReview)
+    sync_ios_engine_focus(mut app, mut rt)
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.review_phase is IosReviewPhase.Searching { .. }
+
+    // Search 1 completes before consumer drains: info MUST be applied before bestmove
+    assert push_inbound_payload(mut rt, "UCI_LINE|1|info depth 6 multipv 1 score cp 28 nodes 2000 pv e2e4")
+    assert push_inbound_payload(mut rt, "UCI_LINE|1|bestmove e2e4")
+    drain_ios_inbound(mut app, mut rt)
+    assert app.review_state is ui_chess.ReviewState.Running { .. }
+
+    // Search 2 in same epoch (epoch 1) also completes before consumer drains
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.review_phase is IosReviewPhase.Searching { .. }
+    assert push_inbound_payload(mut rt, "UCI_LINE|1|info depth 7 multipv 1 score cp -14 nodes 2000 pv e7e5")
+    assert push_inbound_payload(mut rt, "UCI_LINE|1|bestmove e7e5")
+    drain_ios_inbound(mut app, mut rt)
+
+    // Both nodes must have recorded exact scores (neither unavailable!)
+    let eval_count = 0u64
+    for sc in app.review_eval_scores {
+        let _ = sc
+        eval_count = eval_count + 1u64
+    }
+    assert eval_count >= 2u64
+}
+
+test "ios_first_search_queued_during_startup_sends_skill_and_overhead_before_go" {
+    let (app, rt) = make_test_ios_pair()
+    app.engine_skill_level = 12u32
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    rt.outbound_effects.clear()
+
+    // Start epoch 1 and queue a live search BEFORE uciok/readyok finish (during Starting!)
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_STARTED|1|patricia")
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state == engine.State.Starting
+    assert rt.engine_session.pending_req.is_some()
+
+    // Complete Patricia handshake
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|id name Patricia 5.1")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Hash type spin default 32 min 8 max 128")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Threads type spin default 1 min 1 max 2")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name MultiPV type spin default 1 min 1 max 255")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Skill_Level type spin default 21 min 1 max 21")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Move_Overhead type spin default 50 min 0 max 5000")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|uciok")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    // First readyok MUST flush Skill_Level & Move_Overhead + isready, NOT dispatch go yet!
+    assert rt.engine_session.state == engine.State.SyncingOptions
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state is engine.State.Searching { .. }
+
+    let skill_idx: Option<u64> = .None
+    let overhead_idx: Option<u64> = .None
+    let first_go_idx: Option<u64> = .None
+    let ei = 0u64
+    while ei < rt.outbound_effects.len() {
+        let eff = rt.outbound_effects[ei]
+        if eff == "UCI_CMD|1|setoption name Skill_Level value 12" {
+            skill_idx = .Some(ei)
+        }
+        if eff == "UCI_CMD|1|setoption name Move_Overhead value 50" {
+            overhead_idx = .Some(ei)
+        }
+        if eff.starts_with("UCI_CMD|1|go ") && first_go_idx.is_none() {
+            first_go_idx = .Some(ei)
+        }
+        ei = ei + 1u64
+    }
+    assert skill_idx is .Some(_)
+    assert overhead_idx is .Some(_)
+    assert first_go_idx is .Some(_)
+    if skill_idx is .Some(si) && overhead_idx is .Some(oi) && first_go_idx is .Some(gi) {
+        assert si < gi
+        assert oi < gi
+    }
+}
+
+test "ios_interrupted_ai_turn_reissues_once_after_pressure_and_completes" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    app.play.mode = ui_chess.AppMode.Playing
+    app.play.opponent = ui_chess.PlayOpponent.Patricia
+    app.play.human_side = chess.Side.Black
+    app.play.result = ui_chess.GameResult.Ongoing
+
+    // Initial AI turn starts bounded search
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    assert app.play.ai_requested_cursor == .Some(app.tree.cursor)
+    rt.outbound_effects.clear()
+
+    // Memory pressure interrupts the active AI search
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_PRESSURE|memory")
+    assert rt.engine_session.state is engine.State.Stopping { .. }
+    assert app.play.ai_requested_cursor.is_none()
+    // Sync during Stopping must NOT emit premature go
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.outbound_effects.len() == 1u64
+    assert rt.outbound_effects[0u64] == "UCI_CMD|1|stop"
+    rt.outbound_effects.clear()
+
+    // Stale bestmove drains -> Hash 16 + isready; sync during SyncingOptions must wait
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove a2a3")
+    assert app.play.pending_ai_move.is_none()
+    assert rt.engine_session.state == engine.State.SyncingOptions
+    sync_ios_engine_focus(mut app, mut rt)
+    rt.outbound_effects.clear()
+
+    // Ready after Hash 16 -> AI search reissues EXACTLY ONCE and completes!
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state == engine.State.Ready
+    sync_ios_engine_focus(mut app, mut rt)
+    let go_count = 0u64
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go movetime 350" {
+            go_count = go_count + 1u64
+        }
+    }
+    assert go_count == 1u64
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+    assert app.play.pending_ai_move == .Some("e2e4")
+}
+
+test "ios_interrupted_retry_eval_reissues_once_after_pressure_and_completes" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    let start_pos = app.current_position()
+    let legals = chess.legal_moves(start_pos)
+    assert !legals.is_empty()
+    let mv = legals[0u64]
+    let after_pos = chess.apply_move_unchecked(start_pos, mv)
+    app.retry_drill = ui_chess.RetryDrillState.Active {
+        side_filter: ui_chess.RetrySideFilter.Both,
+        km_indices: Vec.new<u64>(),
+        cur: 0u64,
+        hint_shown: false,
+        solved: false,
+        feedback: "",
+    }
+    app.retry_eval_gen = 7u64
+    app.retry_attempt = ui_chess.RetryAttemptState.Evaluating {
+        mv,
+        after_pos: after_pos.clone(),
+        gen: 7u64,
+    }
+
+    // First retry eval search starts
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.retry_eval_active is .Some((7u64, _))
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    rt.outbound_effects.clear()
+
+    // Memory pressure interrupts bounded retry search
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_PRESSURE|memory")
+    assert rt.retry_eval_active.is_none()
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e7e5")
+    assert rt.engine_session.state == engine.State.SyncingOptions
+    assert app.retry_attempt is ui_chess.RetryAttemptState.Evaluating { .. }
+    rt.outbound_effects.clear()
+
+    // Ready -> retry eval reissues once and completes on info + bestmove
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    sync_ios_engine_focus(mut app, mut rt)
+    let retry_go_count = 0u64
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go nodes 35000" {
+            retry_go_count = retry_go_count + 1u64
+        }
+    }
+    assert retry_go_count == 1u64
+    assert rt.retry_eval_active is .Some((7u64, _))
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|info depth 10 multipv 1 score cp 25 nodes 35000 pv e7e5")
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e7e5")
+    assert rt.retry_eval_active.is_none()
+    assert !(app.retry_attempt is ui_chess.RetryAttemptState.Evaluating { .. })
+}
+
+test "ios_suspension_stops_gates_searches_and_rebases_watchdog_on_resume" {
+    let (app, rt) = make_test_ios_pair()
+    rt.last_tick_ns = 1_000_000_000u64
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    rt.outbound_effects.clear()
+
+    // Background suspension emits stop and gates all new searches
+    assert apply_inbound_message(mut app, mut rt, "APP_BACKGROUND")
+    assert rt.app_suspended
+    assert rt.outbound_effects.len() == 1u64
+    assert rt.outbound_effects[0u64] == "UCI_CMD|1|stop"
+    rt.outbound_effects.clear()
+
+    // Bestmove arrives while suspended -> engine becomes Ready, but sync MUST NOT start a new search!
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+    assert rt.engine_session.state == engine.State.Ready
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state == engine.State.Ready
+    assert rt.outbound_effects.is_empty()
+
+    // Long background sleep (+60s) must NOT fire a bogus watchdog timeout on resume!
+    rt.engine_session.state = engine.State.Stopping { draining_gen: 1u64, pending_next_gen: .None }
+    rt.engine_state_entered_ns = 1_000_000_000u64
+    rt.last_tick_ns = 61_000_000_000u64
+    tick_ios_engine_watchdog(mut app, mut rt)
+    assert rt.engine_session.state != engine.State.Faulted
+
+    assert apply_inbound_message(mut app, mut rt, "APP_FOREGROUND")
+    assert !rt.app_suspended
+    assert rt.watchdog_needs_rebase
+    tick_ios_engine_watchdog(mut app, mut rt)
+    assert !rt.watchdog_needs_rebase
+    assert rt.engine_state_entered_ns == 61_000_000_000u64
+    assert rt.engine_session.state != engine.State.Faulted
 }
 
 test "ios_appstore_mit_review_auto_switches_maia2_to_patricia_never_stockfish" {

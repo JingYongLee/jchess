@@ -52,6 +52,7 @@ uint64_t jchess_ios_peek_effect_len(uint64_t handle);
 uint64_t jchess_ios_pop_effect(uint64_t handle, uint8_t *out, size_t out_len);
 bool     jchess_ios_push_inbound(uint64_t handle, const uint8_t *payload, size_t payload_len);
 bool     jchess_ios_flush_lifecycle(uint64_t handle);
+bool     jchess_ios_resume_lifecycle(uint64_t handle);
 bool     jchess_ios_close(uint64_t handle);
 
 // Offline board PNG/GIF export (call blood_thread_enter() on background threads)

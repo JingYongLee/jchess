@@ -38,10 +38,15 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     private var pendingScanStart: Bool = false
     private var isHosting: Bool = false
 
-    private var subscribedCentrals: [CBCentral] = []
+    private var acceptedCentral: CBCentral?
+    private var acceptedPeerId: UUID?
+    private var acceptedPeerMaxUpdateLength: Int?
     private var pendingNotifyQueue: [Data] = []
     private var pendingWriteQueue: [Data] = []
     private var writeInFlight: Bool = false
+
+    /// Internal test hook intercepting host notifications `(payload, targetCentralUUID) -> Bool`.
+    internal var hostNotifySinkForTesting: ((Data, UUID) -> Bool)?
 
     private var challengeEmitted: Bool = false
     private var challengeFallbackWork: DispatchWorkItem?
@@ -113,14 +118,25 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
             }
             pendingWriteQueue.append(data)
             drainWriteQueue(peripheral: p, characteristic: ch)
-        } else if let pm = peripheralMgr, let ch = hostRxTxChar {
+        } else if let targetId = acceptedPeerId {
+            let negotiated = acceptedCentral?.maximumUpdateValueLength ?? acceptedPeerMaxUpdateLength ?? 0
+            let effectiveLimit = negotiated > 0
+                ? min(Self.maxWirePayloadBytes, negotiated)
+                : Self.maxWirePayloadBytes
+            guard data.count <= effectiveLimit else {
+                onEvent?("BLE_STATUS|Packet too large for BLE MTU (\(data.count) > \(effectiveLimit))")
+                return
+            }
             lastNotifyValue = data
-            guard !subscribedCentrals.isEmpty else { return }
             if pendingNotifyQueue.count >= Self.maxQueuedPackets {
                 pendingNotifyQueue.removeFirst()
             }
             pendingNotifyQueue.append(data)
-            drainNotifyQueue(peripheralManager: pm, characteristic: ch)
+            if let pm = peripheralMgr, let ch = hostRxTxChar, let target = acceptedCentral {
+                drainNotifyQueue(peripheralManager: pm, characteristic: ch, target: target)
+            } else if hostNotifySinkForTesting != nil {
+                drainNotifyQueueForTesting(targetId: targetId)
+            }
         }
     }
 
@@ -139,7 +155,9 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         peripheralMgr?.stopAdvertising()
         peripheralMgr?.removeAllServices()
         hostRxTxChar = nil
-        subscribedCentrals.removeAll()
+        acceptedCentral = nil
+        acceptedPeerId = nil
+        acceptedPeerMaxUpdateLength = nil
         pendingNotifyQueue.removeAll()
         lastNotifyValue = Data()
         isHosting = false
@@ -377,10 +395,21 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         peripheral.writeValue(next, for: characteristic, type: .withResponse)
     }
 
-    private func drainNotifyQueue(peripheralManager: CBPeripheralManager, characteristic: CBMutableCharacteristic) {
+    private func drainNotifyQueue(
+        peripheralManager: CBPeripheralManager,
+        characteristic: CBMutableCharacteristic,
+        target: CBCentral
+    ) {
         while !pendingNotifyQueue.isEmpty {
             let next = pendingNotifyQueue[0]
-            let sent = peripheralManager.updateValue(next, for: characteristic, onSubscribedCentrals: nil)
+            let limit = target.maximumUpdateValueLength
+            if limit > 0 && next.count > limit {
+                pendingNotifyQueue.removeFirst()
+                onEvent?("BLE_STATUS|Packet too large for BLE MTU (\(next.count) > \(limit))")
+                continue
+            }
+            // Target notifications EXCLUSIVELY to the accepted central (never broadcast via nil).
+            let sent = peripheralManager.updateValue(next, for: characteristic, onSubscribedCentrals: [target])
             if sent {
                 pendingNotifyQueue.removeFirst()
             } else {
@@ -388,6 +417,73 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
                 break
             }
         }
+    }
+
+    private func drainNotifyQueueForTesting(targetId: UUID) {
+        guard let sink = hostNotifySinkForTesting else { return }
+        while !pendingNotifyQueue.isEmpty {
+            let next = pendingNotifyQueue[0]
+            if sink(next, targetId) {
+                pendingNotifyQueue.removeFirst()
+            } else {
+                break
+            }
+        }
+    }
+
+    // MARK: - Internal Host Peer Isolation Helpers (shared by delegate & XCTest)
+
+    internal func handleHostSubscribePeer(id: UUID, maxUpdateValueLength: Int, central: CBCentral? = nil) {
+        if acceptedPeerId == nil {
+            acceptedCentral = central
+            acceptedPeerId = id
+            acceptedPeerMaxUpdateLength = maxUpdateValueLength
+            onEvent?("BLE_LINK_RECONNECTED")
+            onEvent?("BLE_STATUS|Challenger connected · Waiting for accept")
+        } else if acceptedPeerId == id {
+            acceptedCentral = central
+            acceptedPeerMaxUpdateLength = maxUpdateValueLength
+        }
+        // Ignore any second central attempting to subscribe while a match peer is already bound.
+    }
+
+    internal func handleHostUnsubscribePeer(id: UUID) {
+        guard acceptedPeerId == id else { return }
+        acceptedCentral = nil
+        acceptedPeerId = nil
+        acceptedPeerMaxUpdateLength = nil
+        pendingNotifyQueue.removeAll()
+        lastNotifyValue = Data()
+        onEvent?("BLE_LINK_LOST|gatt_disc")
+    }
+
+    internal func handleHostReadRxTx(fromPeerId peerId: UUID, offset: Int) -> (CBATTError.Code, Data?) {
+        guard let acceptedId = acceptedPeerId, peerId == acceptedId else {
+            return (.readNotPermitted, nil)
+        }
+        if offset > lastNotifyValue.count {
+            return (.invalidOffset, nil)
+        }
+        return (.success, lastNotifyValue.subdata(in: offset..<lastNotifyValue.count))
+    }
+
+    internal func handleHostWriteRxTx(fromPeerId peerId: UUID, offset: Int, value: Data?) -> CBATTError.Code {
+        guard let acceptedId = acceptedPeerId, peerId == acceptedId else {
+            return .writeNotPermitted
+        }
+        if offset != 0 {
+            return .invalidOffset
+        }
+        if let data = value, data.count > Self.maxWirePayloadBytes {
+            return .invalidAttributeValueLength
+        }
+        if let data = value,
+           let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !msg.isEmpty
+        {
+            onEvent?(msg)
+        }
+        return .success
     }
 
     private func scheduleChallengeFallback() {
@@ -555,7 +651,7 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         }
 
         if peripheral.state == .poweredOff {
-            let hadLink = !subscribedCentrals.isEmpty
+            let hadLink = acceptedPeerId != nil
             let wasHosting = isHosting
             onEvent?("BLE_PREFLIGHT|BT_OFF")
             if hadLink {
@@ -610,36 +706,30 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
         guard characteristic.uuid == Self.rxTxCharUUID else { return }
-        if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) {
-            subscribedCentrals.append(central)
-        }
-        onEvent?("BLE_LINK_RECONNECTED")
-        onEvent?("BLE_STATUS|Challenger connected · Waiting for accept")
+        handleHostSubscribePeer(
+            id: central.identifier,
+            maxUpdateValueLength: central.maximumUpdateValueLength,
+            central: central
+        )
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard characteristic.uuid == Self.rxTxCharUUID else { return }
-        let before = subscribedCentrals.count
-        subscribedCentrals.removeAll { $0.identifier == central.identifier }
-        if before > 0 && subscribedCentrals.isEmpty {
-            pendingNotifyQueue.removeAll()
-            onEvent?("BLE_LINK_LOST|gatt_disc")
-        }
+        handleHostUnsubscribePeer(id: central.identifier)
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
-        guard let ch = hostRxTxChar, !subscribedCentrals.isEmpty else { return }
-        drainNotifyQueue(peripheralManager: peripheral, characteristic: ch)
+        guard let ch = hostRxTxChar, let target = acceptedCentral else { return }
+        drainNotifyQueue(peripheralManager: peripheral, characteristic: ch, target: target)
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
         if request.characteristic.uuid == Self.rxTxCharUUID {
-            if request.offset > lastNotifyValue.count {
-                peripheral.respond(to: request, withResult: .invalidOffset)
-                return
+            let (code, value) = handleHostReadRxTx(fromPeerId: request.central.identifier, offset: request.offset)
+            if code == .success {
+                request.value = value
             }
-            request.value = lastNotifyValue.subdata(in: request.offset..<lastNotifyValue.count)
-            peripheral.respond(to: request, withResult: .success)
+            peripheral.respond(to: request, withResult: code)
         } else if request.characteristic.uuid == Self.challengeCharUUID {
             let challengeData = Data(hostChallengeInfo.utf8)
             if request.offset > challengeData.count {
@@ -660,18 +750,21 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
                 peripheral.respond(to: first, withResult: .attributeNotFound)
                 return
             }
+            guard let acceptedId = acceptedPeerId, req.central.identifier == acceptedId else {
+                peripheral.respond(to: first, withResult: .writeNotPermitted)
+                return
+            }
             if req.offset != 0 {
                 peripheral.respond(to: first, withResult: .invalidOffset)
                 return
             }
+            if let data = req.value, data.count > Self.maxWirePayloadBytes {
+                peripheral.respond(to: first, withResult: .invalidAttributeValueLength)
+                return
+            }
         }
         for req in requests {
-            if let data = req.value,
-               let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !msg.isEmpty
-            {
-                onEvent?(msg)
-            }
+            _ = handleHostWriteRxTx(fromPeerId: req.central.identifier, offset: req.offset, value: req.value)
         }
         // CoreBluetooth requires calling respond(to:withResult:) exactly once per callback with requests[0].
         peripheral.respond(to: first, withResult: .success)

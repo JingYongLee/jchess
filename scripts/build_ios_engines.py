@@ -44,6 +44,31 @@ GPL_IOS_FRAMEWORK_MARKERS: tuple[str, ...] = (
     "JChessLc0.framework",
 )
 
+GPL_LINK_MAP_FORBIDDEN_MARKERS: tuple[str, ...] = (
+    "stockfish",
+    "berserk",
+    "plentychess",
+    "lc0",
+    "jchessstockfish",
+    "jchessberserk",
+    "jchessplentychess",
+    "jchesslc0",
+)
+
+REQUIRED_PRIVACY_API_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "NSPrivacyAccessedAPICategoryUserDefaults",
+        "NSPrivacyAccessedAPICategoryFileTimestamp",
+        "NSPrivacyAccessedAPICategorySystemBootTime",
+    }
+)
+
+REQUIRED_PRIVACY_COLLECTED_TYPES: frozenset[str] = frozenset(
+    {
+        "NSPrivacyCollectedDataTypeOtherDiagnosticData",
+    }
+)
+
 DISALLOWED_APPSTORE_WEIGHT_EXTENSIONS: tuple[str, ...] = (
     ".nnue",
     ".pb.gz",
@@ -80,6 +105,11 @@ PATRICIA_REACHABLE_SOURCES: tuple[str, ...] = (
 )
 
 _EXIT_CALL_RE = re.compile(r"\b(?:std::)?exit\s*\(")
+_POST_BARRIER_STOP_RESET_RE = re.compile(
+    r"(idle_barrier\.arrive_and_wait\(\);\s*\r?\n\s*)"
+    r"thread_data\.stop\s*=\s*false;\s*\r?\n"
+    r"(\s*iterative_deepen\(position,\s*thread_info,\s*TT\);)"
+)
 
 
 def verify_flavor_licenses(flavor: str) -> list[str]:
@@ -101,23 +131,148 @@ def verify_flavor_licenses(flavor: str) -> list[str]:
     return engines
 
 
-def verify_ipa_flavor_compliance(ipa_path: Path, flavor: str) -> None:
-    """Hard-fail if an IPA lacks a valid PrivacyInfo.xcprivacy or if an AppStoreMit IPA
-    contains any non-allowlisted framework, GPL engine marker, or bundled weight/model file."""
+def verify_link_map_compliance(link_map_path: Path, flavor: str) -> None:
+    """Inspect an Apple ld64/ld-prime Release link map to verify approved engine inputs
+    and reject any unexpected/GPL engine archives or objects in AppStoreMit."""
+    if not link_map_path.is_file():
+        raise RuntimeError(f"Release link map not found: {link_map_path}")
+    text = link_map_path.read_text(encoding="utf-8", errors="replace")
+    if "# Object files:" not in text:
+        raise RuntimeError(f"Release link map {link_map_path.name} missing '# Object files:' section")
+
+    obj_lines: list[str] = []
+    in_objects = False
+    for line in text.splitlines():
+        if line.startswith("# Object files:"):
+            in_objects = True
+            continue
+        if in_objects and line.startswith("# "):
+            break
+        if in_objects and line.strip():
+            obj_lines.append(line.strip())
+
+    if not obj_lines:
+        raise RuntimeError(f"Release link map {link_map_path.name} has zero linked object entries")
+
+    if flavor == "appstore_mit":
+        joined_lower = "\n".join(obj_lines).lower()
+        forbidden_hits = [
+            line
+            for line in obj_lines
+            if any(marker in line.lower() for marker in GPL_LINK_MAP_FORBIDDEN_MARKERS)
+        ]
+        if forbidden_hits:
+            raise RuntimeError(
+                f"AppStoreMit Release link map {link_map_path.name} links forbidden engine inputs: "
+                f"{forbidden_hits[:5]}"
+            )
+        if "libjchess_patricia.a" not in joined_lower and "patricia_ios_bridge" not in joined_lower:
+            raise RuntimeError(
+                f"AppStoreMit Release link map {link_map_path.name} does not reference static Patricia bridge"
+            )
+
+
+def _verify_privacy_manifest_contents(parsed_privacy: dict[object, object], ipa_name: str) -> None:
+    tracking = parsed_privacy.get("NSPrivacyTracking")
+    if not isinstance(tracking, bool) or tracking is not False:
+        raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy must declare NSPrivacyTracking = false")
+
+    api_types = parsed_privacy.get("NSPrivacyAccessedAPITypes")
+    if not isinstance(api_types, list) or not api_types:
+        raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy missing non-empty NSPrivacyAccessedAPITypes")
+    found_categories: set[str] = set()
+    for entry in api_types:
+        if not isinstance(entry, dict):
+            raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy has non-dict NSPrivacyAccessedAPITypes entry")
+        cat = entry.get("NSPrivacyAccessedAPIType")
+        reasons = entry.get("NSPrivacyAccessedAPITypeReasons")
+        if not isinstance(cat, str) or not cat.strip():
+            raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy has empty NSPrivacyAccessedAPIType")
+        if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r.strip() for r in reasons):
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} missing NSPrivacyAccessedAPITypeReasons"
+            )
+        found_categories.add(cat)
+    missing_cats = sorted(REQUIRED_PRIVACY_API_CATEGORIES - found_categories)
+    if missing_cats:
+        raise RuntimeError(
+            f"IPA {ipa_name} PrivacyInfo.xcprivacy missing required API categories: {missing_cats}"
+        )
+
+    collected = parsed_privacy.get("NSPrivacyCollectedDataTypes")
+    if not isinstance(collected, list):
+        raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy missing NSPrivacyCollectedDataTypes array")
+    found_collected: set[str] = set()
+    for entry in collected:
+        if not isinstance(entry, dict):
+            continue
+        dtype = entry.get("NSPrivacyCollectedDataType")
+        if isinstance(dtype, str) and dtype.strip():
+            found_collected.add(dtype)
+            if entry.get("NSPrivacyCollectedDataTypeTracking") is not False:
+                raise RuntimeError(
+                    f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Tracking=false"
+                )
+            if entry.get("NSPrivacyCollectedDataTypeLinked") is not False:
+                raise RuntimeError(
+                    f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Linked=false"
+                )
+    missing_collected = sorted(REQUIRED_PRIVACY_COLLECTED_TYPES - found_collected)
+    if missing_collected:
+        raise RuntimeError(
+            f"IPA {ipa_name} PrivacyInfo.xcprivacy missing required collected data declarations: {missing_collected}"
+        )
+
+
+def verify_ipa_flavor_compliance(ipa_path: Path, flavor: str, link_map: Path | None = None) -> None:
+    """Hard-fail if an IPA lacks a single valid Payload/<App>.app root, Info.plist, declared
+    executable, expected PrivacyInfo.xcprivacy declarations, or if an AppStoreMit IPA contains
+    any non-allowlisted framework, GPL engine marker, or bundled weight/model file."""
     if not ipa_path.is_file():
         raise RuntimeError(f"IPA not found: {ipa_path}")
     with zipfile.ZipFile(ipa_path, "r") as zf:
-        names = zf.namelist()
-        privacy_re = re.compile(r"^Payload/[^/]+\.app/PrivacyInfo\.xcprivacy$")
-        privacy_entries = [n for n in names if privacy_re.match(n)]
-        if not privacy_entries:
+        infos = {info.filename: info for info in zf.infolist()}
+        names = list(infos.keys())
+
+        app_root_re = re.compile(r"^(Payload/[^/]+\.app)(?:/|$)")
+        app_roots = sorted({m.group(1) for n in names if (m := app_root_re.match(n)) is not None})
+        if len(app_roots) != 1:
+            raise RuntimeError(
+                f"IPA {ipa_path.name} must contain exactly one Payload/<App>.app root (found {app_roots})"
+            )
+        app_root = app_roots[0]
+
+        info_plist_entry = f"{app_root}/Info.plist"
+        if info_plist_entry not in infos:
+            raise RuntimeError(f"IPA {ipa_path.name} is missing {info_plist_entry}")
+        try:
+            parsed_info = plistlib.loads(zf.read(info_plist_entry))
+        except Exception as exc:
+            raise RuntimeError(f"IPA {ipa_path.name} has invalid Info.plist: {exc}") from exc
+        if not isinstance(parsed_info, dict):
+            raise RuntimeError(f"IPA {ipa_path.name} Info.plist root must be a plist dict")
+
+        bundle_exec = parsed_info.get("CFBundleExecutable")
+        if not isinstance(bundle_exec, str) or not bundle_exec.strip() or "/" in bundle_exec:
+            raise RuntimeError(f"IPA {ipa_path.name} Info.plist missing valid CFBundleExecutable")
+        exec_entry = f"{app_root}/{bundle_exec}"
+        if exec_entry not in infos or infos[exec_entry].file_size == 0:
+            raise RuntimeError(f"IPA {ipa_path.name} missing non-empty declared executable {exec_entry}")
+
+        bundle_id = parsed_info.get("CFBundleIdentifier")
+        if not isinstance(bundle_id, str) or not bundle_id.strip():
+            raise RuntimeError(f"IPA {ipa_path.name} Info.plist missing valid CFBundleIdentifier")
+
+        privacy_entry = f"{app_root}/PrivacyInfo.xcprivacy"
+        if privacy_entry not in infos:
             raise RuntimeError(f"IPA {ipa_path.name} is missing Payload/<App>.app/PrivacyInfo.xcprivacy")
         try:
-            parsed_privacy = plistlib.loads(zf.read(privacy_entries[0]))
+            parsed_privacy = plistlib.loads(zf.read(privacy_entry))
         except Exception as exc:
             raise RuntimeError(f"IPA {ipa_path.name} has invalid PrivacyInfo.xcprivacy XML: {exc}") from exc
         if not isinstance(parsed_privacy, dict):
             raise RuntimeError(f"IPA {ipa_path.name} PrivacyInfo.xcprivacy root must be a plist dict")
+        _verify_privacy_manifest_contents(parsed_privacy, ipa_path.name)
 
     if flavor == "appstore_mit":
         fw_re = re.compile(r"^Payload/[^/]+\.app/Frameworks/([^/]+\.framework)(?:/|$)")
@@ -138,6 +293,9 @@ def verify_ipa_flavor_compliance(ipa_path: Path, flavor: str) -> None:
             raise RuntimeError(
                 f"AppStoreMit IPA {ipa_path.name} contains disallowed engine/weight artifacts: {forbidden[:5]}"
             )
+
+    if link_map is not None:
+        verify_link_map_compliance(link_map, flavor)
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
@@ -324,12 +482,26 @@ def patch_patricia_sources_for_ios(src_dir: Path) -> int:
             tbprobe_c.write_bytes(raw.encode("utf-8"))
             patched_sites += c1 + c2
 
+    search_h = src_dir / "search.h"
+    if search_h.is_file():
+        raw = search_h.read_bytes().decode("utf-8")
+        new_raw, count = _POST_BARRIER_STOP_RESET_RE.subn(
+            r"\1// Patched by JChess iOS: pre-launch reset in patricia_ios_bridge.cpp is the sole stop reset.\n\2",
+            raw,
+        )
+        if count != 1:
+            raise RuntimeError(
+                f"Patricia search.h did not match expected pinned post-barrier stop reset (matched {count} site(s))"
+            )
+        search_h.write_bytes(new_raw.encode("utf-8"))
+        patched_sites += count
+
     return patched_sites
 
 
 def verify_patricia_no_exit_calls(src_dir: Path) -> None:
     """Build-time grep gate: hard-fail if any reachable Patricia source compiled into
-    libjchess_patricia.a still contains an exit() or std::exit() call."""
+    libjchess_patricia.a still contains an exit()/std::exit() call or post-barrier stop reset."""
     violations: list[str] = []
     for rel in PATRICIA_REACHABLE_SOURCES:
         fpath = src_dir / rel
@@ -343,6 +515,13 @@ def verify_patricia_no_exit_calls(src_dir: Path) -> None:
         raise RuntimeError(
             f"Reachable exit()/std::exit() call(s) found in Patricia iOS sources: {violations[:6]}"
         )
+    search_h = src_dir / "search.h"
+    if search_h.is_file():
+        search_code = _strip_c_comments(search_h.read_text(encoding="utf-8"))
+        if re.search(r"\bthread_data\.stop\s*=\s*false\s*;", search_code):
+            raise RuntimeError(
+                "Patricia search.h still contains thread_data.stop = false; (breaks early stop/shutdown)"
+            )
 
 
 def _write_patricia_bridge_header(header_path: Path) -> None:
@@ -398,9 +577,13 @@ def build_patricia_ios_xcframework(out_dir: Path) -> Path:
     # Copy Patricia src/ into stage before patching so the verified tarball extract stays pristine.
     patched_src = stage / "src"
     shutil.copytree(src_root / "src", patched_src)
+    if not (patched_src / "search.h").is_file():
+        raise RuntimeError(f"missing pinned Patricia search.h in {patched_src}")
     patched_count = patch_patricia_sources_for_ios(patched_src)
+    if patched_count < 6:
+        raise RuntimeError(f"expected >= 6 Patricia iOS patch sites (5 exit + 1 search.h stop reset), got {patched_count}")
     verify_patricia_no_exit_calls(patched_src)
-    print(f"OK: patched {patched_count} Patricia exit() site(s) and verified 0 reachable exit() calls", flush=True)
+    print(f"OK: patched {patched_count} Patricia site(s) and verified 0 reachable exit()/stop-reset issues", flush=True)
 
     headers_dir = stage / "headers"
     _write_patricia_bridge_header(headers_dir / "jchess_patricia_bridge.h")
@@ -497,12 +680,23 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--check-only", action="store_true", help="Verify manifests & licenses only")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_FW_OUT, help="Directory for output .xcframeworks")
     parser.add_argument("--verify-ipa", type=Path, default=None, help="Verify flavor license compliance of a built IPA")
+    parser.add_argument(
+        "--link-map",
+        type=Path,
+        default=None,
+        help="Optional Apple Release ld link map to verify linked engine libraries",
+    )
     args = parser.parse_args(argv[1:])
 
     engines = verify_flavor_licenses(args.flavor)
     if args.verify_ipa is not None:
-        verify_ipa_flavor_compliance(args.verify_ipa, args.flavor)
+        verify_ipa_flavor_compliance(args.verify_ipa, args.flavor, link_map=args.link_map)
         print(f"OK: IPA {args.verify_ipa.name} passed {args.flavor} compliance audit")
+        return 0
+    if args.link_map is not None:
+        verify_link_map_compliance(args.link_map, args.flavor)
+        print(f"OK: link map {args.link_map.name} passed {args.flavor} compliance audit")
+        return 0
     if args.check_only:
         print(
             f"OK: iOS flavor {args.flavor} manifests & license policy checked "

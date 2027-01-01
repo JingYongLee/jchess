@@ -199,14 +199,19 @@ jobs:
             -configuration Release \
             -derivedDataPath "build/ios/dd-${scheme}" \
             CODE_SIGNING_ALLOWED=NO \
+            LD_GENERATE_MAP_FILE=YES \
             "JCHESS_SENTRY_DSN=${JCHESS_SENTRY_DSN:-}" \
             build
+          nm -gU "build/ios/dd-${scheme}/Build/Products/Release-iphoneos/JChess.app/JChess" > "build/ios/dd-${scheme}/jchess-release-symbols.txt"
+          grep -q '_jchess_uci_start' "build/ios/dd-${scheme}/jchess-release-symbols.txt"
+          LINK_MAP="$(find "build/ios/dd-${scheme}" -name 'JChess-LinkMap-*.txt' -print -quit)"
+          test -s "$LINK_MAP"
           rm -rf build/ios/ipa-stage
           mkdir -p build/ios/ipa-stage/Payload
           cp -R "build/ios/dd-${scheme}/Build/Products/Release-iphoneos/JChess.app" build/ios/ipa-stage/Payload/
           (cd build/ios/ipa-stage && zip -qr "${RELEASE_DIST}/${scheme}-unsigned.ipa" Payload)
           test -s "${RELEASE_DIST}/JChess-AppStoreMit-unsigned.ipa"
-          python3 scripts/build_ios_engines.py --flavor appstore_mit --verify-ipa "${RELEASE_DIST}/JChess-AppStoreMit-unsigned.ipa"
+          python3 scripts/build_ios_engines.py --flavor appstore_mit --check-only --verify-ipa "${RELEASE_DIST}/JChess-AppStoreMit-unsigned.ipa" --link-map "$LINK_MAP"
 
       - name: Upload iOS Release dSYMs to Sentry (when SENTRY_AUTH_TOKEN is configured)
         env:

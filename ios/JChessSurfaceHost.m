@@ -29,7 +29,9 @@ enum { JcWantsFrame = 1, JcWantsKeyboard = 2, JcSnapshot = 4, JcDragging = 16 };
 @property(nonatomic) CGFloat scale;
 @property(nonatomic) CGFloat imeBottomPt;
 @property(nonatomic) uint64_t foldRevision;
-@property(nonatomic, copy, nullable) void (^onPumpEffects)(uint64_t handle);
+@property(nonatomic, copy, nullable) BOOL (^onPumpInbound)(uint64_t handle);
+@property(nonatomic, copy, nullable) BOOL (^onPumpEffects)(uint64_t handle);
+@property(nonatomic, copy, nullable) void (^onFlushOutboundEffects)(uint64_t handle);
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b text:(NSData *)text;
 - (void)pushFoldWindow;
 @end
@@ -297,6 +299,11 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     _link.paused = YES;
     if (_handle && !_trapped) {
         (void)jchess_ios_flush_lifecycle(_handle);
+        // Dispatch pending lifecycle effects (such as UCI stop) synchronously BEFORE returning
+        // from suspension so they reach native services without waiting for another display frame.
+        if (_onFlushOutboundEffects) {
+            _onFlushOutboundEffects(_handle);
+        }
         if (_snapshotURL) {
             NSMutableData *data = [NSMutableData dataWithLength:8192];
             uint64_t nbytes = jchess_ios_snapshot(_handle, (uint8_t *)data.mutableBytes, data.length);
@@ -315,6 +322,9 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
 - (void)resume:(NSNotification *)n {
     (void)n;
     _suspended = NO;
+    if (_handle && !_trapped) {
+        (void)jchess_ios_resume_lifecycle(_handle);
+    }
     [self setNeedsLayout];
     if (_link) _link.paused = NO;
 }
@@ -547,6 +557,11 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     NSNumber *key = @(handle);
     NSMapTable<NSNumber *, JChessSurfaceView *> *active = jcActiveSurfaces();
     if ([active objectForKey:key]) return NO;
+    // Pump Swift inbound service replies BEFORE dispatching the Blood event so lone replies
+    // arriving on an idle surface are consumed and rendered immediately on this frame.
+    if (_onPumpInbound && !_trapped) {
+        (void)_onPumpInbound(handle);
+    }
     _inFlight = YES;
     [active setObject:self forKey:key];
     uint32_t requests = jchess_ios_event(
@@ -587,7 +602,10 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     _wantsKeyboard = (requests & JcWantsKeyboard) != 0;
     [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
     if (_onPumpEffects && !_trapped) {
-        _onPumpEffects(handle);
+        BOOL needsAnotherFrame = _onPumpEffects(handle);
+        if (needsAnotherFrame && !_suspended && !_trapped && _link) {
+            _link.paused = NO;
+        }
     }
     return YES;
 }
@@ -778,7 +796,9 @@ static int32_t jcFixed(CGFloat x) { return (int32_t)lrint(x * 16.0); }
     surface.dbURL = _dbURL;
     surface.openingsURL = _openingsURL;
     surface.assetsURL = _assetsURL;
+    surface.onPumpInbound = _onPumpInbound;
     surface.onPumpEffects = _onPumpEffects;
+    surface.onFlushOutboundEffects = _onFlushOutboundEffects;
     surface.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:surface];
     [NSLayoutConstraint activateConstraints:@[

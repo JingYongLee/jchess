@@ -1,8 +1,9 @@
 // Library-safe iOS C-ABI wrapper for Patricia 5.1 (MIT).
 // Exposes jchess_uci_start / jchess_uci_send / jchess_uci_read / jchess_uci_stop /
-// jchess_uci_running / jchess_uci_last_fault with in-memory 2-lane line queues
-// (lossless critical lane + bounded info lane, 16 KiB line limit, bounded input queue)
-// and cooperative shutdown (never calls exit() or std::exit() inside the iOS host process).
+// jchess_uci_running / jchess_uci_last_fault with a single order-preserving output queue
+// (lossless critical lines + bounded info lines keeping latest score per PV before bestmove,
+// 16 KiB line limit, bounded input queue and move history) and cooperative shutdown
+// (never calls exit() or std::exit() inside the iOS host process).
 
 #include <algorithm>
 #include <array>
@@ -24,12 +25,22 @@
 namespace jchess_patricia {
 
 static constexpr size_t kMaxUciLineBytes = 16384;
+static constexpr size_t kMaxInLineBytes = 16384;
 static constexpr size_t kMaxInfoOutQueue = 2048;
 static constexpr size_t kMaxInQueue = 512;
+static constexpr size_t kInitialGamePly = 6;
+static constexpr size_t kMaxPositionMoves = 1500;
+
+struct OutLine {
+    std::string line;
+    bool critical = false;
+    int multipv = 1;
+    bool has_score = false;
+};
 
 static std::mutex g_out_mu;
-static std::deque<std::string> g_crit_lines;
-static std::deque<std::string> g_info_lines;
+static std::deque<OutLine> g_out_lines;
+static size_t g_info_out_count = 0;
 static std::string g_out_partial;
 
 static std::mutex g_in_mu;
@@ -56,6 +67,59 @@ static bool is_critical_uci_line(const std::string &line) {
         || line.rfind("id ", 0) == 0
         || line.rfind("option ", 0) == 0
         || line.rfind("info string error", 0) == 0;
+}
+
+static void parse_info_meta(const std::string &line, int &out_multipv, bool &out_has_score) {
+    out_multipv = 1;
+    out_has_score = false;
+    std::istringstream ss(line);
+    std::string tok;
+    while (ss >> tok) {
+        if (tok == "multipv") {
+            int pv = 1;
+            if (ss >> pv && pv > 0) {
+                out_multipv = pv;
+            }
+        } else if (tok == "score") {
+            out_has_score = true;
+        }
+    }
+}
+
+static void evict_one_info_line_locked() {
+    std::vector<int> seen_score_pvs;
+    size_t oldest_non_score = SIZE_MAX;
+    size_t oldest_superseded = SIZE_MAX;
+    size_t oldest_info = SIZE_MAX;
+    for (size_t idx = g_out_lines.size(); idx-- > 0;) {
+        const OutLine &entry = g_out_lines[idx];
+        if (entry.critical) {
+            if (entry.line.rfind("bestmove", 0) == 0) {
+                seen_score_pvs.clear();
+            }
+            continue;
+        }
+        oldest_info = idx;
+        if (!entry.has_score) {
+            oldest_non_score = idx;
+        } else {
+            bool already_seen = std::find(seen_score_pvs.begin(), seen_score_pvs.end(), entry.multipv) != seen_score_pvs.end();
+            if (already_seen) {
+                oldest_superseded = idx;
+            } else {
+                seen_score_pvs.push_back(entry.multipv);
+            }
+        }
+    }
+    size_t victim = (oldest_non_score != SIZE_MAX)
+        ? oldest_non_score
+        : ((oldest_superseded != SIZE_MAX) ? oldest_superseded : oldest_info);
+    if (victim != SIZE_MAX) {
+        g_out_lines.erase(g_out_lines.begin() + static_cast<std::ptrdiff_t>(victim));
+        if (g_info_out_count > 0) {
+            --g_info_out_count;
+        }
+    }
 }
 
 static int bridge_printf(const char *fmt, ...) {
@@ -99,14 +163,20 @@ static int bridge_printf(const char *fmt, ...) {
             line.resize(kMaxUciLineBytes);
         }
         if (!line.empty()) {
-            if (is_critical_uci_line(line)) {
-                // Critical control lines (bestmove/readyok/uciok/id/option) are NEVER dropped.
-                g_crit_lines.push_back(std::move(line));
+            bool crit = is_critical_uci_line(line);
+            if (crit) {
+                // Critical control lines (bestmove/readyok/uciok/id/option) are NEVER dropped
+                // and stay in their exact original emission order relative to info lines.
+                g_out_lines.push_back(OutLine{std::move(line), true, 0, false});
             } else {
-                if (g_info_lines.size() >= kMaxInfoOutQueue) {
-                    g_info_lines.pop_front();
+                while (g_info_out_count >= kMaxInfoOutQueue) {
+                    evict_one_info_line_locked();
                 }
-                g_info_lines.push_back(std::move(line));
+                int mpv = 1;
+                bool has_sc = false;
+                parse_info_meta(line, mpv, has_sc);
+                g_out_lines.push_back(OutLine{std::move(line), false, mpv, has_sc});
+                ++g_info_out_count;
             }
         }
         pos = nl + 1;
@@ -128,6 +198,11 @@ static int bridge_printf(const char *fmt, ...) {
 #undef printf
 
 namespace jchess_patricia {
+
+static_assert(
+    kInitialGamePly + kMaxPositionMoves + static_cast<size_t>(MaxSearchDepth) + 64 < static_cast<size_t>(GameSize),
+    "Patricia game_hist must keep worst-case search depth headroom beyond kMaxPositionMoves"
+);
 
 static constexpr std::array<int, 20> kSkillLevels = {
     500,  800,  1000, 1200, 1300, 1400, 1500, 1600, 1700, 1800,
@@ -308,7 +383,7 @@ static void uci_loop_main() {
         {
             std::unique_lock<std::mutex> lk(g_in_mu);
             g_in_cv.wait(lk, []() { return !g_in_lines.empty() || g_stop_requested.load(); });
-            if (g_in_lines.empty() && g_stop_requested.load()) {
+            if (g_stop_requested.load()) {
                 break;
             }
             input = std::move(g_in_lines.front());
@@ -418,7 +493,9 @@ static void uci_loop_main() {
             }
             std::string setup;
             input_stream >> setup;
-            bool fen_valid = true;
+            bool position_valid = true;
+            bool history_overflow = false;
+            std::string target_fen;
             std::vector<std::string> move_tokens;
 
             if (setup == "fen") {
@@ -431,41 +508,63 @@ static void uci_loop_main() {
                         continue;
                     }
                     if (in_moves) {
+                        if (move_tokens.size() >= kMaxPositionMoves) {
+                            history_overflow = true;
+                            break;
+                        }
                         move_tokens.push_back(std::move(tok));
                     } else if (fen_tokens.size() < 6) {
                         fen_tokens.push_back(std::move(tok));
                     }
                 }
-                if (!is_valid_fen_for_patricia(fen_tokens)) {
-                    fen_valid = false;
+                if (history_overflow) {
+                    position_valid = false;
+                    bridge_printf("info string error move history exceeds limit\n");
+                } else if (!is_valid_fen_for_patricia(fen_tokens)) {
+                    position_valid = false;
                     bridge_printf("info string error invalid FEN\n");
                 } else {
-                    std::string fen = fen_tokens[0] + " " + fen_tokens[1] + " " + fen_tokens[2] + " " + fen_tokens[3];
+                    target_fen = fen_tokens[0] + " " + fen_tokens[1] + " " + fen_tokens[2] + " " + fen_tokens[3];
                     std::string hm = (fen_tokens.size() >= 5) ? fen_tokens[4] : "0";
                     std::string fm = (fen_tokens.size() >= 6) ? fen_tokens[5] : "1";
-                    fen += " " + hm + " " + fm;
-                    set_board(position, *thread_info, fen);
+                    target_fen += " " + hm + " " + fm;
                 }
             } else if (setup == "startpos") {
-                set_board(position, *thread_info,
-                          "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+                target_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
                 std::string tok;
-                if (input_stream >> tok && tok == "moves") {
-                    while (input_stream >> tok) {
-                        move_tokens.push_back(std::move(tok));
+                if (input_stream >> tok) {
+                    if (tok == "moves") {
+                        while (input_stream >> tok) {
+                            if (move_tokens.size() >= kMaxPositionMoves) {
+                                history_overflow = true;
+                                break;
+                            }
+                            move_tokens.push_back(std::move(tok));
+                        }
+                        if (history_overflow) {
+                            position_valid = false;
+                            bridge_printf("info string error move history exceeds limit\n");
+                        }
                     }
                 }
             } else {
-                fen_valid = false;
+                position_valid = false;
                 bridge_printf("info string error unsupported position setup\n");
             }
 
-            if (fen_valid) {
+            // Only mutate the board and history AFTER validating FEN and move-count bounds.
+            if (position_valid) {
+                set_board(position, *thread_info, target_fen);
                 // Patricia indexes (ss - 1), (ss - 2), (ss - 4), (ss - 6) without bounds checks;
                 // game_ply must always start at >= 6 (and ss_push increments it per move).
-                thread_info->game_ply = 6;
+                thread_info->game_ply = static_cast<uint16_t>(kInitialGamePly);
                 calculate(position);
+                constexpr size_t kHardPlyCeiling =
+                    static_cast<size_t>(GameSize) - static_cast<size_t>(MaxSearchDepth) - 16;
                 for (const std::string &mv_s : move_tokens) {
+                    if (static_cast<size_t>(thread_info->game_ply) >= kHardPlyCeiling) {
+                        break;
+                    }
                     Move mv = uci_to_internal_move(position, mv_s);
                     if (mv == 0) {
                         break;
@@ -563,8 +662,8 @@ int32_t jchess_uci_start(const char * /*nnue_dir*/) {
     }
     {
         std::lock_guard<std::mutex> out_lk(jchess_patricia::g_out_mu);
-        jchess_patricia::g_crit_lines.clear();
-        jchess_patricia::g_info_lines.clear();
+        jchess_patricia::g_out_lines.clear();
+        jchess_patricia::g_info_out_count = 0;
         jchess_patricia::g_out_partial.clear();
     }
     {
@@ -585,22 +684,40 @@ int32_t jchess_uci_send(const char *line) {
     std::string raw(line);
     std::istringstream ss(raw);
     std::string sub;
+    std::vector<std::string> parsed;
+    while (std::getline(ss, sub)) {
+        if (!sub.empty() && sub.back() == '\r') {
+            sub.pop_back();
+        }
+        if (sub.empty()) {
+            continue;
+        }
+        if (sub.size() > jchess_patricia::kMaxInLineBytes) {
+            jchess_patricia::record_fault("input_line_too_long");
+            jchess_patricia::bridge_printf("info string error input line exceeds limit\n");
+            return -1;
+        }
+        parsed.push_back(std::move(sub));
+    }
+    if (parsed.empty()) {
+        return 0;
+    }
     bool overflow = false;
     {
         std::lock_guard<std::mutex> lk(jchess_patricia::g_in_mu);
-        while (std::getline(ss, sub)) {
-            if (!sub.empty() && sub.back() == '\r') {
-                sub.pop_back();
-            }
-            if (sub.empty()) {
-                continue;
-            }
-            bool is_urgent = (sub == "stop" || sub == "quit");
-            if (!is_urgent && jchess_patricia::g_in_lines.size() >= jchess_patricia::kMaxInQueue) {
+        size_t projected = jchess_patricia::g_in_lines.size();
+        for (const std::string &item : parsed) {
+            bool is_urgent = (item == "stop" || item == "quit");
+            if (!is_urgent && projected >= jchess_patricia::kMaxInQueue) {
                 overflow = true;
                 break;
             }
-            jchess_patricia::g_in_lines.push_back(std::move(sub));
+            ++projected;
+        }
+        if (!overflow) {
+            for (std::string &item : parsed) {
+                jchess_patricia::g_in_lines.push_back(std::move(item));
+            }
         }
     }
     if (overflow) {
@@ -617,18 +734,16 @@ intptr_t jchess_uci_read(char *buf, size_t max_len) {
         return -1;
     }
     std::lock_guard<std::mutex> lk(jchess_patricia::g_out_mu);
-    std::string line;
-    if (!jchess_patricia::g_crit_lines.empty()) {
-        line = std::move(jchess_patricia::g_crit_lines.front());
-        jchess_patricia::g_crit_lines.pop_front();
-    } else if (!jchess_patricia::g_info_lines.empty()) {
-        line = std::move(jchess_patricia::g_info_lines.front());
-        jchess_patricia::g_info_lines.pop_front();
-    } else {
+    if (jchess_patricia::g_out_lines.empty()) {
         return jchess_patricia::g_running.load() ? 0 : -1;
     }
-    size_t n = std::min(line.size(), max_len - 1);
-    std::memcpy(buf, line.data(), n);
+    jchess_patricia::OutLine entry = std::move(jchess_patricia::g_out_lines.front());
+    jchess_patricia::g_out_lines.pop_front();
+    if (!entry.critical && jchess_patricia::g_info_out_count > 0) {
+        --jchess_patricia::g_info_out_count;
+    }
+    size_t n = std::min(entry.line.size(), max_len - 1);
+    std::memcpy(buf, entry.line.data(), n);
     buf[n] = '\0';
     return static_cast<intptr_t>(n);
 }
@@ -637,6 +752,7 @@ __attribute__((visibility("default")))
 void jchess_uci_stop(void) {
     std::lock_guard<std::mutex> lk(jchess_patricia::g_life_mu);
     jchess_patricia::g_stop_requested.store(true);
+    thread_data.stop = true;
     {
         std::lock_guard<std::mutex> in_lk(jchess_patricia::g_in_mu);
         jchess_patricia::g_in_lines.push_back("quit");
