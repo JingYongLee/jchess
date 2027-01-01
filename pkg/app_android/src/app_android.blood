@@ -1722,8 +1722,9 @@ priv fn apply_external_host_config(mut s: Session, payload: str) needs { Bridge 
     }
     // Session build identity is immutable after open: a host-config payload NEVER promotes Release -> Debug
     let _ = debug_flag
+    let launch_changed = !launch_id.is_empty() && launch_id != s.vrt_launch_id
     s.vrt_launch_id = launch_id
-    if !s.is_release_build && !preset.is_empty() && (s.vrt_preset_applied != preset || !s.host_config_applied) {
+    if !s.is_release_build && !preset.is_empty() && (s.vrt_preset_applied != preset || !s.host_config_applied || launch_changed) {
         let applied = ui_chess.apply_vrt_preset(mut s.app, s.is_release_build, preset)
         if applied {
             s.vrt_preset_applied = preset.clone()
@@ -1959,6 +1960,9 @@ pub fn blood_android_event(
                     s.vrt_capture_id = parts[0u64].trim()
                     s.last_logged_vrt_key = ""
                     s.dirty = true
+                    s.surface.inner.window.pending = s.surface.inner.window.pending.join(
+                        ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+                    )
                 }
             } else if a == 4i32 && text.len() >= 8u64 {
                 // Hardware keyboard shortcut bridged from MainActivity (TouchMobile firewall enforced)
