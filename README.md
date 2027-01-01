@@ -1,6 +1,6 @@
 # jchess
 
-A cross-platform chess analysis & play workbench written in **[Blood](https://github.com/anomalyco/blood) `0.0.30`** — sharing one retained GPU UI, chess core, analysis pipeline, formal state-machine proofs (via the upstream `verify` Blood dependency in `package.lock`), and Radix-style Atomic Design system across **Android**, **iOS**, **Linux Desktop** (with bundled `wgpu-native v29.0.1.1`), and **macOS Desktop**.
+A cross-platform chess analysis & play workbench written in **[Blood](https://github.com/anomalyco/blood) `0.0.30`** — sharing one retained GPU UI, chess core, analysis pipeline, formal state-machine proofs (via the upstream `verify` Blood dependency in `package.lock`), and Radix-style Atomic Design system across **Android**, **iOS**, **Linux Desktop** (with bundled `wgpu-native v29.0.1.1`), **macOS Desktop**, and **Windows Desktop (x86-64 Preview)**.
 
 ![JChess Desktop & Mobile Workbench](docs/hero_workbench.png)
 
@@ -13,6 +13,7 @@ A cross-platform chess analysis & play workbench written in **[Blood](https://gi
 | **Android (arm64-v8a)** | Thin Kotlin + NativeActivity (`pkg/app_android`) | 16 KiB-aligned `libjchess.so` + 5 bundled PIE UCI engines (`app-debug.apk` / `app-release-unsigned.apk`) |
 | **Linux Desktop (x86_64)** | Wayland/X11 + Vulkan (`pkg/app_desktop`) | Self-contained `jchess-linux-x86_64.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib`) |
 | **macOS Desktop (arm64)** | Native AppKit + Metal (`pkg/app_desktop`) | Native `jchess-macos-arm64.tar.gz` |
+| **Windows Desktop (x86_64 Preview)** | Native Win32 + Direct3D 12 (`pkg/app_desktop`) | Portable `jchess-windows-x86_64.zip` (unsigned preview, CI WARP-verified; BYO Stockfish `.exe`; optional Python 3.11+ for online/Maia-2; Nearby Match unavailable) |
 | **iOS (arm64 / sim)** | Thin SwiftUI + `CAMetalLayer` (`pkg/app_ios` + `ios/`) | `libjchess_ios.a` (`JChess-AppStoreMit` unsigned IPA; `JChess-SideloadFull` withheld until GPL iOS engines are packaged) |
 | **Interactive Storybook** | Native Blood Desktop (`pkg/app_storybook`) + 5-Section HTML Review Site (`vrt-out/review/`) | Live 1:1 native runner (`blood run pkg/app_storybook`) + CI `ui-review-site` artifact |
 
@@ -32,7 +33,7 @@ A cross-platform chess analysis & play workbench written in **[Blood](https://gi
 
 Availability is separated into **catalog eligibility**, **packaged binaries**, and **verified runtime support**:
 
-| Engine | License | Android (Release APK) | iOS `AppStoreMit` | iOS `SideloadFull` | Desktop (Linux / macOS) | Notes |
+| Engine | License | Android (Release APK) | iOS `AppStoreMit` | iOS `SideloadFull` | Desktop (Linux / macOS / Windows) | Notes |
 |---|---|---|---|---|---|---|
 | **Stockfish 19** | GPL-3.0-or-later | Bundled PIE (runtime verified) | Excluded (GPL) | Planned (not yet packaged for iOS) | External binary / `JCHESS_ENGINE_PATH` | `UCI_ShowWDL`, `UCI_Elo`, `Skill Level`, `eval`, Syzygy, `UCI_Chess960` |
 | **Patricia 5.1** | MIT | Bundled PIE | Packaged (`JChessPatricia.xcframework`; runtime wiring pending) | Planned (not yet released) | External binary | Aggressive High-EAS style, `Skill_Level` 1–21 |
@@ -62,7 +63,7 @@ pkg/
 ├── ui_chess/       # Shared BoardApp state machine, ActionCaps, PeerPresence, mobile/foldable & desktop workbench, verify proofs
 ├── ui_harness/     # 183-state headless GPU VRT harness, same-scene component exporter & E2E/a11y tests
 ├── vrt_render/     # Pure-Blood board rasterizer, PNG & animated GIF89a LZW encoder
-├── app_desktop/    # Linux (Wayland/X11 + wgpu-native) & macOS (Metal) desktop host
+├── app_desktop/    # Linux (Wayland/X11 + wgpu-native), macOS (Metal) & Windows (Win32 + D3D12) desktop host
 ├── app_storybook/  # Native interactive Desktop Storybook runner with live controls & deep links
 ├── app_android/    # Android arm64 16 KiB cdylib + JNI bridge
 └── app_ios/        # iOS staticlib host (AppStoreMit + SideloadFull flavors)
@@ -106,6 +107,9 @@ blood run pkg/app_storybook
 
 # Build, bundle wgpu-native v29.0.1.1 ($ORIGIN/lib), and run the Linux desktop smoke gate
 ./scripts/package_linux_desktop.sh build/desktop
+
+# Build, validate PE32+ GUI binary, and run the Windows desktop D3D12 WARP smoke gate (PowerShell on Windows)
+pwsh -NoProfile -File scripts/package_windows_desktop.ps1 -OutDir build/desktop
 
 # Build Android arm64 16 KiB cdylib / iOS sim arm64 staticlib
 ./scripts/build_android_cdylib.sh

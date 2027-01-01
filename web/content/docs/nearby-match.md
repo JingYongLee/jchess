@@ -9,7 +9,7 @@ weight = 90
 ## Supported platforms
 
 - **Android** and **Linux** (Linux requires the optional `jchess-ble-bridge` BlueZ helper).
-- **iOS and macOS** Bluetooth Nearby Match is not currently supported.
+- **Windows, iOS, and macOS** Bluetooth Nearby Match is not currently supported.
 
 ## Hosting or joining a match
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified verification runner for jchess (profiles: pre-commit, pre-push, ci).
+"""Unified verification runner for jchess (profiles: pre-commit, pre-push, ci, windows).
 
 Run with `uv run python scripts/check.py --profile pre-push` (or `python3`).
 Stdlib-only at runtime; invokes `uvx ruff` / `uvx mypy` when available (required in CI).
@@ -21,7 +21,7 @@ UI_PKGS = {"ui_chess", "ui_kit", "ui_stories", "ui_harness", "app_android", "app
 
 def run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
     print(f"+ {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, cwd=ROOT, text=True, capture_output=capture, check=True)
+    return subprocess.run(cmd, cwd=ROOT, text=True, encoding="utf-8", capture_output=capture, check=True)
 
 
 def staged_files() -> list[str]:
@@ -29,6 +29,7 @@ def staged_files() -> list[str]:
         ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
         cwd=ROOT,
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )
@@ -96,7 +97,9 @@ def check_python_syntax_and_lint(is_ci: bool) -> None:
     else:
         print("SKIP: mypy/uvx not installed locally")
 
-    if shutil.which("shellcheck"):
+    if sys.platform == "win32":
+        print("SKIP: shellcheck skipped on Windows")
+    elif shutil.which("shellcheck"):
         sh_files = [str(p.relative_to(ROOT)) for p in sorted((ROOT / "scripts").glob("*.sh"))]
         hooks = [str(p.relative_to(ROOT)) for p in sorted((ROOT / ".githooks").glob("*")) if p.is_file()]
         run(["shellcheck", *sh_files, *hooks])
@@ -120,7 +123,7 @@ def run_blood_tests(profile: str) -> None:
     print("=== Blood tests ===", flush=True)
     pure_pkgs, vm_ui_pkgs = discover_packages()
     is_nixos_local = Path("/nix/store").is_dir() and not os.environ.get("CI")
-    if profile == "ci":
+    if profile in ("ci", "windows"):
         run(["blood", "test"])
     elif profile == "pre-commit" or is_nixos_local:
         print("PARTIAL COVERAGE: native_ui tests skipped locally (run with --profile ci or on Ubuntu CI)", flush=True)
@@ -149,7 +152,7 @@ def run_android_cdylib_if_configured() -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=["pre-commit", "pre-push", "ci"], default="pre-push")
+    parser.add_argument("--profile", choices=["pre-commit", "pre-push", "ci", "windows"], default="pre-push")
     args = parser.parse_args(argv[1:])
 
     if args.profile == "pre-commit":
@@ -163,9 +166,10 @@ def main(argv: list[str]) -> int:
         print("=== pre-commit OK ===")
         return 0
 
-    is_ci = args.profile == "ci" or bool(os.environ.get("CI"))
+    is_windows = sys.platform == "win32" or args.profile == "windows"
+    is_ci = args.profile in ("ci", "windows") or bool(os.environ.get("CI"))
     check_blood_core()
-    check_python_syntax_and_lint(is_ci=is_ci)
+    check_python_syntax_and_lint(is_ci=is_ci and not is_windows)
     run_blood_tests(args.profile)
     print("=== Python broadcast, sentry, clipboard, VRT archive & installer unit tests ===", flush=True)
     run([sys.executable, str(ROOT / "scripts/test_broadcast_helper.py")])
@@ -174,24 +178,28 @@ def main(argv: list[str]) -> int:
     run([sys.executable, str(ROOT / "scripts/test_maia2_helper.py")])
     env_py = os.environ.copy()
     env_py["PYTHONPATH"] = str(ROOT / "scripts")
+    unittest_targets = [
+        str(ROOT / "scripts/test_build_ios_engines.py"),
+        str(ROOT / "scripts/test_gen_design_site.py"),
+        str(ROOT / "scripts/test_vrt_archive.py"),
+    ]
+    if is_windows:
+        print("SKIP: POSIX install.sh tests skipped on Windows")
+    else:
+        unittest_targets.append(str(ROOT / "scripts/test_install_scripts.py"))
     subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "unittest",
-            "-v",
-            str(ROOT / "scripts/test_build_ios_engines.py"),
-            str(ROOT / "scripts/test_gen_design_site.py"),
-            str(ROOT / "scripts/test_vrt_archive.py"),
-            str(ROOT / "scripts/test_install_scripts.py"),
-        ],
+        [sys.executable, "-m", "unittest", "-v", *unittest_targets],
         cwd=ROOT,
         env=env_py,
+        encoding="utf-8",
         check=True,
     )
-    print("=== C23 Android host unit tests (ASan + UBSan) ===", flush=True)
-    run([str(ROOT / "scripts/run_c_host_tests.sh")])
-    if args.profile == "pre-push":
+    if is_windows:
+        print("SKIP: C23 Android host unit tests (bash/ASan) skipped on Windows")
+    else:
+        print("=== C23 Android host unit tests (ASan + UBSan) ===", flush=True)
+        run([str(ROOT / "scripts/run_c_host_tests.sh")])
+    if args.profile == "pre-push" and not is_windows:
         run_android_cdylib_if_configured()
     print("=== Regression invariant audit ===", flush=True)
     run([sys.executable, str(ROOT / "scripts/audit_invariants.py")])

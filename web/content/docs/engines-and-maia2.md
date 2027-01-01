@@ -8,7 +8,7 @@ JChess separates **multiple candidate lines from one engine** (MultiPV) from **r
 
 ## Local engines by platform
 
-- **Linux & macOS:** Uses locally installed UCI engines. You can also register trusted custom UCI executables under **Settings → Engines**.
+- **Linux, macOS & Windows:** Uses locally installed UCI engines (such as Stockfish `.exe` on Windows, placed in `engines\` next to `jchess.exe`, on `PATH`, or configured via `JCHESS_ENGINE_PATH`). You can also register trusted custom UCI executables under **Settings → Engines**.
 - **Android:** Full builds bundle Stockfish, Patricia, Berserk, PlentyChess, and Lc0 (Lc0 requires neural weights).
 - **iOS:** Local UCI engines are currently unavailable; Maia-2 support is in development and unverified end to end.
 
@@ -21,4 +21,4 @@ JChess separates **multiple candidate lines from one engine** (MultiPV) from **r
 
 ## Optional Maia-2 human move predictions
 
-Maia-2 predicts moves people might play in a given position, alongside engine evaluations. Download the Maia-2 model in **Settings → Engines** before using it offline. Desktop Maia-2 also requires Python 3, NumPy, and ONNX Runtime on your system.
+Maia-2 predicts moves people might play in a given position, alongside engine evaluations. Download the Maia-2 model in **Settings → Engines** before using it offline. Desktop Maia-2 also requires Python 3.11+, NumPy, and ONNX Runtime on your system.

@@ -270,6 +270,7 @@ class VrtArchiveTests(unittest.TestCase):
                 (docs_dist / "docs" / slug).mkdir(parents=True, exist_ok=True)
                 (docs_dist / "docs" / slug / "index.html").write_text(
                     '<html><body><h2 id="linux-x86-64">L</h2><h2 id="macos-apple-silicon">M</h2>'
+                    '<h2 id="windows-x86-64-preview">W</h2>'
                     '<h2 id="android-arm64-v8a">A</h2><h2 id="ios-arm64">I</h2></body></html>',
                     encoding="utf-8",
                 )
@@ -441,6 +442,7 @@ class VrtArchiveTests(unittest.TestCase):
                 (docs_dist / "docs" / slug).mkdir(parents=True, exist_ok=True)
                 (docs_dist / "docs" / slug / "index.html").write_text(
                     '<html><body><h2 id="linux-x86-64">L</h2><h2 id="macos-apple-silicon">M</h2>'
+                    '<h2 id="windows-x86-64-preview">W</h2>'
                     '<h2 id="android-arm64-v8a">A</h2><h2 id="ios-arm64">I</h2></body></html>',
                     encoding="utf-8",
                 )

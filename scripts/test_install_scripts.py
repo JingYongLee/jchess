@@ -113,7 +113,8 @@ class InstallScriptTests(unittest.TestCase):
             env2["PATH"] = f"{fake_bin}:{env2.get('PATH', '')}"
             r2 = subprocess.run(["sh", str(INSTALL_SH)], env=env2, text=True, capture_output=True, check=False)
             self.assertEqual(r2.returncode, 3)
-            self.assertIn("Coming Soon", r2.stderr)
+            self.assertIn("POSIX-only", r2.stderr)
+            self.assertIn("jchess-windows-x86_64.zip", r2.stderr)
 
     def test_prerelease_404_exits_4_with_zero_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td, _FixtureServer({}) as base_url:

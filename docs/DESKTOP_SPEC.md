@@ -15,7 +15,7 @@
 
 ## 2. 5-Class Responsive Desktop Workbench Grid & `S0–S4` Surface Routing
 
-Window layouts are driven reactively from `v.width()` / `v.height()` (`ui_chess.draw` sets `reads_viewport = true` so Wayland/X11/macOS `EV_RESIZE` triggers an immediate `FrameKind.Rebuild`) through `classify_window_size` + `compute_desktop_layout_budget` in [`pkg/ui_chess/src/desktop_workspace.blood`](../pkg/ui_chess/src/desktop_workspace.blood), strictly gated on `InputModality.PointerDesktop`:
+Window layouts are driven reactively from `v.width()` / `v.height()` (`ui_chess.draw` sets `reads_viewport = true` so Wayland/X11/macOS/Windows `EV_RESIZE` triggers an immediate `FrameKind.Rebuild`) through `classify_window_size` + `compute_desktop_layout_budget` in [`pkg/ui_chess/src/desktop_workspace.blood`](../pkg/ui_chess/src/desktop_workspace.blood), strictly gated on `InputModality.PointerDesktop`:
 
 | Class | Window Condition | Layout Structure | Key Budgets |
 |---|---|---|---|
@@ -102,3 +102,15 @@ Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` package Linu
 2. Installs `webgpu/webgpu.h` and `webgpu/wgpu.h` into `/usr/include/webgpu` and compiles `pkg/app_desktop/` with `clang-19+` (required for C23 `#embed` in `shaders_wgsl.h`), mandatory `-DUI_LINUX_HAS_WGPU=1`, and relocatable `-Wl,-rpath,'$ORIGIN/lib'`.
 3. Bundles `lib/libwgpu_native.so` inside `jchess-linux-x86_64.tar.gz` alongside `jchess-desktop`, `assets/`, `scripts/desktop_host_helper.py`, and `bin/jchess-ble-bridge` (leaving host Vulkan loader/drivers to the OS/NixOS wrapper).
 4. Removes build-time `wgpu-native` files, unpacks the tarball into a clean directory, verifies `readelf -d` + `ldd` resolve `$ORIGIN/lib/libwgpu_native.so`, and runs `./jchess-desktop --headless-render ... --frames 2` on Mesa software Vulkan (`lavapipe`), asserting a valid non-empty rendered PNG.
+
+---
+
+## 6. Windows x86-64 Preview Packaging & D3D12 WARP Smoke Gate
+
+Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` package Windows x86-64 Desktop (Preview) on `windows-2025` through [`scripts/package_windows_desktop.ps1`](../scripts/package_windows_desktop.ps1):
+
+1. Compiles `pkg/app_desktop/` with `BLOOD_CPU=x86-64` and Blood `0.0.30`'s Win32/Direct3D 12/DirectWrite backend (zero external runtime DLLs), embedding multi-size `pkg/app_desktop/jchess.ico` (`16`–`256px`), `VERSIONINFO`, and `-Wl,/SUBSYSTEM:WINDOWS` (no console window flash).
+2. Validates the built PE32+ binary (`MZ`/`PE\0\0`, machine `0x8664`, subsystem == `2` GUI, non-empty `FileVersionInfo`).
+3. Stages a portable `jchess-windows-x86_64.zip` (`jchess.exe`, `assets/`, `scripts/desktop_host_helper.py`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README-WINDOWS.txt`, zero `.pdb`/`.obj`/`__pycache__`) alongside `jchess-windows-x86_64.zip.sha256`.
+4. Unpacks the archive into a temporary directory containing spaces and runs `BLOOD_UI_FORCE_WARP=1` `--headless-render` (validating PNG signature, IHDR, dimensions, and size) plus `JCHESS_E2E_SMOKE=1` (`JCHESS_DEV_INVARIANTS=fail`) from a different CWD.
+5. **Windows Preview Scope:** Unsigned portable `.zip` (SmartScreen **More info → Run anyway**), BYO Stockfish `.exe`, zero-Python core (native clipboard, SQLite in `%LOCALAPPDATA%\jchess`, offline play), optional Python 3.11+ for online Lichess/Chess.com tools, SFX, Browse `.exe`, and Maia-2 (`numpy` + `onnxruntime`). Nearby Match (Bluetooth) is not yet available on Windows.

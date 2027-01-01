@@ -53,7 +53,8 @@ Requirements:
 Supported platforms:
   - Linux x86_64 (Vulkan + Wayland/X11)
   - macOS arm64 / Apple Silicon (Metal; CLI launcher)
-  - Windows, Google Play, Apple App Store: Coming Soon
+  - Windows x86_64 (Preview): portable .zip on GitHub Releases (install.sh is POSIX-only)
+  - Google Play, Apple App Store: Coming Soon
 EOF
 }
 
@@ -175,7 +176,7 @@ ASSET_NAME=""
 PLATFORM_KIND=""
 case "${OS_RAW}" in
   MINGW*|MSYS*|CYGWIN*)
-    die 3 "Windows desktop packaging is Coming Soon (see ${WEB_BASE}/releases)."
+    die 3 "install.sh is POSIX-only; for Windows x86_64 Preview, download the portable jchess-windows-x86_64.zip from ${WEB_BASE}/releases."
     ;;
   Linux)
     if [ "${ARCH_RAW}" = "x86_64" ]; then

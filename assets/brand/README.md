@@ -17,4 +17,8 @@
 
 ## Desktop Window & App Icons
 - **Linux:** Install `assets/brand/jchess_mark.svg` into `hicolor/scalable/apps/io.github.jingyonglee.jchess.svg`.
-- **macOS / Windows:** Rasterize `assets/brand/jchess_mark.svg` to `.icns` / `.ico` at standard icon sizes (`16`–`1024px`).
+- **macOS:** Rasterize `assets/brand/jchess_mark.svg` to `.icns` at standard icon sizes (`16`–`1024px`).
+- **Windows:** Multi-size `pkg/app_desktop/jchess.ico` (`16, 32, 48, 64, 128, 256` px, 32-bit RGBA) generated from `assets/brand/jchess_mark.svg` and embedded via `pkg/app_desktop/package.blood` (`windows: Windows { icon: "jchess.ico", ... }`). Regenerate with:
+  ```sh
+  magick -background none -density 512 assets/brand/jchess_mark.svg -define icon:auto-resize=256,128,64,48,32,16 pkg/app_desktop/jchess.ico
+  ```

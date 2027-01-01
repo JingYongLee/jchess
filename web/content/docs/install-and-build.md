@@ -14,7 +14,7 @@ JChess is in early preview (`pre-v0.1.0`). Running it today requires building fr
 | **macOS (Apple Silicon)** | Source build | Bring your own local UCI engines | Desktop study tools included |
 | **Android (arm64-v8a, API 28+)** | Source build | Full build bundles 5 UCI engines | Requires Vulkan 1.1; supports compatible foldables |
 | **iOS (arm64)** | In development | Local UCI unavailable | Maia-2 support is in development and unverified end to end |
-| **Windows** | Planned | — | No build or download available yet |
+| **Windows (x86-64 Preview)** | Source build / portable `.zip` (CI WARP-verified) | Bring your own local UCI `.exe` (e.g. Stockfish) | Unsigned preview (SmartScreen "More info → Run anyway"); optional Python 3.11+ for online/Maia-2; Nearby Match unavailable |
 
 ## Feature availability by platform
 

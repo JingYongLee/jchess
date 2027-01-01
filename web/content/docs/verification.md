@@ -10,7 +10,7 @@ JChess verifies its chess rules, UI state machines, and visual rendering automat
 
 - **Chess rules:** Perft move-generation checks and FIDE / Chess960 legality tests across `pkg/chess`.
 - **State machines:** Exhaustive model-checked UI state transitions in `pkg/ui_chess/src/state_machine_proofs.blood`.
-- **Host & packaging audits:** C23 ASan/UBSan tests for Android Vulkan/JNI host code and `scripts/audit_invariants.py` for assets, fonts, i18n, and binary alignment.
+- **Host & packaging audits:** C23 ASan/UBSan tests for Android Vulkan/JNI host code, `scripts/audit_invariants.py` for assets, fonts, i18n, and binary alignment, and `windows-2025` CI packaging checks (`scripts/package_windows_desktop.ps1`) verifying PE32+ GUI subsystem metadata plus unpacked D3D12 WARP `--headless-render` and `JCHESS_E2E_SMOKE=1` execution from a spaced path.
 
 ## Visual Regression Portal (VRT)
 

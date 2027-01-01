@@ -34,6 +34,7 @@ env:
   BLOOD_VERSION: "0.0.30"
   BLOOD_LINUX_X64_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
   BLOOD_MACOS_ARM64_SHA256: "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
+  BLOOD_WINDOWS_X64_SHA256: "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec"
 
 jobs:
   blood-verify:
@@ -557,6 +558,68 @@ jobs:
           path: |
             build/desktop/jchess-macos-arm64.tar.gz
             build/desktop/jchess-macos-arm64.tar.gz.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  windows-desktop:
+    name: Windows Desktop (x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Windows toolchain (VS DevShell + LLVM 21.1.8)
+        uses: ./.github/actions/setup-windows-toolchain
+
+      - name: Install Blood toolchain (Windows x86_64, SHA-256 verified)
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+          sha256: ${{ env.BLOOD_WINDOWS_X64_SHA256 }}
+          platform: windows-x86_64
+
+      - name: Verify Blood workspace (check, lint, dead gate & tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood --version
+          blood pkg fetch
+          blood check --frozen --all-errors
+          blood lint
+          $deadOut = blood lint --dead
+          $deadOut | Out-Host
+          if (-not ($deadOut -match '(?m)^dead: none')) {
+            throw "FAIL: dead Blood definitions detected (0 allowed)"
+          }
+          blood test
+
+      - name: Build, package & smoke-test Windows Desktop portable ZIP (D3D12 WARP)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -File scripts/package_windows_desktop.ps1 -OutDir build/desktop -SmokeOutDir vrt-out/windows-desktop
+
+      - name: Upload Windows Desktop D3D12 WARP smoke artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vrt-windows-desktop
+          path: vrt-out/windows-desktop/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Windows Desktop portable ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jchess-windows-x86_64
+          path: |
+            build/desktop/jchess-windows-x86_64.zip
+            build/desktop/jchess-windows-x86_64.zip.sha256
           retention-days: 14
           if-no-files-found: error
 

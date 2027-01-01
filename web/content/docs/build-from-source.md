@@ -28,6 +28,23 @@ cd jchess
 blood run pkg/app_desktop
 ```
 
+## Windows (x86-64 Preview)
+
+1. Install Blood `0.0.30` (`blood-0.0.30-windows-x86_64.zip`), Visual Studio Build Tools (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`), and LLVM `21.1.8` (`clang.exe` + `lld-link.exe`).
+2. From a Visual Studio x64 Developer PowerShell (`BLOOD_WIN_DIRECT_LLD=1`), run or package the desktop workbench:
+
+```powershell
+git clone https://github.com/JingYongLee/jchess.git
+cd jchess
+blood pkg fetch
+blood run pkg/app_desktop
+# Or build and verify the portable ZIP (D3D12 WARP smoke + PE32+ GUI check):
+pwsh -NoProfile -File scripts/package_windows_desktop.ps1 -OutDir build/desktop
+```
+
+3. Bring your own Stockfish `.exe` (place it in `engines\` next to `jchess.exe`, on `PATH`, or register it under **Settings → Engines**). Core offline play, SQLite storage, and native clipboard require zero Python; install optional Python 3.11+ on `PATH` for online Lichess/Chess.com tools, sound effects, file picker, and Maia-2 (`numpy` + `onnxruntime`).
+4. Note: Portable preview builds are unsigned — verify `SHA256SUMS.txt` and use SmartScreen **More info → Run anyway** on first launch. Nearby Match (Bluetooth) is not yet available on Windows.
+
 ## Android (arm64-v8a)
 
 Build the native `arm64-v8a` library (and bundled UCI engines for a full package) before assembling with Gradle:
