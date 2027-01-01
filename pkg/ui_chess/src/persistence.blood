@@ -1,5 +1,175 @@
 namespace ui_chess
 
+priv const SESSION_RAW_NOTES_HEADER: str = "JChessRawNotes"
+
+priv fn hex_nibble_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    .None
+}
+
+priv fn hex_encode_str(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        out.push_byte(hex_nibble_char((b >> 4u8) & 15u8))
+        out.push_byte(hex_nibble_char(b & 15u8))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_decode_str(hex: str) -> Option<str> {
+    let n = hex.len()
+    if (n & 1u64) != 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n / 2u64)
+    let i = 0u64
+    while i < n {
+        let .Some(hi) = parse_hex_nibble(hex.byte(i)) else { return .None }
+        let .Some(lo) = parse_hex_nibble(hex.byte(i + 1u64)) else { return .None }
+        out.push_byte((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn comment_needs_raw_note(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    raw.contains("{")
+        || raw.contains("}")
+        || raw.contains("[%")
+        || raw.contains("\r")
+        || raw.trim() != raw
+}
+
+priv fn collect_session_raw_notes(tree: chess.MoveTree, node_id: u64, path_uci: str, mut entries: Vec<str>) {
+    if node_id >= tree.nodes.len() {
+        return
+    }
+    let node = tree.nodes[node_id]
+    if comment_needs_raw_note(node.comment) {
+        let encoded = hex_encode_str(node.comment)
+        entries.push("${path_uci}=${encoded}")
+    }
+    let is960 = node.pos.chess960
+    let ci = 0u64
+    while ci < node.children.len() {
+        let cid = node.children[ci]
+        if cid < tree.nodes.len() {
+            if tree.nodes[cid].mv is .Some(mv) {
+                let uci = mv.to_uci(is960)
+                let child_path = if path_uci.is_empty() { uci } else { "${path_uci},${uci}" }
+                collect_session_raw_notes(tree, cid, child_path, mut entries)
+            }
+        }
+        ci = ci + 1u64
+    }
+}
+
+priv fn node_id_at_path_uci(tree: chess.MoveTree, path_uci: str) -> Option<u64> {
+    if tree.nodes.is_empty() {
+        return .None
+    }
+    let trimmed = path_uci.trim()
+    if trimmed.is_empty() {
+        return .Some(0u64)
+    }
+    let cur = 0u64
+    for tok in trimmed.split(",") {
+        let uci = tok.trim()
+        if uci.is_empty() {
+            continue
+        }
+        let is960 = tree.nodes[cur].pos.chess960
+        let found: Option<u64> = for cid in tree.nodes[cur].children {
+            if tree.nodes[cid].mv is .Some(mv) {
+                if mv.to_uci(is960) == uci {
+                    break .Some(cid)
+                }
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(next_id) => { cur = next_id },
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// Exports PGN for internal session storage, tab snapshots, and transient stashes.
+/// Keeps PGN movetext cleanly sanitized while preserving exact unescaped move comments
+/// (including `{braces}`, `[%...]` prose, CRLF, and whitespace) in an internal header
+/// that is stripped on external PGN export.
+pub fn export_session_pgn(tree: chess.MoveTree, headers: Map<str, str>, result: str) -> str {
+    let base = chess.export_pgn_with_headers(tree, headers, result)
+    let entries = Vec.new<str>()
+    collect_session_raw_notes(tree, 0u64, "", mut entries)
+    if entries.is_empty() {
+        return base
+    }
+    let payload = std.text.join(entries, ";")
+    let sep = if base.starts_with("[") { "\n" } else { "\n\n" }
+    "[${SESSION_RAW_NOTES_HEADER} \"${payload}\"]${sep}${base}"
+}
+
+/// Restores any lossless raw move notes carried in `[JChessRawNotes "..."]` onto `game.tree`
+/// and strips the internal header from `game.headers`.
+pub fn apply_session_raw_notes(mut game: chess.PgnGame) {
+    let .Some(encoded) = game.headers.remove(SESSION_RAW_NOTES_HEADER) else { return }
+    for item in encoded.split(";") {
+        let eq = try { item.find("=")? } catch { std.NotFound => continue }
+        let path_uci = item[0u64..eq]
+        let hex = item[(eq + 1u64)..item.len()]
+        if hex_decode_str(hex) is .Some(raw_comment) {
+            if node_id_at_path_uci(game.tree, path_uci) is .Some(nid) {
+                game.tree.nodes[nid].comment = raw_comment
+            }
+        }
+    }
+}
+
+/// Parses an internal session/tab PGN snapshot and restores lossless raw move comments.
+pub fn parse_session_pgn(pgn: str) -> chess.PgnGame fails { chess.FenError, chess.NotationError } {
+    let game = chess.parse_pgn(pgn)?
+    apply_session_raw_notes(mut game)
+    game
+}
+
+/// Strips the internal `[JChessRawNotes "..."]` header line when exporting an inactive tab
+/// or stashed document to external PGN interchange (Copy PGN / Save Game).
+pub fn strip_session_notes_header(pgn: str) -> str {
+    let prefix = "[${SESSION_RAW_NOTES_HEADER} \""
+    if !pgn.starts_with(prefix) {
+        return pgn.clone()
+    }
+    let nl = try { pgn.find("\n")? } catch { std.NotFound => return "*" }
+    let rest = pgn[(nl + 1u64)..pgn.len()]
+    if rest.starts_with("\n") {
+        rest[1u64..rest.len()].clone()
+    } else {
+        rest.clone()
+    }
+}
+
 /// Converts the current `BoardApp` state into a `storage.SessionSnapshot` for SQLite persistence.
 /// While a transient broadcast board session is active, serializes the stashed durable document
 /// so preference writes or auto-saves NEVER overwrite the user's saved analysis game.
@@ -15,9 +185,9 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
                         let dur_cur = s.retry_return_cursor ?? s.tree.cursor
                         let dur_path = if !s.retry_return_path.is_empty() { s.retry_return_path.clone() } else { s.tree.cursor_path_uci() }
                         let dur_flip = s.retry_saved_flipped ?? s.flipped
-                        (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), dur_cur, dur_flip, dur_path)
+                        (export_session_pgn(s.tree, s.pgn_headers, "*"), dur_cur, dur_flip, dur_path)
                     } else {
-                        (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci())
+                        (export_session_pgn(s.tree, s.pgn_headers, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci())
                     }
                 },
             },
@@ -108,7 +278,7 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
 /// Applies a loaded `storage.SessionSnapshot` into `BoardApp` and refreshes the opening banner.
 pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSnapshot) {
     let _ = try {
-        let game = chess.parse_pgn(snap.pgn)?
+        let game = parse_session_pgn(snap.pgn)?
         s.pgn_headers = game.headers
         s.tree = game.tree
         s.chess960 = s.tree.nodes[0u64].pos.chess960

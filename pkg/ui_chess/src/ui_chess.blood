@@ -4413,6 +4413,35 @@ pub fn BoardApp.import_pgn(mut s: BoardApp, pgn: str) -> bool {
     ok
 }
 
+/// Imports an internal session/tab/stashed PGN snapshot, restoring lossless raw move notes
+/// (`[JChessRawNotes "..."]`) without altering external interchange `import_pgn`.
+pub fn BoardApp.import_session_pgn(mut s: BoardApp, pgn: str) -> bool {
+    let parsed: Option<chess.PgnGame> = try {
+        .Some(parse_session_pgn(pgn)?)
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => .None,
+    }
+    let ok = match parsed {
+        .Some(game) => {
+            s.chess960 = game.tree.nodes[0u64].pos.chess960
+            s.pgn_headers = game.headers
+            s.tree = game.tree
+            s.clear_node_evals()
+            s.interaction = BoardInteraction.Idle
+            s.review_state = ReviewState.Idle
+            s.banner = StatusBanner.None
+            s.prune_invalid_sheets()
+            s.on_position_changed()
+            true
+        },
+        .None => false,
+    }
+    if !ok {
+        s.banner = StatusBanner.ImportError
+    }
+    ok
+}
+
 pub fn BoardApp.current_position(s: BoardApp) -> chess.Position {
     s.tree.current_position()
 }
@@ -5102,7 +5131,7 @@ pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) {
         "Game 1"
     }
     s.play_stashed_doc = .Some(StashedDocument {
-        pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"),
+        pgn: export_session_pgn(s.tree, s.pgn_headers, "*"),
         cursor: s.tree.cursor,
         cursor_path: s.tree.cursor_path_uci(),
         active_tab: s.active_tab,
@@ -5120,7 +5149,7 @@ pub fn BoardApp.restore_play_stashed_doc(mut s: BoardApp) {
     let stashed_opt = std.mem.replace(mut s.play_stashed_doc, .None)
     if move stashed_opt is .Some(stashed) {
         let _ = try {
-            let game = chess.parse_pgn(stashed.pgn)?
+            let game = parse_session_pgn(stashed.pgn)?
             s.pgn_headers = game.headers
             s.tree = game.tree
             s.chess960 = s.tree.nodes[0u64].pos.chess960
@@ -5152,7 +5181,7 @@ pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) {
         return
     }
     s.broadcast.stashed_doc = .Some(StashedDocument {
-        pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+        pgn: export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
         cursor: s.tree.cursor,
         cursor_path: s.tree.cursor_path_uci(),
         active_tab: s.active_tab,
@@ -5303,7 +5332,7 @@ pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
     if restore_stash && was_active {
         if stash is .Some(doc) {
             if !doc.pgn.is_empty() {
-                let _ = s.import_pgn(doc.pgn)
+                let _ = s.import_session_pgn(doc.pgn)
             } else {
                 s.tree = chess.MoveTree.startpos()
                 s.pgn_headers = Map.new<str, str>()
@@ -5912,7 +5941,7 @@ pub fn BoardApp.detach_srs_drill(mut s: BoardApp, restore: bool) {
     s.srs_stashed_doc = .None
     if restore {
         if restored_opt is .Some(st) {
-            if s.import_pgn(st.pgn) {
+            if s.import_session_pgn(st.pgn) {
                 s.restore_tree_cursor(st.cursor_path, st.cursor)
             }
             s.active_tab = st.active_tab
@@ -8285,7 +8314,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if index < s.game_tabs.len() && index != s.active_game_tab {
                 s.detach_transient_sessions(true)
                 let prev_active = s.active_game_tab
-                let cur_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                let cur_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                 let cur_cursor = s.tree.cursor
                 let cur_cursor_path = s.tree.cursor_path_uci()
                 let cur_title = if s.opening_name.is_empty() { "Game ${prev_active + 1u64}" } else { s.opening_name.clone() }
@@ -8293,8 +8322,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let target_cur = s.game_tabs[index].cursor
                 let target_cur_path = s.game_tabs[index].cursor_path.clone()
                 if !target_pgn.is_empty() {
-                    if !s.import_pgn(target_pgn) {
-                        // Parse failed: keep active tab index & current tree intact (import_pgn sets StatusBanner.ImportError).
+                    if !s.import_session_pgn(target_pgn) {
+                        // Parse failed: keep active tab index & current tree intact (import_session_pgn sets StatusBanner.ImportError).
                         return
                     }
                     s.restore_tree_cursor(target_cur_path, target_cur)
@@ -8318,13 +8347,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.game_tabs.is_empty() {
                 s.game_tabs.push(GameTab {
                     title: if s.opening_name.is_empty() { "Game 1" } else { s.opening_name.clone() },
-                    pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
+                    pgn: export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
                     cursor: s.tree.cursor,
                     cursor_path: s.tree.cursor_path_uci(),
                 })
                 s.active_game_tab = 0u64
             } else if s.active_game_tab < s.game_tabs.len() {
-                s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                s.game_tabs[s.active_game_tab].pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
                 s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
                 s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
             }
@@ -8351,7 +8380,29 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.game_tabs.len() > 1u64 && index < s.game_tabs.len() && !s.game_tabs[index].pinned {
                 let old_active = s.active_game_tab
                 let was_active = index == old_active
-                let kept = Vec.with_capacity<GameTab>(s.game_tabs.len() - 1u64)
+                let next_len = s.game_tabs.len() - 1u64
+                let new_active = if was_active {
+                    if old_active >= next_len { next_len - 1u64 } else { old_active }
+                } else if index < old_active {
+                    old_active - 1u64
+                } else {
+                    old_active
+                }
+                if was_active {
+                    // Validate & import successor tab BEFORE mutating/removing the current tab.
+                    let succ_orig_idx = if old_active + 1u64 < s.game_tabs.len() { old_active + 1u64 } else { old_active - 1u64 }
+                    let pgn = s.game_tabs[succ_orig_idx].pgn.clone()
+                    let cur = s.game_tabs[succ_orig_idx].cursor
+                    let cur_path = s.game_tabs[succ_orig_idx].cursor_path.clone()
+                    if !pgn.is_empty() {
+                        if !s.import_session_pgn(pgn) {
+                            return
+                        }
+                        s.restore_tree_cursor(cur_path, cur)
+                        s.on_position_changed()
+                    }
+                }
+                let kept = Vec.with_capacity<GameTab>(next_len)
                 let i = 0u64
                 while i < s.game_tabs.len() {
                     if i != index {
@@ -8361,23 +8412,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     i = i + 1u64
                 }
                 s.game_tabs = kept
-                if index < old_active {
-                    s.active_game_tab = old_active - 1u64
-                }
-                if s.active_game_tab >= s.game_tabs.len() {
-                    s.active_game_tab = s.game_tabs.len() - 1u64
-                }
-                if was_active {
-                    let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
-                    let cur = s.game_tabs[s.active_game_tab].cursor
-                    let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
-                    if !pgn.is_empty() {
-                        if s.import_pgn(pgn) {
-                            s.restore_tree_cursor(cur_path, cur)
-                            s.on_position_changed()
-                        }
-                    }
-                }
+                s.active_game_tab = new_active
                 s.storage_dirty = true
             }
         },
@@ -8605,7 +8640,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let created_stash = false
                 if s.srs_stashed_doc.is_none() {
                     s.srs_stashed_doc = .Some(StashedDocument {
-                        pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"),
+                        pgn: export_session_pgn(s.tree, s.pgn_headers, "*"),
                         cursor: s.tree.cursor,
                         cursor_path: s.tree.cursor_path_uci(),
                         active_tab: s.active_tab,
@@ -9397,16 +9432,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.CopyGameTabPgn { index } => {
             s.context_menu = .None
             if index < s.game_tabs.len() {
+                s.clear_export_banner()
                 let pgn = if index == s.active_game_tab {
                     match s.broadcast.stashed_doc {
-                        .Some(st) => st.pgn.clone(),
+                        .Some(st) => strip_session_notes_header(st.pgn),
                         .None => match s.srs_stashed_doc {
-                            .Some(st) => st.pgn.clone(),
+                            .Some(st) => strip_session_notes_header(st.pgn),
                             .None => chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()),
                         },
                     }
                 } else {
-                    let raw = s.game_tabs[index].pgn.clone()
+                    let raw = strip_session_notes_header(s.game_tabs[index].pgn)
                     if raw.is_empty() { "*" } else { raw }
                 }
                 s.push_effect(HostEffect.CopyPgn { pgn })
@@ -9422,16 +9458,16 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     let tab = s.game_tabs[index]
                     let pgn = if index == s.active_game_tab {
                         match s.broadcast.stashed_doc {
-                            .Some(st) => st.pgn.clone(),
+                            .Some(st) => strip_session_notes_header(st.pgn),
                             .None => match s.srs_stashed_doc {
-                                .Some(st) => st.pgn.clone(),
-                                .None => if tab.pgn.is_empty() { "*" } else { tab.pgn.clone() },
+                                .Some(st) => strip_session_notes_header(st.pgn),
+                                .None => if tab.pgn.is_empty() { "*" } else { strip_session_notes_header(tab.pgn) },
                             },
                         }
                     } else if tab.pgn.is_empty() {
                         "*"
                     } else {
-                        tab.pgn.clone()
+                        strip_session_notes_header(tab.pgn)
                     }
                     let title = if tab.title.is_empty() { "Game ${index + 1u64}" } else { tab.title.clone() }
                     let ply_count = 0u32
@@ -9489,12 +9525,23 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             s.detach_transient_sessions(true)
             if index < s.game_tabs.len() {
-                if s.active_game_tab < s.game_tabs.len() {
-                    s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                    s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
-                    s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
-                }
                 let old_active = s.active_game_tab
+                if index != old_active {
+                    let target_pgn = s.game_tabs[index].pgn.clone()
+                    let target_cur = s.game_tabs[index].cursor
+                    let target_cur_path = s.game_tabs[index].cursor_path.clone()
+                    if !target_pgn.is_empty() {
+                        if !s.import_session_pgn(target_pgn) {
+                            return
+                        }
+                        s.restore_tree_cursor(target_cur_path, target_cur)
+                        s.on_position_changed()
+                    }
+                } else if old_active < s.game_tabs.len() {
+                    s.game_tabs[old_active].pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                    s.game_tabs[old_active].cursor = s.tree.cursor
+                    s.game_tabs[old_active].cursor_path = s.tree.cursor_path_uci()
+                }
                 let kept = Vec.new<GameTab>()
                 let new_active = 0u64
                 let i = 0u64
@@ -9511,16 +9558,6 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if !kept.is_empty() {
                     s.game_tabs = kept
                     s.active_game_tab = new_active
-                    if index != old_active {
-                        let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
-                        let cur = s.game_tabs[s.active_game_tab].cursor
-                        let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
-                        if !pgn.is_empty() {
-                            let _ = s.import_pgn(pgn)
-                            s.restore_tree_cursor(cur_path, cur)
-                            s.on_position_changed()
-                        }
-                    }
                     s.storage_dirty = true
                 }
             }
@@ -9532,11 +9569,6 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             s.detach_transient_sessions(true)
             if index < s.game_tabs.len() {
-                if s.active_game_tab < s.game_tabs.len() {
-                    s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                    s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
-                    s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
-                }
                 let old_active = s.active_game_tab
                 let active_survived = false
                 let new_active = 0u64
@@ -9554,19 +9586,26 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     i = i + 1u64
                 }
                 if !kept.is_empty() {
-                    s.game_tabs = kept
-                    if active_survived {
-                        s.active_game_tab = new_active
-                    } else {
-                        s.active_game_tab = s.game_tabs.len() - 1u64
-                        let pgn = s.game_tabs[s.active_game_tab].pgn.clone()
-                        let cur = s.game_tabs[s.active_game_tab].cursor
-                        let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
+                    if !active_survived {
+                        let succ_idx = kept.len() - 1u64
+                        let pgn = kept[succ_idx].pgn.clone()
+                        let cur = kept[succ_idx].cursor
+                        let cur_path = kept[succ_idx].cursor_path.clone()
                         if !pgn.is_empty() {
-                            let _ = s.import_pgn(pgn)
+                            if !s.import_session_pgn(pgn) {
+                                return
+                            }
                             s.restore_tree_cursor(cur_path, cur)
                             s.on_position_changed()
                         }
+                        s.game_tabs = kept
+                        s.active_game_tab = succ_idx
+                    } else {
+                        kept[new_active].pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                        kept[new_active].cursor = s.tree.cursor
+                        kept[new_active].cursor_path = s.tree.cursor_path_uci()
+                        s.game_tabs = kept
+                        s.active_game_tab = new_active
                     }
                     s.storage_dirty = true
                 }

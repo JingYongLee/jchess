@@ -317,17 +317,16 @@ Known Limitations (Windows Preview)
     Copy-Item -LiteralPath $SmokePng -Destination (Join-Path $SmokeOutAbs "smoke.png") -Force
   }
 
-  Write-Host "=== 5. Interactive E2E smoke test on unpacked binary (different CWD, WARP, invariants=fail) ==="
+  Write-Host "=== 5. Interactive E2E smoke test on unpacked binary (no resource overrides, different CWD, WARP, invariants=fail) ==="
+  $IsolatedE2eData = Join-Path $WorkDir "isolated-e2e-localappdata"
+  New-Item -ItemType Directory -Force -Path $IsolatedE2eData | Out-Null
   $E2eOutLog = Join-Path $WorkDir "e2e_stdout.log"
   $E2eErrLog = Join-Path $WorkDir "e2e_stderr.log"
   $e2eEnv = @{
     "BLOOD_UI_FORCE_WARP"   = "1"
-    "LOCALAPPDATA"          = $IsolatedData
+    "LOCALAPPDATA"          = $IsolatedE2eData
     "JCHESS_E2E_SMOKE"      = "1"
     "JCHESS_DEV_INVARIANTS" = "fail"
-    "JCHESS_ASSETS_DIR"     = $UnpackedAssets
-    "JCHESS_OPENINGS_PATH"  = $UnpackedOpenings
-    "JCHESS_DB_PATH"        = (Join-Path $VerifyDir "e2e_smoke.db")
     "JCHESS_ENGINE_PATH"    = ""
   }
   $e2eRc = Invoke-GuiExeWithEnv `
@@ -335,17 +334,80 @@ Known Limitations (Windows Preview)
     -Arguments @() `
     -WorkingDirectory $OtherCwd `
     -EnvOverrides $e2eEnv `
+    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH") `
     -StdOutPath $E2eOutLog `
     -StdErrPath $E2eErrLog `
     -TimeoutSeconds 90
 
-  if ($e2eRc -ne 0) {
+  $e2eOutText = Get-Content -LiteralPath $E2eOutLog -Raw -ErrorAction SilentlyContinue
+  $e2eErrText = Get-Content -LiteralPath $E2eErrLog -Raw -ErrorAction SilentlyContinue
+  $e2eCombined = "$e2eOutText`n$e2eErrText"
+  if ($e2eRc -ne 0 -or ($e2eCombined -notmatch "E2E_SMOKE_OK")) {
     Write-Host "--- e2e stdout ---"
-    Get-Content -LiteralPath $E2eOutLog -ErrorAction SilentlyContinue
+    Write-Host $e2eOutText
     Write-Host "--- e2e stderr ---"
-    Get-Content -LiteralPath $E2eErrLog -ErrorAction SilentlyContinue
-    throw "FAIL: unpacked jchess.exe JCHESS_E2E_SMOKE=1 exited with status $e2eRc"
+    Write-Host $e2eErrText
+    throw "FAIL: unpacked jchess.exe JCHESS_E2E_SMOKE=1 exited with status $e2eRc (or missing E2E_SMOKE_OK)"
   }
+  if ($e2eCombined -notmatch "E2E_SMOKE_RESOURCES\|openings=(\d+)\|fonts_ok=1\|pieces_ok=1") {
+    Write-Host "--- e2e stderr ---"
+    Write-Host $e2eErrText
+    throw "FAIL: no-override E2E smoke did not report bound bundled resources (expected E2E_SMOKE_RESOURCES|openings=<N>|fonts_ok=1|pieces_ok=1)"
+  }
+  $loadedOpenings = [int]$Matches[1]
+  if ($loadedOpenings -le 0) {
+    throw "FAIL: no-override E2E smoke reported openings=$loadedOpenings (expected > 0)"
+  }
+  $ExpectedE2eDb = Join-Path $IsolatedE2eData "jchess\jchess_state.db"
+  if (-not (Test-Path -LiteralPath $ExpectedE2eDb -PathType Leaf) -or (Get-Item -LiteralPath $ExpectedE2eDb).Length -le 0) {
+    throw "FAIL: no-override E2E smoke did not persist non-empty %LOCALAPPDATA%\jchess\jchess_state.db at $ExpectedE2eDb"
+  }
+  Write-Host ("OK: verified no-override E2E resource binding (openings={0}, fonts_ok=1, pieces_ok=1) & SQLite save" -f $loadedOpenings)
+
+  Write-Host "=== 6. Missing-resource negative control (proves resource check is non-vacuous) ==="
+  $NegDir = Join-Path $WorkDir "JChess Negative Control"
+  $NegData = Join-Path $WorkDir "isolated-neg-localappdata"
+  New-Item -ItemType Directory -Force -Path $NegData | Out-Null
+  Copy-Item -LiteralPath $VerifyDir -Destination $NegDir -Recurse -Force
+  Remove-Item -LiteralPath (Join-Path $NegDir "assets\openings\names.tsv") -Force
+  $negEdges = Join-Path $NegDir "assets\openings\edges.tsv"
+  if (Test-Path -LiteralPath $negEdges -PathType Leaf) {
+    Remove-Item -LiteralPath $negEdges -Force
+  }
+  $NegExe = Join-Path $NegDir "jchess.exe"
+  $NegOutLog = Join-Path $WorkDir "neg_stdout.log"
+  $NegErrLog = Join-Path $WorkDir "neg_stderr.log"
+  $negEnv = @{
+    "BLOOD_UI_FORCE_WARP"   = "1"
+    "LOCALAPPDATA"          = $NegData
+    "JCHESS_E2E_SMOKE"      = "1"
+    "JCHESS_DEV_INVARIANTS" = "fail"
+    "JCHESS_ENGINE_PATH"    = ""
+  }
+  $negRc = Invoke-GuiExeWithEnv `
+    -ExePath $NegExe `
+    -Arguments @() `
+    -WorkingDirectory $OtherCwd `
+    -EnvOverrides $negEnv `
+    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH") `
+    -StdOutPath $NegOutLog `
+    -StdErrPath $NegErrLog `
+    -TimeoutSeconds 90
+
+  $negOutText = Get-Content -LiteralPath $NegOutLog -Raw -ErrorAction SilentlyContinue
+  $negErrText = Get-Content -LiteralPath $NegErrLog -Raw -ErrorAction SilentlyContinue
+  $negCombined = "$negOutText`n$negErrText"
+  if ($negRc -eq 0 -or ($negCombined -match "E2E_SMOKE_OK")) {
+    Write-Host "--- neg stderr ---"
+    Write-Host $negErrText
+    throw "FAIL: missing-resource negative control unexpectedly passed (rc=$negRc)"
+  }
+  if ($negCombined -notmatch "E2E_SMOKE_RESOURCES\|openings=0\|fonts_ok=1\|pieces_ok=1") {
+    Write-Host "--- neg stderr ---"
+    Write-Host $negErrText
+    throw "FAIL: missing-resource negative control did not report openings=0 with fonts_ok=1|pieces_ok=1"
+  }
+  Write-Host "OK: missing-resource negative control failed cleanly with openings=0"
 
   Write-Host "=== Windows desktop packaging & D3D12 WARP smoke gate PASSED -> $ZipPath ==="
 } finally {

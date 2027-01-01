@@ -435,6 +435,21 @@ priv fn smoke_on(mut s: ui_chess.BoardApp, move msg: ui_chess.Msg, move cmds: ui
     c
 }
 
+/// Observable resource-binding facts emitted during `JCHESS_E2E_SMOKE=1`.
+@derive(Copy, Eq)
+pub struct E2eSmokeResources {
+    pub openings_count: u64 = 0u64
+    pub fonts_ok: bool = false
+    pub pieces_ok: bool = false
+}
+
+/// Formats observable resource-binding facts emitted during `JCHESS_E2E_SMOKE=1`.
+pub fn format_e2e_smoke_resources(res: E2eSmokeResources) -> str {
+    let f_bit = if res.fonts_ok { "1" } else { "0" }
+    let p_bit = if res.pieces_ok { "1" } else { "0" }
+    "E2E_SMOKE_RESOURCES|openings=${res.openings_count}|fonts_ok=${f_bit}|pieces_ok=${p_bit}"
+}
+
 priv fn run_desktop_e2e_smoke(
     move state: ui_chess.BoardApp,
     assets_dir: str,
@@ -456,6 +471,22 @@ priv fn run_desktop_e2e_smoke(
     defer win.close()
 
     let _ = sync_desktop_assets(mut app, mut win, assets_dir)
+    let openings_count: u64 = match app.opening_book {
+        .Some(book) => book.len(),
+        .None => 0u64,
+    }
+    let fonts_ok = app.desktop_fonts_bound
+    let pieces_ok = app.piece_atlas.is_complete(app.piece_theme, 256u64)
+    let res = E2eSmokeResources {
+        openings_count,
+        fonts_ok,
+        pieces_ok,
+    }
+    std.sys.Stdio.eprintln(format_e2e_smoke_resources(res))
+    if openings_count == 0u64 || !fonts_ok || !pieces_ok {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: bundled resources missing or unbound (openings=${openings_count}, fonts_ok=${fonts_ok}, pieces_ok=${pieces_ok})")
+        return 1u8
+    }
     let scene = ui.Scene.open<ui_chess.Msg>(4096u64, 1280.0, 800.0)
     scene.prefer(.Instant)
 
@@ -529,6 +560,10 @@ priv fn run_desktop_e2e_smoke(
         std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: 1. e4 interactive move did not commit")
         return 1u8
     }
+    if app.opening_name.is_empty() {
+        std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: 1. e4 did not resolve opening name from bundled opening book")
+        return 1u8
+    }
 
     // 4. Open modal + Escape dismiss + zero invariant violations
     app.update(ui_chess.Msg.OpenSheet { kind: ui_chess.SheetKind.Settings })
@@ -551,6 +586,7 @@ priv fn run_desktop_e2e_smoke(
         std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: invariant violation after scenario")
         return 1u8
     }
+    let _ = app.flush_auto_save()
     std.sys.Stdio.eprintln("E2E_SMOKE_OK: real desktop GPU interactive scenario passed")
     0u8
 }

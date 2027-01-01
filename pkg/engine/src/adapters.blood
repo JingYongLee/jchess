@@ -74,9 +74,53 @@ priv fn spin_range_of(options: [UciOption], target: str) -> Option<SpinRange> {
     }
 }
 
+/// Exact advertised UCI strength-control option names & spin ranges discovered from an engine's
+/// `option name ...` lines. Never guesses spelling by engine ID or assumes `UCI_LimitStrength`
+/// exists whenever `UCI_Elo` is present.
+pub struct StrengthControls {
+    pub skill_option_name: str = ""
+    pub skill_range: Option<SpinRange> = .None
+    pub uci_limit_strength: bool = false
+    pub uci_limit_strength_name: str = ""
+    pub uci_elo: bool = false
+    pub uci_elo_name: str = ""
+    pub uci_elo_range: Option<SpinRange> = .None
+}
+
+/// Resolves exact advertised skill and Elo strength-limiting options directly from UCI option
+/// declarations without collapsing `"Skill Level"` / `"Skill_Level"` or inferring `UCI_LimitStrength`.
+pub fn strength_controls_for(options: [UciOption]) -> StrengthControls {
+    let skill_name = match option_name_icase(options, "Skill Level") {
+        .Some(n) => n,
+        .None => option_name_icase(options, "Skill_Level") ?? "",
+    }
+    let skill_range: Option<SpinRange> = if !skill_name.is_empty() {
+        spin_range_of(options, skill_name)
+    } else {
+        .None
+    }
+    let lim_name = option_name_icase(options, "UCI_LimitStrength") ?? ""
+    let elo_name = option_name_icase(options, "UCI_Elo") ?? ""
+    let elo_range: Option<SpinRange> = if !elo_name.is_empty() {
+        spin_range_of(options, elo_name)
+    } else {
+        .None
+    }
+    StrengthControls {
+        skill_option_name: skill_name,
+        skill_range,
+        uci_limit_strength: !lim_name.is_empty(),
+        uci_limit_strength_name: lim_name,
+        uci_elo: !elo_name.is_empty(),
+        uci_elo_name: elo_name,
+        uci_elo_range: elo_range,
+    }
+}
+
 /// Computes typed `Capabilities` from the combination of engine family and dynamically
 /// discovered UCI options. UI renders strictly from these flags.
 pub fn capabilities_for(kind: Kind, options: [UciOption]) -> Capabilities {
+    let strength = strength_controls_for(options)
     let caps = Capabilities {
         wdl: has_option(options, "UCI_ShowWDL"),
         static_eval: match kind {
@@ -84,14 +128,17 @@ pub fn capabilities_for(kind: Kind, options: [UciOption]) -> Capabilities {
             _ => false,
         },
         verbose_move_stats: has_option(options, "VerboseMoveStats"),
-        skill_level: has_option(options, "Skill Level") || has_option(options, "Skill_Level"),
-        uci_elo: has_option(options, "UCI_Elo"),
+        skill_level: !strength.skill_option_name.is_empty(),
+        // Elo strength limiting is only active when BOTH UCI_LimitStrength and UCI_Elo are advertised.
+        uci_elo: strength.uci_limit_strength && strength.uci_elo,
         contempt: has_option(options, "Contempt"),
         chess960: has_option(options, "UCI_Chess960"),
         syzygy: has_option(options, "SyzygyPath"),
         eval_file: has_option(options, "EvalFile"),
         weights_file: has_option(options, "WeightsFile"),
         rating_conditioned_wdl: has_option(options, "White Rating") && has_option(options, "Black Rating"),
+        normalize: has_option(options, "Normalize"),
+        minimal: has_option(options, "Minimal"),
         threads_range: spin_range_of(options, "Threads"),
         hash_range: spin_range_of(options, "Hash"),
         multipv_range: spin_range_of(options, "MultiPV"),

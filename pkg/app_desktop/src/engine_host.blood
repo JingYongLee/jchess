@@ -863,8 +863,13 @@ priv fn maybe_lazy_spawn_slot(
     }
 }
 
-/// Builds the capability-gated UCI `setoption` commands for a ready desktop engine slot.
-pub fn build_slot_option_cmds(slot: DesktopEngineSlot, caps: engine.Capabilities) -> Vec<str> {
+/// Builds the capability-gated UCI `setoption` commands for a ready desktop engine slot,
+/// resolving strength option names and ranges strictly from the engine's advertised UCI options.
+pub fn build_slot_option_cmds(
+    slot: DesktopEngineSlot,
+    caps: engine.Capabilities,
+    options: [engine.UciOption],
+) -> Vec<str> {
     let pending_cmds = Vec.new<str>()
     if slot.want_threads != slot.synced_threads {
         let clamped_t = match caps.threads_range {
@@ -911,21 +916,30 @@ pub fn build_slot_option_cmds(slot: DesktopEngineSlot, caps: engine.Capabilities
         let m_str = if slot.want_minimal { "true" } else { "false" }
         pending_cmds.push("setoption name Minimal value ${m_str}")
     }
+    let strength = engine.strength_controls_for(options)
     if !slot.is_custom && slot.role == engine.Role.Primary {
-        if caps.skill_level && (!slot.synced_options_initialized || slot.want_skill != slot.synced_skill) {
-            if slot.engine_id == "patricia" {
-                let pat_skill = std.num.clamp(slot.want_skill.to_i64(), 1i64, 21i64).to_u32()
-                pending_cmds.push("setoption name Skill_Level value ${pat_skill}")
-            } else {
-                let sf_skill = std.num.min(slot.want_skill, 20u32)
-                pending_cmds.push("setoption name Skill Level value ${sf_skill}")
+        if !strength.skill_option_name.is_empty() && (!slot.synced_options_initialized || slot.want_skill != slot.synced_skill) {
+            let clamped_skill = match strength.skill_range {
+                .Some(r) => std.num.clamp(slot.want_skill.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+                .None => if strength.skill_option_name.lower() == "skill_level" {
+                    std.num.clamp(slot.want_skill.to_i64(), 1i64, 21i64).to_u32()
+                } else {
+                    std.num.min(slot.want_skill, 20u32)
+                },
             }
+            pending_cmds.push("setoption name ${strength.skill_option_name} value ${clamped_skill}")
         }
-        if caps.uci_elo && ((!slot.synced_options_initialized && slot.want_elo_en) || slot.want_elo_en != slot.synced_elo_en || (slot.want_elo_en && slot.want_elo != slot.synced_elo)) {
+        if strength.uci_limit_strength && strength.uci_elo
+            && ((!slot.synced_options_initialized && slot.want_elo_en) || slot.want_elo_en != slot.synced_elo_en || (slot.want_elo_en && slot.want_elo != slot.synced_elo))
+        {
             let lim = if slot.want_elo_en { "true" } else { "false" }
-            pending_cmds.push("setoption name UCI_LimitStrength value ${lim}")
+            pending_cmds.push("setoption name ${strength.uci_limit_strength_name} value ${lim}")
             if slot.want_elo_en {
-                pending_cmds.push("setoption name UCI_Elo value ${slot.want_elo}")
+                let clamped_elo = match strength.uci_elo_range {
+                    .Some(r) => std.num.clamp(slot.want_elo.to_i64(), r.min_val.to_i64(), r.max_val.to_i64()).to_u32(),
+                    .None => slot.want_elo,
+                }
+                pending_cmds.push("setoption name ${strength.uci_elo_name} value ${clamped_elo}")
             }
         }
     }
@@ -949,7 +963,7 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
         // Still draining `bestmove` in `State.Stopping`: wait for Ready!
         return false
     }
-    let pending_cmds = build_slot_option_cmds(slot, eng.session.caps)
+    let pending_cmds = build_slot_option_cmds(slot, eng.session.caps, eng.session.options.view_of())
     // Phase 2: apply validated dynamic UCI option overrides (Primary + Kibitzers) & one-shot button commands
     if slot.custom_opts_dirty {
         let oi = 0u64

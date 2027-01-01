@@ -485,9 +485,10 @@ priv fn run_helper_sync_cached(mut jobs: DesktopAsyncJobs, assets_dir: str, args
 
 /// Pipes `text` over stdin to `desktop_host_helper.py clip_copy` via `std.sys.spawn_io`
 /// (fallback when no native `ui.Window` clipboard is available).
-priv fn copy_to_clipboard(mut jobs: DesktopAsyncJobs, assets_dir: str, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let .Some(helper) = resolve_helper_path(assets_dir) else { return }
-    let .Some((prog, pre)) = resolve_python_cached(mut jobs) else { return }
+/// Returns `true` iff the payload was written and the helper exited cleanly with code 0.
+priv fn copy_to_clipboard(mut jobs: DesktopAsyncJobs, assets_dir: str, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(helper) = resolve_helper_path(assets_dir) else { return false }
+    let .Some((prog, pre)) = resolve_python_cached(mut jobs) else { return false }
     let cmd = build_python_cmd(prog, pre.view_of(), helper, ["clip_copy"])
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
@@ -506,21 +507,24 @@ priv fn copy_to_clipboard(mut jobs: DesktopAsyncJobs, assets_dir: str, text: str
         .Some(child) => {
             let payload = std.bytes.Bytes.new()
             payload.push_str(text)
-            let _ = try {
+            let wrote = try {
                 child.write_all(payload.view_of())?
                 true
             } catch {
                 std.sys.IoError { .. } => false
             }
             child.close_stdin()
-            let _ = try {
-                let _ = child.wait()?
-                true
+            let exited_ok = try {
+                match child.wait()? {
+                    std.sys.Exit.Code { code } => code == 0u8,
+                    _ => false,
+                }
             } catch {
                 std.sys.IoError { .. } => false
             }
+            wrote && exited_ok
         },
-        .None => {},
+        .None => false,
     }
 }
 
@@ -1890,13 +1894,58 @@ priv fn handle_native_clipboard_paste(
     app.apply_clipboard_payload("CLIP_IN|${trimmed}", jobs.clip_paste_gen)
 }
 
-/// Reports image/PGN export outcome cleanly via `BoardApp.apply_export_result` without EVER touching
-/// `app.engine_host_note` (which is reserved for engine faults and suppresses PVs).
+/// Reports image/PGN/clipboard export outcome cleanly via `BoardApp.apply_export_result` without EVER
+/// touching `app.engine_host_note` (which is reserved for engine faults and suppresses PVs).
+priv fn apply_desktop_export_outcome(
+    mut app: ui_chess.BoardApp,
+    outcome: ui_chess.ExportOutcome,
+    detail: str,
+) -> bool {
+    let prev_banner = app.banner
+    let prev_detail = app.export_status_detail.clone()
+    app.apply_export_result(outcome, detail)
+    prev_banner != app.banner || prev_detail != app.export_status_detail
+}
+
 priv fn apply_desktop_export_result(mut app: ui_chess.BoardApp, ok: bool) -> bool {
-    let prev = app.banner
     let outcome = if ok { ui_chess.ExportOutcome.Success } else { ui_chess.ExportOutcome.Failed }
-    app.apply_export_result(outcome, "")
-    prev != app.banner
+    apply_desktop_export_outcome(mut app, outcome, "")
+}
+
+/// Normalizes a save-dialog target path: empty selections or explicit chooser cancellation
+/// tokens (`"CANCELLED"`, `"PICK_CANCEL"`) resolve to `.None` so callers report `ExportCancelled`.
+priv fn resolve_desktop_save_target(raw_target: Option<str>) -> Option<str> {
+    match raw_target {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if trimmed.is_empty() || trimmed == "CANCELLED" || trimmed == "PICK_CANCEL" {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn apply_desktop_save_dialog_outcome(
+    mut app: ui_chess.BoardApp,
+    chosen_path: Option<str>,
+    write_ok: bool,
+    detail: str,
+) -> bool {
+    match resolve_desktop_save_target(chosen_path) {
+        .Some(_) => if detail.is_empty() {
+            apply_desktop_export_result(mut app, write_ok)
+        } else {
+            apply_desktop_export_outcome(
+                mut app,
+                if write_ok { ui_chess.ExportOutcome.Success } else { ui_chess.ExportOutcome.Failed },
+                detail,
+            )
+        },
+        .None => apply_desktop_export_outcome(mut app, ui_chess.ExportOutcome.Cancelled, detail),
+    }
 }
 
 priv fn write_desktop_pgn_export(out_path: str, pgn: str) -> bool needs { std.sys.Fs } {
@@ -1944,17 +1993,27 @@ pub fn drain_desktop_host_effects(
             },
             ui_chess.HostEffect.ClipboardCopyFen { fen } => {
                 if !runner_clipboard_write(mut r, fen) {
-                    copy_to_clipboard(mut jobs, assets_dir, fen)
+                    let _ = copy_to_clipboard(mut jobs, assets_dir, fen)
                 }
             },
             ui_chess.HostEffect.CopyPgn { pgn } => {
-                if !runner_clipboard_write(mut r, pgn) {
+                let copied = if runner_clipboard_write(mut r, pgn) {
+                    true
+                } else {
                     copy_to_clipboard(mut jobs, assets_dir, pgn)
+                }
+                let detail = if copied { "Copied PGN to clipboard" } else { "Failed to copy PGN to clipboard" }
+                if apply_desktop_export_outcome(
+                    mut app,
+                    if copied { ui_chess.ExportOutcome.Success } else { ui_chess.ExportOutcome.Failed },
+                    detail,
+                ) {
+                    changed = true
                 }
             },
             ui_chess.HostEffect.CopyBuildInfo { text } => {
                 if !runner_clipboard_write(mut r, text) {
-                    copy_to_clipboard(mut jobs, assets_dir, text)
+                    let _ = copy_to_clipboard(mut jobs, assets_dir, text)
                 }
             },
             ui_chess.HostEffect.SetCrashReporting { enabled, gen } => {
@@ -2022,16 +2081,22 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
-                let out_path = desktop_export_path("jchess_export.png")
-                let ok = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path)
-                if apply_desktop_export_result(mut app, ok) {
+                let target = resolve_desktop_save_target(.Some(desktop_export_path("jchess_export.png")))
+                let ok = match target {
+                    .Some(out_path) => vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path),
+                    .None => false,
+                }
+                if apply_desktop_save_dialog_outcome(mut app, target, ok, "") {
                     changed = true
                 }
             },
             ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
-                let out_path = desktop_export_path("jchess_export.gif")
-                let ok = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path)
-                if apply_desktop_export_result(mut app, ok) {
+                let target = resolve_desktop_save_target(.Some(desktop_export_path("jchess_export.gif")))
+                let ok = match target {
+                    .Some(out_path) => vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path),
+                    .None => false,
+                }
+                if apply_desktop_save_dialog_outcome(mut app, target, ok, "") {
                     changed = true
                 }
             },
@@ -2202,9 +2267,12 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.SafExportPgn { pgn } | ui_chess.HostEffect.SharePgn { pgn } => {
-                let out_path = desktop_export_path("jchess_export.pgn")
-                let wrote = write_desktop_pgn_export(out_path, pgn)
-                if apply_desktop_export_result(mut app, wrote) {
+                let target = resolve_desktop_save_target(.Some(desktop_export_path("jchess_export.pgn")))
+                let wrote = match target {
+                    .Some(out_path) => write_desktop_pgn_export(out_path, pgn),
+                    .None => false,
+                }
+                if apply_desktop_save_dialog_outcome(mut app, target, wrote, "") {
                     changed = true
                 }
             },

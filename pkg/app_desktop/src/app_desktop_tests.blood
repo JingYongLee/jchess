@@ -45,7 +45,8 @@ test "count_syzygy_tables_counts_rtbw_and_rtbz_only" {
         assert count_syzygy_tables("") == 0u32
         assert count_syzygy_tables("/syzygy/missing") == 0u32
         assert count_syzygy_tables(d1) == 2u32
-        assert count_syzygy_tables("${d1}:${d2}") == 3u32
+        let sep = if std.os.target() is .Windows { ";" } else { ":" }
+        assert count_syzygy_tables("${d1}${sep}${d2}") == 3u32
     }
 }
 
@@ -64,8 +65,11 @@ test "build_slot_option_cmds_guards_uci_elo_and_emits_berserk_normalize" {
         synced_elo: 2000u32,
         want_elo: 2200u32,
     }
-    let berserk_caps = engine.Capabilities { normalize: true, uci_elo: false }
-    let b_cmds = build_slot_option_cmds(berserk_slot, berserk_caps)
+    let berserk_opts = [
+        engine.UciOption { name: "Normalize", kind: engine.UciOptionKind.Check { default_val: true } },
+    ]
+    let berserk_caps = engine.capabilities_for(engine.Kind.Berserk, berserk_opts)
+    let b_cmds = build_slot_option_cmds(berserk_slot, berserk_caps, berserk_opts)
     let saw_norm = false
     let saw_elo = false
     for c in b_cmds {
@@ -79,7 +83,7 @@ test "build_slot_option_cmds_guards_uci_elo_and_emits_berserk_normalize" {
     assert saw_norm
     assert !saw_elo
 
-    // 2. Stockfish with uci_elo capability emits UCI_LimitStrength and UCI_Elo
+    // 2. Stockfish with BOTH UCI_LimitStrength and UCI_Elo emits both
     let sf_slot = DesktopEngineSlot {
         engine_id: "stockfish",
         label: "Stockfish 19",
@@ -91,8 +95,12 @@ test "build_slot_option_cmds_guards_uci_elo_and_emits_berserk_normalize" {
         synced_elo: 2000u32,
         want_elo: 2200u32,
     }
-    let sf_caps = engine.Capabilities { uci_elo: true }
-    let sf_cmds = build_slot_option_cmds(sf_slot, sf_caps)
+    let sf_opts = [
+        engine.UciOption { name: "UCI_LimitStrength", kind: engine.UciOptionKind.Check { default_val: false } },
+        engine.UciOption { name: "UCI_Elo", kind: engine.UciOptionKind.Spin { default_val: 1320i64, min_val: 1320i64, max_val: 3190i64 } },
+    ]
+    let sf_caps = engine.capabilities_for(engine.Kind.Stockfish, sf_opts)
+    let sf_cmds = build_slot_option_cmds(sf_slot, sf_caps, sf_opts)
     let saw_lim = false
     let saw_val = false
     for c in sf_cmds {
@@ -267,7 +275,8 @@ test "p1_15_cold_start_applies_restored_strength_and_guards_skill_level" {
         synced_options_initialized: false,
     }
     let no_skill_caps = engine.Capabilities { skill_level: false, uci_elo: false }
-    let no_skill_cmds = build_slot_option_cmds(no_skill_slot, no_skill_caps)
+    let no_skill_opts: [engine.UciOption; 0] = []
+    let no_skill_cmds = build_slot_option_cmds(no_skill_slot, no_skill_caps, no_skill_opts)
     for c in no_skill_cmds {
         assert !c.contains("Skill")
         assert !c.contains("UCI_Elo")
@@ -310,7 +319,7 @@ test "p1_15_cold_start_applies_restored_strength_and_guards_skill_level" {
     assert slot0.want_skill == 8u32
     assert slot0.want_elo_en
     assert slot0.want_elo == 1500u32
-    let opt_cmds = build_slot_option_cmds(slot0, sess.caps)
+    let opt_cmds = build_slot_option_cmds(slot0, sess.caps, sess.options.view_of())
 
     let transcript = Vec.new<str>()
     let emitted_opts = sess.queue_options(move opt_cmds)
@@ -353,20 +362,81 @@ test "p1_15_cold_start_applies_restored_strength_and_guards_skill_level" {
     assert skill_idx is .Some(si) && lim_idx is .Some(li) && elo_idx is .Some(ei) && isready_idx is .Some(ri) && go_idx is .Some(gi)
         && si < ri && li < ri && ei < ri && ri < gi
 
-    // 3. Patricia uses Skill_Level (clamped 1..21) when caps.skill_level is advertised
+    // 3. Exact skill option name resolution (Skill_Level vs Skill Level) never guesses by engine_id
+    let underscore_opts = [
+        engine.UciOption { name: "Skill_Level", kind: engine.UciOptionKind.Spin { default_val: 21i64, min_val: 1i64, max_val: 21i64 } },
+    ]
+    let underscore_strength = engine.strength_controls_for(underscore_opts)
+    assert underscore_strength.skill_option_name == "Skill_Level"
+    assert !underscore_strength.uci_limit_strength
+    let underscore_caps = engine.capabilities_for_custom(underscore_opts)
+    assert underscore_caps.skill_level
+    assert !underscore_caps.uci_elo
+
     let pat_slot = DesktopEngineSlot {
-        engine_id: "patricia",
-        label: "Patricia",
+        engine_id: "custom_uci_underscore",
+        label: "Custom Underscore",
         role: engine.Role.Primary,
-        bin_path: "/usr/bin/patricia",
+        bin_path: "/usr/bin/custom_uci",
         args: Vec.new<str>(),
         synced_skill: 0u32,
         want_skill: 0u32,
         synced_options_initialized: false,
     }
-    let pat_cmds = build_slot_option_cmds(pat_slot, engine.Capabilities { skill_level: true })
+    let pat_cmds = build_slot_option_cmds(pat_slot, underscore_caps, underscore_opts)
     assert pat_cmds.len() == 1u64
     assert pat_cmds[0u64] == "setoption name Skill_Level value 1"
+
+    let spaced_opts = [
+        engine.UciOption { name: "Skill Level", kind: engine.UciOptionKind.Spin { default_val: 20i64, min_val: 0i64, max_val: 20i64 } },
+    ]
+    let spaced_strength = engine.strength_controls_for(spaced_opts)
+    assert spaced_strength.skill_option_name == "Skill Level"
+    let spaced_caps = engine.capabilities_for_custom(spaced_opts)
+    assert spaced_caps.skill_level
+    let spaced_slot = DesktopEngineSlot {
+        engine_id: "patricia",
+        label: "Spaced Skill Engine",
+        role: engine.Role.Primary,
+        bin_path: "/usr/bin/spaced_uci",
+        args: Vec.new<str>(),
+        synced_skill: 20u32,
+        want_skill: 12u32,
+        synced_options_initialized: false,
+    }
+    let spaced_cmds = build_slot_option_cmds(spaced_slot, spaced_caps, spaced_opts)
+    assert spaced_cmds.len() == 1u64
+    assert spaced_cmds[0u64] == "setoption name Skill Level value 12"
+
+    // 4. Engine advertising UCI_Elo WITHOUT UCI_LimitStrength must NEVER emit UCI_LimitStrength
+    //    and must NOT claim uci_elo strength limiting is active.
+    let elo_only_sess = engine.Session.new(engine.Config { hash_mb: 64u32, threads: 1u32, multipv: 1u32, mobile_profile: false })
+    let _ = elo_only_sess.start()
+    let _ = elo_only_sess.on_line("id name EloOnlyEngine 1.0")
+    let _ = elo_only_sess.on_line("option name UCI_Elo type spin default 1800 min 1200 max 2800")
+    let _ = elo_only_sess.on_line("uciok")
+    let _ = elo_only_sess.on_line("readyok")
+    let elo_only_strength = engine.strength_controls_for(elo_only_sess.options.view_of())
+    assert elo_only_strength.uci_elo
+    assert !elo_only_strength.uci_limit_strength
+    assert !elo_only_sess.caps.uci_elo
+    let elo_only_slot = DesktopEngineSlot {
+        engine_id: "elo_only",
+        label: "EloOnlyEngine",
+        role: engine.Role.Primary,
+        bin_path: "/usr/bin/elo_only",
+        args: Vec.new<str>(),
+        synced_elo_en: false,
+        want_elo_en: true,
+        synced_elo: 1800u32,
+        want_elo: 1600u32,
+        synced_options_initialized: false,
+    }
+    let elo_only_cmds = build_slot_option_cmds(elo_only_slot, elo_only_sess.caps, elo_only_sess.options.view_of())
+    for c in elo_only_cmds {
+        assert !c.contains("UCI_LimitStrength")
+        assert !c.contains("UCI_Elo")
+    }
 }
 
 test "p1_16_export_result_updates_banner_without_touching_engine_host_note" {
@@ -383,6 +453,52 @@ test "p1_16_export_result_updates_banner_without_touching_engine_host_note" {
     assert apply_desktop_export_result(mut app, true)
     assert app.engine_host_note.is_empty()
     assert app.banner == ui_chess.StatusBanner.ExportComplete
+
+    // Copy PGN clipboard outcome reports explicit success/failure detail (never leaves cleared banner silent)
+    app.update(ui_chess.Msg.RequestCopyPgn)
+    assert app.banner == ui_chess.StatusBanner.None
+    assert apply_desktop_export_outcome(mut app, ui_chess.ExportOutcome.Failed, "Failed to copy PGN to clipboard")
+    assert app.banner == ui_chess.StatusBanner.ExportFailed
+    assert app.banner_text() == "Failed to copy PGN to clipboard"
+    assert app.engine_host_note.is_empty()
+    assert apply_desktop_export_outcome(mut app, ui_chess.ExportOutcome.Success, "Copied PGN to clipboard")
+    assert app.banner == ui_chess.StatusBanner.ExportComplete
+    assert app.banner_text() == "Copied PGN to clipboard"
+    assert app.engine_host_note.is_empty()
+
+    // Desktop save-dialog chooser cancellation (.None / "" / "CANCELLED" / "PICK_CANCEL") routes ExportCancelled
+    assert resolve_desktop_save_target(.None).is_none()
+    assert resolve_desktop_save_target(.Some("")).is_none()
+    assert resolve_desktop_save_target(.Some("   ")).is_none()
+    assert resolve_desktop_save_target(.Some("CANCELLED")).is_none()
+    assert resolve_desktop_save_target(.Some("PICK_CANCEL")).is_none()
+    assert resolve_desktop_save_target(.Some("/tmp/game.pgn")) == .Some("/tmp/game.pgn")
+
+    assert apply_desktop_save_dialog_outcome(mut app, .Some("CANCELLED"), false, "")
+    assert app.banner == ui_chess.StatusBanner.ExportCancelled
+    assert app.banner_text() == "Export cancelled"
+    assert app.engine_host_note.is_empty()
+
+    assert apply_desktop_save_dialog_outcome(mut app, .Some("/tmp/game.pgn"), false, "")
+    assert app.banner == ui_chess.StatusBanner.ExportFailed
+    assert app.engine_host_note.is_empty()
+
+    assert apply_desktop_save_dialog_outcome(mut app, .Some("/tmp/game.pgn"), true, "")
+    assert app.banner == ui_chess.StatusBanner.ExportComplete
+    assert app.engine_host_note.is_empty()
+
+    assert apply_desktop_save_dialog_outcome(mut app, .None, false, "")
+    assert app.banner == ui_chess.StatusBanner.ExportCancelled
+    assert app.engine_host_note.is_empty()
+}
+
+test "p2_1_e2e_smoke_resources_line_format" {
+    assert format_e2e_smoke_resources(E2eSmokeResources { openings_count: 3512u64, fonts_ok: true, pieces_ok: true })
+        == "E2E_SMOKE_RESOURCES|openings=3512|fonts_ok=1|pieces_ok=1"
+    assert format_e2e_smoke_resources(E2eSmokeResources { openings_count: 0u64, fonts_ok: true, pieces_ok: true })
+        == "E2E_SMOKE_RESOURCES|openings=0|fonts_ok=1|pieces_ok=1"
+    assert format_e2e_smoke_resources(E2eSmokeResources { openings_count: 0u64, fonts_ok: false, pieces_ok: false })
+        == "E2E_SMOKE_RESOURCES|openings=0|fonts_ok=0|pieces_ok=0"
 }
 
 @tag("native_ui")

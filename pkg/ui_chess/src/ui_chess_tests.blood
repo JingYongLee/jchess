@@ -4533,10 +4533,20 @@ test "byo_phase1_desktop_s2_firewall_trust_gate_and_path_shortening" {
     assert desk.active_engine_id == "patricia"
 
     // 3. Explicit trust gate: Pick never auto-probes; Run & Test emits ProbeCustomEngine; stale gen rejected
+    let sample_bin = if std.os.target() is .Windows {
+        "C:\\chess engines\\my_uci_engine.exe"
+    } else {
+        "/opt/chess engines/my_uci_engine"
+    }
+    let sample_cwd = if std.os.target() is .Windows {
+        "C:\\chess engines"
+    } else {
+        "/opt/chess engines"
+    }
     desk.update(Msg.EnginesStartAdd)
     assert desk.engines_adding
-    assert desk.apply_custom_engine_pick_result("PICK_OK|/opt/chess engines/my_uci_engine")
-    assert desk.custom_engine_path_input == "/opt/chess engines/my_uci_engine"
+    assert desk.apply_custom_engine_pick_result("PICK_OK|${sample_bin}")
+    assert desk.custom_engine_path_input == sample_bin
     assert desk.custom_engine_probe is CustomEngineProbeStatus.Idle
     assert desk.drain_host_effects().is_empty()
 
@@ -4549,9 +4559,9 @@ test "byo_phase1_desktop_s2_firewall_trust_gate_and_path_shortening" {
     // Matching generation Ready populates display name and allows Save
     assert desk.apply_custom_engine_probe_result(CustomEngineProbeStatus.Ready {
         gen: g1,
-        executable_path: "/opt/chess engines/my_uci_engine",
-        resolved_path: "/opt/chess engines/my_uci_engine",
-        cwd: "/opt/chess engines",
+        executable_path: sample_bin.clone(),
+        resolved_path: sample_bin.clone(),
+        cwd: sample_cwd,
         id_name: "MyUCI 2.0",
         id_author: "Ada",
         has_threads: true,
@@ -5198,10 +5208,22 @@ test "p1_14_free_text_notes_and_atomic_tab_switch_on_parse_failure" {
         caret: 41u64,
     })
 
-    // Create Tab 2 and switch back to Tab 1 -> round-trips cleanly without corruption
+    // Create Tab 2 and switch back to Tab 1 -> exact raw prose survives tab switch losslessly
     app.update(Msg.NewGameTab)
     assert app.active_game_tab == 1u64
     assert app.import_pgn("1. d4 d5 *")
+
+    // Verify copying inactive Tab 0 PGN strips internal JChessRawNotes header & keeps sanitized interchange PGN
+    let _ = app.drain_host_effects()
+    app.update(Msg.CopyGameTabPgn { index: 0u64 })
+    let tab_copy_effs = app.drain_host_effects()
+    assert tab_copy_effs.len() == 1u64
+    if tab_copy_effs[0u64] is HostEffect.CopyPgn { pgn } {
+        assert !pgn.contains("JChessRawNotes")
+        assert pgn.contains("Idea ) 99. Zz9 and (braces)")
+    } else {
+        assert false
+    }
 
     app.update(Msg.SwitchGameTab { index: 0u64 })
     assert app.active_game_tab == 0u64
@@ -5210,11 +5232,37 @@ test "p1_14_free_text_notes_and_atomic_tab_switch_on_parse_failure" {
     let r_e4 = app.tree.nodes[0u64].children[0u64]
     let r_e5 = app.tree.nodes[r_e4].children[0u64]
     let r_nf3 = app.tree.nodes[r_e5].children[0u64]
-    assert app.tree.nodes[r_e4].comment == "Idea ) 99. Zz9 and (braces)"
+    assert app.tree.nodes[r_e4].comment == "Idea } 99. Zz9 and {braces}"
     assert app.tree.nodes[r_e5].arrows.is_empty()
     assert app.tree.nodes[r_e5].eval_tag.is_none()
-    assert app.tree.nodes[r_e5].comment.contains("cal Ge2e4")
+    assert app.tree.nodes[r_e5].comment == "Text [%cal Ge2e4] [%eval +2.0] stays prose"
     assert app.tree.nodes[r_nf3].comment == "Line 1\n[Event \"Not a second game\"]\nLine 3"
+
+    // Full session snapshot round-trip preserves exact raw comments losslessly
+    let snap = app.to_storage_snapshot()
+    let restored = BoardApp.new()
+    restored.input_modality = InputModality.PointerDesktop
+    restored.apply_storage_snapshot(snap)
+    assert restored.tree.nodes.len() == 5u64
+    let s_e4 = restored.tree.nodes[0u64].children[0u64]
+    let s_e5 = restored.tree.nodes[s_e4].children[0u64]
+    let s_nf3 = restored.tree.nodes[s_e5].children[0u64]
+    assert restored.tree.nodes[s_e4].comment == "Idea } 99. Zz9 and {braces}"
+    assert restored.tree.nodes[s_e5].comment == "Text [%cal Ge2e4] [%eval +2.0] stays prose"
+    assert restored.tree.nodes[s_nf3].comment == "Line 1\n[Event \"Not a second game\"]\nLine 3"
+    assert !restored.pgn_headers.get_view("JChessRawNotes").is_some()
+
+    // External CopyPgn from restored session stays cleanly sanitized (no internal header, no raw braces)
+    let _ = restored.drain_host_effects()
+    restored.update(Msg.RequestCopyPgn)
+    let copy_effs = restored.drain_host_effects()
+    assert copy_effs.len() == 1u64
+    if copy_effs[0u64] is HostEffect.CopyPgn { pgn } {
+        assert !pgn.contains("JChessRawNotes")
+        assert pgn.contains("Idea ) 99. Zz9 and (braces)")
+    } else {
+        assert false
+    }
 
     // Corrupt Tab 2's stored PGN: SwitchGameTab MUST keep active tab 0 and its tree intact
     app.game_tabs[1u64].pgn = "1. e4 } totally_illegal_movetext *"
@@ -5222,6 +5270,17 @@ test "p1_14_free_text_notes_and_atomic_tab_switch_on_parse_failure" {
     assert app.active_game_tab == 0u64
     assert app.banner == StatusBanner.ImportError
     assert app.tree.nodes.len() == 5u64
+    assert app.tree.nodes[r_e4].comment == "Idea } 99. Zz9 and {braces}"
+    assert app.tree.nodes[r_nf3].comment == "Line 1\n[Event \"Not a second game\"]\nLine 3"
+
+    // Corrupt Tab 2's stored PGN: CloseGameTab on active Tab 0 MUST validate successor BEFORE mutating tabs
+    app.banner = StatusBanner.None
+    app.update(Msg.CloseGameTab { index: 0u64 })
+    assert app.game_tabs.len() == 2u64
+    assert app.active_game_tab == 0u64
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes.len() == 5u64
+    assert app.tree.nodes[r_e4].comment == "Idea } 99. Zz9 and {braces}"
     assert app.tree.nodes[r_nf3].comment == "Line 1\n[Event \"Not a second game\"]\nLine 3"
 }
 
