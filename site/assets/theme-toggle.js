@@ -11,7 +11,7 @@
   function syncButtons(theme) {
     var isLight = theme === "light";
     var label = isLight ? "Switch to Obsidian Ruby Dark" : "Switch to Porcelain Light";
-    var glyph = isLight ? "\u263E" : "\u2600";
+    var glyph = isLight ? "\u263E\uFE0E" : "\u2600\uFE0E";
     var buttons = document.querySelectorAll("[data-theme-toggle]");
     for (var i = 0; i < buttons.length; i++) {
       var btn = buttons[i];
