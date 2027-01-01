@@ -268,6 +268,27 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       throw new Error(`Theme toggle failed: ${JSON.stringify(toggleRes)}`);
     }
 
+    // Verify 0 media bytes fetched pre-click, and click-to-play demo modal opens & closes cleanly
+    const preMediaReqs = requests.filter((u) => u.endsWith(".mp4") || u.endsWith(".vtt"));
+    if (preMediaReqs.length !== 0) {
+      throw new Error(`Expected 0 media requests before clicking demo, got ${JSON.stringify(preMediaReqs)}`);
+    }
+    const demoOpen = await evalJs(`(async () => {
+      const b = document.getElementById('btn-watch-demo');
+      const d = document.getElementById('demo-dialog');
+      const v = document.getElementById('demo-video');
+      b.click();
+      await new Promise(r => setTimeout(r, 250));
+      const isOpen = Boolean(d && d.open);
+      const hasSrc = Boolean(v && v.getAttribute('src'));
+      document.getElementById('btn-close-demo').click();
+      await new Promise(r => setTimeout(r, 100));
+      return { isOpen, hasSrc, closed: !d.open };
+    })()`);
+    if (!demoOpen.isOpen || !demoOpen.hasSrc || !demoOpen.closed) {
+      throw new Error(`Demo dialog check failed: ${JSON.stringify(demoOpen)}`);
+    }
+
     // 2. Check VRT Portal #diff — ZERO PNG blob requests + Visual vs Noise filtering!
     requests.length = 0;
     await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, deviceScaleFactor: 1, mobile: true });
