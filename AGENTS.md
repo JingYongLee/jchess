@@ -1,18 +1,18 @@
 # JChess Agent Rules (`AGENTS.md`)
 
-Blood `0.0.28` multi-platform chess workbench (Linux/macOS Desktop, Android Vulkan, iOS Metal, Foldable mobile).
+Blood `0.0.30` multi-platform chess workbench (Linux/macOS Desktop, Android Vulkan, iOS Metal, Foldable mobile).
 
 ## Always-On Principles
 
-1. **Official Primary-Source Grounding:** Consult official specifications, platform HIGs, and installed SDK/toolchain sources (`~/.cache/blood/v1/pkgs/`, Blood `0.0.28` `share/skill/SKILL.md`, Stockfish/Android/Apple SDK docs) first. Version-match every API to the pinned toolchain (`workspace.blood` = `0.0.28`), cite exact file/symbol/URL before coding, and record conflicts or unknowns rather than guessing.
+1. **Official Primary-Source Grounding:** Consult official specifications, platform HIGs, and installed SDK/toolchain sources (`~/.cache/blood/v1/pkgs/`, Blood `0.0.30` `share/skill/SKILL.md`, Stockfish/Android/Apple SDK docs) first. Version-match every API to the pinned toolchain (`workspace.blood` = `0.0.30`), cite exact file/symbol/URL before coding, and record conflicts or unknowns rather than guessing.
 2. **Prove It Works:** Verify built artifacts and observable postconditions (real binaries, real GPU renders, real device/emulator frames, `audit_invariants.py`, CI jobs) — never rely on proxy checks, mocked shells, or self-reports.
 
 ## Non-Negotiable Architecture Rules
 
-- **Zero Blood SDK Shim Edits:** Never modify vendored Blood `0.0.28` host shims (`BloodView.java`, `view_jni.inc`, `native_activity.c`, `AndroidApp.h`, `ui_host_abi.h`).
+- **Zero Blood SDK Shim Edits:** Never modify vendored Blood `0.0.30` host shims (`BloodView.java`, `view_jni.inc`, `native_activity.c`, `AndroidApp.h`, `ui_host_abi.h`).
 - **Hard Modality Firewall:** `InputModality.PointerDesktop` is the sole authority for desktop chrome; `TouchMobile` (including unfolded tablets/foldables) never inherits desktop rail/menus.
 - **No App→Harness Coupling:** Never depend on `pkg/ui_harness` from app hosts (`app_desktop`, `app_android`, `app_ios`).
-- **Blood `0.0.28` UI Traps:**
+- **Blood `0.0.30` UI Traps:**
   - Attach `v.on_input(...)` immediately *after* closing the target container (`}`), never inside it or on a `Scroll` node.
   - Set explicit `bg: .Some(ui.Color.clear())` on every ghost/idle `Kind.Button` style (unset `bg` triggers Blood's default dark/white button fill).
   - Never call `shell.set_theme(...)` on Android/iOS (C/Obj-C symbol absent); assign `shell.core.theme` directly.

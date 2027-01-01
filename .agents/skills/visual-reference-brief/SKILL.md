@@ -10,7 +10,7 @@ Use this skill **before** implementing any non-trivial UI, layout, theme, foldab
 ## Required Pre-Code Checklist
 
 1. **Primary-Source Grounding:**
-   - Read the exact Blood `0.0.28` UI source symbols under `~/.cache/blood/v1/pkgs/` before assuming behavior (`Style`, `View.on_input`, `gpu/encode.blood:resolve_quad_fill`, `layout_lint.blood`).
+   - Read the exact Blood `0.0.30` UI source symbols under `~/.cache/blood/v1/pkgs/` before assuming behavior (`Style`, `View.on_input`, `gpu/encode.blood:resolve_quad_fill`, `layout_lint.blood`).
    - Match platform HIG constraints (Android Material 3 / Jetpack WindowManager fold postures, Apple iOS HIG safe-area / Dynamic Island, Desktop pointer density).
 2. **Intended Visual Hierarchy & Surface Taxonomy:**
    - Name the surface tier (`S0` Popover, `S1` Palette, `S2` Two-Pane, `S3` Compact Modal, `S4` Mobile Sheet) and target theme matrix (all 5 `ChromeTheme` palettes × Dark & Porcelain Light).

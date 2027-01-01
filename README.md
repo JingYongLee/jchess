@@ -1,6 +1,6 @@
 # jchess
 
-A cross-platform chess analysis & play workbench written in **[Blood](https://github.com/anomalyco/blood) `0.0.28`** — sharing one retained GPU UI, chess core, analysis pipeline, formal state-machine proofs (via the upstream `verify` Blood dependency in `package.lock`), and Radix-style Atomic Design system across **Android**, **iOS**, **Linux Desktop** (with bundled `wgpu-native v29.0.1.1`), and **macOS Desktop**.
+A cross-platform chess analysis & play workbench written in **[Blood](https://github.com/anomalyco/blood) `0.0.30`** — sharing one retained GPU UI, chess core, analysis pipeline, formal state-machine proofs (via the upstream `verify` Blood dependency in `package.lock`), and Radix-style Atomic Design system across **Android**, **iOS**, **Linux Desktop** (with bundled `wgpu-native v29.0.1.1`), and **macOS Desktop**.
 
 ![JChess Desktop & Mobile Workbench](docs/hero_workbench.png)
 
@@ -89,7 +89,7 @@ pkg/
 
 ### Building from source
 
-Requires **Blood `0.0.28`** (pinned in [`workspace.blood`](workspace.blood)).
+Requires **Blood `0.0.30`** (pinned in [`workspace.blood`](workspace.blood)).
 
 ```bash
 # Enable local pre-commit & pre-push verification hooks

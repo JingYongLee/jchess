@@ -8,7 +8,7 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
 
 ## Platform, Compiler & Runtime Libraries
 
-- **Blood `0.0.28`** (including `std`, `bsqlite`, `ui`, `svg`, `motion`, `image`, `verify`, `color`, `gpu`, `xml`)
+- **Blood `0.0.30`** (including `std`, `bsqlite`, `ui`, `svg`, `motion`, `image`, `verify`, `color`, `gpu`, `xml`)
   - Source: <https://github.com/anomalyco/blood>
   - License: **MIT License**
 - **`wgpu-native` `v29.0.1.1`** (bundled in Linux x86_64 Desktop distributions)

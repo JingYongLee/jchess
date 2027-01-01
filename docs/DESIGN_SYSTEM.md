@@ -1,6 +1,6 @@
 # jchess Design System (`pkg/ui_kit`, `pkg/ui_stories`, `pkg/app_storybook`)
 
-`pkg/ui_kit` is a standalone, chess-agnostic Atomic Design UI kit written in pure **Blood (`0.0.28`)**, shared identically across Android, iOS, Linux Desktop, macOS Desktop, and the native interactive Storybook (`pkg/app_storybook`).
+`pkg/ui_kit` is a standalone, chess-agnostic Atomic Design UI kit written in pure **Blood (`0.0.30`)**, shared identically across Android, iOS, Linux Desktop, macOS Desktop, and the native interactive Storybook (`pkg/app_storybook`).
 
 ## Atomic Architecture
 
@@ -134,7 +134,7 @@ Active chroma `Cact = clamp(0.16·Ca, 0.022, 0.045)` at `Ha`: `active_surface = 
 
 ## Web Surfaces (`/` Landing & `/vrt/` Portal)
 
-The static GitHub Pages site (`site/` → `_site/` via `scripts/assemble_pages.py`) mirrors the pinned Blood `0.0.28` chrome tokens in `pkg/ui_kit/src/tokens.blood`:
+The static GitHub Pages site (`site/` → `_site/` via `scripts/assemble_pages.py`) mirrors the pinned Blood `0.0.30` chrome tokens in `pkg/ui_kit/src/tokens.blood`:
 
 - **Dark chrome:** Background `#0F1112`, Surface L1 `#171A1C`, Elevated `#202427`, Focus Ring `#34D399`, Control Border `#8A939E`.
 - **Light chrome:** Background `#F7F6F2`, Surface L1 `#FFFFFF`, Elevated `#EFEDE7`, Focus/Link `#065F46` (7.68:1 on white), Control Border `#78736A`.
