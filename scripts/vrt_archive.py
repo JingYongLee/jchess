@@ -470,7 +470,7 @@ def merge_and_prune_archive(
     blobs_dir = archive_dir / "blobs"
     blobs_dir.mkdir(parents=True, exist_ok=True)
 
-    def _compute_size(m_list: list[dict[str, Any]], r_list: list[dict[str, Any]]) -> tuple[int, set[str]]:
+    def _compute_size(m_list: list[dict[str, Any]], r_list: list[dict[str, Any]], trimmed: list[str]) -> tuple[int, set[str]]:
         refs: set[str] = set()
         meta_bytes = 0
         for e in m_list + r_list:
@@ -484,14 +484,32 @@ def merge_and_prune_archive(
             if not bp.is_file():
                 raise ValueError(f"missing blob {h}.png during budget calculation")
             blob_bytes += bp.stat().st_size
-        return overhead_bytes + meta_bytes + blob_bytes + 4096, refs
+        cand_reg = {
+            "schema_version": SCHEMA_VERSION,
+            "latest": {
+                "main": str(m_list[0]["id"]) if m_list else None,
+                "release": str(r_list[0]["id"]) if r_list else None,
+            },
+            "retention": {
+                "max_main": max_main,
+                "max_releases": max_releases,
+                "max_site_bytes": max_site_bytes,
+                "effective_main": len(m_list),
+                "effective_releases": len(r_list),
+                "total_site_bytes": max_site_bytes,
+                "trimmed_main_ids": trimmed,
+            },
+            "versions": _sort_versions(m_list + r_list),
+        }
+        reg_bytes = len(canonical_json_bytes(cand_reg))
+        return overhead_bytes + meta_bytes + blob_bytes + reg_bytes, refs
 
     trimmed_main_ids: list[str] = []
-    total_bytes, referenced_blobs = _compute_size(main_pool, rel_pool)
+    total_bytes, referenced_blobs = _compute_size(main_pool, rel_pool, trimmed_main_ids)
     while total_bytes > max_site_bytes and len(main_pool) > 1:
         dropped = main_pool.pop()  # oldest main
         trimmed_main_ids.append(str(dropped["id"]))
-        total_bytes, referenced_blobs = _compute_size(main_pool, rel_pool)
+        total_bytes, referenced_blobs = _compute_size(main_pool, rel_pool, trimmed_main_ids)
 
     if total_bytes > max_site_bytes:
         raise RuntimeError(

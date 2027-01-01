@@ -220,6 +220,37 @@ class VrtArchiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 assemble_pages.validate_assembled_site(site_dir)
 
+            # Uppercase / spaced SRC and missing local fragment must also be rejected
+            (site_dir / "index.html").write_text('<IMG   SRC = "./missing.png">', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                assemble_pages.validate_assembled_site(site_dir)
+
+            (site_dir / "index.html").write_text('<a href="#nonexistent-heading">bad</a>', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                assemble_pages.validate_assembled_site(site_dir)
+
+    def test_foundations_tokens_match_blood_tokens_and_full_assembly_passes(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        tokens_src = (root / "pkg" / "ui_kit" / "src" / "tokens.blood").read_text(encoding="utf-8")
+        vrt_html = (root / "site" / "vrt" / "index.html").read_text(encoding="utf-8")
+        # Verify canonical hex values displayed in Foundations exist in pinned tokens.blood
+        for hex_val in ("0F1112", "171A1C", "202427", "F7F6F2", "047857", "34D399", "065F46", "DC2626"):
+            self.assertIn(f"#{hex_val}", vrt_html)
+            self.assertIn(f"0x{hex_val}", tokens_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            r1 = _make_review_site(base / "review")
+            arch = base / "archive"
+            overhead = assemble_pages.measure_shell_overhead_bytes(r1)
+            self.assertGreater(overhead, 100_000)
+            e1, m1 = vrt_archive.ingest_ui_review_site(
+                r1, arch, kind="main", commit="9" * 40, captured_at="2027-01-01T10:00:00Z", run_id=1, run_attempt=1
+            )
+            vrt_archive.merge_and_prune_archive(arch, [], {}, e1, m1, overhead_bytes=overhead)
+            total = assemble_pages.assemble_site(base / "_site", archive_dir=arch, review_dir=r1, require_installer=True)
+            self.assertGreaterEqual(total, overhead)
+
 
 if __name__ == "__main__":
     unittest.main()

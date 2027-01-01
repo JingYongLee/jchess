@@ -11,24 +11,47 @@ Stdlib-only. Composes:
 
 Enforces:
 - Zero symlinks anywhere in `_site/`.
-- Zero origin-root `/vrt/` or `/assets/` paths in assembled HTML/CSS/JS.
-- Every relative href/src in assembled HTML resolves to an existing file/dir.
+- HTMLParser-based link/src/srcset/fragment validation with `Path.is_relative_to()`.
+- Zero origin-root `/vrt/`, `/assets/`, or `/install.sh` paths.
 - Whole-site byte budget <= 750 MiB (786,432,000 bytes).
 """
 
 from __future__ import annotations
 
 import argparse
-import re
 import shutil
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_SITE_BYTES = 786_432_000  # 750 MiB
+CLIENT_VRT_ROUTES = {"diff", "screens", "components", "platforms", "foundations"}
 
-ATTR_URL_RE = re.compile(r"""(?:href|src)=["']([^"']+)["']""")
-ORIGIN_ROOT_RE = re.compile(r"""(?:href|src)=["']/(?:vrt|assets|install\.sh)""")
+
+class _HtmlLinkCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ids: set[str] = set()
+        self.urls: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, val in attrs:
+            if val is None:
+                continue
+            lname = name.lower()
+            v = val.strip()
+            if not v:
+                continue
+            if lname == "id":
+                self.ids.add(v)
+            elif lname in ("href", "src"):
+                self.urls.append((lname, v))
+            elif lname in ("srcset", "imagesrcset"):
+                for cand in v.split(","):
+                    parts = cand.strip().split()
+                    if parts:
+                        self.urls.append((lname, parts[0]))
 
 
 def _copy_file(src: Path, dst: Path) -> None:
@@ -59,8 +82,35 @@ def _validate_installer(path: Path) -> None:
         raise ValueError(f"{path}: must start with #!/bin/sh")
 
 
+def measure_shell_overhead_bytes(review_dir: Path | None = None) -> int:
+    """Measure exact byte size of static shell assets + installer + optional latest metadata."""
+    total = 0
+    files: list[Path] = [
+        ROOT / "site" / "index.html",
+        ROOT / "docs" / "hero_workbench.png",
+        ROOT / "assets" / "brand" / "jchess_mark.svg",
+        ROOT / "site" / "vrt" / "index.html",
+    ]
+    inst = ROOT / "scripts" / "install.sh"
+    if inst.is_file():
+        files.append(inst)
+    for d in (ROOT / "site" / "assets", ROOT / "site" / "vrt" / "assets"):
+        if d.is_dir():
+            files.extend(p for p in d.rglob("*") if p.is_file() and not p.is_symlink())
+    if review_dir is not None:
+        for rel in ("api/catalog.json", "llms.txt"):
+            cand = review_dir / rel
+            if cand.is_file():
+                files.append(cand)
+    for f in files:
+        if f.is_file():
+            total += f.stat().st_size
+    return total
+
+
 def validate_assembled_site(site_dir: Path, *, max_site_bytes: int = MAX_SITE_BYTES) -> int:
-    """Verify no symlinks, no origin-root paths, valid local links, and total size <= budget."""
+    """Verify no symlinks, no origin-root paths, valid local links & fragments, and total size <= budget."""
+    site_root = site_dir.resolve()
     total_bytes = 0
     for p in site_dir.rglob("*"):
         if p.is_symlink():
@@ -71,25 +121,43 @@ def validate_assembled_site(site_dir: Path, *, max_site_bytes: int = MAX_SITE_BY
     if total_bytes > max_site_bytes:
         raise ValueError(f"assembled site ({total_bytes} bytes) exceeds budget ({max_site_bytes} bytes)")
 
-    for html_path in sorted(site_dir.rglob("*.html")):
-        text = html_path.read_text(encoding="utf-8")
-        if ORIGIN_ROOT_RE.search(text):
-            raise ValueError(f"origin-root /vrt or /assets link found in {html_path}")
-        for m in ATTR_URL_RE.finditer(text):
-            url = m.group(1).strip()
-            if not url or url.startswith(("#", "http://", "https://", "mailto:")):
+    html_files = sorted(site_dir.rglob("*.html"))
+    parsed_by_path: dict[Path, _HtmlLinkCollector] = {}
+    for hp in html_files:
+        parser = _HtmlLinkCollector()
+        parser.feed(hp.read_text(encoding="utf-8"))
+        parsed_by_path[hp.resolve()] = parser
+
+    for hp in html_files:
+        hp_res = hp.resolve()
+        parser = parsed_by_path[hp_res]
+        for attr, url in parser.urls:
+            if url.startswith(("http://", "https://", "mailto:", "data:")):
                 continue
-            clean = url.split("#", 1)[0].split("?", 1)[0]
-            if not clean:
-                continue
-            target = (html_path.parent / clean).resolve()
-            if not str(target).startswith(str(site_dir.resolve())):
-                raise ValueError(f"link escapes site root in {html_path}: {url}")
-            if target.is_dir():
-                if not (target / "index.html").is_file():
-                    raise ValueError(f"directory link missing index.html in {html_path}: {url}")
-            elif not target.is_file():
-                raise ValueError(f"broken local link in {html_path}: {url} -> {target}")
+            if url.startswith("/"):
+                raise ValueError(f"origin-root path not allowed in {hp} ({attr}={url!r})")
+            path_part, _, frag_part = url.partition("#")
+            clean_path = path_part.split("?", 1)[0]
+            frag_id = frag_part.split("?", 1)[0]
+
+            if not clean_path:
+                target_file = hp_res
+            else:
+                target = (hp_res.parent / clean_path).resolve()
+                if not target.is_relative_to(site_root):
+                    raise ValueError(f"link escapes site root in {hp}: {url}")
+                if target.is_dir():
+                    target_file = target / "index.html"
+                    if not target_file.is_file():
+                        raise ValueError(f"directory link missing index.html in {hp}: {url}")
+                elif target.is_file():
+                    target_file = target
+                else:
+                    raise ValueError(f"broken local link in {hp}: {url} -> {target}")
+
+            if frag_id and target_file in parsed_by_path:
+                if frag_id not in CLIENT_VRT_ROUTES and frag_id not in parsed_by_path[target_file].ids:
+                    raise ValueError(f"broken local fragment in {hp}: {url} (missing id={frag_id!r} in {target_file.name})")
 
     return total_bytes
 
@@ -147,12 +215,20 @@ def assemble_site(
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True, help="Output _site directory")
+    parser.add_argument("--out", type=Path, default=None, help="Output _site directory")
     parser.add_argument("--archive-dir", type=Path, default=None, help="Data-only VRT archive directory")
     parser.add_argument("--review-dir", type=Path, default=None, help="Optional ui-review-site dir for vrt/latest metadata")
     parser.add_argument("--require-installer", action="store_true")
+    parser.add_argument("--measure-overhead", action="store_true", help="Print measured static shell + latest overhead bytes and exit")
     parser.add_argument("--max-site-bytes", type=int, default=MAX_SITE_BYTES)
     args = parser.parse_args(argv[1:])
+
+    if args.measure_overhead:
+        print(measure_shell_overhead_bytes(args.review_dir))
+        return 0
+
+    if args.out is None:
+        parser.error("--out is required unless --measure-overhead is passed")
 
     total = assemble_site(
         args.out,

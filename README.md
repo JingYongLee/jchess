@@ -87,6 +87,8 @@ pkg/
 
 ## Development, Storybook, Packaging & Verification
 
+### Building from source
+
 Requires **Blood `0.0.28`** (pinned in [`workspace.blood`](workspace.blood)).
 
 ```bash

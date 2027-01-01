@@ -129,3 +129,17 @@ Active chroma `Cact = clamp(0.16·Ca, 0.022, 0.045)` at `Ha`: `active_surface = 
 ## Hit Targets (`Metrics.for_density`)
 - `PointerDensity.Touch`: `min_target_dp = 48.0`, `row_height_dp = 48.0`, `action_height_dp = 48.0`
 - `PointerDensity.Pointer`: `min_target_dp = 36.0`, `row_height_dp = 40.0`, `action_height_dp = 38.0`
+
+---
+
+## Web Surfaces (`/` Landing & `/vrt/` Portal)
+
+The static GitHub Pages site (`site/` → `_site/` via `scripts/assemble_pages.py`) mirrors the pinned Blood `0.0.28` chrome tokens in `pkg/ui_kit/src/tokens.blood`:
+
+- **Dark chrome:** Background `#0F1112`, Surface L1 `#171A1C`, Elevated `#202427`, Focus Ring `#34D399`, Control Border `#8A939E`.
+- **Light chrome:** Background `#F7F6F2`, Surface L1 `#FFFFFF`, Elevated `#EFEDE7`, Focus/Link `#065F46` (7.68:1 on white), Control Border `#78736A`.
+- **Primary accent:** Tournament Green `#047857` (white on green = 5.48:1); destructive fill `#DC2626`.
+- **Security & Performance invariants:**
+  - Strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; ...`) with zero inline `<script>`, `<style>`, or `on*=` handlers, zero external CDNs, and strictly relative `/jchess/` paths.
+  - Plain `#diff` and `#foundations` routes issue **zero PNG blob requests**; bounded `IntersectionObserver` thumbnails load only on gallery tabs (`#screens`, `#components`, `#platforms`).
+  - Amplified Canvas RGB comparison runs in chunked row bands yielding within ≤ 50 ms per frame and is explicitly labeled as a browser RGB estimate distinct from byte-hash equality and Python `perceptual_compare_png`.
