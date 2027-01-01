@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from html.parser import HTMLParser
@@ -29,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_SITE_BYTES = 786_432_000  # 750 MiB
 CLIENT_VRT_ROUTES = {"diff", "screens", "components", "platforms", "foundations"}
 ALLOWED_DOCS_DIRS = ("docs", "changelog", "docs-assets")
+CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)([^)'\"]+)\1\s*\)", re.IGNORECASE)
 
 
 class _HtmlLinkCollector(HTMLParser):
@@ -36,18 +38,31 @@ class _HtmlLinkCollector(HTMLParser):
         super().__init__()
         self.ids: set[str] = set()
         self.urls: list[tuple[str, str]] = []
+        self.csp_violations: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        ltag = tag.lower()
+        attr_map = {name.lower(): (val or "").strip() for name, val in attrs}
+        if ltag == "style":
+            self.csp_violations.append("inline <style> element not allowed")
+        elif ltag == "script" and not attr_map.get("src"):
+            self.csp_violations.append("inline <script> without src not allowed")
         for name, val in attrs:
+            lname = name.lower()
+            if lname == "style":
+                self.csp_violations.append(f"inline style= attribute on <{ltag}> not allowed")
+            elif lname.startswith("on"):
+                self.csp_violations.append(f"inline event handler {lname}= on <{ltag}> not allowed")
             if val is None:
                 continue
-            lname = name.lower()
             v = val.strip()
             if not v:
                 continue
             if lname == "id":
                 self.ids.add(v)
-            elif lname in ("href", "src"):
+            elif lname in ("href", "src", "poster"):
+                if v.lower().startswith("javascript:"):
+                    self.csp_violations.append(f"javascript: URL in {lname}= on <{ltag}> not allowed")
                 self.urls.append((lname, v))
             elif lname in ("srcset", "imagesrcset"):
                 for cand in v.split(","):
@@ -155,6 +170,8 @@ def validate_assembled_site(site_dir: Path, *, max_site_bytes: int = MAX_SITE_BY
     for hp in html_files:
         hp_res = hp.resolve()
         parser = parsed_by_path[hp_res]
+        if parser.csp_violations:
+            raise ValueError(f"CSP inline violation in {hp}: {parser.csp_violations[0]}")
         for attr, url in parser.urls:
             if url.startswith(("http://", "https://", "mailto:", "data:")):
                 continue
@@ -182,6 +199,23 @@ def validate_assembled_site(site_dir: Path, *, max_site_bytes: int = MAX_SITE_BY
             if frag_id and target_file in parsed_by_path:
                 if frag_id not in CLIENT_VRT_ROUTES and frag_id not in parsed_by_path[target_file].ids:
                     raise ValueError(f"broken local fragment in {hp}: {url} (missing id={frag_id!r} in {target_file.name})")
+
+    # Validate CSS url(...) references (font files, local images)
+    for cp in sorted(site_dir.rglob("*.css")):
+        cp_res = cp.resolve()
+        text = cp.read_text(encoding="utf-8")
+        for m in CSS_URL_RE.finditer(text):
+            raw_u = m.group(2).strip()
+            if not raw_u or raw_u.startswith(("http://", "https://", "data:")):
+                continue
+            if raw_u.startswith("/"):
+                raise ValueError(f"origin-root CSS url() not allowed in {cp}: {raw_u!r}")
+            clean_u = raw_u.split("#", 1)[0].split("?", 1)[0]
+            if not clean_u:
+                continue
+            target = (cp_res.parent / clean_u).resolve()
+            if not target.is_relative_to(site_root) or not target.is_file():
+                raise ValueError(f"broken CSS url() in {cp}: {raw_u!r} -> {target}")
 
     return total_bytes
 

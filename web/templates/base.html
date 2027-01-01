@@ -10,16 +10,23 @@
 {%- elif depth == 3 -%}{%- set root_rel = "../../../" -%}
 {%- elif depth == 4 -%}{%- set root_rel = "../../../../" -%}
 {%- endif -%}
+{%- set is_changelog = current_path is defined and current_path | truncate(length=10, end="") == "/changelog" -%}
+{%- set is_docs = current_path is defined and current_path | truncate(length=5, end="") == "/docs" -%}
 <!doctype html>
 <html lang="{{ lang | default(value='en') }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <script src="{{ root_rel }}assets/theme-init.js"></script>
   <title>{% block title %}{{ config.title }}{% endblock %}</title>
   <meta name="description" content="{% block description %}{{ config.description }}{% endblock %}">
   <link rel="icon" type="image/svg+xml" href="{{ root_rel }}assets/jchess_mark.svg">
+  <link rel="stylesheet" href="{{ root_rel }}assets/theme.css">
   <link rel="stylesheet" href="{{ root_rel }}docs-assets/docs.css">
+  <link rel="stylesheet" href="{{ root_rel }}docs-assets/giallo-theme.css">
+  <script src="{{ root_rel }}assets/theme-toggle.js" defer></script>
+  <script src="{{ root_rel }}docs-assets/docs.js" defer></script>
   <script src="{{ root_rel }}docs-assets/docs-search.js" defer></script>
 </head>
 <body data-root="{{ root_rel }}" data-lang="{{ lang | default(value='en') }}">
@@ -30,62 +37,84 @@
       <div class="brand-group">
         <a class="brand" href="{{ root_rel }}index.html">
           <img src="{{ root_rel }}assets/jchess_mark.svg" alt="" width="24" height="24">
-          <span>JChess</span>
+          <span>jchess</span>
         </a>
         <span class="crumb-sep" aria-hidden="true">/</span>
-        <span class="crumb-cur">Docs</span>
+        <span class="crumb-cur">{% if is_changelog %}Changelog{% else %}Docs{% endif %}</span>
       </div>
-      <nav class="nav" aria-label="Primary">
-        <a href="{{ root_rel }}docs/index.html"{% if current_path is defined and current_path | truncate(length=5, end="") == "/docs" %} aria-current="page" class="is-active"{% endif %}>Docs</a>
-        <a href="{{ root_rel }}changelog/index.html"{% if current_path is defined and current_path | truncate(length=10, end="") == "/changelog" %} aria-current="page" class="is-active"{% endif %}>Changelog</a>
-        <a href="{{ root_rel }}vrt/index.html">Design System &amp; VRT</a>
-        <a href="https://github.com/JingYongLee/jchess">GitHub</a>
-      </nav>
+      <div class="topbar-actions">
+        <button type="button" id="btn-open-search" class="search-trigger" aria-label="Search documentation">
+          <span>Search docs…</span>
+          <kbd class="kbd-hint">Ctrl K</kbd>
+        </button>
+        <nav class="nav" aria-label="Primary">
+          <a href="{{ root_rel }}docs/index.html"{% if is_docs %} aria-current="page" class="is-active"{% endif %}>Docs</a>
+          <a href="{{ root_rel }}changelog/index.html"{% if is_changelog %} aria-current="page" class="is-active"{% endif %}>Changelog</a>
+          <a href="{{ root_rel }}vrt/index.html">VRT Portal</a>
+          <a href="https://github.com/JingYongLee/jchess">GitHub</a>
+        </nav>
+        <button type="button" class="theme-toggle" data-theme-toggle aria-label="Switch to Porcelain Light">
+          <span class="theme-toggle-icon" aria-hidden="true">&#9728;</span>
+        </button>
+      </div>
     </div>
   </header>
 
-  <div class="container layout">
+  <div class="container layout{% block layout_class %}{% endblock %}">
     <aside class="sidebar" aria-label="Documentation navigation">
-      <div class="search-box">
-        <label class="sr-only" for="docs-search-input">Search documentation</label>
-        <input id="docs-search-input" type="search" placeholder="Search docs &amp; changelog…" autocomplete="off">
-        <div id="docs-search-results" class="search-results" aria-live="polite" hidden></div>
-      </div>
+      <details class="nav-drawer" open>
+        <summary class="nav-drawer-summary">Navigation</summary>
+        <div class="nav-drawer-body">
+          {% set docs_sec = get_section(path="docs/_index.md") %}
+          <div class="nav-group">
+            <p class="nav-heading"><a href="{{ root_rel }}docs/index.html">{{ docs_sec.title }}</a></p>
+            <ul class="nav-list">
+              {% for p in docs_sec.pages %}
+              <li>
+                <a href="{{ root_rel }}docs/{{ p.slug }}/index.html"{% if current_path == p.path %} aria-current="page" class="is-active"{% endif %}>{{ p.title }}</a>
+              </li>
+              {% endfor %}
+            </ul>
+          </div>
 
-      {% set docs_sec = get_section(path="docs/_index.md") %}
-      <div class="nav-group">
-        <p class="nav-heading"><a href="{{ root_rel }}docs/index.html">{{ docs_sec.title }}</a></p>
-        <ul class="nav-list">
-          {% for p in docs_sec.pages %}
-          <li>
-            <a href="{{ root_rel }}docs/{{ p.slug }}/index.html"{% if current_path == p.path %} aria-current="page" class="is-active"{% endif %}>{{ p.title }}</a>
-          </li>
-          {% endfor %}
-        </ul>
-      </div>
-
-      {% set cl_sec = get_section(path="changelog/_index.md") %}
-      <div class="nav-group">
-        <p class="nav-heading"><a href="{{ root_rel }}changelog/index.html">{{ cl_sec.title }}</a></p>
-        <ul class="nav-list">
-          {% for p in cl_sec.pages %}
-          <li>
-            <a href="{{ root_rel }}changelog/{{ p.slug }}/index.html"{% if current_path == p.path %} aria-current="page" class="is-active"{% endif %}>{{ p.title }}</a>
-          </li>
-          {% endfor %}
-        </ul>
-      </div>
+          {% set cl_sec = get_section(path="changelog/_index.md") %}
+          <div class="nav-group">
+            <p class="nav-heading"><a href="{{ root_rel }}changelog/index.html">{{ cl_sec.title }}</a></p>
+            <ul class="nav-list">
+              {% for p in cl_sec.pages %}
+              <li>
+                <a href="{{ root_rel }}changelog/{{ p.slug }}/index.html"{% if current_path == p.path %} aria-current="page" class="is-active"{% endif %}>{{ p.title }}</a>
+              </li>
+              {% endfor %}
+            </ul>
+          </div>
+        </div>
+      </details>
     </aside>
 
     <main id="main-content" class="content" tabindex="-1">
       {% block content %}{% endblock %}
     </main>
+
+    {% block toc_rail %}{% endblock %}
   </div>
+
+  <dialog id="docs-search-dialog" class="search-dialog" aria-modal="true" aria-labelledby="docs-search-title">
+    <div class="search-dlg-head">
+      <h2 id="docs-search-title" class="sr-only">Search documentation</h2>
+      <label class="sr-only" for="docs-search-input">Search documentation and changelog</label>
+      <input id="docs-search-input" type="search" placeholder="Search docs &amp; changelog…" autocomplete="off">
+      <button type="button" id="btn-close-search" class="btn-close-search" aria-label="Close search">Esc</button>
+    </div>
+    <div id="docs-search-results" class="search-results" aria-live="polite">
+      <p class="muted">Type to search guides and changelog entries.</p>
+    </div>
+  </dialog>
 
   <footer class="footer">
     <div class="container footer-inner">
       <p>
-        <strong>JChess</strong> · First-party code &amp; artwork: <a href="https://github.com/JingYongLee/jchess/blob/main/LICENSE">Apache-2.0</a>.
+        <strong>jchess</strong> · First-party code &amp; artwork: <a href="https://github.com/JingYongLee/jchess/blob/main/LICENSE">Apache-2.0</a>.
         Bundled GPL engines governed by <strong>GPL-3.0-or-later</strong>; see <a href="https://github.com/JingYongLee/jchess/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.
       </p>
       <p class="muted">

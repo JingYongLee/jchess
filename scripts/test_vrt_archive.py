@@ -428,6 +428,62 @@ class VrtArchiveTests(unittest.TestCase):
             self.assertFalse((arch / "pairs" / f"{pid12}.json").exists())
             self.assertTrue((arch / "pairs" / f"{pid23}.json").is_file())
 
+    def test_csp_inline_and_css_url_rejection_and_wcag_aa_tokens(self) -> None:
+        import re
+
+        import gen_design_site
+
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td) / "bad"
+            site_dir.mkdir()
+            for bad_html in (
+                "<script>alert(1)</script>",
+                "<style>body{color:red}</style>",
+                '<div style="color:red">x</div>',
+                '<button onclick="x()">x</button>',
+                '<a href="javascript:void(0)">x</a>',
+            ):
+                (site_dir / "index.html").write_text(f"<html><body>{bad_html}</body></html>", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    assemble_pages.validate_assembled_site(site_dir)
+
+            (site_dir / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+            (site_dir / "bad.css").write_text('@font-face{src:url("./missing.woff2")}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                assemble_pages.validate_assembled_site(site_dir)
+
+        root = Path(__file__).resolve().parents[1]
+        # Verify every Giallo token color meets WCAG 2.2 AA (>= 4.5:1)
+        giallo_css = (root / "web" / "static" / "docs-assets" / "giallo-theme.css").read_text(encoding="utf-8")
+        for line in giallo_css.splitlines():
+            m = re.search(r"(?<![a-z-])color:\s*(#[0-9a-fA-F]{6})", line)
+            if not m:
+                continue
+            fg = m.group(1)
+            if ':root:not([data-theme="light"])' in line:
+                ratio = gen_design_site.wcag_contrast(fg, "#14161B")
+                self.assertGreaterEqual(ratio, 4.5, f"Dark Giallo token {fg} failed AA on #14161B ({ratio}:1)")
+            elif ':root[data-theme="light"]' in line:
+                ratio = gen_design_site.wcag_contrast(fg, "#FFFFFF")
+                self.assertGreaterEqual(ratio, 4.5, f"Light Giallo token {fg} failed AA on #FFFFFF ({ratio}:1)")
+
+        # Verify Obsidian Ruby Dark & Porcelain Light core token pairs meet WCAG 2.2 AA
+        for fg, bg in (
+            ("#F3F4F6", "#0C0D10"),
+            ("#CBD5E1", "#0C0D10"),
+            ("#9CA3AF", "#0C0D10"),
+            ("#FFFFFF", "#E11D48"),
+            ("#FB7185", "#0C0D10"),
+            ("#FB7185", "#14161B"),
+            ("#FB7185", "#2E161E"),
+            ("#1C1B1A", "#F7F6F2"),
+            ("#5C5852", "#F7F6F2"),
+            ("#FFFFFF", "#BE123C"),
+            ("#9F1239", "#F7F6F2"),
+        ):
+            ratio = gen_design_site.wcag_contrast(fg, bg)
+            self.assertGreaterEqual(ratio, 4.5, f"Theme token {fg} on {bg} failed AA ({ratio}:1)")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,9 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".mp4": "video/mp4",
+  ".vtt": "text/vtt; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".sh": "text/plain; charset=utf-8",
 };
@@ -222,23 +225,47 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
     await send("Runtime.enable");
     await send("Log.enable");
 
-    // 1. Check Landing Page at 320px and 1280px
-    for (const [vw, vh] of [[320, 568], [1280, 900]]) {
+    // 1. Check Landing Page across responsive widths + Obsidian Ruby dark-first + Light toggle + hero fold
+    for (const [vw, vh] of [[320, 568], [390, 844], [768, 1024], [1024, 768], [1280, 900], [1440, 900], [1920, 1080]]) {
       await send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw < 640 });
       await send("Page.navigate", { url: `${baseUrl}/jchess/` });
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 300));
       const res = await evalJs(`(() => {
         const img = document.querySelector('.hero-stage img');
+        const stageRect = img ? img.getBoundingClientRect() : null;
         return {
           overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          theme: document.documentElement.getAttribute('data-theme'),
+          inlineStyles: document.querySelectorAll('[style]').length,
           w: img ? img.getAttribute('width') : null,
           h: img ? img.getAttribute('height') : null,
+          stageTop: stageRect ? stageRect.top : 9999,
           hasSkip: Boolean(document.querySelector('.skip-link')),
         };
       })()`);
       if (res.overflow > 1) throw new Error(`Landing overflow at ${vw}px: ${res.overflow}px`);
+      if (res.theme !== "dark") throw new Error(`Expected dark-first theme on cold load, got ${res.theme}`);
+      if (res.inlineStyles !== 0) throw new Error(`Found ${res.inlineStyles} inline [style] elements on landing`);
       if (res.w !== "1345" || res.h !== "668") throw new Error(`Unexpected hero dims: ${res.w}x${res.h}`);
       if (!res.hasSkip) throw new Error("Landing missing skip link");
+      if (vw === 1440 && res.stageTop > 420) {
+        throw new Error(`Hero stage pushed below fold at 1440x900: stageTop=${res.stageTop} > 420`);
+      }
+    }
+
+    // Verify theme toggle persists to localStorage and toggles cleanly back to dark
+    const toggleRes = await evalJs(`(() => {
+      const btn = document.querySelector('[data-theme-toggle]');
+      btn.click();
+      const afterLight = document.documentElement.getAttribute('data-theme');
+      const storedLight = localStorage.getItem('jchess.theme');
+      btn.click();
+      const afterDark = document.documentElement.getAttribute('data-theme');
+      localStorage.removeItem('jchess.theme');
+      return { afterLight, storedLight, afterDark };
+    })()`);
+    if (toggleRes.afterLight !== "light" || toggleRes.storedLight !== "light" || toggleRes.afterDark !== "dark") {
+      throw new Error(`Theme toggle failed: ${JSON.stringify(toggleRes)}`);
     }
 
     // 2. Check VRT Portal #diff — ZERO PNG blob requests + Visual vs Noise filtering!
@@ -308,19 +335,39 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
     }
 
     if (hasRealDocs) {
-      for (const [vw, vh] of [[320, 568], [1280, 900]]) {
-        await send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw < 640 });
-        await send("Page.navigate", { url: `${baseUrl}/jchess/docs/index.html` });
-        await new Promise((r) => setTimeout(r, 350));
-        const dRes = await evalJs(`(() => ({
-          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-          h1: (document.querySelector('h1') || {}).textContent || '',
-        }))()`);
-        if (dRes.overflow > 1) throw new Error(`Docs overflow at ${vw}px: ${dRes.overflow}px`);
-        if (!dRes.h1.includes("Documentation")) throw new Error(`Unexpected docs H1: ${dRes.h1}`);
+      const docRoutes = [
+        "/jchess/docs/index.html",
+        "/jchess/docs/install-and-build/index.html",
+        "/jchess/docs/engines-and-maia2/index.html",
+        "/jchess/docs/reports-broadcasts-ble/index.html",
+        "/jchess/changelog/index.html",
+        "/jchess/changelog/unreleased/index.html",
+      ];
+      for (const route of docRoutes) {
+        for (const [vw, vh] of [[320, 568], [390, 844], [768, 1024], [1280, 900], [1440, 900]]) {
+          await send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw < 640 });
+          await send("Page.navigate", { url: `${baseUrl}${route}` });
+          await new Promise((r) => setTimeout(r, 220));
+          const dRes = await evalJs(`(() => ({
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            inlineStyles: document.querySelectorAll('[style]').length,
+            crumb: (document.querySelector('.crumb-cur') || {}).textContent || '',
+          }))()`);
+          if (dRes.overflow > 1) throw new Error(`Docs overflow on ${route} at ${vw}px: ${dRes.overflow}px`);
+          if (dRes.inlineStyles !== 0) throw new Error(`Inline [style] found on ${route}: ${dRes.inlineStyles}`);
+          if (route.includes("/changelog/") && dRes.crumb.trim() !== "Changelog") {
+            throw new Error(`Expected Changelog breadcrumb on ${route}, got ${dRes.crumb}`);
+          }
+        }
       }
-      // Test live fuse_json search under strict CSP
+      // Test live fuse_json search dialog under strict CSP
+      await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+      await send("Page.navigate", { url: `${baseUrl}/jchess/docs/index.html` });
+      await new Promise((r) => setTimeout(r, 250));
       const searchHits = await evalJs(`(async () => {
+        document.getElementById('btn-open-search').click();
+        const dlg = document.getElementById('docs-search-dialog');
+        if (!dlg || !dlg.open) return -1;
         const inp = document.getElementById('docs-search-input');
         inp.value = 'Stockfish';
         inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -328,11 +375,6 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
         return document.querySelectorAll('#docs-search-results a').length;
       })()`);
       if (searchHits < 1) throw new Error(`Expected >= 1 docs search hit for Stockfish, got ${searchHits}`);
-
-      await send("Page.navigate", { url: `${baseUrl}/jchess/changelog/index.html` });
-      await new Promise((r) => setTimeout(r, 300));
-      const clH1 = await evalJs(`(document.querySelector('h1') || {}).textContent || ''`);
-      if (!clH1.includes("Changelog")) throw new Error(`Unexpected changelog H1: ${clH1}`);
     }
 
     if (errors.length > 0) throw new Error("Browser errors:\n" + errors.join("\n"));
