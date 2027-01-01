@@ -5,22 +5,24 @@ inputs:
     description: "Blood version (must match workspace.blood)"
     required: true
   sha256:
-    description: "Expected SHA-256 checksum for the platform tarball"
+    description: "Expected SHA-256 checksum for the platform archive (.tar.gz or .zip)"
     required: true
   platform:
-    description: "Target archive platform (linux-x86_64 or macos-arm64)"
+    description: "Target archive platform (linux-x86_64, macos-arm64, or windows-x86_64)"
     required: true
 
 runs:
   using: "composite"
   steps:
     - name: Cache compressed Blood release tarball
+      if: runner.os != 'Windows'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.blood-cache
         key: blood-tgz-${{ inputs.platform }}-${{ inputs.version }}-${{ inputs.sha256 }}
 
     - name: Cache fetched Blood packages
+      if: runner.os != 'Windows'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/blood/v1/pkgs
@@ -28,7 +30,24 @@ runs:
         restore-keys: |
           blood-pkgs-${{ inputs.platform }}-${{ inputs.version }}-
 
+    - name: Cache compressed Blood release zip (Windows)
+      if: runner.os == 'Windows'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.blood-cache
+        key: blood-zip-${{ inputs.platform }}-${{ inputs.version }}-${{ inputs.sha256 }}
+
+    - name: Cache fetched Blood packages (Windows)
+      if: runner.os == 'Windows'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/AppData/Local/blood/cache/v1/pkgs
+        key: blood-pkgs-${{ inputs.platform }}-${{ inputs.version }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-pkgs-${{ inputs.platform }}-${{ inputs.version }}-
+
     - name: Verify workspace.blood toolchain parity, verify tarball SHA-256 & install Blood
+      if: runner.os != 'Windows'
       shell: bash
       env:
         BLOOD_IN_VERSION: ${{ inputs.version }}
@@ -80,3 +99,69 @@ runs:
           exit 1
         fi
         echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+    - name: Verify workspace.blood toolchain parity, verify zip SHA-256 & install Blood (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_IN_VERSION: ${{ inputs.version }}
+        BLOOD_IN_SHA256: ${{ inputs.sha256 }}
+        BLOOD_IN_PLATFORM: ${{ inputs.platform }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $PSNativeCommandUseErrorActionPreference = $true
+        $wsMatch = Select-String -Path "workspace.blood" -Pattern '^\s*toolchain:\s*"([^"]+)"' | Select-Object -First 1
+        if (-not $wsMatch) {
+          throw "FAIL: could not parse toolchain version from workspace.blood"
+        }
+        $wsVer = $wsMatch.Matches[0].Groups[1].Value
+        if ($wsVer -ne $env:BLOOD_IN_VERSION) {
+          throw "FAIL: workflow BLOOD_VERSION ($($env:BLOOD_IN_VERSION)) != workspace.blood ($wsVer)"
+        }
+
+        $expectedSha = $env:BLOOD_IN_SHA256.ToLowerInvariant()
+        $cacheDir = Join-Path $env:USERPROFILE ".blood-cache"
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        $zipPath = Join-Path $cacheDir "blood-$($env:BLOOD_IN_VERSION)-$($env:BLOOD_IN_PLATFORM).zip"
+
+        if (Test-Path -LiteralPath $zipPath) {
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            Write-Warning "Cached Blood zip failed SHA-256 verification; re-downloading"
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+        }
+
+        if (-not (Test-Path -LiteralPath $zipPath)) {
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_IN_VERSION)/blood-$($env:BLOOD_IN_VERSION)-$($env:BLOOD_IN_PLATFORM).zip"
+          $tmpZip = Join-Path $env:RUNNER_TEMP ("blood-" + [Guid]::NewGuid().ToString("N") + ".zip")
+          try {
+            & curl.exe --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 300 -fsSL $url -o $tmpZip
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: curl.exe failed downloading $url (exit $LASTEXITCODE)"
+            }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tmpZip).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "FAIL: Blood zip SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            }
+            Move-Item -LiteralPath $tmpZip -Destination $zipPath -Force
+          } finally {
+            if (Test-Path -LiteralPath $tmpZip) {
+              Remove-Item -LiteralPath $tmpZip -Force
+            }
+          }
+        }
+
+        $installDir = Join-Path $env:USERPROFILE ".blood"
+        if (Test-Path -LiteralPath $installDir) {
+          Remove-Item -LiteralPath $installDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+        Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+
+        $bloodBin = Get-ChildItem -Path $installDir -Filter "blood.exe" -Recurse -File | Select-Object -First 1
+        if (-not $bloodBin) {
+          throw "FAIL: extracted Blood archive did not contain 'blood.exe' binary"
+        }
+        Add-Content -Path $env:GITHUB_PATH -Value $bloodBin.Directory.FullName -Encoding utf8
+        Write-Host "OK: installed Blood $($env:BLOOD_IN_VERSION) at $($bloodBin.FullName)"

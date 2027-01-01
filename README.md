@@ -13,7 +13,7 @@ A cross-platform chess analysis & play workbench written in **[Blood](https://gi
 | **Android (arm64-v8a)** | Thin Kotlin + NativeActivity (`pkg/app_android`) | 16 KiB-aligned `libjchess.so` + 5 bundled PIE UCI engines (`app-debug.apk` / `app-release-unsigned.apk`) |
 | **Linux Desktop (x86_64)** | Wayland/X11 + Vulkan (`pkg/app_desktop`) | Self-contained `jchess-linux-x86_64.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib`) |
 | **macOS Desktop (arm64)** | Native AppKit + Metal (`pkg/app_desktop`) | Native `jchess-macos-arm64.tar.gz` |
-| **iOS (arm64 / sim)** | Thin SwiftUI + `CAMetalLayer` (`pkg/app_ios` + `ios/`) | `libjchess_ios.a` (`JChess-AppStoreMit` & `JChess-SideloadFull` unsigned IPAs) |
+| **iOS (arm64 / sim)** | Thin SwiftUI + `CAMetalLayer` (`pkg/app_ios` + `ios/`) | `libjchess_ios.a` (`JChess-AppStoreMit` unsigned IPA; `JChess-SideloadFull` withheld until GPL iOS engines are packaged) |
 | **Interactive Storybook** | Native Blood Desktop (`pkg/app_storybook`) + 5-Section HTML Review Site (`vrt-out/review/`) | Live 1:1 native runner (`blood run pkg/app_storybook`) + CI `ui-review-site` artifact |
 
 ---
@@ -34,14 +34,14 @@ Availability is separated into **catalog eligibility**, **packaged binaries**, a
 
 | Engine | License | Android (Release APK) | iOS `AppStoreMit` | iOS `SideloadFull` | Desktop (Linux / macOS) | Notes |
 |---|---|---|---|---|---|---|
-| **Stockfish 19** | GPL-3.0-or-later | Bundled PIE (runtime verified) | Excluded (GPL) | Catalog/check-only (`build_ios_engines.py`) | External binary / `JCHESS_ENGINE_PATH` | `UCI_ShowWDL`, `UCI_Elo`, `Skill Level`, `eval`, Syzygy, `UCI_Chess960` |
-| **Patricia 5.1** | MIT | Bundled PIE | Catalog/check-only | Catalog/check-only | External binary | Aggressive High-EAS style, `Skill_Level` 1–21 |
-| **Berserk 14** | GPL-3.0-or-later | Bundled PIE | Excluded (GPL) | Catalog/check-only | External binary | `Contempt`, `Normalize`, `WDL` |
-| **PlentyChess 8** | GPL-3.0 | Bundled PIE | Excluded (GPL) | Excluded from `build_ios_engines.py` | External binary | Threat-input NNUE, `Minimal` UCI, Syzygy |
-| **Leela (Lc0)** | GPL-3.0-or-later | Bundled PIE + on-demand `~35 MB` net | Excluded (GPL) | Catalog/check-only | External binary + on-demand net | `VerboseMoveStats`, policy/visit arrows |
+| **Stockfish 19** | GPL-3.0-or-later | Bundled PIE (runtime verified) | Excluded (GPL) | Planned (not yet packaged for iOS) | External binary / `JCHESS_ENGINE_PATH` | `UCI_ShowWDL`, `UCI_Elo`, `Skill Level`, `eval`, Syzygy, `UCI_Chess960` |
+| **Patricia 5.1** | MIT | Bundled PIE | Packaged (`JChessPatricia.xcframework`; runtime wiring pending) | Planned (not yet released) | External binary | Aggressive High-EAS style, `Skill_Level` 1–21 |
+| **Berserk 14** | GPL-3.0-or-later | Bundled PIE | Excluded (GPL) | Planned (not yet packaged for iOS) | External binary | `Contempt`, `Normalize`, `WDL` |
+| **PlentyChess 8** | GPL-3.0 | Bundled PIE | Excluded (GPL) | Planned (not yet packaged for iOS; listed in `build_ios_engines.py`) | External binary | Threat-input NNUE, `Minimal` UCI, Syzygy |
+| **Leela (Lc0)** | GPL-3.0-or-later | Bundled PIE + on-demand `~35 MB` net | Excluded (GPL) | Planned (not yet packaged for iOS) | External binary + on-demand net | `VerboseMoveStats`, policy/visit arrows |
 | **Maia-2** | MIT | On-demand `~89 MiB` (`93,353,873` B) ONNX Runtime | Optional ONNX Runtime integration (`Maia2Service.swift`) | Optional ONNX Runtime integration (`Maia2Service.swift`) | On-demand `~89 MiB` ONNX via helper | `(elo_self, elo_oppo)` 1100–1900 prior, *Human Trap* badges |
 
-> **iOS local engine note:** `pkg/app_ios/src/app_ios.blood` currently initializes local UCI availability as unavailable until embedded engine frameworks are packaged (`release.yml` runs `build_ios_engines.py --check-only`). Desktop hosts locate external UCI engine binaries on `PATH` or via `JCHESS_ENGINE_PATH`.
+> **iOS local engine note:** `release.yml` currently builds and compliance-verifies `JChess-AppStoreMit` (`JChessPatricia.xcframework` + `onnxruntime.xcframework`) and withholds `JChess-SideloadFull` until GPL iOS engine frameworks are built. `pkg/app_ios/src/app_ios.blood` currently initializes local UCI availability as unavailable until iOS local UCI runtime plumbing lands. Desktop hosts locate external UCI engine binaries on `PATH` or via `JCHESS_ENGINE_PATH`.
 
 ---
 

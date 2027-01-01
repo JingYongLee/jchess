@@ -1,0 +1,94 @@
+name: Windows Spike 0 (CI Bootstrap)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: windows-spike0-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_WINDOWS_X64_SHA256: "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec"
+
+jobs:
+  windows-spike0:
+    name: Windows Spike 0 (Blood 0.0.30 + WARP Smoke)
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Configure Git LF line endings before checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Windows toolchain (VS DevShell + LLVM 21.1.8 + BLOOD_WIN_DIRECT_LLD)
+        uses: ./.github/actions/setup-windows-toolchain
+
+      - name: Install Blood toolchain (Windows x86_64, SHA-256 verified)
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+          sha256: ${{ env.BLOOD_WINDOWS_X64_SHA256 }}
+          platform: windows-x86_64
+
+      - name: Fetch Blood packages & run frozen check, lint, and dead-code gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood --version
+          clang --version
+          blood pkg fetch
+          blood check --frozen --all-errors
+          blood lint
+          $deadOut = (& blood lint --dead | Out-String)
+          Write-Host $deadOut
+          if ($deadOut -notmatch "(?m)^dead: none") {
+            throw "FAIL: dead Blood definitions detected (0 allowed)"
+          }
+
+      - name: Run pure Blood package tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood test pkg/chess pkg/storage pkg/masters pkg/openings pkg/i18n pkg/analysis
+
+      - name: Run ui_harness fakeshell smoke
+        shell: pwsh
+        env:
+          JCHESS_HARNESS_MODE: fakeshell
+          JCHESS_HARNESS_OUT: ${{ runner.temp }}\jchess-win-fakeshell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          blood run pkg/ui_harness
+
+      - name: Run pkg/app_desktop D3D12 WARP E2E smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ws = (Get-Location).Path
+          $smokeDir = Join-Path $env:RUNNER_TEMP "jchess-win-smoke"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          $env:BLOOD_UI_FORCE_WARP = "1"
+          $env:JCHESS_E2E_SMOKE = "1"
+          $env:JCHESS_ASSETS_DIR = Join-Path $ws "assets"
+          $env:JCHESS_OPENINGS_PATH = Join-Path $ws "assets\openings\names.tsv"
+          $env:JCHESS_DB_PATH = Join-Path $smokeDir "smoke.db"
+          $env:JCHESS_ENGINE_PATH = ""
+          blood run pkg/app_desktop

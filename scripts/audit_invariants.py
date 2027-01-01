@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import plistlib
 import re
 import subprocess
 import sys
@@ -387,6 +388,59 @@ def check_ios_parity() -> None:
         fail(f"native/patricia.json license must be 'MIT' (got {pat.get('license')!r})")
     else:
         print("OK: native/patricia.json declares verified MIT license")
+
+    ort = json.loads((ROOT / "native/onnxruntime_ios.json").read_text(encoding="utf-8"))
+    if ort.get("license") != "MIT":
+        fail(f"native/onnxruntime_ios.json license must be 'MIT' (got {ort.get('license')!r})")
+    else:
+        print("OK: native/onnxruntime_ios.json declares verified MIT license")
+
+    privacy_path = ROOT / "ios/PrivacyInfo.xcprivacy"
+    if not privacy_path.is_file():
+        fail("ios/PrivacyInfo.xcprivacy is missing")
+    else:
+        try:
+            privacy_plist = plistlib.loads(privacy_path.read_bytes())
+        except Exception as exc:
+            fail(f"ios/PrivacyInfo.xcprivacy is not valid plist XML: {exc}")
+        else:
+            if not isinstance(privacy_plist, dict):
+                fail("ios/PrivacyInfo.xcprivacy root must be a plist dict")
+            elif "PrivacyInfo.xcprivacy" not in proj:
+                fail("ios/project.yml must include PrivacyInfo.xcprivacy in app sources")
+            else:
+                print("OK: ios/PrivacyInfo.xcprivacy is valid XML and referenced in ios/project.yml")
+
+    # Ensure JChessAppBase and JChess-AppStoreMit reference zero GPL frameworks and zero codeSign: false
+    gpl_fws = ("JChessStockfish", "JChessBerserk", "JChessPlentyChess", "JChessLc0")
+    section_re = re.compile(
+        r"(?ms)^  (JChessAppBase|JChess-AppStoreMit):\n(.*?)(?=^  [A-Za-z0-9_-]+:|\n^[a-zA-Z]|\Z)"
+    )
+    checked_sections: list[str] = []
+    for match in section_re.finditer(proj):
+        sec_name, sec_body = match.group(1), match.group(2)
+        checked_sections.append(sec_name)
+        for gfw in gpl_fws:
+            if gfw in sec_body:
+                fail(f"ios/project.yml section {sec_name} must not reference GPL framework {gfw}")
+        if re.search(r"\bcodeSign\s*:\s*false\b", sec_body):
+            fail(f"ios/project.yml section {sec_name} must not set codeSign: false")
+    if set(checked_sections) != {"JChessAppBase", "JChess-AppStoreMit"}:
+        fail(f"ios/project.yml missing expected target sections (found {checked_sections})")
+    else:
+        print("OK: ios/project.yml JChessAppBase & JChess-AppStoreMit have zero GPL frameworks and zero codeSign: false")
+
+    # Shared assets/ must never bundle engine weights or ONNX models
+    forbidden_exts = (".nnue", ".nn", ".bin", ".pb.gz", ".onnx")
+    bad_assets = [
+        str(p.relative_to(ROOT))
+        for p in sorted((ROOT / "assets").rglob("*"))
+        if p.is_file() and p.name.lower().endswith(forbidden_exts)
+    ]
+    if bad_assets:
+        fail(f"Shared assets/ must not contain engine weight/model files: {bad_assets[:5]}")
+    else:
+        print("OK: shared assets/ contains zero .nnue/.nn/.bin/.pb.gz/.onnx files")
 
 
 def check_doc_catalog_sync() -> None:

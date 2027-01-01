@@ -1,0 +1,131 @@
+name: "Setup Windows Toolchain"
+description: "Configure Git LF, Visual Studio x64 DevShell, pinned LLVM 21.1.8, and BLOOD_WIN_DIRECT_LLD=1"
+inputs:
+  llvm_version:
+    description: "Pinned LLVM release version"
+    required: false
+    default: "21.1.8"
+  llvm_sha256:
+    description: "Expected SHA-256 checksum for clang+llvm-*-x86_64-pc-windows-msvc.tar.xz"
+    required: false
+    default: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Configure Git LF line endings & disable symlinks
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $PSNativeCommandUseErrorActionPreference = $true
+        git config --global core.autocrlf false
+        git config --global core.eol lf
+        git config --global core.symlinks false
+
+    - name: Enter Visual Studio Build Tools x64 DevShell
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $PSNativeCommandUseErrorActionPreference = $true
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (-not (Test-Path -LiteralPath $vswhere)) {
+          throw "FAIL: vswhere.exe not found at $vswhere"
+        }
+        $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($vsPath)) {
+          throw "FAIL: Visual Studio with VC.Tools.x86.x64 not found"
+        }
+        $devShellDll = Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+        if (-not (Test-Path -LiteralPath $devShellDll)) {
+          throw "FAIL: Microsoft.VisualStudio.DevShell.dll not found at $devShellDll"
+        }
+
+        $beforePath = @($env:PATH -split ";" | Where-Object { $_ })
+        Import-Module $devShellDll
+        Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+
+        $afterPath = @($env:PATH -split ";" | Where-Object { $_ })
+        $addedPath = $afterPath | Where-Object { $beforePath -notcontains $_ }
+        foreach ($entry in $addedPath) {
+          Add-Content -Path $env:GITHUB_PATH -Value $entry -Encoding utf8
+        }
+
+        foreach ($varName in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+          $val = [Environment]::GetEnvironmentVariable($varName, "Process")
+          if (-not [string]::IsNullOrWhiteSpace($val)) {
+            Add-Content -Path $env:GITHUB_ENV -Value "$varName=$val" -Encoding utf8
+          }
+        }
+        Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_WIN_DIRECT_LLD=1" -Encoding utf8
+        Write-Host "OK: Visual Studio x64 DevShell configured ($vsPath)"
+
+    - name: Cache pinned LLVM archive (Windows x64)
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.llvm-cache
+        key: llvm-win64-${{ inputs.llvm_version }}-${{ inputs.llvm_sha256 }}
+
+    - name: Download, verify SHA-256 & install pinned LLVM on PATH
+      shell: pwsh
+      env:
+        LLVM_IN_VERSION: ${{ inputs.llvm_version }}
+        LLVM_IN_SHA256: ${{ inputs.llvm_sha256 }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $PSNativeCommandUseErrorActionPreference = $true
+        $ver = $env:LLVM_IN_VERSION
+        $expectedSha = $env:LLVM_IN_SHA256.ToLowerInvariant()
+        $archiveName = "clang+llvm-$ver-x86_64-pc-windows-msvc.tar.xz"
+        $cacheDir = Join-Path $env:USERPROFILE ".llvm-cache"
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        $archivePath = Join-Path $cacheDir $archiveName
+
+        if (Test-Path -LiteralPath $archivePath) {
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            Write-Warning "Cached LLVM archive failed SHA-256 verification; re-downloading"
+            Remove-Item -LiteralPath $archivePath -Force
+          }
+        }
+
+        if (-not (Test-Path -LiteralPath $archivePath)) {
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$ver/$archiveName"
+          $tmpArchive = Join-Path $env:RUNNER_TEMP ("llvm-" + [Guid]::NewGuid().ToString("N") + ".tar.xz")
+          try {
+            & curl.exe --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 600 -fsSL $url -o $tmpArchive
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: curl.exe failed downloading $url (exit $LASTEXITCODE)"
+            }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -Path $tmpArchive).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "FAIL: LLVM archive SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            }
+            Move-Item -LiteralPath $tmpArchive -Destination $archivePath -Force
+          } finally {
+            if (Test-Path -LiteralPath $tmpArchive) {
+              Remove-Item -LiteralPath $tmpArchive -Force
+            }
+          }
+        }
+
+        $llvmRoot = Join-Path $env:USERPROFILE ".llvm-$ver"
+        if (Test-Path -LiteralPath $llvmRoot) {
+          Remove-Item -LiteralPath $llvmRoot -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+        & tar.exe -xf $archivePath -C $llvmRoot
+        if ($LASTEXITCODE -ne 0) {
+          throw "FAIL: tar.exe failed extracting $archivePath (exit $LASTEXITCODE)"
+        }
+
+        $clangExe = Get-ChildItem -Path $llvmRoot -Filter "clang.exe" -Recurse -File | Select-Object -First 1
+        if (-not $clangExe) {
+          throw "FAIL: extracted LLVM archive did not contain clang.exe"
+        }
+        $llvmBin = $clangExe.Directory.FullName
+        $lldLink = Join-Path $llvmBin "lld-link.exe"
+        if (-not (Test-Path -LiteralPath $lldLink)) {
+          throw "FAIL: extracted LLVM bin directory missing lld-link.exe ($llvmBin)"
+        }
+        Add-Content -Path $env:GITHUB_PATH -Value $llvmBin -Encoding utf8
+        Write-Host "OK: installed pinned LLVM $ver at $llvmBin"

@@ -180,6 +180,7 @@ def main(argv: list[str]) -> int:
             "-m",
             "unittest",
             "-v",
+            str(ROOT / "scripts/test_build_ios_engines.py"),
             str(ROOT / "scripts/test_gen_design_site.py"),
             str(ROOT / "scripts/test_vrt_archive.py"),
             str(ROOT / "scripts/test_install_scripts.py"),
