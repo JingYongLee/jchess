@@ -3569,6 +3569,13 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         let host_side_s = if parts.len() >= 2u64 { parts[1u64].clone() } else { "white" }
         let var_s = if parts.len() >= 3u64 { parts[2u64].clone() } else { "std" }
         let host_name = if parts.len() >= 4u64 && !parts[3u64].is_empty() { parts[3u64].clone() } else { "Host" }
+        let guest_is_white = host_side_s == "black"
+        if !s.stash_doc_for_play() {
+            s.ble_pending_challenge = .None
+            s.ble = BleSessionState.Idle
+            s.push_effect(HostEffect.BleCommand { cmd: "DISCONNECT" })
+            return
+        }
         if parts.len() >= 7u64 {
             let b_ms = try { std.text.parse_i64(parts[4u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 300_000i64 }
             let inc_ms = try { std.text.parse_i64(parts[5u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
@@ -3577,10 +3584,6 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
             s.play.tc = TimeControl { base_ms: b_ms, bonus_ms: inc_ms, bonus_mode: bm }
             s.play.custom_minutes = (b_ms / 60_000i64).to_u32()
             s.play.custom_bonus_sec = (inc_ms / 1000i64).to_u32()
-        }
-        let guest_is_white = host_side_s == "black"
-        if !s.stash_doc_for_play() {
-            return
         }
         s.play.opponent = PlayOpponent.BluetoothPeer
         s.play.human_side = if guest_is_white { chess.Side.White } else { chess.Side.Black }
@@ -5149,21 +5152,40 @@ priv fn BoardApp.restore_tree_cursor(mut s: BoardApp, cursor_path: str, cursor: 
     }
 }
 
+priv fn can_roundtrip_session_pgn(pgn: str) -> bool {
+    if pgn.len() > 2_097_152u64 {
+        return false
+    }
+    try {
+        let _ = parse_session_pgn(pgn)?
+        true
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => false
+    }
+}
+
 /// Stashes the user's durable analysis document before entering a transient broadcast board session.
 /// Captures the user's durable Analysis document once on Analysis -> Play entry (idempotent across rematches).
 pub fn BoardApp.stash_doc_for_play(mut s: BoardApp) -> bool {
     if s.play_stashed_doc.is_some() {
         return true
     }
-    if s.broadcast.is_active() {
+    if s.broadcast.is_active() || s.broadcast.stashed_doc.is_some() {
         s.detach_broadcast_session(true)
         if s.broadcast.stashed_doc.is_some() {
             // Broadcast stash failed to restore; keep it intact and abort Play entry.
             return false
         }
     }
+    if s.active_srs_card_id > 0i64 || s.srs_stashed_doc.is_some() {
+        s.detach_srs_drill(true)
+        if s.srs_stashed_doc.is_some() {
+            // Repertoire practice stash failed to restore; keep it intact and abort Play entry.
+            return false
+        }
+    }
     let pgn = export_session_pgn(s.tree, s.pgn_headers, "*")
-    if pgn.len() > 2_097_152u64 {
+    if !can_roundtrip_session_pgn(pgn) {
         s.banner = StatusBanner.ImportError
         return false
     }
@@ -5232,7 +5254,7 @@ pub fn BoardApp.stash_doc_for_broadcast(mut s: BoardApp) -> bool {
         return true
     }
     let pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-    if pgn.len() > 2_097_152u64 {
+    if !can_roundtrip_session_pgn(pgn) {
         s.banner = StatusBanner.ImportError
         return false
     }
@@ -5379,17 +5401,12 @@ priv fn extract_mainline_bc_telemetry(tree: chess.MoveTree) -> (i64, i64, Option
 /// and optionally restoring the user's stashed durable document.
 pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
     let was_active = s.broadcast.is_active() || s.broadcast.stashed_doc.is_some()
-    s.broadcast.session = BroadcastSession.Detached
-    s.broadcast.link = BroadcastLinkState.Idle
-    s.broadcast.stream_round_id = ""
-    s.broadcast.active_meta = .None
-    s.broadcast.last_clock_display_sec = -1i64
-    s.broadcast.session_epoch = s.broadcast.session_epoch + 1u64
     let stash = std.mem.replace(mut s.broadcast.stashed_doc, .None)
     if restore_stash && was_active {
         if move stash is .Some(doc) {
             if !doc.pgn.is_empty() {
                 if !s.import_session_pgn(doc.pgn.clone()) {
+                    // Atomic restore failure: keep broadcast session & stash intact (no detached orphan stash).
                     s.broadcast.stashed_doc = .Some(move doc)
                     s.banner = StatusBanner.ImportError
                     return
@@ -5398,6 +5415,12 @@ pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
                 s.tree = chess.MoveTree.startpos()
                 s.pgn_headers = Map.new<str, str>()
             }
+            s.broadcast.session = BroadcastSession.Detached
+            s.broadcast.link = BroadcastLinkState.Idle
+            s.broadcast.stream_round_id = ""
+            s.broadcast.active_meta = .None
+            s.broadcast.last_clock_display_sec = -1i64
+            s.broadcast.session_epoch = s.broadcast.session_epoch + 1u64
             s.restore_tree_cursor(doc.cursor_path, doc.cursor)
             s.active_tab = doc.active_tab
             s.desktop_top_tab = doc.desktop_top_tab
@@ -5405,8 +5428,15 @@ pub fn BoardApp.detach_broadcast_session(mut s: BoardApp, restore_stash: bool) {
             s.storage_dirty = doc.storage_dirty
             s.cursor_dirty = doc.cursor_dirty
             s.refresh_opening()
+            return
         }
     }
+    s.broadcast.session = BroadcastSession.Detached
+    s.broadcast.link = BroadcastLinkState.Idle
+    s.broadcast.stream_round_id = ""
+    s.broadcast.active_meta = .None
+    s.broadcast.last_clock_display_sec = -1i64
+    s.broadcast.session_epoch = s.broadcast.session_epoch + 1u64
 }
 
 /// Enters a transient broadcast board session (`LoadingBoard`), stashing the user's durable
@@ -5984,37 +6014,34 @@ pub fn BoardApp.sync_broadcast_cursor_mode(mut s: BoardApp) {
 
 /// Detaches an active Repertoire SRS drill, optionally restoring the user's stashed durable document.
 pub fn BoardApp.detach_srs_drill(mut s: BoardApp, restore: bool) {
-    s.active_srs_card_id = 0i64
-    s.active_srs_expected_uci = ""
-    s.active_srs_start_epd = ""
-    s.active_srs_feedback = ""
-    let restored_opt: Option<StashedDocument> = match s.srs_stashed_doc {
-        .Some(stashed) => .Some(StashedDocument {
-            pgn: stashed.pgn.clone(),
-            cursor: stashed.cursor,
-            cursor_path: stashed.cursor_path.clone(),
-            active_tab: stashed.active_tab,
-            desktop_top_tab: stashed.desktop_top_tab,
-            flipped: stashed.flipped,
-            storage_dirty: stashed.storage_dirty,
-            cursor_dirty: stashed.cursor_dirty,
-        }),
-        .None => .None,
-    }
-    s.srs_stashed_doc = .None
+    let restored_opt = std.mem.replace(mut s.srs_stashed_doc, .None)
     if restore {
-        if restored_opt is .Some(st) {
-            if s.import_session_pgn(st.pgn) {
+        if move restored_opt is .Some(st) {
+            if !st.pgn.is_empty() {
+                if !s.import_session_pgn(st.pgn.clone()) {
+                    s.srs_stashed_doc = .Some(move st)
+                    s.banner = StatusBanner.ImportError
+                    return
+                }
                 s.restore_tree_cursor(st.cursor_path, st.cursor)
             }
+            s.active_srs_card_id = 0i64
+            s.active_srs_expected_uci = ""
+            s.active_srs_start_epd = ""
+            s.active_srs_feedback = ""
             s.active_tab = st.active_tab
             s.desktop_top_tab = st.desktop_top_tab
             s.flipped = st.flipped
             s.storage_dirty = st.storage_dirty
             s.cursor_dirty = st.cursor_dirty
             s.on_position_changed()
+            return
         }
     }
+    s.active_srs_card_id = 0i64
+    s.active_srs_expected_uci = ""
+    s.active_srs_start_epd = ""
+    s.active_srs_feedback = ""
 }
 
 /// Plays a UCI move string (including exact 5th-character promotion piece) on the current position.
@@ -7763,6 +7790,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.live_uci_options.clear()
                     s.live_uci_options_engine_id = ""
                     s.live_local_caps_engine_id = ""
+                    let _ = s.analysis_inbox.advance_focus()
                 }
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
@@ -7797,6 +7825,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.clear_node_evals()
                 s.live_uci_options.clear()
                 s.live_uci_options_engine_id = ""
+                s.live_local_caps_engine_id = ""
+                let _ = s.analysis_inbox.advance_focus()
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
                 }
@@ -11026,6 +11056,16 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.player_handle_error = validate_player_handle("")
         },
         Msg.BleAcceptChallenge => {
+            if s.play_stashed_doc.is_none() {
+                let probe_pgn = export_session_pgn(s.tree, s.pgn_headers, "*")
+                if !can_roundtrip_session_pgn(probe_pgn) {
+                    s.ble_pending_challenge = .None
+                    s.ble = BleSessionState.Idle
+                    s.banner = StatusBanner.ImportError
+                    s.push_effect(HostEffect.BleCommand { cmd: "DECLINE" })
+                    return
+                }
+            }
             let hdl = s.safe_player_handle()
             s.push_effect(HostEffect.BleCommand { cmd: "ACCEPT:${hdl}" })
         },

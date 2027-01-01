@@ -5559,4 +5559,71 @@ test "mobile_active_engine_caps_preserves_negative_live_elo_without_published_op
     assert app.live_analysis.engine_name == "Lichess Cloud"
     assert !app.active_engine_caps().uci_elo
     assert !app.active_engine_caps().skill_level
+
+    // Switching engines MUST invalidate stale in-flight PVs from the old engine so old caps
+    // cannot be cached under the newly selected engine!
+    let stale_gen = app.analysis_inbox.focus_gen
+    app.update(Msg.SelectEngineIndex { idx: 2u64 }) // patricia
+    assert app.active_engine_id == "patricia"
+    let stale_pvs = Vec.new<engine.PvLine>()
+    stale_pvs.push(engine.PvLine {
+        depth: 10u32,
+        score: engine.Score.Cp { white_cp: 15i32 },
+        wdl: .None,
+        pv_uci: Vec.new<str>(),
+    })
+    assert !app.analysis_inbox.post_snapshot(engine.AnalysisSnapshot {
+        gen: stale_gen,
+        engine_name: "Berserk-Stale",
+        caps: engine.Capabilities { wdl: true, uci_elo: false, skill_level: false },
+        pvs: move stale_pvs,
+        lc0_stats: Vec.new<engine.Lc0MoveStat>(),
+        bestmove: .None,
+    })
+    assert app.live_local_caps_engine_id.is_empty()
+}
+
+test "repertoire_practice_into_play_and_leave_preserves_original_analysis" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    app.update(Msg.SetMoveCommentText {
+        node_id: e4_id,
+        value: "MY_ANALYSIS",
+        rev: 1u64,
+        anchor: 11u64,
+        caret: 11u64,
+    })
+    app.repertoire_cards.push(RepertoireCard {
+        id: 1i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "e2e4",
+        expected_san: "e4",
+        line_name: "Test",
+        for_white: true,
+        srs_level: 0u32,
+    })
+    app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    assert app.active_srs_card_id == 1i64
+    assert app.srs_stashed_doc.is_some()
+
+    // Enter Play directly from repertoire practice: Play stash MUST capture the original analysis, not the practice card!
+    app.update(Msg.PlaySelectOpponent { opp: PlayOpponent.Patricia })
+    app.update(Msg.PlayStartGame)
+    assert app.play.is_active()
+    assert app.srs_stashed_doc.is_none()
+    if app.play_stashed_doc is .Some(st) {
+        assert st.pgn.contains("MY_ANALYSIS")
+    } else {
+        assert false
+    }
+
+    // Leave Play -> original 5-node analysis + MY_ANALYSIS note MUST be restored!
+    app.update(Msg.RequestLeavePlayMode)
+    app.update(Msg.ConfirmProceed)
+    assert !app.play.is_active()
+    assert app.tree.nodes.len() == 5u64
+    let restored_e4 = app.tree.nodes[0u64].children[0u64]
+    assert app.tree.nodes[restored_e4].comment == "MY_ANALYSIS"
 }
