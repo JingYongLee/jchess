@@ -2,6 +2,8 @@
   "use strict";
 
   const SHA_RE = /^[0-9a-f]{64}$/;
+  const YIQ_THRESHOLD = 0.08;
+  const YIQ_MAX_DELTA = 35215.0 * YIQ_THRESHOLD * YIQ_THRESHOLD;
   const VALID_MODES = new Set(["two-up", "swipe", "onion", "diff", "blink"]);
   const VALID_SECTIONS = new Set(["diff", "screens", "components", "platforms", "foundations"]);
   const motionMq = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
@@ -10,12 +12,14 @@
   const state = {
     registry: null,
     manifestPromises: new Map(),
+    pairPromises: new Map(),
     compareGen: 0,
     canvasJobGen: 0,
+    scanRunning: false,
     verA: "",
     verB: "",
     section: "diff",
-    statusFilter: "changed",
+    statusFilter: "visual",
     groupFilter: "",
     search: "",
     rows: [],
@@ -48,6 +52,7 @@
     foundationsPanel: document.getElementById("foundations-panel"),
     resultsPanel: document.getElementById("results-panel"),
     resultsSummary: document.getElementById("results-summary"),
+    btnVerifyPerceptual: document.getElementById("btn-verify-perceptual"),
     resultsList: document.getElementById("results-list"),
     dialog: document.getElementById("diff-dialog"),
     dlgTitle: document.getElementById("dlg-title"),
@@ -128,6 +133,29 @@
     return p;
   }
 
+  function loadPairDiff(verA, verB) {
+    if (!verA || !verB || verA === verB) return Promise.resolve(null);
+    const pairs = state.registry && Array.isArray(state.registry.pairs) ? state.registry.pairs : [];
+    const fwd = verA + "__" + verB;
+    const rev = verB + "__" + verA;
+    let chosen = "";
+    if (pairs.indexOf(fwd) !== -1) chosen = fwd;
+    else if (pairs.indexOf(rev) !== -1) chosen = rev;
+    if (!chosen) return Promise.resolve(null);
+    if (state.pairPromises.has(chosen)) return state.pairPromises.get(chosen);
+    const p = fetchJson("./pairs/" + encodeURIComponent(chosen) + ".json").then(function (data) {
+      if (!data || data.schema_version !== 1 || typeof data.items !== "object" || !data.items) {
+        return null;
+      }
+      return data;
+    }).catch(function () {
+      state.pairPromises.delete(chosen);
+      return null;
+    });
+    state.pairPromises.set(chosen, p);
+    return p;
+  }
+
   function flattenManifest(mf) {
     const map = new Map();
     if (!mf || !mf.categories) return map;
@@ -140,12 +168,14 @@
         map.set(qkey, {
           key: qkey,
           category: cat,
+          platform: typeof item.platform === "string" ? item.platform : "",
           id: String(item.id || k),
           label: String(item.label || k),
           group: String(item.group || cat),
           width: Number(item.width || 0),
           height: Number(item.height || 0),
           sha256: item.sha256,
+          interior_sha256: (typeof item.interior_sha256 === "string" && SHA_RE.test(item.interior_sha256)) ? item.interior_sha256 : "",
           bytes: Number(item.bytes || 0),
         });
       });
@@ -153,9 +183,10 @@
     return map;
   }
 
-  function computeRows(mfA, mfB) {
+  function computeRows(mfA, mfB, pairDiff) {
     const mapA = flattenManifest(mfA);
     const mapB = flattenManifest(mfB);
+    const pairItems = pairDiff && pairDiff.items ? pairDiff.items : null;
     const keys = Array.from(new Set(Array.from(mapA.keys()).concat(Array.from(mapB.keys())))).sort();
     const out = [];
     for (let i = 0; i < keys.length; i++) {
@@ -163,17 +194,33 @@
       const a = mapA.get(key) || null;
       const b = mapB.get(key) || null;
       let status = "same";
-      if (a && !b) status = "removed";
-      else if (!a && b) status = "added";
-      else if (a && b && a.sha256 !== b.sha256) status = "changed";
+      let diffInfo = null;
+      if (a && !b) {
+        status = "removed";
+      } else if (!a && b) {
+        status = "added";
+      } else if (a && b && a.sha256 !== b.sha256) {
+        const pre = pairItems && pairItems[key] ? pairItems[key] : null;
+        if (pre && (pre.verdict === "visual" || pre.verdict === "subpixel" || pre.verdict === "chrome_only")) {
+          status = pre.verdict;
+          diffInfo = pre;
+        } else if (a.interior_sha256 && b.interior_sha256 && a.interior_sha256 === b.interior_sha256) {
+          status = "chrome_only";
+          diffInfo = { verdict: "chrome_only" };
+        } else {
+          status = "changed";
+        }
+      }
       const ref = b || a;
       out.push({
         key: key,
         category: ref.category,
+        platform: ref.platform || "",
         id: ref.id,
         label: ref.label,
         group: ref.group,
         status: status,
+        diffInfo: diffInfo,
         a: a,
         b: b,
       });
@@ -228,6 +275,42 @@
     state.groupFilter = el.selGroup.value;
   }
 
+  function matchesStatusFilter(row, statusFilter) {
+    if (statusFilter === "all") return true;
+    if (statusFilter === "visual") return row.status === "visual" || row.status === "changed";
+    if (statusFilter === "noise") return row.status === "subpixel" || row.status === "chrome_only";
+    return row.status === statusFilter;
+  }
+
+  function badgeMetaForRow(row) {
+    if (row.status === "visual") return { cls: "badge-visual", text: "visual" };
+    if (row.status === "changed") return { cls: "badge-changed", text: "byte diff" };
+    if (row.status === "subpixel") return { cls: "badge-noise", text: "subpixel" };
+    if (row.status === "chrome_only") return { cls: "badge-noise", text: "os chrome" };
+    if (row.status === "added") return { cls: "badge-added", text: "added" };
+    if (row.status === "removed") return { cls: "badge-removed", text: "removed" };
+    return { cls: "badge-same", text: "unchanged" };
+  }
+
+  function detailSuffixForRow(row) {
+    const info = row.diffInfo;
+    if (row.status === "visual") {
+      if (info && info.reason === "dim_mismatch") return " · Dimensions changed";
+      if (info && typeof info.visual_px === "number") {
+        const pct = Number(info.visual_pct || 0).toFixed(2);
+        return " · " + pct + "% visual (" + info.visual_px + " px)";
+      }
+      return " · visual change";
+    }
+    if (row.status === "chrome_only") return " · OS chrome only";
+    if (row.status === "subpixel") {
+      const aa = info && typeof info.aa_px === "number" ? info.aa_px : 0;
+      return " · 0 visual px (" + aa + " AA/subpixel)";
+    }
+    if (row.status === "changed") return " · unverified bytes";
+    return "";
+  }
+
   function renderList() {
     disconnectThumbObserver();
     if (state.section === "foundations") return;
@@ -238,24 +321,43 @@
 
     const filtered = state.rows.filter(function (r) {
       if (state.section !== "diff" && r.category !== state.section) return false;
-      if (state.section === "diff" && state.statusFilter !== "all" && r.status !== state.statusFilter) return false;
+      if (state.section === "diff" && !matchesStatusFilter(r, state.statusFilter)) return false;
       if (state.groupFilter && r.group !== state.groupFilter) return false;
       if (q && r.key.toLowerCase().indexOf(q) === -1 && r.label.toLowerCase().indexOf(q) === -1) return false;
       return true;
     });
     state.filteredRows = filtered;
 
-    const counts = { changed: 0, added: 0, removed: 0, same: 0 };
+    const counts = { visual: 0, changed: 0, subpixel: 0, chrome_only: 0, added: 0, removed: 0, same: 0 };
     state.rows.forEach(function (r) {
       if (state.section === "diff" || r.category === state.section) {
         counts[r.status] = (counts[r.status] || 0) + 1;
       }
     });
 
-    el.resultsSummary.textContent =
-      "Showing " + filtered.length + " items (" +
-      counts.changed + " changed, " + counts.added + " added, " +
-      counts.removed + " removed, " + counts.same + " unchanged bytes).";
+    const noiseTotal = counts.subpixel + counts.chrome_only;
+    const summaryParts = [
+      counts.visual + " visual",
+    ];
+    if (counts.changed > 0) summaryParts.push(counts.changed + " unverified");
+    if (noiseTotal > 0) {
+      summaryParts.push(
+        noiseTotal + " noise (" + counts.subpixel + " subpixel, " + counts.chrome_only + " OS chrome)"
+      );
+    }
+    summaryParts.push(counts.added + " added");
+    summaryParts.push(counts.removed + " removed");
+    summaryParts.push(counts.same + " unchanged");
+
+    el.resultsSummary.textContent = "Showing " + filtered.length + " items (" + summaryParts.join(", ") + ").";
+
+    if (state.section === "diff" && counts.changed > 0 && !state.scanRunning) {
+      el.btnVerifyPerceptual.hidden = false;
+      el.btnVerifyPerceptual.disabled = false;
+      el.btnVerifyPerceptual.textContent = "Verify " + counts.changed + " perceptually";
+    } else if (!state.scanRunning) {
+      el.btnVerifyPerceptual.hidden = true;
+    }
 
     el.resultsList.textContent = "";
     const frag = document.createDocumentFragment();
@@ -265,6 +367,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "item-card";
+      btn.dataset.status = row.status;
       btn.addEventListener("click", function () { openDialog(idx, true); });
 
       const top = document.createElement("div");
@@ -272,16 +375,17 @@
       const lbl = document.createElement("span");
       lbl.className = "item-label";
       lbl.textContent = row.label;
+      const bm = badgeMetaForRow(row);
       const badge = document.createElement("span");
-      badge.className = "badge badge-" + row.status;
-      badge.textContent = row.status === "same" ? "unchanged" : row.status;
+      badge.className = "badge " + bm.cls;
+      badge.textContent = bm.text;
       top.appendChild(lbl);
       top.appendChild(badge);
 
       const sub = document.createElement("div");
       sub.className = "item-sub";
       const ref = row.b || row.a;
-      sub.textContent = row.key + " · " + ref.width + "×" + ref.height;
+      sub.textContent = row.key + " · " + ref.width + "×" + ref.height + detailSuffixForRow(row);
 
       btn.appendChild(top);
       btn.appendChild(sub);
@@ -376,79 +480,302 @@
     });
   }
 
-  // Slice 5: Non-blocking row-band chunked Canvas RGB diff (yields <= 24 ms per frame, cancellable via canvasJobGen)
-  function runChunkedCanvasDiff(imgA, imgB, targetCanvas, jobGen) {
-    el.valDiffStats.textContent = "Computing browser Canvas RGB estimate…";
-    try {
-      const w = imgA.naturalWidth;
-      const h = imgA.naturalHeight;
-      if (!w || !h || w !== imgB.naturalWidth || h !== imgB.naturalHeight) {
-        el.valDiffStats.textContent = "Dimension mismatch (" + w + "×" + h + " vs " + imgB.naturalWidth + "×" + imgB.naturalHeight + ")";
-        return;
+  function interiorBounds(w, h, platform) {
+    const plat = String(platform || "").toLowerCase();
+    let x0 = 0;
+    let y0 = 0;
+    let x1 = w;
+    let y1 = h;
+    if (plat.indexOf("android") !== -1 || plat.indexOf("ios") !== -1) {
+      if (h >= w) {
+        y0 = Math.floor(h * 0.07);
+        y1 = Math.floor(h * 0.93);
+        x0 = Math.floor(w * 0.02);
+        x1 = Math.floor(w * 0.98);
+      } else {
+        y0 = Math.floor(h * 0.08);
+        y1 = Math.floor(h * 0.92);
+        x0 = Math.floor(w * 0.06);
+        x1 = Math.floor(w * 0.94);
       }
-      const cA = document.createElement("canvas");
-      const cB = document.createElement("canvas");
-      cA.width = cB.width = targetCanvas.width = w;
-      cA.height = cB.height = targetCanvas.height = h;
-      const ctxA = cA.getContext("2d", { willReadFrequently: true });
-      const ctxB = cB.getContext("2d", { willReadFrequently: true });
-      const ctxOut = targetCanvas.getContext("2d");
-      ctxA.drawImage(imgA, 0, 0);
-      ctxB.drawImage(imgB, 0, 0);
+    }
+    y0 = Math.max(0, y0);
+    y1 = Math.max(y0 + 1, Math.min(h, y1));
+    x0 = Math.max(0, x0);
+    x1 = Math.max(x0 + 1, Math.min(w, x1));
+    return { x0: x0, y0: y0, x1: x1, y1: y1 };
+  }
 
-      const BAND_ROWS = 64;
-      let y = 0;
-      let changed = 0;
-      let maxDelta = 0;
-      let absSum = 0;
-      const pixels = w * h;
+  function yiqDeltaRgba(d1, d2, p) {
+    const dr = d1[p] - d2[p];
+    const dg = d1[p + 1] - d2[p + 1];
+    const db = d1[p + 2] - d2[p + 2];
+    const y = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223;
+    const i = dr * 0.59597799 - dg * 0.27417610 - db * 0.32180189;
+    const q = dr * 0.21147017 - dg * 0.52261711 + db * 0.31114694;
+    return 0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q;
+  }
 
-      function step() {
-        if (jobGen !== state.canvasJobGen || !el.dialog.open) return;
-        const t0 = performance.now();
-        while (y < h) {
-          const bandH = Math.min(BAND_ROWS, h - y);
-          const dA = ctxA.getImageData(0, y, w, bandH).data;
-          const dB = ctxB.getImageData(0, y, w, bandH).data;
-          const out = ctxOut.createImageData(w, bandH);
-          const o = out.data;
-          for (let i = 0; i < dA.length; i += 4) {
-            const dr = Math.abs(dA[i] - dB[i]);
-            const dg = Math.abs(dA[i + 1] - dB[i + 1]);
-            const db = Math.abs(dA[i + 2] - dB[i + 2]);
-            const md = Math.max(dr, dg, db);
-            absSum += dr + dg + db;
-            if (md > maxDelta) maxDelta = md;
-            if (md > 2) {
-              changed++;
-              const amp = Math.min(255, 6 * md);
-              o[i] = Math.min(255, 80 + amp);
-              o[i + 1] = 20;
-              o[i + 2] = Math.min(255, 60 + amp);
-              o[i + 3] = 255;
-            } else {
-              o[i] = dB[i] >> 2;
-              o[i + 1] = dB[i + 1] >> 2;
-              o[i + 2] = dB[i + 2] >> 2;
-              o[i + 3] = 255;
+  function hasManySiblingsRgba(d, x1, y1, w, h) {
+    const xMin = Math.max(0, x1 - 1);
+    const yMin = Math.max(0, y1 - 1);
+    const xMax = Math.min(w - 1, x1 + 1);
+    const yMax = Math.min(h - 1, y1 + 1);
+    const pos = (y1 * w + x1) * 4;
+    const r0 = d[pos];
+    const g0 = d[pos + 1];
+    const b0 = d[pos + 2];
+    let zeroes = (x1 === xMin || x1 === xMax || y1 === yMin || y1 === yMax) ? 1 : 0;
+    for (let y = yMin; y <= yMax; y++) {
+      const rowBase = y * w * 4;
+      for (let x = xMin; x <= xMax; x++) {
+        if (x === x1 && y === y1) continue;
+        const p = rowBase + x * 4;
+        if (d[p] === r0 && d[p + 1] === g0 && d[p + 2] === b0) {
+          zeroes++;
+          if (zeroes > 2) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isAntialiasedRgba(d1, x1, y1, w, h, d2) {
+    const xMin = Math.max(0, x1 - 1);
+    const yMin = Math.max(0, y1 - 1);
+    const xMax = Math.min(w - 1, x1 + 1);
+    const yMax = Math.min(h - 1, y1 + 1);
+    const pos = (y1 * w + x1) * 4;
+    const r0 = d1[pos];
+    const g0 = d1[pos + 1];
+    const b0 = d1[pos + 2];
+    let zeroes = (x1 === xMin || x1 === xMax || y1 === yMin || y1 === yMax) ? 1 : 0;
+    let minY = 0;
+    let maxY = 0;
+    let minX = x1;
+    let minYy = y1;
+    let maxX = x1;
+    let maxYy = y1;
+    for (let y = yMin; y <= yMax; y++) {
+      const rowBase = y * w * 4;
+      for (let x = xMin; x <= xMax; x++) {
+        if (x === x1 && y === y1) continue;
+        const p = rowBase + x * 4;
+        const dr = d1[p] - r0;
+        const dg = d1[p + 1] - g0;
+        const db = d1[p + 2] - b0;
+        if (dr === 0 && dg === 0 && db === 0) {
+          zeroes++;
+          if (zeroes > 2) return false;
+          continue;
+        }
+        const yd = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223;
+        if (yd < minY) {
+          minY = yd;
+          minX = x;
+          minYy = y;
+        } else if (yd > maxY) {
+          maxY = yd;
+          maxX = x;
+          maxYy = y;
+        }
+      }
+    }
+    if (minY === 0 || maxY === 0) return false;
+    return (
+      (hasManySiblingsRgba(d1, minX, minYy, w, h) && hasManySiblingsRgba(d2, minX, minYy, w, h)) ||
+      (hasManySiblingsRgba(d1, maxX, maxYy, w, h) && hasManySiblingsRgba(d2, maxX, maxYy, w, h))
+    );
+  }
+
+  // Chunked YIQ (0.08) + 3x3 AA perceptual diff (yields <= 24 ms per frame, cancellable)
+  function runChunkedYiqDiff(imgA, imgB, platform, targetCanvas, isCancelled, onDone) {
+    const w = imgA.naturalWidth;
+    const h = imgA.naturalHeight;
+    if (!w || !h || w !== imgB.naturalWidth || h !== imgB.naturalHeight) {
+      onDone({ verdict: "visual", reason: "dim_mismatch", visual_px: 0, aa_px: 0, visual_pct: 0, max_yiq: 0 });
+      return;
+    }
+    const cA = document.createElement("canvas");
+    const cB = document.createElement("canvas");
+    cA.width = cB.width = w;
+    cA.height = cB.height = h;
+    const ctxA = cA.getContext("2d", { willReadFrequently: true });
+    const ctxB = cB.getContext("2d", { willReadFrequently: true });
+    ctxA.drawImage(imgA, 0, 0);
+    ctxB.drawImage(imgB, 0, 0);
+    const dA = ctxA.getImageData(0, 0, w, h).data;
+    const dB = ctxB.getImageData(0, 0, w, h).data;
+
+    let ctxOut = null;
+    let outImg = null;
+    let outData = null;
+    if (targetCanvas) {
+      targetCanvas.width = w;
+      targetCanvas.height = h;
+      ctxOut = targetCanvas.getContext("2d");
+      outImg = ctxOut.createImageData(w, h);
+      outData = outImg.data;
+    }
+
+    const bounds = interiorBounds(w, h, platform);
+    const totalInteriorPx = Math.max(1, (bounds.x1 - bounds.x0) * (bounds.y1 - bounds.y0));
+    const BAND_ROWS = 48;
+    let y = 0;
+    let visualPx = 0;
+    let aaPx = 0;
+    let maxYiq = 0;
+
+    function step() {
+      if (isCancelled()) return;
+      const t0 = performance.now();
+      while (y < h) {
+        const yEnd = Math.min(h, y + BAND_ROWS);
+        for (let row = y; row < yEnd; row++) {
+          const inY = row >= bounds.y0 && row < bounds.y1;
+          const rowBase = row * w * 4;
+          for (let x = 0; x < w; x++) {
+            const p = rowBase + x * 4;
+            const inInterior = inY && x >= bounds.x0 && x < bounds.x1;
+            const same = dA[p] === dB[p] && dA[p + 1] === dB[p + 1] && dA[p + 2] === dB[p + 2];
+            let cls = 0; // 0=unchanged, 1=aa/subpixel, 2=visual
+            if (!same && inInterior) {
+              const delta = yiqDeltaRgba(dA, dB, p);
+              if (delta > maxYiq) maxYiq = delta;
+              if (delta > YIQ_MAX_DELTA) {
+                if (isAntialiasedRgba(dA, x, row, w, h, dB) || isAntialiasedRgba(dB, x, row, w, h, dA)) {
+                  aaPx++;
+                  cls = 1;
+                } else {
+                  visualPx++;
+                  cls = 2;
+                }
+              } else {
+                aaPx++;
+                cls = 1;
+              }
+            }
+            if (outData) {
+              if (cls === 2) {
+                // Magenta = real visual diff
+                outData[p] = 225;
+                outData[p + 1] = 29;
+                outData[p + 2] = 72;
+                outData[p + 3] = 255;
+              } else if (cls === 1) {
+                // Amber/yellow = AA/subpixel noise
+                outData[p] = 245;
+                outData[p + 1] = 158;
+                outData[p + 2] = 11;
+                outData[p + 3] = 255;
+              } else {
+                // Dimmed grayscale = unchanged (or masked OS chrome)
+                const gray = ((dB[p] * 77 + dB[p + 1] * 150 + dB[p + 2] * 29) >> 8) >> 2;
+                outData[p] = gray;
+                outData[p + 1] = gray;
+                outData[p + 2] = gray;
+                outData[p + 3] = 255;
+              }
             }
           }
-          ctxOut.putImageData(out, 0, y);
-          y += bandH;
-          if (performance.now() - t0 >= 24) break;
         }
-        if (y < h) {
-          window.requestAnimationFrame(step);
-        } else {
-          const pct = ((100 * changed) / pixels).toFixed(4);
-          const mae = (absSum / (pixels * 3)).toFixed(3);
-          el.valDiffStats.textContent =
-            "Browser RGB estimate: " + changed + " px (" + pct + "%), max_delta=" + maxDelta + ", MAE=" + mae;
-        }
+        y = yEnd;
+        if (performance.now() - t0 >= 24) break;
       }
-      window.requestAnimationFrame(step);
+      if (y < h) {
+        window.requestAnimationFrame(step);
+      } else {
+        if (ctxOut && outImg) ctxOut.putImageData(outImg, 0, 0);
+        let verdict = "subpixel";
+        if (visualPx > 0) verdict = "visual";
+        else if (aaPx === 0) verdict = "chrome_only";
+        onDone({
+          verdict: verdict,
+          visual_px: visualPx,
+          aa_px: aaPx,
+          visual_pct: Number(((100 * visualPx) / totalInteriorPx).toFixed(4)),
+          max_yiq: Number(maxYiq.toFixed(2)),
+        });
+      }
+    }
+    window.requestAnimationFrame(step);
+  }
+
+  function runChunkedCanvasDiff(imgA, imgB, platform, targetCanvas, jobGen) {
+    el.valDiffStats.textContent = "Computing YIQ (0.08) + 3×3 AA perceptual diff…";
+    try {
+      runChunkedYiqDiff(
+        imgA,
+        imgB,
+        platform,
+        targetCanvas,
+        function () { return jobGen !== state.canvasJobGen || !el.dialog.open; },
+        function (res) {
+          if (jobGen !== state.canvasJobGen || !el.dialog.open) return;
+          if (res.reason === "dim_mismatch") {
+            el.valDiffStats.textContent =
+              "Dimension mismatch (" + imgA.naturalWidth + "×" + imgA.naturalHeight + " vs " +
+              imgB.naturalWidth + "×" + imgB.naturalHeight + ")";
+            return;
+          }
+          el.valDiffStats.textContent =
+            "Visual: " + res.visual_px + " px (" + res.visual_pct.toFixed(2) + "%) · AA/Subpixel: " +
+            res.aa_px + " px · YIQ (0.08)";
+        }
+      );
     } catch (_err) {
       el.valDiffStats.textContent = "Canvas readback unavailable in this browser context.";
+    }
+  }
+
+  async function runOptInPerceptualScan() {
+    if (state.scanRunning) return;
+    const scanGen = state.compareGen;
+    const targets = state.rows.filter(function (r) { return r.status === "changed" && r.a && r.b; });
+    if (targets.length === 0) return;
+
+    state.scanRunning = true;
+    el.btnVerifyPerceptual.hidden = false;
+    el.btnVerifyPerceptual.disabled = true;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (scanGen !== state.compareGen) return;
+        const row = targets[i];
+        el.btnVerifyPerceptual.textContent = "Verifying " + (i + 1) + " / " + targets.length + "…";
+        if (row.a.width !== row.b.width || row.a.height !== row.b.height) {
+          row.status = "visual";
+          row.diffInfo = { verdict: "visual", reason: "dim_mismatch" };
+          continue;
+        }
+        try {
+          const imgs = await Promise.all([
+            loadImageChecked(blobUrl(row.a.sha256), "", row.a.width, row.a.height),
+            loadImageChecked(blobUrl(row.b.sha256), "", row.b.width, row.b.height),
+          ]);
+          if (scanGen !== state.compareGen) return;
+          const res = await new Promise(function (resolve) {
+            runChunkedYiqDiff(
+              imgs[0],
+              imgs[1],
+              row.platform,
+              null,
+              function () { return scanGen !== state.compareGen; },
+              resolve
+            );
+          });
+          if (scanGen !== state.compareGen) return;
+          row.status = res.verdict;
+          row.diffInfo = res;
+        } catch (_err) {
+          // Leave row as unverified byte diff if image decode fails
+        }
+      }
+    } finally {
+      if (scanGen === state.compareGen) {
+        state.scanRunning = false;
+        renderList();
+      }
     }
   }
 
@@ -594,7 +921,7 @@
         if (state.ampCanvas) {
           const canvas = document.createElement("canvas");
           wrap.appendChild(canvas);
-          runChunkedCanvasDiff(imgA, imgB, canvas, jobGen);
+          runChunkedCanvasDiff(imgA, imgB, row.platform, canvas, jobGen);
         } else {
           el.valDiffStats.textContent = "CSS mix-blend-mode: difference (visual aid)";
           imgB.classList.add("overlay-diff");
@@ -654,6 +981,8 @@
 
   async function refreshComparison(deepOpenId) {
     const gen = ++state.compareGen;
+    state.scanRunning = false;
+    el.btnVerifyPerceptual.hidden = true;
     const reqA = state.verA;
     const reqB = state.verB;
     showBanner("", false);
@@ -661,11 +990,13 @@
     try {
       const pA = loadManifest(reqA);
       const pB = reqB === reqA ? pA : loadManifest(reqB);
-      const pair = await Promise.all([pA, pB]);
+      const pDiff = loadPairDiff(reqA, reqB);
+      const pair = await Promise.all([pA, pB, pDiff]);
       if (gen !== state.compareGen) return;
       const mfA = pair[0];
       const mfB = pair[1];
-      state.rows = computeRows(mfA, mfB);
+      const pairDiff = pair[2];
+      state.rows = computeRows(mfA, mfB, pairDiff);
       const covB = mfB && mfB.coverage ? mfB.coverage : { screens: 0, components: 0, platforms: {} };
       const platTotal = Object.values(covB.platforms || {}).reduce(function (acc, n) { return acc + Number(n || 0); }, 0);
       el.coverageBar.textContent =
@@ -788,6 +1119,7 @@
       renderList();
     });
     el.btnRetryLoad.addEventListener("click", function () { refreshComparison(""); });
+    el.btnVerifyPerceptual.addEventListener("click", runOptInPerceptualScan);
 
     el.btnClose.addEventListener("click", closeDialog);
     el.btnPrev.addEventListener("click", function () {

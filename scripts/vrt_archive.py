@@ -31,10 +31,13 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+YIQ_THRESHOLD = 0.08
+YIQ_MAX_DELTA = 35215.0 * YIQ_THRESHOLD * YIQ_THRESHOLD
 DEFAULT_MAX_MAIN = 8
 DEFAULT_MAX_RELEASES = 3
 DEFAULT_MAX_SITE_BYTES = 786_432_000  # 750 MiB
@@ -92,6 +95,253 @@ def is_valid_version_id(vid: str) -> bool:
     return bool(MAIN_ID_RE.match(vid) or REL_ID_RE.match(vid))
 
 
+def parse_pair_id(pair_id: str) -> tuple[str, str] | None:
+    parts = pair_id.split("__")
+    if len(parts) != 2:
+        return None
+    base_id, head_id = parts[0], parts[1]
+    if base_id == head_id or not is_valid_version_id(base_id) or not is_valid_version_id(head_id):
+        return None
+    return base_id, head_id
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def decode_png_rgb_bytes(data: bytes) -> tuple[int, int, bytes] | None:
+    """Stdlib-only PNG decoder returning (w, h, tightly packed RGB bytes) for 8-bit RGB/RGBA PNGs."""
+    if len(data) < 33 or not data.startswith(PNG_MAGIC):
+        return None
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    idat_parts: list[bytes] = []
+    while pos + 8 <= len(data):
+        clen, ctype = struct.unpack_from(">I4s", data, pos)
+        cdata = data[pos + 8 : pos + 8 + clen]
+        pos += 12 + clen
+        if ctype == b"IHDR" and clen >= 13:
+            w, h, bit_depth, color_type = struct.unpack_from(">IIBB", cdata, 0)
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if w <= 0 or h <= 0 or bit_depth != 8 or color_type not in (2, 6):
+        return None
+    bpp = 4 if color_type == 6 else 3
+    stride = w * bpp
+    try:
+        raw = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
+        return None
+    if len(raw) < h * (stride + 1):
+        return None
+    prev = bytearray(stride)
+    rgb = bytearray(w * h * 3)
+    src = 0
+    dst = 0
+    for _ in range(h):
+        ftype = raw[src]
+        src += 1
+        row = bytearray(raw[src : src + stride])
+        src += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                ul = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(left, up, ul)) & 0xFF
+        if bpp == 3:
+            rgb[dst : dst + stride] = row
+            dst += stride
+        else:
+            row_rgb_len = w * 3
+            rgb[dst : dst + row_rgb_len : 3] = row[0::4]
+            rgb[dst + 1 : dst + row_rgb_len : 3] = row[1::4]
+            rgb[dst + 2 : dst + row_rgb_len : 3] = row[2::4]
+            dst += row_rgb_len
+        prev = row
+    return (w, h, bytes(rgb))
+
+
+def interior_bounds(w: int, h: int, platform: str | None = None) -> tuple[int, int, int, int]:
+    """Return (x0, y0, x1, y1) masked interior bounds matching gen_design_site.inspect_app_interior."""
+    plat_l = (platform or "").lower()
+    if any(k in plat_l for k in ("android", "ios")):
+        if h >= w:
+            y0, y1 = int(h * 0.07), int(h * 0.93)
+            x0, x1 = int(w * 0.02), int(w * 0.98)
+        else:
+            y0, y1 = int(h * 0.08), int(h * 0.92)
+            x0, x1 = int(w * 0.06), int(w * 0.94)
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+    y0 = max(0, y0)
+    y1 = max(y0 + 1, min(h, y1))
+    x0 = max(0, x0)
+    x1 = max(x0 + 1, min(w, x1))
+    return x0, y0, x1, y1
+
+
+def compute_interior_sha256(w: int, h: int, rgb: bytes, platform: str | None = None) -> str:
+    """Compute a full-row (no subsampling) SHA-256 digest over the masked RGB interior."""
+    x0, y0, x1, y1 = interior_bounds(w, h, platform)
+    hasher = hashlib.sha256()
+    hasher.update(f"{x1 - x0}x{y1 - y0}\n".encode("ascii"))
+    row_stride = w * 3
+    x0_off = x0 * 3
+    x1_off = x1 * 3
+    mv = memoryview(rgb)
+    for y in range(y0, y1):
+        base = y * row_stride
+        hasher.update(mv[base + x0_off : base + x1_off])
+    return hasher.hexdigest()
+
+
+def _yiq_delta(r1: int, g1: int, b1: int, r2: int, g2: int, b2: int) -> float:
+    dr = r1 - r2
+    dg = g1 - g2
+    db = b1 - b2
+    y = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223
+    i = dr * 0.59597799 - dg * 0.27417610 - db * 0.32180189
+    q = dr * 0.21147017 - dg * 0.52261711 + db * 0.31114694
+    return 0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q
+
+
+def _has_many_siblings(rgb: bytes, x1: int, y1: int, w: int, h: int) -> bool:
+    x_min = max(0, x1 - 1)
+    y_min = max(0, y1 - 1)
+    x_max = min(w - 1, x1 + 1)
+    y_max = min(h - 1, y1 + 1)
+    pos = (y1 * w + x1) * 3
+    r0, g0, b0 = rgb[pos], rgb[pos + 1], rgb[pos + 2]
+    zeroes = 1 if (x1 == x_min or x1 == x_max or y1 == y_min or y1 == y_max) else 0
+    for y in range(y_min, y_max + 1):
+        row_base = y * w * 3
+        for x in range(x_min, x_max + 1):
+            if x == x1 and y == y1:
+                continue
+            p = row_base + x * 3
+            if rgb[p] == r0 and rgb[p + 1] == g0 and rgb[p + 2] == b0:
+                zeroes += 1
+                if zeroes > 2:
+                    return True
+    return False
+
+
+def _is_antialiased(rgb1: bytes, x1: int, y1: int, w: int, h: int, rgb2: bytes) -> bool:
+    x_min = max(0, x1 - 1)
+    y_min = max(0, y1 - 1)
+    x_max = min(w - 1, x1 + 1)
+    y_max = min(h - 1, y1 + 1)
+    pos = (y1 * w + x1) * 3
+    r0, g0, b0 = rgb1[pos], rgb1[pos + 1], rgb1[pos + 2]
+    zeroes = 1 if (x1 == x_min or x1 == x_max or y1 == y_min or y1 == y_max) else 0
+    min_y = 0.0
+    max_y = 0.0
+    min_x = x1
+    min_yy = y1
+    max_x = x1
+    max_yy = y1
+    for y in range(y_min, y_max + 1):
+        row_base = y * w * 3
+        for x in range(x_min, x_max + 1):
+            if x == x1 and y == y1:
+                continue
+            p = row_base + x * 3
+            dr = rgb1[p] - r0
+            dg = rgb1[p + 1] - g0
+            db = rgb1[p + 2] - b0
+            if dr == 0 and dg == 0 and db == 0:
+                zeroes += 1
+                if zeroes > 2:
+                    return False
+                continue
+            yd = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223
+            if yd < min_y:
+                min_y = yd
+                min_x = x
+                min_yy = y
+            elif yd > max_y:
+                max_y = yd
+                max_x = x
+                max_yy = y
+    if min_y == 0.0 or max_y == 0.0:
+        return False
+    return (
+        (_has_many_siblings(rgb1, min_x, min_yy, w, h) and _has_many_siblings(rgb2, min_x, min_yy, w, h))
+        or (_has_many_siblings(rgb1, max_x, max_yy, w, h) and _has_many_siblings(rgb2, max_x, max_yy, w, h))
+    )
+
+
+def perceptual_diff_rgb(
+    w: int,
+    h: int,
+    rgb1: bytes,
+    rgb2: bytes,
+    *,
+    platform: str | None = None,
+    threshold: float = YIQ_THRESHOLD,
+) -> dict[str, Any]:
+    """Run pixelmatch-style YIQ + 3x3 AA neighbor diff over the masked RGB interior."""
+    x0, y0, x1, y1 = interior_bounds(w, h, platform)
+    max_delta = 35215.0 * threshold * threshold
+    total_px = max(1, (x1 - x0) * (y1 - y0))
+    visual_px = 0
+    aa_px = 0
+    max_yiq = 0.0
+    row_stride = w * 3
+    x0_off = x0 * 3
+    x1_off = x1 * 3
+    mv1 = memoryview(rgb1)
+    mv2 = memoryview(rgb2)
+
+    for y in range(y0, y1):
+        base = y * row_stride
+        if mv1[base + x0_off : base + x1_off] == mv2[base + x0_off : base + x1_off]:
+            continue
+        for x in range(x0, x1):
+            p = base + x * 3
+            r1, g1, b1 = rgb1[p], rgb1[p + 1], rgb1[p + 2]
+            r2, g2, b2 = rgb2[p], rgb2[p + 1], rgb2[p + 2]
+            if r1 == r2 and g1 == g2 and b1 == b2:
+                continue
+            delta = _yiq_delta(r1, g1, b1, r2, g2, b2)
+            if delta > max_yiq:
+                max_yiq = delta
+            if delta > max_delta:
+                if _is_antialiased(rgb1, x, y, w, h, rgb2) or _is_antialiased(rgb2, x, y, w, h, rgb1):
+                    aa_px += 1
+                else:
+                    visual_px += 1
+            else:
+                aa_px += 1
+
+    return {
+        "verdict": "visual" if visual_px > 0 else "subpixel",
+        "visual_px": visual_px,
+        "aa_px": aa_px,
+        "visual_pct": round((100.0 * visual_px) / total_px, 4),
+        "max_yiq": round(max_yiq, 2),
+    }
+
+
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not path.is_file():
@@ -107,8 +357,8 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _ingest_png(src: Path, blobs_dir: Path) -> tuple[str, int, int, int]:
-    """Validate PNG, copy into content-addressed blobs_dir, return (sha256, w, h, nbytes)."""
+def _ingest_png(src: Path, blobs_dir: Path, *, platform: str | None = None) -> tuple[str, str, int, int, int]:
+    """Validate PNG, copy into content-addressed blobs_dir, return (sha256, interior_sha256, w, h, nbytes)."""
     if src.is_symlink() or not src.is_file():
         raise ValueError(f"PNG source is missing or symlink: {src}")
     data = src.read_bytes()
@@ -116,13 +366,15 @@ def _ingest_png(src: Path, blobs_dir: Path) -> tuple[str, int, int, int]:
         raise ValueError(f"PNG exceeds max size ({len(data)} > {MAX_PNG_BYTES}): {src}")
     w, h = read_png_dimensions(data)
     digest = sha256_bytes(data)
+    dec = decode_png_rgb_bytes(data)
+    interior_digest = compute_interior_sha256(dec[0], dec[1], dec[2], platform=platform) if dec is not None else digest
     dst = blobs_dir / f"{digest}.png"
     if not dst.exists():
         blobs_dir.mkdir(parents=True, exist_ok=True)
         tmp = blobs_dir / f".{digest}.tmp.{os.getpid()}"
         tmp.write_bytes(data)
         os.replace(tmp, dst)
-    return digest, w, h, len(data)
+    return digest, interior_digest, w, h, len(data)
 
 
 def ingest_ui_review_site(
@@ -184,7 +436,7 @@ def ingest_ui_review_site(
         png_path = (review_dir / "screens" / png_rel) if png_rel else (review_dir / "screens" / f"{sid}.png")
         if not png_path.is_file():
             png_path = review_dir / png_rel
-        digest, w, h, nbytes = _ingest_png(png_path, blobs_dir)
+        digest, interior_digest, w, h, nbytes = _ingest_png(png_path, blobs_dir)
         meta = screen_meta_by_id.get(sid, {})
         label = str(meta.get("label") or row.get("label") or sid)
         group = str(meta.get("group") or row.get("group") or "Screens")
@@ -196,6 +448,7 @@ def ingest_ui_review_site(
             "width": w,
             "height": h,
             "sha256": digest,
+            "interior_sha256": interior_digest,
             "bytes": nbytes,
         }
 
@@ -212,7 +465,7 @@ def ingest_ui_review_site(
         png_path = (review_dir / "components" / png_rel) if png_rel else (review_dir / "components" / f"{cid}.png")
         if not png_path.is_file():
             png_path = review_dir / png_rel
-        digest, w, h, nbytes = _ingest_png(png_path, blobs_dir)
+        digest, interior_digest, w, h, nbytes = _ingest_png(png_path, blobs_dir)
         meta = comp_meta_by_id.get(cid, {})
         label = str(meta.get("label") or row.get("label") or cid)
         group = str(meta.get("group") or row.get("group") or "Components")
@@ -224,6 +477,7 @@ def ingest_ui_review_site(
             "width": w,
             "height": h,
             "sha256": digest,
+            "interior_sha256": interior_digest,
             "bytes": nbytes,
         }
 
@@ -249,7 +503,7 @@ def ingest_ui_review_site(
                 png_path = review_dir / rel_path
                 if not png_path.is_file():
                     raise ValueError(f"missing platform golden PNG: {png_path}")
-                digest, w, h, nbytes = _ingest_png(png_path, blobs_dir)
+                digest, interior_digest, w, h, nbytes = _ingest_png(png_path, blobs_dir, platform=plat_name)
                 qkey = f"{plat_name}:{item_id}"
                 if qkey in platforms_out:
                     raise ValueError(f"duplicate platform golden key: {qkey}")
@@ -262,6 +516,7 @@ def ingest_ui_review_site(
                     "width": w,
                     "height": h,
                     "sha256": digest,
+                    "interior_sha256": interior_digest,
                     "bytes": nbytes,
                 }
                 count += 1
@@ -272,7 +527,7 @@ def ingest_ui_review_site(
     for gname in ("grid_wide.png", "grid_portrait.png"):
         gpath = review_dir / "screens" / gname
         if gpath.is_file():
-            digest, w, h, nbytes = _ingest_png(gpath, blobs_dir)
+            digest, _interior_digest, w, h, nbytes = _ingest_png(gpath, blobs_dir)
             grids_out[gname.removesuffix(".png")] = {
                 "sha256": digest,
                 "width": w,
@@ -366,6 +621,9 @@ def validate_manifest_and_blobs(manifest: dict[str, Any], blobs_dir: Path) -> se
             h = item.get("sha256")
             if not isinstance(h, str) or not SHA256_RE.match(h):
                 raise ValueError(f"invalid sha256 on {cat_name}:{k}")
+            ih = item.get("interior_sha256")
+            if ih is not None and (not isinstance(ih, str) or not SHA256_RE.match(ih)):
+                raise ValueError(f"invalid interior_sha256 on {cat_name}:{k}")
             referenced.add(h)
     grids = manifest.get("grids", {})
     if isinstance(grids, dict):
@@ -430,6 +688,109 @@ def _sort_versions(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
+def _flatten_manifest_items(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    cats = manifest.get("categories", {})
+    if not isinstance(cats, dict):
+        return out
+    for cat_name in ("screens", "components", "platforms"):
+        items = cats.get(cat_name, {})
+        if not isinstance(items, dict):
+            continue
+        for k, item in items.items():
+            if isinstance(item, dict):
+                out[f"{cat_name}:{k}"] = item
+    return out
+
+
+def compute_pair_diff(
+    base_id: str,
+    base_manifest: dict[str, Any],
+    head_id: str,
+    head_manifest: dict[str, Any],
+    blobs_dir: Path,
+) -> dict[str, Any]:
+    """Compute perceptual YIQ+AA diff metadata for items whose PNG sha256 differs between base and head."""
+    map_a = _flatten_manifest_items(base_manifest)
+    map_b = _flatten_manifest_items(head_manifest)
+    items_out: dict[str, dict[str, Any]] = {}
+    decoded_cache: dict[str, tuple[int, int, bytes] | None] = {}
+
+    def _get_decoded(sha: str) -> tuple[int, int, bytes] | None:
+        if sha not in decoded_cache:
+            bpath = blobs_dir / f"{sha}.png"
+            decoded_cache[sha] = decode_png_rgb_bytes(bpath.read_bytes()) if bpath.is_file() else None
+        return decoded_cache[sha]
+
+    for key in sorted(set(map_a.keys()) & set(map_b.keys())):
+        a = map_a[key]
+        b = map_b[key]
+        sha_a = str(a.get("sha256", ""))
+        sha_b = str(b.get("sha256", ""))
+        if not sha_a or not sha_b or sha_a == sha_b:
+            continue
+
+        int_a = a.get("interior_sha256")
+        int_b = b.get("interior_sha256")
+        if isinstance(int_a, str) and isinstance(int_b, str) and int_a == int_b:
+            items_out[key] = {"verdict": "chrome_only"}
+            continue
+
+        wa, ha = int(a.get("width", 0)), int(a.get("height", 0))
+        wb, hb = int(b.get("width", 0)), int(b.get("height", 0))
+        if wa != wb or ha != hb or wa <= 0 or ha <= 0:
+            items_out[key] = {"verdict": "visual", "reason": "dim_mismatch"}
+            continue
+
+        dec_a = _get_decoded(sha_a)
+        dec_b = _get_decoded(sha_b)
+        if dec_a is None or dec_b is None or dec_a[0] != dec_b[0] or dec_a[1] != dec_b[1]:
+            items_out[key] = {"verdict": "visual", "reason": "decode_mismatch"}
+            continue
+
+        plat = str(b.get("platform") or a.get("platform") or "") or None
+        if int_a is None or int_b is None:
+            # Backwards-compat: older manifest lacked interior_sha256; check exact interior match directly.
+            if compute_interior_sha256(dec_a[0], dec_a[1], dec_a[2], platform=plat) == compute_interior_sha256(
+                dec_b[0], dec_b[1], dec_b[2], platform=plat
+            ):
+                items_out[key] = {"verdict": "chrome_only"}
+                continue
+
+        items_out[key] = perceptual_diff_rgb(
+            dec_a[0],
+            dec_a[1],
+            dec_a[2],
+            dec_b[2],
+            platform=plat,
+            threshold=YIQ_THRESHOLD,
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "base": base_id,
+        "head": head_id,
+        "threshold": YIQ_THRESHOLD,
+        "items": items_out,
+    }
+
+
+def _load_existing_pair_bytes(pairs_dir: Path, valid_ids: set[str]) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    if not pairs_dir.is_dir():
+        return out
+    for p in sorted(pairs_dir.iterdir()):
+        if not p.is_file() or p.is_symlink() or p.suffix != ".json":
+            continue
+        parsed = parse_pair_id(p.stem)
+        if parsed is None:
+            continue
+        base_id, head_id = parsed
+        if base_id in valid_ids and head_id in valid_ids:
+            out[p.stem] = p.read_bytes()
+    return out
+
+
 def merge_and_prune_archive(
     archive_dir: Path,
     versions: list[dict[str, Any]],
@@ -469,10 +830,43 @@ def merge_and_prune_archive(
 
     blobs_dir = archive_dir / "blobs"
     blobs_dir.mkdir(parents=True, exist_ok=True)
+    pairs_dir = archive_dir / "pairs"
+
+    candidate_ids = {str(e["id"]) for e in main_pool + rel_pool}
+    pair_bytes_by_id = _load_existing_pair_bytes(pairs_dir, candidate_ids)
+
+    # Precompute adjacent-pair YIQ perceptual diffs for the newly ingested snapshot
+    # against its default base (immediately preceding main) and latest release if distinct.
+    if new_entry is not None and new_manifest is not None:
+        head_id = str(new_entry["id"])
+        if head_id in candidate_ids:
+            base_targets: list[str] = []
+            for m_entry in main_pool:
+                mid = str(m_entry["id"])
+                if mid != head_id:
+                    base_targets.append(mid)
+                    break
+            if rel_pool:
+                rid = str(rel_pool[0]["id"])
+                if rid != head_id and rid not in base_targets:
+                    base_targets.append(rid)
+            for base_id in base_targets:
+                pid = f"{base_id}__{head_id}"
+                pdiff = compute_pair_diff(base_id, all_manifests[base_id], head_id, all_manifests[head_id], blobs_dir)
+                pair_bytes_by_id[pid] = canonical_json_bytes(pdiff)
+
+    def _active_pairs(ids: set[str]) -> dict[str, bytes]:
+        active: dict[str, bytes] = {}
+        for pid, raw in pair_bytes_by_id.items():
+            parsed = parse_pair_id(pid)
+            if parsed is not None and parsed[0] in ids and parsed[1] in ids:
+                active[pid] = raw
+        return active
 
     def _compute_size(m_list: list[dict[str, Any]], r_list: list[dict[str, Any]], trimmed: list[str]) -> tuple[int, set[str]]:
         refs: set[str] = set()
         meta_bytes = 0
+        ids = {str(e["id"]) for e in m_list + r_list}
         for e in m_list + r_list:
             vid = str(e["id"])
             mf = all_manifests[vid]
@@ -484,6 +878,8 @@ def merge_and_prune_archive(
             if not bp.is_file():
                 raise ValueError(f"missing blob {h}.png during budget calculation")
             blob_bytes += bp.stat().st_size
+        active_pairs = _active_pairs(ids)
+        pairs_bytes = sum(len(raw) for raw in active_pairs.values())
         cand_reg = {
             "schema_version": SCHEMA_VERSION,
             "latest": {
@@ -499,10 +895,11 @@ def merge_and_prune_archive(
                 "total_site_bytes": max_site_bytes,
                 "trimmed_main_ids": trimmed,
             },
+            "pairs": sorted(active_pairs.keys()),
             "versions": _sort_versions(m_list + r_list),
         }
         reg_bytes = len(canonical_json_bytes(cand_reg))
-        return overhead_bytes + meta_bytes + blob_bytes + reg_bytes, refs
+        return overhead_bytes + meta_bytes + blob_bytes + pairs_bytes + reg_bytes, refs
 
     trimmed_main_ids: list[str] = []
     total_bytes, referenced_blobs = _compute_size(main_pool, rel_pool, trimmed_main_ids)
@@ -518,6 +915,7 @@ def merge_and_prune_archive(
 
     retained = _sort_versions(main_pool + rel_pool)
     retained_ids = {str(e["id"]) for e in retained}
+    retained_pairs = _active_pairs(retained_ids)
 
     # Write per-version manifests and remove pruned version dirs.
     v_root = archive_dir / "v"
@@ -533,6 +931,17 @@ def merge_and_prune_archive(
         mbytes = canonical_json_bytes(all_manifests[vid])
         e["manifest_sha256"] = sha256_bytes(mbytes)
         (vdir / "manifest.json").write_bytes(mbytes)
+
+    # Write retained pair diffs and prune orphaned pair files.
+    pairs_dir.mkdir(parents=True, exist_ok=True)
+    for pfile in list(pairs_dir.iterdir()):
+        if not pfile.is_file() or pfile.suffix != ".json" or pfile.stem not in retained_pairs:
+            if pfile.is_dir() and not pfile.is_symlink():
+                shutil.rmtree(pfile)
+            else:
+                pfile.unlink(missing_ok=True)
+    for pid, raw in sorted(retained_pairs.items()):
+        (pairs_dir / f"{pid}.json").write_bytes(raw)
 
     # GC unreferenced blobs.
     for bfile in list(blobs_dir.iterdir()):
@@ -557,6 +966,7 @@ def merge_and_prune_archive(
             "total_site_bytes": total_bytes,
             "trimmed_main_ids": trimmed_main_ids,
         },
+        "pairs": sorted(retained_pairs.keys()),
         "versions": retained,
     }
     (archive_dir / "versions.json").write_bytes(canonical_json_bytes(registry))
@@ -592,6 +1002,8 @@ def extract_safe_archive_zip(zip_bytes: bytes, dest_dir: Path) -> None:
             if norm == "versions.json":
                 allowed = True
             elif len(parts) == 3 and parts[0] == "v" and is_valid_version_id(parts[1]) and parts[2] == "manifest.json":
+                allowed = True
+            elif len(parts) == 2 and parts[0] == "pairs" and parts[1].endswith(".json") and parse_pair_id(parts[1][:-5]) is not None:
                 allowed = True
             elif len(parts) == 2 and parts[0] == "blobs" and parts[1].endswith(".png") and SHA256_RE.match(parts[1][:-4]):
                 allowed = True

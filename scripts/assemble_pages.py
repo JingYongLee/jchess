@@ -217,13 +217,21 @@ def assemble_site(
     _copy_file(ROOT / "site" / "vrt" / "index.html", out_dir / "vrt" / "index.html")
     _copy_dir_files(ROOT / "site" / "vrt" / "assets", out_dir / "vrt" / "assets")
 
-    # 4. Data-only VRT archive (versions.json, v/<id>/manifest.json, blobs/<sha256>.png)
+    # 4. Data-only VRT archive (versions.json, v/<id>/manifest.json, pairs/<a__b>.json, blobs/<sha256>.png)
     if archive_dir is not None:
         if not (archive_dir / "versions.json").is_file():
             raise ValueError(f"archive_dir missing versions.json: {archive_dir}")
         _copy_file(archive_dir / "versions.json", out_dir / "vrt" / "versions.json")
         if (archive_dir / "v").is_dir():
             _copy_dir_files(archive_dir / "v", out_dir / "vrt" / "v")
+        if (archive_dir / "pairs").is_dir():
+            for pfile in sorted((archive_dir / "pairs").iterdir()):
+                if pfile.is_symlink() or not pfile.is_file() or pfile.suffix != ".json":
+                    raise ValueError(f"invalid pair diff file in archive_dir/pairs: {pfile}")
+                pdata = json.loads(pfile.read_text(encoding="utf-8"))
+                if not isinstance(pdata, dict) or pdata.get("schema_version") != 1 or not isinstance(pdata.get("items"), dict):
+                    raise ValueError(f"invalid pair diff JSON schema in {pfile}")
+                _copy_file(pfile, out_dir / "vrt" / "pairs" / pfile.name)
         if (archive_dir / "blobs").is_dir():
             _copy_dir_files(archive_dir / "blobs", out_dir / "vrt" / "blobs")
 

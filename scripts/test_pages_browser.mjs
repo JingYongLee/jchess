@@ -65,7 +65,33 @@ import assemble_pages, vrt_archive, test_vrt_archive
 
 base = Path(${JSON.stringify(tmpDir)})
 r1 = test_vrt_archive._make_review_site(base / "r1", screen_rgb=(10, 20, 30))
-r2 = test_vrt_archive._make_review_site(base / "r2", screen_rgb=(40, 50, 60))
+r2 = test_vrt_archive._make_review_site(base / "r2", screen_rgb=(180, 40, 60))
+
+# Add a 1-LSB subpixel dither screen and an Android status-bar-only chrome_only platform golden
+for rdir, is_b in ((r1, False), (r2, True)):
+    dither_rgb = (21, 30, 40) if is_b else (20, 30, 40)
+    (rdir / "screens" / "002_dither.png").write_bytes(test_vrt_archive._make_png(32, 24, dither_rgb))
+    with (rdir / "screens" / "manifest.jsonl").open("a", encoding="utf-8") as mf_f:
+        mf_f.write(json.dumps({"id": "002_dither", "png": "002_dither.png"}) + "\\n")
+    aw, ah = 50, 100
+    px_and = bytearray([20, 22, 24] * (aw * ah))
+    if is_b:
+        for y in range(0, 5):
+            for x in range(0, aw):
+                p = (y * aw + x) * 3
+                px_and[p : p + 3] = bytes([255, 255, 255])
+    (rdir / "platforms" / "android-emulator").mkdir(parents=True, exist_ok=True)
+    (rdir / "platforms" / "android-emulator" / "01_status.png").write_bytes(
+        test_vrt_archive._make_png_pixels(aw, ah, bytes(px_and))
+    )
+    cat_path = rdir / "api" / "catalog.json"
+    cat = json.loads(cat_path.read_text(encoding="utf-8"))
+    cat["screens"].append({"id": "002_dither", "label": "Subpixel Dither", "group": "Core"})
+    cat["platform_goldens"]["android-emulator"] = [
+        {"name": "01_status", "label": "Android Status", "rel_path": "platforms/android-emulator/01_status.png"}
+    ]
+    cat_path.write_text(json.dumps(cat), encoding="utf-8")
+
 arch = base / "archive"
 e1, m1 = vrt_archive.ingest_ui_review_site(r1, arch, kind="main", commit="1"*40, captured_at="2027-01-01T01:00:00Z", run_id=1, run_attempt=1)
 vrt_archive.merge_and_prune_archive(arch, [], {}, e1, m1)
@@ -215,7 +241,7 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       if (!res.hasSkip) throw new Error("Landing missing skip link");
     }
 
-    // 2. Check VRT Portal #diff — ZERO PNG blob requests!
+    // 2. Check VRT Portal #diff — ZERO PNG blob requests + Visual vs Noise filtering!
     requests.length = 0;
     await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, deviceScaleFactor: 1, mobile: true });
     await send("Page.navigate", { url: `${baseUrl}/jchess/vrt/#diff` });
@@ -223,7 +249,31 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
     const blobReqs = requests.filter((u) => u.includes("/vrt/blobs/"));
     if (blobReqs.length !== 0) throw new Error(`Expected 0 blob PNG requests on unopened #diff, got ${blobReqs.length}`);
 
-    // 3. Open first changed item and verify dialog & [hidden] bounds at 320x568
+    const filterCheck = await evalJs(`(async () => {
+      const visualCards = Array.from(document.querySelectorAll('.item-card')).map(c => c.dataset.status);
+      const noisePill = document.querySelector('.pill[data-status="noise"]');
+      noisePill.click();
+      await new Promise(r => setTimeout(r, 100));
+      const noiseCards = Array.from(document.querySelectorAll('.item-card')).map(c => c.dataset.status);
+      const noiseText = document.getElementById('results-list').textContent || '';
+      const visualPill = document.querySelector('.pill[data-status="visual"]');
+      visualPill.click();
+      await new Promise(r => setTimeout(r, 100));
+      return { visualCards, noiseCards, hasOsChrome: noiseText.includes('OS chrome only') };
+    })()`);
+    if (filterCheck.visualCards.length !== 1 || filterCheck.visualCards[0] !== "visual") {
+      throw new Error(`Expected 1 visual card on default Visual filter, got ${JSON.stringify(filterCheck.visualCards)}`);
+    }
+    if (!filterCheck.noiseCards.includes("subpixel") || !filterCheck.noiseCards.includes("chrome_only")) {
+      throw new Error(`Expected subpixel + chrome_only under Noise filter, got ${JSON.stringify(filterCheck.noiseCards)}`);
+    }
+    if (!filterCheck.hasOsChrome) throw new Error("Expected 'OS chrome only' metadata in Noise view");
+    const blobReqsAfterNoise = requests.filter((u) => u.includes("/vrt/blobs/"));
+    if (blobReqsAfterNoise.length !== 0) {
+      throw new Error(`Expected 0 blob PNG requests after Noise filter toggle, got ${blobReqsAfterNoise.length}`);
+    }
+
+    // 3. Open first visual item, verify dialog & [hidden] bounds at 320x568, and verify YIQ (0.08) modal diff
     const dlgCheck = await evalJs(`(async () => {
       const card = document.querySelector('.item-card');
       if (!card) return { error: 'no item-card rendered' };
@@ -234,17 +284,28 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       const ctlSwipe = document.getElementById('ctl-swipe');
       const dRect = dlg.getBoundingClientRect();
       const sRect = stage.getBoundingClientRect();
+      document.querySelector('.mode-btn[data-mode="diff"]').click();
+      await new Promise(r => setTimeout(r, 150));
+      const chkAmp = document.getElementById('chk-amp');
+      chkAmp.checked = true;
+      chkAmp.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 400));
+      const diffStats = document.getElementById('val-diff-stats').textContent || '';
       return {
         open: dlg.open,
         swipeDisplay: getComputedStyle(ctlSwipe).display,
         stageTop: sRect.top,
         dlgBottom: dRect.bottom,
+        diffStats,
       };
     })()`);
     if (dlgCheck.error) throw new Error(dlgCheck.error);
     if (!dlgCheck.open) throw new Error("Dialog failed to open");
     if (dlgCheck.swipeDisplay !== "none") throw new Error(`Expected hidden ctl-swipe display:none, got ${dlgCheck.swipeDisplay}`);
     if (dlgCheck.stageTop >= dlgCheck.dlgBottom) throw new Error(`Stage clipped off dialog: top=${dlgCheck.stageTop} >= bottom=${dlgCheck.dlgBottom}`);
+    if (!dlgCheck.diffStats.includes("YIQ (0.08)") || !dlgCheck.diffStats.includes("Visual:")) {
+      throw new Error(`Expected YIQ (0.08) modal diff stats, got: ${dlgCheck.diffStats}`);
+    }
 
     if (hasRealDocs) {
       for (const [vw, vh] of [[320, 568], [1280, 900]]) {

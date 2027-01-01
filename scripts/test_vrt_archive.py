@@ -16,17 +16,24 @@ import assemble_pages
 import vrt_archive
 
 
-def _make_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+def _make_png_pixels(width: int, height: int, rgb_bytes: bytes) -> bytes:
     import zlib
 
     def _chunk(tag: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    r, g, b = rgb
-    row = bytes([0] + [r, g, b] * width)
-    raw = row * height
+    stride = width * 3
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        raw.extend(rgb_bytes[y * stride : (y + 1) * stride])
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, 6)) + _chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + _chunk(b"IEND", b"")
+
+
+def _make_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    r, g, b = rgb
+    return _make_png_pixels(width, height, bytes([r, g, b]) * (width * height))
 
 
 def _make_review_site(
@@ -275,6 +282,151 @@ class VrtArchiveTests(unittest.TestCase):
             filtered_idx = json.loads((site_out / "docs-assets" / "search_index.en.json").read_text(encoding="utf-8"))
             self.assertEqual(len(filtered_idx), 1)
             self.assertEqual(filtered_idx[0]["title"], "Install")
+
+    def test_perceptual_pair_diffs_classification_and_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            arch = base / "archive"
+
+            # Build 2 review sites with:
+            # - screens:000_opening -> localized high-contrast UI badge edit (visual)
+            # - screens:001_same -> identical PNG (omitted from pair diff)
+            # - screens:002_dither -> 1-LSB shift across interior (subpixel)
+            # - screens:003_dim -> dimension mismatch (visual, dim_mismatch)
+            # - platforms:android-emulator:01_status -> top 5% status-bar-only edit (chrome_only)
+            def _make_rich_review(root: Path, variant: str) -> Path:
+                (root / "screens").mkdir(parents=True, exist_ok=True)
+                (root / "components").mkdir(parents=True, exist_ok=True)
+                (root / "platforms" / "android-emulator").mkdir(parents=True, exist_ok=True)
+                (root / "api").mkdir(parents=True, exist_ok=True)
+
+                w, h = 40, 40
+                base_px = bytearray([30, 40, 50] * (w * h))
+                # 000_opening: localized 10x10 bright badge in variant B
+                px_open = bytearray(base_px)
+                if variant == "B":
+                    for y in range(15, 25):
+                        for x in range(15, 25):
+                            p = (y * w + x) * 3
+                            px_open[p : p + 3] = bytes([240, 60, 80])
+                (root / "screens" / "000_opening.png").write_bytes(_make_png_pixels(w, h, bytes(px_open)))
+
+                # 001_same: identical
+                (root / "screens" / "001_same.png").write_bytes(_make_png_pixels(w, h, bytes(base_px)))
+
+                # 002_dither: 1-LSB shift across interior
+                px_dither = bytearray([31, 40, 50] * (w * h)) if variant == "B" else bytearray(base_px)
+                (root / "screens" / "002_dither.png").write_bytes(_make_png_pixels(w, h, bytes(px_dither)))
+
+                # 003_dim: 40x40 vs 44x40
+                (root / "screens" / "003_dim.png").write_bytes(_make_png(44 if variant == "B" else 40, 40, (30, 40, 50)))
+
+                (root / "screens" / "manifest.jsonl").write_text(
+                    "\n".join(
+                        json.dumps({"id": sid, "png": f"{sid}.png"})
+                        for sid in ("000_opening", "001_same", "002_dither", "003_dim")
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                # Android portrait 50x100: top 5 rows (y=0..4 < 7% of 100) change in variant B -> chrome_only
+                aw, ah = 50, 100
+                px_and = bytearray([20, 22, 24] * (aw * ah))
+                if variant == "B":
+                    for y in range(0, 5):
+                        for x in range(0, aw):
+                            p = (y * aw + x) * 3
+                            px_and[p : p + 3] = bytes([255, 255, 255])
+                (root / "platforms" / "android-emulator" / "01_status.png").write_bytes(
+                    _make_png_pixels(aw, ah, bytes(px_and))
+                )
+
+                catalog = {
+                    "schema_version": 3,
+                    "renderer_env": {"backend": "test-gpu"},
+                    "screens": [
+                        {"id": "000_opening", "label": "Opening", "group": "Core"},
+                        {"id": "001_same", "label": "Same", "group": "Core"},
+                        {"id": "002_dither", "label": "Dither", "group": "Core"},
+                        {"id": "003_dim", "label": "Dim", "group": "Core"},
+                    ],
+                    "components": [],
+                    "platform_goldens": {
+                        "android-emulator": [
+                            {
+                                "name": "01_status",
+                                "label": "Android Status",
+                                "rel_path": "platforms/android-emulator/01_status.png",
+                            }
+                        ]
+                    },
+                }
+                (root / "api" / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+                (root / "llms.txt").write_text("JChess Design System\n", encoding="utf-8")
+                return root
+
+            r1 = _make_rich_review(base / "r1", "A")
+            r2 = _make_rich_review(base / "r2", "B")
+            r3 = _make_rich_review(base / "r3", "A")
+
+            e1, m1 = vrt_archive.ingest_ui_review_site(
+                r1, arch, kind="main", commit="1" * 40, captured_at="2027-01-01T01:00:00Z", run_id=1, run_attempt=1
+            )
+            self.assertIn("interior_sha256", m1["categories"]["screens"]["000_opening"])
+            self.assertIn("interior_sha256", m1["categories"]["platforms"]["android-emulator:01_status"])
+            vrt_archive.merge_and_prune_archive(arch, [], {}, e1, m1, max_main=2)
+
+            v, mf = vrt_archive.load_existing_archive(arch)
+            e2, m2 = vrt_archive.ingest_ui_review_site(
+                r2, arch, kind="main", commit="2" * 40, captured_at="2027-01-01T02:00:00Z", run_id=2, run_attempt=1
+            )
+            reg2 = vrt_archive.merge_and_prune_archive(arch, v, mf, e2, m2, max_main=2)
+            pid12 = f"main-{'1'*12}__main-{'2'*12}"
+            self.assertEqual(reg2["pairs"], [pid12])
+            pdiff = json.loads((arch / "pairs" / f"{pid12}.json").read_text(encoding="utf-8"))
+            items = pdiff["items"]
+
+            self.assertNotIn("screens:001_same", items)
+            self.assertEqual(items["screens:000_opening"]["verdict"], "visual")
+            self.assertGreater(items["screens:000_opening"]["visual_px"], 0)
+            self.assertEqual(items["screens:002_dither"]["verdict"], "subpixel")
+            self.assertEqual(items["screens:002_dither"]["visual_px"], 0)
+            self.assertEqual(items["screens:003_dim"]["verdict"], "visual")
+            self.assertEqual(items["screens:003_dim"]["reason"], "dim_mismatch")
+            self.assertEqual(items["platforms:android-emulator:01_status"]["verdict"], "chrome_only")
+
+            # Legacy manifest lacking interior_sha256 still validates and classifies chrome_only accurately
+            legacy_m1 = json.loads(json.dumps(m1))
+            del legacy_m1["categories"]["platforms"]["android-emulator:01_status"]["interior_sha256"]
+            vrt_archive.validate_manifest_and_blobs(legacy_m1, arch / "blobs")
+            legacy_pair = vrt_archive.compute_pair_diff(
+                "main-" + "1" * 12, legacy_m1, "main-" + "2" * 12, m2, arch / "blobs"
+            )
+            self.assertEqual(legacy_pair["items"]["platforms:android-emulator:01_status"]["verdict"], "chrome_only")
+
+            # Assemble copies & validates pairs/
+            docs_dist = base / "docs_dist"
+            (docs_dist / "docs").mkdir(parents=True)
+            (docs_dist / "changelog").mkdir(parents=True)
+            (docs_dist / "docs" / "index.html").write_text("<html><body><h1>Docs</h1></body></html>", encoding="utf-8")
+            (docs_dist / "changelog" / "index.html").write_text("<html><body><h1>Changelog</h1></body></html>", encoding="utf-8")
+            site_out = base / "_site"
+            assemble_pages.assemble_site(
+                site_out, archive_dir=arch, review_dir=r2, docs_dist=docs_dist, require_installer=True
+            )
+            self.assertTrue((site_out / "vrt" / "pairs" / f"{pid12}.json").is_file())
+
+            # Adding 3rd main with max_main=2 prunes main-111... and its orphaned pair file
+            v2, mf2 = vrt_archive.load_existing_archive(arch)
+            e3, m3 = vrt_archive.ingest_ui_review_site(
+                r3, arch, kind="main", commit="3" * 40, captured_at="2027-01-01T03:00:00Z", run_id=3, run_attempt=1
+            )
+            reg3 = vrt_archive.merge_and_prune_archive(arch, v2, mf2, e3, m3, max_main=2)
+            pid23 = f"main-{'2'*12}__main-{'3'*12}"
+            self.assertEqual(reg3["pairs"], [pid23])
+            self.assertFalse((arch / "pairs" / f"{pid12}.json").exists())
+            self.assertTrue((arch / "pairs" / f"{pid23}.json").is_file())
 
 
 if __name__ == "__main__":
