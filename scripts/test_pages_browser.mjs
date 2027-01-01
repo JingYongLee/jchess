@@ -277,13 +277,28 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
     if (errors.length > 0) throw new Error("Browser errors:\n" + errors.join("\n"));
     console.log("OK: Headless Chromium Pages, Docs/Changelog & VRT checks passed (0 CSP/JS errors, 0 PNGs on #diff, dialog bounds & search verified)");
   } finally {
+    try {
+      await send("Browser.close");
+    } catch {
+      // ignore if already closing
+    }
     ws.close();
     proc.kill("SIGTERM");
     await new Promise((r) => {
-      proc.once("exit", r);
-      setTimeout(r, 1000);
+      const killer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        r();
+      }, 800);
+      proc.once("exit", () => {
+        clearTimeout(killer);
+        r();
+      });
     });
-    fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // best-effort temp profile cleanup
+    }
   }
 }
 

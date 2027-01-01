@@ -741,7 +741,28 @@ def extract_safe_release_vrt_tar(tar_bytes: bytes, archive_dir: Path) -> tuple[d
     return entry, manifest
 
 
+class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Strip GitHub Authorization header when following 302 redirects to Azure Blob Storage."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not newurl.startswith("https://api.github.com/"):
+            new_req.remove_header("Authorization")
+            new_req.remove_header("X-github-api-version")
+            new_req.remove_header("Accept")
+        return new_req
+
+
 def _gh_api_get(url: str, token: str, *, accept: str = "application/vnd.github+json") -> bytes:
+    opener = urllib.request.build_opener(_StripAuthOnCrossHostRedirect())
     req = urllib.request.Request(
         url,
         headers={
@@ -754,7 +775,7 @@ def _gh_api_get(url: str, token: str, *, accept: str = "application/vnd.github+j
     last_err: Exception | None = None
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with opener.open(req, timeout=60) as resp:
                 return bytes(resp.read())
         except urllib.error.HTTPError as exc:
             if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
@@ -822,7 +843,6 @@ def restore_prior_checkpoint_github(
             zip_bytes = _gh_api_get(
                 f"https://api.github.com/repos/{repo}/actions/artifacts/{art_id}/zip",
                 token,
-                accept="application/octet-stream",
             )
             stage = dest_dir.parent / f".restore-stage-{os.getpid()}"
             if stage.exists():
