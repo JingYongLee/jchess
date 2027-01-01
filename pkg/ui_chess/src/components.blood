@@ -1503,24 +1503,38 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
     let bar_w = std.num.clamp((inner_w - 156.0).to_i64(), 56i64, 140i64).to_f32()
     v.col("rp_body", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         // Interactive "Retry Mistakes" drill card at top when active or just completed
+        let loc = s.active_locale()
         match s.retry_drill {
-            RetryDrillState.Active { km_indices, cur, hint_shown, solved, feedback } => {
+            RetryDrillState.Active { side_filter: _, km_indices, cur, hint_shown, solved, feedback } => {
                 let total_d = km_indices.len()
                 let step_d = cur + 1u64
+                let mover_opt = s.active_retry_mover()
+                let fb_txt = if !feedback.is_empty() { feedback } else { "Find a stronger move on the board." }
                 v.col("rd_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.metric_tile }) { mut v =>
                     v.row("rd_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                         v.row("rd_tl", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                            v.text("rd_t", "Retry Mistakes · ${step_d}/${total_d}", kit.text_side_active)
+                            v.text("rd_t", i18n.fmt_retry_step(loc, "${step_d}", "${total_d}"), kit.text_side_active)
                         }
-                        v.button_styled("rd_exit", "Exit", kit.tape_chip, Msg.ExitRetryDrill)
+                        v.button_styled("rd_exit", i18n.t_analysis(loc, i18n.AnalysisKey.RetryExit), kit.tape_chip, Msg.ExitRetryDrill)
                     }
-                    v.text("rd_fb", if !feedback.is_empty() { feedback } else { "Find a stronger move on the board." }, if solved { kit.move_text } else { kit.move_text_muted })
-                    v.row("rd_btns", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                    if !solved {
+                        if mover_opt is .Some(mv_side) {
+                            let turn_lbl = if mv_side == chess.Side.White {
+                                i18n.t_chess(loc, i18n.ChessKey.WhiteToMove)
+                            } else {
+                                i18n.t_chess(loc, i18n.ChessKey.BlackToMove)
+                            }
+                            v.text("rd_turn", turn_lbl, kit.text_primary)
+                        }
+                    }
+                    v.text_box("rd_fb", fb_txt, .Fill, .Hug, if solved { kit.move_text } else { kit.move_text_muted })
+                    v.describe_live_polite()
+                    v.row("rd_btns", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
                         if !solved {
-                            v.button_styled("rd_hint", if hint_shown { "Hint shown" } else { "Hint" }, kit.tape_chip, Msg.RetryDrillHint)
-                            v.button_styled("rd_best", "Show Best", kit.tape_chip, Msg.RetryDrillShowBest)
+                            v.button_styled("rd_hint", i18n.t_analysis(loc, i18n.AnalysisKey.RetryHint), if hint_shown { kit.tape_active } else { kit.tape_chip }, Msg.RetryDrillHint)
+                            v.button_styled("rd_best", i18n.t_analysis(loc, i18n.AnalysisKey.RetryShowBest), kit.tape_chip, Msg.RetryDrillShowBest)
                         } else {
-                            v.button_styled("rd_next", "Next →", kit.tape_active, Msg.RetryDrillNext)
+                            v.button_styled("rd_next", i18n.t_analysis(loc, i18n.AnalysisKey.RetryNext), kit.tape_active, Msg.RetryDrillNext)
                         }
                     }
                 }
@@ -1528,9 +1542,9 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             RetryDrillState.Complete { total } => {
                 v.row("rd_done", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0, align: .Center, style: kit.metric_tile }) { mut v =>
                     v.row("rd_dl", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        v.text("rd_dt", "✓ All ${total} mistakes reviewed!", kit.text_side_active)
+                        v.text("rd_dt", i18n.fmt_all_mistakes_reviewed(loc, "${total}"), kit.text_side_active)
                     }
-                    v.button_styled("rd_ok", "Done", kit.tape_chip, Msg.ExitRetryDrill)
+                    v.button_styled("rd_ok", i18n.t_common(loc, i18n.CommonKey.Done), kit.tape_chip, Msg.ExitRetryDrill)
                 }
             },
             RetryDrillState.Idle => {},
@@ -1619,17 +1633,25 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
             draw_phase_bar_row(mut v, kit, "ph_end", "Endgame", rev.white.endgame_moves, rev.black.endgame_moves, rev.white.endgame_accuracy_pct, rev.black.endgame_accuracy_pct, bar_w)
             draw_move_quality_table(mut v, kit, rev)
         } else if s.review_state is ReviewState.Running { queue, idx, .. } {
+            let loc = s.active_locale()
             let total = if queue.is_empty() { 1u64 } else { queue.len() }
-            let frac = idx.to_f32() / total.to_f32()
+            let frac = if s.review_engine_starting { 0.0f32 } else { idx.to_f32() / total.to_f32() }
+            let status_txt = if s.review_engine_starting {
+                i18n.t_analysis(loc, i18n.AnalysisKey.StartingEngine)
+            } else {
+                let disp_idx = std.num.min(idx + 1u64, total)
+                i18n.fmt_analyzing_pos(loc, "${disp_idx}", "${total}")
+            }
             v.row("rp_spin_r", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
-                draw_loading_spinner(mut v, pal, "rp_spn", s.reduced_motion)
-                v.text("rp_sp_t", "Analyzing position ${idx} of ${total}…", kit.text_primary)
+                draw_loading_spinner(mut v, pal, "rp_spn", s.reduced_motion, s.spinner_phase_ms)
+                v.text("rp_sp_t", status_txt, kit.text_primary)
             }
             draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
         } else if s.review_state is ReviewState.Interrupted { queue, idx, reason } {
+            let loc = s.active_locale()
             let total = if queue.is_empty() { 1u64 } else { queue.len() }
             let frac = idx.to_f32() / total.to_f32()
-            v.text_box("rp_int_t", "Review paused (${idx}/${total}) · ${reason}", .Fill, .Hug, kit.text_destructive_wrap)
+            v.text_box("rp_int_t", i18n.fmt_review_paused(loc, "${idx}", "${total}", reason), .Fill, .Hug, kit.text_destructive_wrap)
             draw_progress_bar(mut v, pal, "rp_pbar", frac, inner_w)
         } else if !s.has_any_local_uci_engine() {
             v.text_box("rp_empty", "Requires a local UCI engine. Add one in Settings → Engines to run Game Reports.", .Fill, .Hug, kit.text_muted_wrap)
@@ -1649,21 +1671,7 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                 _ => {
                     let is_done = s.review_state is ReviewState.Complete { .. }
                     v.button_styled("rp_run", if is_done { "Reanalyze" } else { "Analyze Game" }, kit.tape_active, Msg.RunGameReview)
-                    if s.retry_drill.is_active() {
-            // Keep Retry Drill focused: hide underlying report accuracy, sparkline, and Best: answers.
-        } else if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
-                        let mistake_cnt = 0u64
-                        for km in rev.key_moments {
-                            if km.bucket == analysis.ReviewBucket.Mistake
-                                || km.bucket == analysis.ReviewBucket.Miss
-                                || km.bucket == analysis.ReviewBucket.Blunder
-                            {
-                                mistake_cnt = mistake_cnt + 1u64
-                            }
-                        }
-                        if mistake_cnt > 0u64 && !s.retry_drill.is_active() {
-                            v.button_styled("rp_retry", "Retry (${mistake_cnt})", kit.tape_chip, Msg.StartRetryDrill)
-                        }
+                    if s.review_state is ReviewState.Complete { summary: rev, active_key_moment, .. } {
                         if !rev.key_moments.is_empty() {
                             let cur_k = active_key_moment + 1u64
                             draw_icon_btn(mut v, kit, s.icon_atlas, "km_p", IconId.ChevronLeft, 28.0, 26.0, 14.0, kit.tape_chip, "Previous key moment", "<", true, Msg.PrevKeyMoment)
@@ -1672,6 +1680,29 @@ pub fn draw_report_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Boa
                         }
                     }
                 },
+            }
+        }
+        // Dedicated one-tap Retry Mistakes side-scope row (emphasizes identified player's side when nonempty, else Both)
+        if !s.retry_drill.is_active() {
+            let (all_cnt, w_cnt, b_cnt) = s.retry_mistake_counts()
+            if all_cnt > 0u64 {
+                let rec_side = match s.review_player_side {
+                    .Some(chess.Side.White) => if w_cnt > 0u64 { RetrySideFilter.White } else { RetrySideFilter.Both },
+                    .Some(chess.Side.Black) => if b_cnt > 0u64 { RetrySideFilter.Black } else { RetrySideFilter.Both },
+                    .None => RetrySideFilter.Both,
+                }
+                v.row("rp_retry_row", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.text("rp_retry_lbl", i18n.t_analysis(loc, i18n.AnalysisKey.RetryMistakes), kit.text_side_muted)
+                    if w_cnt > 0u64 && b_cnt > 0u64 {
+                        v.button_styled("rp_retry", i18n.fmt_retry_both(loc, "${all_cnt}"), if rec_side == RetrySideFilter.Both { kit.tape_active } else { kit.tape_chip }, Msg.StartRetryDrillFiltered { side: RetrySideFilter.Both })
+                    }
+                    if w_cnt > 0u64 {
+                        v.button_styled("rp_retry_w", i18n.fmt_retry_white(loc, "${w_cnt}"), if rec_side == RetrySideFilter.White || b_cnt == 0u64 { kit.tape_active } else { kit.tape_chip }, Msg.StartRetryDrillFiltered { side: RetrySideFilter.White })
+                    }
+                    if b_cnt > 0u64 {
+                        v.button_styled("rp_retry_b", i18n.fmt_retry_black(loc, "${b_cnt}"), if rec_side == RetrySideFilter.Black || w_cnt == 0u64 { kit.tape_active } else { kit.tape_chip }, Msg.StartRetryDrillFiltered { side: RetrySideFilter.Black })
+                    }
+                }
             }
         }
         }
@@ -2167,8 +2198,8 @@ pub fn draw_masters_content(mut v: ui.View<Msg>, kit: UiKit, pal: Palette, s: Bo
 }
 
 /// Shared 18dp partial-arc loading spinner (delegated to `ui_kit.loading_spinner`).
-pub fn draw_loading_spinner(mut v: ui.View<Msg>, pal: Palette, id: str, reduced_motion: bool) {
-    ui_kit.loading_spinner(mut v, pal.to_ui_tokens(), id, reduced_motion)
+pub fn draw_loading_spinner(mut v: ui.View<Msg>, pal: Palette, id: str, reduced_motion: bool, phase_ms: u32) {
+    ui_kit.loading_spinner(mut v, pal.to_ui_tokens(), id, reduced_motion, phase_ms)
 }
 
 /// Slim determinate 5dp rounded progress bar (delegated to `ui_kit.progress_bar`).

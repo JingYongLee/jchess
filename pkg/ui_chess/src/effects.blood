@@ -212,10 +212,71 @@ pub enum ReviewState {
     Complete { summary: analysis.GameReviewSummary, active_key_moment: u64, reviewed_path: Vec<u64> }
 }
 
+/// Side scope for "Retry Mistakes" drills.
+@derive(Copy, Eq, Hash, Show)
+pub enum RetrySideFilter {
+    Both
+    White
+    Black
+}
+
+/// Exclusive attempt state within an active Retry Mistakes step.
+/// - `Ready`: waiting for user move on base pre-mistake position.
+/// - `Holding`: legal wrong move shown on board for 550 ms before rewind (or instant snap under reduced motion).
+/// - `Rewinding`: smooth 180 ms reverse-slide overlay back to origin (skipped under reduced motion).
+/// - `Solved`: correct move or revealed best move persisted on board until Next/Exit.
+pub enum RetryAttemptState {
+    Ready
+    Holding {
+        mv: chess.Move
+        after_pos: chess.Position
+        elapsed_ms: u32
+    }
+    Rewinding {
+        mv: chess.Move
+        after_pos: chess.Position
+        elapsed_ms: u32
+    }
+    Solved {
+        mv: chess.Move
+        after_pos: chess.Position
+    }
+}
+
+pub fn RetryAttemptState.is_solved(st: RetryAttemptState) -> bool {
+    match st {
+        RetryAttemptState.Solved { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn RetryAttemptState.is_wrong_motion(st: RetryAttemptState) -> bool {
+    match st {
+        RetryAttemptState.Holding { .. } | RetryAttemptState.Rewinding { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn RetryAttemptState.preview_last_mv(st: RetryAttemptState) -> Option<chess.Move> {
+    match st {
+        RetryAttemptState.Holding { mv, .. } => .Some(mv),
+        RetryAttemptState.Rewinding { mv, .. } => .Some(mv),
+        RetryAttemptState.Solved { mv, .. } => .Some(mv),
+        RetryAttemptState.Ready => .None,
+    }
+}
+
 /// Interactive "Retry Mistakes" training drill state inside the docked Report tab.
 pub enum RetryDrillState {
     Idle
-    Active { km_indices: Vec<u64>, cur: u64, hint_shown: bool, solved: bool, feedback: str }
+    Active {
+        side_filter: RetrySideFilter
+        km_indices: Vec<u64>
+        cur: u64
+        hint_shown: bool
+        solved: bool
+        feedback: str
+    }
     Complete { total: u64 }
 }
 

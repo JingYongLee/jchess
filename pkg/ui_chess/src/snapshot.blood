@@ -691,7 +691,16 @@ pub fn BoardApp.encode_snapshot(s: BoardApp) -> Vec<u8> {
             .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
             .None => match s.play_stashed_doc {
                 .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
-                .None => (chess.export_pgn(s.tree, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci()),
+                .None => {
+                    if s.retry_drill.is_active() {
+                        let dur_cur = s.retry_return_cursor ?? s.tree.cursor
+                        let dur_path = if !s.retry_return_path.is_empty() { s.retry_return_path.clone() } else { s.tree.cursor_path_uci() }
+                        let dur_flip = s.retry_saved_flipped ?? s.flipped
+                        (chess.export_pgn(s.tree, "*"), dur_cur, dur_flip, dur_path)
+                    } else {
+                        (chess.export_pgn(s.tree, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci())
+                    }
+                },
             },
         },
     }

@@ -191,6 +191,7 @@ pub enum Msg {
     NextKeyMoment
     JumpToKeyMoment { idx: u64 }
     StartRetryDrill
+    StartRetryDrillFiltered { side: RetrySideFilter }
     RetryDrillHint
     RetryDrillShowBest
     RetryDrillNext
@@ -690,9 +691,12 @@ pub struct BoardApp {
     pub diag_budget: DiagnosticSessionBudget = DiagnosticSessionBudget {}
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
+    pub retry_attempt: RetryAttemptState = RetryAttemptState.Ready
     pub retry_return_cursor: Option<u64> = .None
-    pub retry_solved_pos: Option<chess.Position> = .None
-    pub retry_solved_last_mv: Option<chess.Move> = .None
+    pub retry_return_path: str = ""
+    pub retry_saved_flipped: Option<bool> = .None
+    pub review_player_side: Option<chess.Side> = .None
+    pub spinner_phase_ms: u32 = 0u32
     pub node_eval_engine_id: str = ""
     pub node_eval_ids: Vec<u64> = Vec.new<u64>()
     pub node_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
@@ -703,6 +707,7 @@ pub struct BoardApp {
     // Isolated Game Review cache (keyed by engine/variant/budget/gen; never polluted by shallow live evals)
     pub review_cache_key: str = ""
     pub review_gen: u64 = 0u64
+    pub review_engine_starting: bool = false
     pub review_deep_mode: bool = false
     pub review_eval_ids: Vec<u64> = Vec.new<u64>()
     pub review_eval_scores: Vec<engine.Score> = Vec.new<engine.Score>()
@@ -2380,9 +2385,8 @@ pub fn BoardApp.clear_analysis_for_play(mut s: BoardApp) {
     s.explorer_debounce_key = .None
     s.masters_fetch = MastersFetchState.Idle
     s.review_state = ReviewState.Idle
-    s.retry_drill = RetryDrillState.Idle
-    s.retry_solved_pos = .None
-    s.retry_solved_last_mv = .None
+    s.clear_retry_session(false)
+    s.review_player_side = .None
     s.active_tab = PanelTab.Moves
     s.arrow_overlay_key = ""
 }
@@ -4387,10 +4391,293 @@ pub fn screen_to_square(x: f32, y: f32, rect: ui.Rect, flipped: bool) -> Option<
     .Some(chess.Square { file, rank })
 }
 
+/// Returns true when a loading spinner is visibly mounted on screen.
+pub fn BoardApp.has_visible_loading_spinner(s: BoardApp) -> bool {
+    let report_mounted = s.active_tab == PanelTab.Report
+        || s.desktop_top_tab == 2u8
+        || s.sheet == (SheetState.Open { kind: SheetKind.GameReview })
+    if (s.review_state is ReviewState.Running { .. }) && report_mounted {
+        return true
+    }
+    if (s.tablebase is TablebaseState.Loading { .. }) && s.sheet == (SheetState.Open { kind: SheetKind.Tablebase }) {
+        return true
+    }
+    false
+}
+
+/// Shared pure UI animation clock tick (spinner octants + Retry Mistakes wrong-move hold/rewind).
+/// Returns true iff visual state changed and a rebuild is needed.
+pub fn BoardApp.tick_ui_animations(mut s: BoardApp, dt_ms: i64) -> bool {
+    let dirty = false
+    let step_ms: u32 = if dt_ms <= 0i64 {
+        0u32
+    } else if dt_ms > 2000i64 {
+        2000u32
+    } else {
+        dt_ms.to_u32()
+    }
+    // 1. Quantized 100 ms octant spinner (800 ms wrap; static under reduced_motion)
+    if !s.reduced_motion && s.has_visible_loading_spinner() && step_ms > 0u32 {
+        let prev_oct = (s.spinner_phase_ms / 100u32) % 8u32
+        s.spinner_phase_ms = (s.spinner_phase_ms + step_ms) % 800u32
+        let next_oct = (s.spinner_phase_ms / 100u32) % 8u32
+        if next_oct != prev_oct {
+            dirty = true
+        }
+    }
+    // 2. Retry Mistakes wrong-move hold (550 ms) + smooth reverse-slide (180 ms; instant snap under reduced_motion)
+    if s.retry_drill.is_active() {
+        match std.mem.replace(mut s.retry_attempt, RetryAttemptState.Ready) {
+            RetryAttemptState.Holding { mv, after_pos, elapsed_ms } => {
+                let next_el = elapsed_ms + step_ms
+                if next_el >= 550u32 {
+                    if s.reduced_motion {
+                        s.retry_attempt = RetryAttemptState.Ready
+                        dirty = true
+                    } else {
+                        let rw_el = next_el - 550u32
+                        if rw_el >= 180u32 {
+                            s.retry_attempt = RetryAttemptState.Ready
+                        } else {
+                            s.retry_attempt = RetryAttemptState.Rewinding { mv, after_pos: move after_pos, elapsed_ms: rw_el }
+                        }
+                        dirty = true
+                    }
+                } else {
+                    s.retry_attempt = RetryAttemptState.Holding { mv, after_pos: move after_pos, elapsed_ms: next_el }
+                }
+            },
+            RetryAttemptState.Rewinding { mv, after_pos, elapsed_ms } => {
+                if s.reduced_motion {
+                    s.retry_attempt = RetryAttemptState.Ready
+                    dirty = true
+                } else {
+                    let next_el = elapsed_ms + step_ms
+                    if next_el >= 180u32 {
+                        s.retry_attempt = RetryAttemptState.Ready
+                    } else {
+                        s.retry_attempt = RetryAttemptState.Rewinding { mv, after_pos: move after_pos, elapsed_ms: next_el }
+                    }
+                    dirty = true
+                }
+            },
+            other => {
+                s.retry_attempt = move other
+            },
+        }
+    } else if s.retry_attempt.is_wrong_motion() {
+        s.retry_attempt = RetryAttemptState.Ready
+        dirty = true
+    }
+    dirty
+}
+
+/// Immediately cancels any active Retry wrong-move hold/rewind so new user input is never swallowed.
+pub fn BoardApp.cancel_retry_wrong_motion(mut s: BoardApp) {
+    if s.retry_attempt.is_wrong_motion() {
+        s.retry_attempt = RetryAttemptState.Ready
+    }
+}
+
+/// Centralized atomic Retry Mistakes session teardown.
+/// When `restore_doc` is true, restores the pre-drill cursor/path and orientation together.
+pub fn BoardApp.clear_retry_session(mut s: BoardApp, restore_doc: bool) {
+    let was_active = s.retry_drill.is_active()
+    s.retry_drill = RetryDrillState.Idle
+    s.retry_attempt = RetryAttemptState.Ready
+    s.interaction = BoardInteraction.Idle
+    let ret_cur = std.mem.replace(mut s.retry_return_cursor, .None)
+    let ret_path = std.mem.replace(mut s.retry_return_path, "")
+    let ret_flip = std.mem.replace(mut s.retry_saved_flipped, .None)
+    if restore_doc && was_active {
+        if ret_flip is .Some(orig_flip) {
+            s.flipped = orig_flip
+        }
+        let restored = false
+        if !ret_path.is_empty() {
+            restored = s.tree.go_to_path_uci(ret_path)
+        }
+        if !restored {
+            if ret_cur is .Some(ret_nid) && ret_nid < s.tree.nodes.len() {
+                restored = s.tree.go_to(ret_nid)
+            }
+        }
+        if restored {
+            s.on_position_changed()
+        }
+    }
+}
+
+/// Builds validated Retry Mistakes candidate indices for the given `side_filter`.
+priv fn build_retry_candidates(s: BoardApp, side_filter: RetrySideFilter) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if s.review_state is ReviewState.Complete { summary: rev, reviewed_path, .. } {
+        let ki = 0u64
+        while ki < rev.key_moments.len() {
+            let km = rev.key_moments[ki]
+            let is_mistake = km.bucket == analysis.ReviewBucket.Mistake
+                || km.bucket == analysis.ReviewBucket.Miss
+                || km.bucket == analysis.ReviewBucket.Blunder
+            let side_ok = match side_filter {
+                RetrySideFilter.Both => true,
+                RetrySideFilter.White => km.mover == chess.Side.White,
+                RetrySideFilter.Black => km.mover == chess.Side.Black,
+            }
+            if is_mistake && side_ok && km.ply > 0u32 {
+                let pre_ply = km.ply.to_u64() - 1u64
+                if pre_ply < reviewed_path.len() && km.ply.to_u64() < reviewed_path.len() {
+                    let pre_nid = reviewed_path[pre_ply]
+                    if pre_nid < s.tree.nodes.len() {
+                        let pre_pos = s.tree.nodes[pre_nid].pos
+                        if pre_pos.side == km.mover && !km.best_uci.is_empty() {
+                            let valid_best = try {
+                                let _ = chess.parse_uci_move(pre_pos, km.best_uci)?
+                                true
+                            } catch {
+                                chess.NotationError { .. } => false
+                            }
+                            if valid_best {
+                                out.push(ki)
+                            }
+                        }
+                    }
+                }
+            }
+            ki = ki + 1u64
+        }
+    }
+    out
+}
+
+/// Returns `(total, white, black)` validated Retry Mistakes counts for the active completed review.
+pub fn BoardApp.retry_mistake_counts(s: BoardApp) -> (u64, u64, u64) {
+    let all = build_retry_candidates(s, RetrySideFilter.Both).len()
+    let w = build_retry_candidates(s, RetrySideFilter.White).len()
+    let b = build_retry_candidates(s, RetrySideFilter.Black).len()
+    (all, w, b)
+}
+
+/// Returns the validated side-to-move for the current active Retry Mistakes step.
+pub fn BoardApp.active_retry_mover(s: BoardApp) -> Option<chess.Side> {
+    if s.retry_drill is RetryDrillState.Active { km_indices, cur, .. } {
+        if cur < km_indices.len() {
+            if s.review_state is ReviewState.Complete { summary, .. } {
+                let ki = km_indices[cur]
+                if ki < summary.key_moments.len() {
+                    let km = summary.key_moments[ki]
+                    if s.current_position().side == km.mover {
+                        return .Some(km.mover)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Single authoritative Retry Mistakes grading boundary (covers ordinary moves, auto-queen, AND ChoosePromotion).
+/// Never mutates `s.tree`.
+priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
+    if !(s.retry_drill is RetryDrillState.Active { .. }) {
+        return false
+    }
+    s.cancel_retry_wrong_motion()
+    let pos = s.current_position()
+    let mv_uci = mv.to_uci(pos.chess960)
+    if s.retry_drill is RetryDrillState.Active { side_filter, km_indices, cur, hint_shown, solved, .. } {
+        if solved {
+            s.interaction = BoardInteraction.Idle
+            return true
+        }
+        if cur < km_indices.len() {
+            let expected_best = ""
+            let game_played_uci = ""
+            if s.review_state is ReviewState.Complete { summary, reviewed_path, .. } {
+                let ki = km_indices[cur]
+                if ki < summary.key_moments.len() {
+                    let km = summary.key_moments[ki]
+                    expected_best = km.best_uci.clone()
+                    let played_ply = km.ply.to_u64()
+                    if played_ply < reviewed_path.len() {
+                        let played_nid = reviewed_path[played_ply]
+                        if played_nid < s.tree.nodes.len() {
+                            if s.tree.nodes[played_nid].mv is .Some(gmv) {
+                                game_played_uci = gmv.to_uci(pos.chess960)
+                            }
+                        }
+                    }
+                }
+            }
+            let after_pos = chess.apply_move_unchecked(pos, mv)
+            let mv_fmt = s.fmt_move(chess.move_to_san(pos, mv))
+            let loc = s.active_locale()
+            let is_mate_mv = chess.is_in_check(after_pos, after_pos.side) && chess.legal_moves(after_pos).is_empty()
+            let is_strong_alt = false
+            if !is_mate_mv && mv_uci != expected_best {
+                if s.lookup_review_eval(s.tree.cursor) is .Some((pre_sc, _)) {
+                    let (pre_wdl, _, _) = s.lookup_review_eval_meta(s.tree.cursor)
+                    let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pos.side)
+                    let ch_i = 0u64
+                    let cur_children = s.tree.nodes[s.tree.cursor].children
+                    while ch_i < cur_children.len() {
+                        let cid = cur_children[ch_i]
+                        if s.tree.nodes[cid].mv is .Some(cmv) && cmv.to_uci(pos.chess960) == mv_uci {
+                            if s.lookup_review_eval(cid) is .Some((alt_sc, _)) {
+                                let (alt_wdl, _, _) = s.lookup_review_eval_meta(cid)
+                                let alt_ep = analysis.expected_points_pct(alt_sc, alt_wdl, pos.side)
+                                if pre_ep - alt_ep <= 2.0 {
+                                    is_strong_alt = true
+                                }
+                            }
+                            break
+                        }
+                        ch_i = ch_i + 1u64
+                    }
+                }
+            }
+            s.interaction = BoardInteraction.Idle
+            if is_mate_mv || (!expected_best.is_empty() && mv_uci == expected_best) || is_strong_alt {
+                let ok_lbl = i18n.t_analysis(loc, i18n.AnalysisKey.RetryCorrect)
+                s.retry_attempt = RetryAttemptState.Solved { mv, after_pos: move after_pos }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: true,
+                    feedback: "${ok_lbl} (${mv_fmt})",
+                }
+            } else {
+                let fb_lbl = if !game_played_uci.is_empty() && mv_uci == game_played_uci {
+                    "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryPlayedInGame)} (${mv_fmt})"
+                } else {
+                    "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryTryAgain)} (${mv_fmt})"
+                }
+                s.retry_attempt = RetryAttemptState.Holding { mv, after_pos: move after_pos, elapsed_ms: 0u32 }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: false,
+                    feedback: fb_lbl,
+                }
+            }
+            return true
+        }
+    }
+    true
+}
+
 /// Attempts to play a move from `from` to `to`.
 /// - If it is a legal pawn promotion, opens `pending_promo` instead of guessing Queen.
 /// - If it is a unique legal move (including castling & en-passant), plays it on `MoveTree`.
 priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: chess.Square, shift_held: bool) -> bool {
+    if s.retry_drill is RetryDrillState.Active { solved: true, .. } {
+        s.interaction = BoardInteraction.Idle
+        return true
+    }
+    s.cancel_retry_wrong_motion()
     let pos = s.current_position()
     let legals = chess.legal_moves(pos)
     let matches = Vec.new<chess.Move>()
@@ -4406,6 +4693,9 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
         if should_auto_queen(s, false, shift_held) {
             for lm in matches {
                 if lm.promo == .Some(chess.PieceKind.Queen) {
+                    if s.retry_drill.is_active() {
+                        return grade_retry_move(mut s, lm)
+                    }
                     let played_q = try {
                         let _ = s.tree.play_move(lm)?
                         true
@@ -4441,91 +4731,8 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
             }
         }
     }
-    let mv_uci = mv.to_uci(pos.chess960)
-    // Intercept moves during interactive "Retry Mistakes" drill inside docked Report tab
-    if s.retry_drill is RetryDrillState.Active { km_indices, cur, hint_shown, solved, .. } {
-        if solved {
-            // Keep the solved position stuck on the board until the user clicks Next or Exit.
-            s.interaction = BoardInteraction.Idle
-            return true
-        }
-        if cur < km_indices.len() {
-            let expected_best = match s.review_state {
-                ReviewState.Complete { summary, .. } => {
-                    let ki = km_indices[cur]
-                    if ki < summary.key_moments.len() { summary.key_moments[ki].best_uci.clone() } else { "" }
-                },
-                _ => "",
-            }
-            let after_pos = chess.apply_move_unchecked(pos, mv)
-            let mv_fmt = s.fmt_move(chess.move_to_san(pos, mv))
-            let is_mate_mv = chess.is_in_check(after_pos, after_pos.side) && chess.legal_moves(after_pos).is_empty()
-            // Also accept an equally strong alternative if its child node has a cached eval within <= 2.0 pp
-            let is_strong_alt = false
-            if !is_mate_mv && mv_uci != expected_best {
-                if s.lookup_review_eval(s.tree.cursor) is .Some((pre_sc, _)) {
-                    let (pre_wdl, _, _) = s.lookup_review_eval_meta(s.tree.cursor)
-                    let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pos.side)
-                    let ch_i = 0u64
-                    let cur_children = s.tree.nodes[s.tree.cursor].children
-                    while ch_i < cur_children.len() {
-                        let cid = cur_children[ch_i]
-                        if s.tree.nodes[cid].mv is .Some(cmv) && cmv.to_uci(pos.chess960) == mv_uci {
-                            if s.lookup_review_eval(cid) is .Some((alt_sc, _)) {
-                                let (alt_wdl, _, _) = s.lookup_review_eval_meta(cid)
-                                let alt_ep = analysis.expected_points_pct(alt_sc, alt_wdl, pos.side)
-                                if pre_ep - alt_ep <= 2.0 {
-                                    is_strong_alt = true
-                                }
-                            }
-                            break
-                        }
-                        ch_i = ch_i + 1u64
-                    }
-                }
-            }
-            s.interaction = BoardInteraction.Idle
-            if is_mate_mv {
-                s.retry_solved_pos = .Some(after_pos)
-                s.retry_solved_last_mv = .Some(mv)
-                s.retry_drill = RetryDrillState.Active {
-                    km_indices: km_indices.clone(),
-                    cur,
-                    hint_shown,
-                    solved: true,
-                    feedback: "✓ Checkmate! (${mv_fmt})",
-                }
-            } else if !expected_best.is_empty() && mv_uci == expected_best {
-                s.retry_solved_pos = .Some(after_pos)
-                s.retry_solved_last_mv = .Some(mv)
-                s.retry_drill = RetryDrillState.Active {
-                    km_indices: km_indices.clone(),
-                    cur,
-                    hint_shown,
-                    solved: true,
-                    feedback: "✓ Best move! (${mv_fmt})",
-                }
-            } else if is_strong_alt {
-                s.retry_solved_pos = .Some(after_pos)
-                s.retry_solved_last_mv = .Some(mv)
-                s.retry_drill = RetryDrillState.Active {
-                    km_indices: km_indices.clone(),
-                    cur,
-                    hint_shown,
-                    solved: true,
-                    feedback: "✓ Strong alternative! (${mv_fmt})",
-                }
-            } else {
-                s.retry_drill = RetryDrillState.Active {
-                    km_indices: km_indices.clone(),
-                    cur,
-                    hint_shown,
-                    solved: false,
-                    feedback: "Try again — look for a stronger continuation.",
-                }
-            }
-            return true
-        }
+    if s.retry_drill.is_active() {
+        return grade_retry_move(mut s, mv)
     }
     let was_capture = pos.piece_at(mv.to).is_some() || mv.is_ep
     let was_castle = mv.is_castle()
@@ -4539,7 +4746,7 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
         let played_uci = mv.to_uci(pos.chess960)
         s.underpromote_once = false
         s.interaction = BoardInteraction.Idle
-        s.after_move_played(pos.side, played_uci.clone(), was_capture, was_castle)
+        s.after_move_played(pos.side, played_uci, was_capture, was_castle)
         if !s.play.is_active() && !s.active_srs_expected_uci.is_empty() {
             if played_uci == s.active_srs_expected_uci {
                 let next_lv = 2u32
@@ -5802,6 +6009,11 @@ priv fn try_move_squares(mut s: BoardApp, from: chess.Square, to: chess.Square) 
 }
 
 priv fn handle_tap_square_with_shift(mut s: BoardApp, sq: chess.Square, shift_held: bool) {
+    if s.retry_drill is RetryDrillState.Active { solved: true, .. } {
+        s.interaction = BoardInteraction.Idle
+        return
+    }
+    s.cancel_retry_wrong_motion()
     if s.annot_draw_mode && !s.play.is_active() {
         s.tree.toggle_highlight(s.tree.cursor, chess.SquareHighlight { color: s.annot_color, sq })
         s.storage_dirty = true
@@ -6660,9 +6872,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
     }
     match msg {
         Msg.FlipBoard => {
+            s.cancel_retry_wrong_motion()
             s.flipped = !s.flipped
             s.interaction = BoardInteraction.Idle
-            s.storage_dirty = true
+            if !s.retry_drill.is_active() {
+                s.storage_dirty = true
+            }
         },
         Msg.SetBoardTheme { theme } => {
             s.board_theme = theme
@@ -6784,7 +6999,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.tree.nodes.len() > 1u64 {
                 s.confirm_dialog = ConfirmDialogState.Pending { action: ConfirmAction.NewLine }
             } else {
-                s.play.mode = AppMode.Analysis
+                s.review_player_side = match s.play.opponent {
+                PlayOpponent.PassAndPlay => .None,
+                _ => .Some(s.play.human_side),
+            }
+            s.play.mode = AppMode.Analysis
                 s.play.result = GameResult.Ongoing
                 s.play.ble_match_id = 0u64
                 s.play.ble_epoch = 1u32
@@ -6820,7 +7039,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.live_analysis.clear_for_gen(next_gen)
         },
         Msg.PrevKeyMoment => {
-            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            if (s.play.is_active() && s.play.result == GameResult.Ongoing) || s.retry_drill.is_active() {
                 return
             }
             let target_node: Option<u64> = .None
@@ -6850,7 +7069,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.NextKeyMoment => {
-            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            if (s.play.is_active() && s.play.result == GameResult.Ongoing) || s.retry_drill.is_active() {
                 return
             }
             let target_node: Option<u64> = .None
@@ -6880,7 +7099,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.JumpToKeyMoment { idx } => {
-            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            if (s.play.is_active() && s.play.result == GameResult.Ongoing) || s.retry_drill.is_active() {
                 return
             }
             let target_node: Option<u64> = .None
@@ -6910,53 +7129,69 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.StartRetryDrill => {
-            if s.play.is_active() && s.play.result == GameResult.Ongoing {
+            s.update(Msg.StartRetryDrillFiltered { side: RetrySideFilter.Both })
+        },
+        Msg.StartRetryDrillFiltered { side } => {
+            if (s.play.is_active() && s.play.result == GameResult.Ongoing)
+                || s.broadcast.is_active()
+                || s.srs_stashed_doc.is_some()
+                || s.retry_drill.is_active()
+            {
                 return
             }
-            let km_indices = Vec.new<u64>()
+            let km_indices = build_retry_candidates(s, side)
+            if km_indices.is_empty() {
+                return
+            }
             let first_pre_nid: Option<u64> = .None
             if s.review_state is ReviewState.Complete { summary: rev, reviewed_path, .. } {
-                let ki = 0u64
-                while ki < rev.key_moments.len() {
-                    let b = rev.key_moments[ki].bucket
-                    if b == analysis.ReviewBucket.Mistake
-                        || b == analysis.ReviewBucket.Miss
-                        || b == analysis.ReviewBucket.Blunder
-                    {
-                        km_indices.push(ki)
-                        if first_pre_nid.is_none() {
-                            let pre_ply = if rev.key_moments[ki].ply > 0u32 { rev.key_moments[ki].ply.to_u64() - 1u64 } else { 0u64 }
-                            if pre_ply < reviewed_path.len() {
-                                first_pre_nid = .Some(reviewed_path[pre_ply])
-                            }
-                        }
+                let ki = km_indices[0u64]
+                if ki < rev.key_moments.len() && rev.key_moments[ki].ply > 0u32 {
+                    let pre_ply = rev.key_moments[ki].ply.to_u64() - 1u64
+                    if pre_ply < reviewed_path.len() {
+                        first_pre_nid = .Some(reviewed_path[pre_ply])
                     }
-                    ki = ki + 1u64
                 }
             }
-            s.close_all_sheets()
-            s.active_tab = PanelTab.Report
-            s.retry_solved_pos = .None
-            s.retry_solved_last_mv = .None
-            if !km_indices.is_empty() {
-                s.retry_return_cursor = .Some(s.tree.cursor)
-                s.retry_drill = RetryDrillState.Active {
-                    km_indices: move km_indices,
-                    cur: 0u64,
-                    hint_shown: false,
-                    solved: false,
-                    feedback: "Find a stronger move on the board.",
-                }
-                if first_pre_nid is .Some(nid) {
-                    let _ = s.tree.go_to(nid)
+            if first_pre_nid is .Some(nid) {
+                let saved_cur = s.tree.cursor
+                let saved_path = s.tree.cursor_path_uci()
+                let saved_flip = s.flipped
+                if s.tree.go_to(nid) {
+                    s.close_all_sheets()
+                    s.active_tab = PanelTab.Report
+                    s.desktop_top_tab = 2u8
+                    s.retry_attempt = RetryAttemptState.Ready
+                    s.retry_return_cursor = .Some(saved_cur)
+                    s.retry_return_path = move saved_path
+                    s.retry_saved_flipped = .Some(saved_flip)
+                    // Auto-orient once on entry for single-side drills; keep current orientation for Both.
+                    match side {
+                        RetrySideFilter.White => { s.flipped = false },
+                        RetrySideFilter.Black => { s.flipped = true },
+                        RetrySideFilter.Both => {},
+                    }
+                    s.retry_drill = RetryDrillState.Active {
+                        side_filter: side,
+                        km_indices: move km_indices,
+                        cur: 0u64,
+                        hint_shown: false,
+                        solved: false,
+                        feedback: "Find a stronger move on the board.",
+                    }
                     s.interaction = BoardInteraction.Idle
                     s.on_position_changed()
                 }
             }
         },
         Msg.RetryDrillHint => {
+            s.cancel_retry_wrong_motion()
             match std.mem.replace(mut s.retry_drill, RetryDrillState.Idle) {
-                RetryDrillState.Active { km_indices, cur, solved, .. } => {
+                RetryDrillState.Active { side_filter, km_indices, cur, solved, feedback, .. } => {
+                    if solved {
+                        s.retry_drill = RetryDrillState.Active { side_filter, km_indices: move km_indices, cur, hint_shown: true, solved: true, feedback }
+                        return
+                    }
                     let hint_sq = ""
                     if cur < km_indices.len() {
                         if s.review_state is ReviewState.Complete { summary, .. } {
@@ -6971,20 +7206,27 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                             }
                         }
                     }
+                    let loc = s.active_locale()
                     s.retry_drill = RetryDrillState.Active {
+                        side_filter,
                         km_indices: move km_indices,
                         cur,
                         hint_shown: true,
-                        solved,
-                        feedback: if !hint_sq.is_empty() { "Hint: move the piece on ${hint_sq}." } else { "Look closely at tactical targets." },
+                        solved: false,
+                        feedback: if !hint_sq.is_empty() { i18n.fmt_retry_hint_move(loc, hint_sq) } else { "Look closely at tactical targets." },
                     }
                 },
                 other => { s.retry_drill = move other },
             }
         },
         Msg.RetryDrillShowBest => {
+            s.cancel_retry_wrong_motion()
             match std.mem.replace(mut s.retry_drill, RetryDrillState.Idle) {
-                RetryDrillState.Active { km_indices, cur, .. } => {
+                RetryDrillState.Active { side_filter, km_indices, cur, solved, feedback, .. } => {
+                    if solved {
+                        s.retry_drill = RetryDrillState.Active { side_filter, km_indices: move km_indices, cur, hint_shown: true, solved: true, feedback }
+                        return
+                    }
                     let best_uci = ""
                     let best_san = ""
                     if cur < km_indices.len() {
@@ -6997,27 +7239,42 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         }
                     }
                     let cur_pos = s.current_position()
-                    if !best_uci.is_empty() {
-                        let parsed_mv: Option<chess.Move> = try {
+                    let parsed_mv: Option<chess.Move> = if !best_uci.is_empty() {
+                        try {
                             .Some(chess.parse_uci_move(cur_pos, best_uci)?)
                         } catch {
                             chess.NotationError { .. } => .None
                         }
-                        if parsed_mv is .Some(bm) {
-                            if best_san.is_empty() {
-                                best_san = chess.move_to_san(cur_pos, bm)
-                            }
-                            s.retry_solved_pos = .Some(chess.apply_move_unchecked(cur_pos, bm))
-                            s.retry_solved_last_mv = .Some(bm)
-                        }
+                    } else {
+                        .None
                     }
-                    let best_fmt = if !best_san.is_empty() { s.fmt_move(best_san) } else { "" }
-                    s.retry_drill = RetryDrillState.Active {
-                        km_indices: move km_indices,
-                        cur,
-                        hint_shown: true,
-                        solved: true,
-                        feedback: if !best_fmt.is_empty() { "Best move: ${best_fmt}" } else { "Best move revealed." },
+                    if parsed_mv is .Some(bm) {
+                        if best_san.is_empty() {
+                            best_san = chess.move_to_san(cur_pos, bm)
+                        }
+                        s.retry_attempt = RetryAttemptState.Solved {
+                            mv: bm,
+                            after_pos: chess.apply_move_unchecked(cur_pos, bm),
+                        }
+                        let loc = s.active_locale()
+                        let best_fmt = s.fmt_move(best_san)
+                        s.retry_drill = RetryDrillState.Active {
+                            side_filter,
+                            km_indices: move km_indices,
+                            cur,
+                            hint_shown: true,
+                            solved: true,
+                            feedback: i18n.fmt_retry_best_move(loc, best_fmt),
+                        }
+                    } else {
+                        s.retry_drill = RetryDrillState.Active {
+                            side_filter,
+                            km_indices: move km_indices,
+                            cur,
+                            hint_shown: true,
+                            solved: false,
+                            feedback,
+                        }
                     }
                 },
                 other => { s.retry_drill = move other },
@@ -7025,24 +7282,31 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.RetryDrillNext => {
             let next_pre_nid: Option<u64> = .None
+            let finished_total: Option<u64> = .None
             match std.mem.replace(mut s.retry_drill, RetryDrillState.Idle) {
-                RetryDrillState.Active { km_indices, cur, .. } => {
+                RetryDrillState.Active { side_filter, km_indices, cur, solved, hint_shown, feedback } => {
+                    if !solved {
+                        s.retry_drill = RetryDrillState.Active { side_filter, km_indices: move km_indices, cur, hint_shown, solved: false, feedback }
+                        return
+                    }
                     let next_cur = cur + 1u64
                     if next_cur >= km_indices.len() {
-                        s.retry_drill = RetryDrillState.Complete { total: km_indices.len() }
+                        finished_total = .Some(km_indices.len())
+                        // Re-attach Active briefly so clear_retry_session(true) restores cursor + flip atomically!
+                        s.retry_drill = RetryDrillState.Active { side_filter, km_indices: move km_indices, cur, hint_shown, solved: true, feedback }
                     } else {
-                        s.retry_solved_pos = .None
-                        s.retry_solved_last_mv = .None
+                        s.retry_attempt = RetryAttemptState.Ready
                         if s.review_state is ReviewState.Complete { summary, reviewed_path, .. } {
                             let ki = km_indices[next_cur]
-                            if ki < summary.key_moments.len() {
-                                let pre_ply = if summary.key_moments[ki].ply > 0u32 { summary.key_moments[ki].ply.to_u64() - 1u64 } else { 0u64 }
+                            if ki < summary.key_moments.len() && summary.key_moments[ki].ply > 0u32 {
+                                let pre_ply = summary.key_moments[ki].ply.to_u64() - 1u64
                                 if pre_ply < reviewed_path.len() {
                                     next_pre_nid = .Some(reviewed_path[pre_ply])
                                 }
                             }
                         }
                         s.retry_drill = RetryDrillState.Active {
+                            side_filter,
                             km_indices: move km_indices,
                             cur: next_cur,
                             hint_shown: false,
@@ -7053,24 +7317,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 },
                 other => { s.retry_drill = move other },
             }
-            if next_pre_nid is .Some(nid) {
+            if finished_total is .Some(tot) {
+                s.clear_retry_session(true)
+                s.retry_drill = RetryDrillState.Complete { total: tot }
+            } else if next_pre_nid is .Some(nid) {
                 let _ = s.tree.go_to(nid)
                 s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
         },
         Msg.ExitRetryDrill => {
-            s.retry_drill = RetryDrillState.Idle
-            s.retry_solved_pos = .None
-            s.retry_solved_last_mv = .None
-            s.interaction = BoardInteraction.Idle
-            if s.retry_return_cursor is .Some(ret_nid) {
-                s.retry_return_cursor = .None
-                if ret_nid < s.tree.nodes.len() {
-                    let _ = s.tree.go_to(ret_nid)
-                    s.on_position_changed()
-                }
-            }
+            s.clear_retry_session(true)
         },
         Msg.SetLayoutMode { mode } => {
             s.layout_mode = mode
@@ -7078,6 +7335,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.SelectPanelTab { tab } => {
             if s.play.is_active() && tab != PanelTab.Moves {
                 return
+            }
+            if tab != PanelTab.Report && s.retry_drill.is_active() {
+                s.clear_retry_session(true)
             }
             s.active_tab = tab
             match tab {
@@ -7569,6 +7829,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             s.detach_transient_sessions(false)
+            s.review_player_side = match s.play.opponent {
+                PlayOpponent.PassAndPlay => .None,
+                _ => .Some(s.play.human_side),
+            }
             s.play.mode = AppMode.Analysis
             s.play.result = GameResult.Ongoing
             s.play.ble_match_id = 0u64
@@ -7708,8 +7972,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.pgn_headers = Map.new<str, str>()
                 s.clear_node_evals()
                 s.review_state = ReviewState.Idle
-                s.retry_drill = RetryDrillState.Idle
-                s.retry_return_cursor = .None
+                s.clear_retry_session(true)
                 s.interaction = BoardInteraction.Idle
                 s.on_position_changed()
             }
@@ -7924,6 +8187,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         Msg.SelectDesktopTopTab { tab } => {
             if s.play.is_active() && tab != 3u8 {
                 return
+            }
+            if tab != 2u8 && s.retry_drill.is_active() {
+                s.clear_retry_session(true)
             }
             s.desktop_top_tab = tab
             if tab == 1u8 {
@@ -8284,6 +8550,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             if s.play.is_active() || !s.has_any_local_uci_engine() {
                 return
             }
+            s.clear_retry_session(true)
             s.clear_review_evals()
             s.review_gen = s.review_gen + 1u64
             let tier_s = if s.review_deep_mode { "deep" } else { "std" }
@@ -9402,7 +9669,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if valid {
                     s.detach_transient_sessions(false)
                     if s.import_pgn(pgn) {
-                        s.play.mode = AppMode.Analysis
+                        s.review_player_side = match s.play.opponent {
+                PlayOpponent.PassAndPlay => .None,
+                _ => .Some(s.play.human_side),
+            }
+            s.play.mode = AppMode.Analysis
                         s.close_all_sheets()
                     }
                 }
@@ -9418,7 +9689,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 if valid {
                     s.detach_transient_sessions(false)
                     if s.import_pgn(pgn) {
-                        s.play.mode = AppMode.Analysis
+                        s.review_player_side = match s.play.opponent {
+                PlayOpponent.PassAndPlay => .None,
+                _ => .Some(s.play.human_side),
+            }
+            s.play.mode = AppMode.Analysis
                         s.close_all_sheets()
                         s.update(Msg.RunGameReview)
                     }
@@ -10104,10 +10379,17 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             } else {
                 s.play_stashed_doc = .None
             }
+            s.review_player_side = match s.play.opponent {
+                PlayOpponent.PassAndPlay => .None,
+                _ => .Some(s.play.human_side),
+            }
             s.play.mode = AppMode.Analysis
             s.play.disarm_resign()
             s.on_position_changed()
             s.clear_review_evals()
+            s.review_gen = s.review_gen + 1u64
+            let tier_s = if s.review_deep_mode { "deep" } else { "std" }
+            s.review_cache_key = "${s.active_engine_id}|${s.chess960}|${tier_s}|${s.review_gen}"
             let q = s.tree.branch_path()
             if q.len() > 1u64 {
                 s.review_state = ReviewState.Running { queue: q, idx: 0u64, sent_idx: .None }
@@ -10473,6 +10755,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 let was_cap = false
                 for lm in legals {
                     if lm.from == pp.from && lm.to == pp.to && lm.promo == .Some(kind) {
+                        if s.retry_drill.is_active() {
+                            let _ = grade_retry_move(mut s, lm)
+                            return
+                        }
                         was_cap = pos.piece_at(lm.to).is_some() || lm.is_ep
                         let ok = try {
                             let _ = s.tree.play_move(lm)?
@@ -10789,7 +11075,7 @@ priv fn square_highlight_layer(s: BoardApp, sq: chess.Square) -> u8 {
         }
     }
     if s.show_last_move {
-        let eff_last_mv = if s.retry_solved_last_mv.is_some() { s.retry_solved_last_mv } else { s.tree.nodes[s.tree.cursor].mv }
+        let eff_last_mv = if s.retry_attempt.preview_last_mv().is_some() { s.retry_attempt.preview_last_mv() } else { s.tree.nodes[s.tree.cursor].mv }
         if eff_last_mv is .Some(lm) {
             if lm.from == sq || lm.to == sq {
                 return 1u8
@@ -12528,7 +12814,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
         bg: .Some(ui.Color.from_rgb(0xDC2626u32, 0.62)),
         corners: ui.CornerShape.Circle,
     })
-    let eff_last_mv_fx = if s.retry_solved_last_mv.is_some() { s.retry_solved_last_mv } else { s.tree.nodes[s.tree.cursor].mv }
+    let eff_last_mv_fx = if s.retry_attempt.preview_last_mv().is_some() { s.retry_attempt.preview_last_mv() } else { s.tree.nodes[s.tree.cursor].mv }
     let last_dest_sq: Option<chess.Square> = match eff_last_mv_fx {
         .Some(lm) => .Some(lm.to),
         .None => .None,
@@ -12536,14 +12822,20 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let fx_badge_glyph = ""
     let fx_callout_txt = ""
     let fx_accent_rgb: u32 = 0x06B6D4u32
-    let eff_pos_fx = s.retry_solved_pos ?? pos
+    let retry_preview_pos_opt: Option<chess.Position> = match s.retry_attempt {
+        RetryAttemptState.Holding { after_pos, .. } => .Some(after_pos.duplicate()),
+        RetryAttemptState.Rewinding { after_pos, .. } => .Some(after_pos.duplicate()),
+        RetryAttemptState.Solved { after_pos, .. } => .Some(after_pos.duplicate()),
+        RetryAttemptState.Ready => .None,
+    }
+    let eff_pos_fx = retry_preview_pos_opt ?? pos
     if chess.outcome(eff_pos_fx) is chess.GameOutcome.Checkmate { .. } {
         fx_badge_glyph = "#"
         if !(s.play.is_active() && s.play.result != GameResult.Ongoing) {
             fx_callout_txt = "CHECKMATE!"
         }
         fx_accent_rgb = 0xDC2626u32
-    } else if s.retry_solved_pos.is_none() {
+    } else if retry_preview_pos_opt.is_none() {
         if s.review_state is ReviewState.Complete { summary: rev_fx, reviewed_path, .. } {
             // Strictly retrospective played-move badges on `last_dest_sq`, matched by EXACT reviewed node ID
             // (never by ply number alone, so undone moves and sideline variations never inherit a blunder badge!).
@@ -12837,8 +13129,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     BoardInteraction.Dragging { from: df, .. } => df == sq,
                                                     _ => false,
                                                 }
-                                                let disp_pos = s.hover_pv_preview_pos ?? (s.retry_solved_pos ?? pos)
-                                                if !hidden_by_drag && disp_pos.piece_at(sq) is .Some(p) {
+                                                let hidden_by_rewind = match s.retry_attempt {
+                                                    RetryAttemptState.Rewinding { mv: rmv, .. } => rmv.to == sq,
+                                                    _ => false,
+                                                }
+                                                let disp_pos = s.hover_pv_preview_pos ?? (retry_preview_pos_opt ?? pos)
+                                                if !hidden_by_drag && !hidden_by_rewind && disp_pos.piece_at(sq) is .Some(p) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
@@ -12997,6 +13293,31 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         if s.play.is_active() && s.play.result != GameResult.Ongoing {
                             draw_game_over_card(mut v, kit, pal, s, board_px)
+                        }
+                        if s.retry_attempt is RetryAttemptState.Rewinding { mv: rmv, after_pos: r_after, elapsed_ms: rw_el } {
+                            if r_after.piece_at(rmv.to) is .Some(rw_pc) {
+                                let u_raw = std.num.clamp(rw_el.to_i64(), 0i64, 180i64).to_f32() / 180.0
+                                let u = u_raw * u_raw * (3.0 - 2.0 * u_raw)
+                                let to_col = if s.flipped { (7u8 - rmv.to.file).to_f32() } else { rmv.to.file.to_f32() }
+                                let to_row = if s.flipped { rmv.to.rank.to_f32() } else { (7u8 - rmv.to.rank).to_f32() }
+                                let fr_col = if s.flipped { (7u8 - rmv.from.file).to_f32() } else { rmv.from.file.to_f32() }
+                                let fr_row = if s.flipped { rmv.from.rank.to_f32() } else { (7u8 - rmv.from.rank).to_f32() }
+                                let cx = ((to_col + 0.5) * (1.0 - u) + (fr_col + 0.5) * u) * sq_px
+                                let cy = ((to_row + 0.5) * (1.0 - u) + (fr_row + 0.5) * u) * sq_px
+                                let lx = std.num.clamp((cx - piece_px * 0.5).to_i64(), 0i64, (board_px - piece_px).to_i64()).to_f32()
+                                let ly = std.num.clamp((cy - piece_px * 0.5).to_i64(), 0i64, (board_px - piece_px).to_i64()).to_f32()
+                                v.col("rw_ghost", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets { top: ly, right: 0.0, bottom: 0.0, left: lx } }) { mut v =>
+                                    if s.piece_atlas.get(rw_pc) is .Some(img_id) {
+                                        v.image("rw_img", ui.Size { w: piece_px, h: piece_px }, img_id)
+                                    } else {
+                                        let p_style = match rw_pc.side {
+                                            chess.Side.White => sq_styles.piece_white,
+                                            chess.Side.Black => sq_styles.piece_black,
+                                        }
+                                        v.text("rw_t", piece_glyph(rw_pc), p_style)
+                                    }
+                                }
+                            }
                         }
                         if s.interaction is BoardInteraction.Dragging { from, x, y } {
                             if pos.piece_at(from) is .Some(drag_pc) {
@@ -13238,8 +13559,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                     BoardInteraction.Dragging { from: df, .. } => df == sq,
                                                     _ => false,
                                                 }
-                                                let disp_pos = s.hover_pv_preview_pos ?? (s.retry_solved_pos ?? pos)
-                                                if !hidden_by_drag && disp_pos.piece_at(sq) is .Some(p) {
+                                                let hidden_by_rewind = match s.retry_attempt {
+                                                    RetryAttemptState.Rewinding { mv: rmv, .. } => rmv.to == sq,
+                                                    _ => false,
+                                                }
+                                                let disp_pos = s.hover_pv_preview_pos ?? (retry_preview_pos_opt ?? pos)
+                                                if !hidden_by_drag && !hidden_by_rewind && disp_pos.piece_at(sq) is .Some(p) {
                                                     if s.piece_atlas.get(p) is .Some(img_id) {
                                                         v.image("p_img", ui.Size { w: piece_px, h: piece_px }, img_id)
                                                     } else {
@@ -13398,6 +13723,31 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                         }
                         if s.play.is_active() && s.play.result != GameResult.Ongoing {
                             draw_game_over_card(mut v, kit, pal, s, board_px)
+                        }
+                        if s.retry_attempt is RetryAttemptState.Rewinding { mv: rmv, after_pos: r_after, elapsed_ms: rw_el } {
+                            if r_after.piece_at(rmv.to) is .Some(rw_pc) {
+                                let u_raw = std.num.clamp(rw_el.to_i64(), 0i64, 180i64).to_f32() / 180.0
+                                let u = u_raw * u_raw * (3.0 - 2.0 * u_raw)
+                                let to_col = if s.flipped { (7u8 - rmv.to.file).to_f32() } else { rmv.to.file.to_f32() }
+                                let to_row = if s.flipped { rmv.to.rank.to_f32() } else { (7u8 - rmv.to.rank).to_f32() }
+                                let fr_col = if s.flipped { (7u8 - rmv.from.file).to_f32() } else { rmv.from.file.to_f32() }
+                                let fr_row = if s.flipped { rmv.from.rank.to_f32() } else { (7u8 - rmv.from.rank).to_f32() }
+                                let cx = ((to_col + 0.5) * (1.0 - u) + (fr_col + 0.5) * u) * sq_px
+                                let cy = ((to_row + 0.5) * (1.0 - u) + (fr_row + 0.5) * u) * sq_px
+                                let lx = std.num.clamp((cx - piece_px * 0.5).to_i64(), 0i64, (board_px - piece_px).to_i64()).to_f32()
+                                let ly = std.num.clamp((cy - piece_px * 0.5).to_i64(), 0i64, (board_px - piece_px).to_i64()).to_f32()
+                                v.col("rw_ghost", ui.Box { w: .Fixed(board_px), h: .Fixed(board_px), align: .Start, justify: .Start, pad: ui.Insets { top: ly, right: 0.0, bottom: 0.0, left: lx } }) { mut v =>
+                                    if s.piece_atlas.get(rw_pc) is .Some(img_id) {
+                                        v.image("rw_img", ui.Size { w: piece_px, h: piece_px }, img_id)
+                                    } else {
+                                        let p_style = match rw_pc.side {
+                                            chess.Side.White => sq_styles.piece_white,
+                                            chess.Side.Black => sq_styles.piece_black,
+                                        }
+                                        v.text("rw_t", piece_glyph(rw_pc), p_style)
+                                    }
+                                }
+                            }
                         }
                         if s.interaction is BoardInteraction.Dragging { from, x, y } {
                             if pos.piece_at(from) is .Some(drag_pc) {
@@ -15174,7 +15524,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                             match s.tablebase {
                                 TablebaseState.Loading { .. } => {
                                     v.row("tb_ld_r", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
-                                        draw_loading_spinner(mut v, pal, "tb_spn", s.reduced_motion)
+                                        draw_loading_spinner(mut v, pal, "tb_spn", s.reduced_motion, s.spinner_phase_ms)
                                         v.text("tb_ld", "Querying Lichess Syzygy tablebase…", kit.text_muted)
                                     }
                                 },

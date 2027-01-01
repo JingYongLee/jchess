@@ -37,6 +37,8 @@ pub fn compute_android_host_flags(
     // host notifications (~8 Hz info cadence + immediate bestmove/lifecycle wakes) rather
     // than pinning Choreographer continuously at 60–120 Hz.
     let _ = inputs.engine_active
+    let retry_motion = app.retry_drill.is_active() && app.retry_attempt.is_wrong_motion()
+    let spinner_visible = !app.reduced_motion && app.has_visible_loading_spinner()
     let wants_frame = inputs.scene_wants_frame
         || inputs.review_active
         || clock_active
@@ -44,12 +46,15 @@ pub fn compute_android_host_flags(
         || rematch_waiting
         || sheet_settling
         || dl_active
+        || retry_motion
+        || spinner_visible
         || app.play.resign_armed
         || app.play.ble_vs_splash_ms > 0i32
         || app.play.pending_ai_move.is_some()
     let wants_back = (app.confirm_dialog is ConfirmDialogState.Pending { .. })
         || (app.sheet is SheetState.Open { .. })
         || app.interaction.pending_promotion().is_some()
+        || app.retry_drill.is_active()
         || app.play.is_active()
     let wants_capture = (app.interaction is BoardInteraction.Dragging { .. })
         || app.resizing_board
@@ -73,6 +78,10 @@ pub fn android_handle_back(mut app: BoardApp) -> bool {
     }
     if app.sheet is SheetState.Open { .. } {
         app.update(Msg.SheetBack)
+        return true
+    }
+    if app.retry_drill.is_active() {
+        app.update(Msg.ExitRetryDrill)
         return true
     }
     if app.play.is_active() {
@@ -188,6 +197,9 @@ pub fn android_tick_state(mut app: BoardApp, now_ns: u64, dt_ms: i64) -> bool {
         dirty = true
     }
     if app.tick_downloads(dt_ms) {
+        dirty = true
+    }
+    if app.tick_ui_animations(dt_ms) {
         dirty = true
     }
     dirty

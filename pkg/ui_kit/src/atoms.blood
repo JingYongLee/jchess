@@ -55,9 +55,12 @@ pub fn info_button<M>(mut v: ui.View<M>, kit: Kit, id: str, expanded: bool, move
 }
 
 /// Shared 18dp partial-arc loading spinner (honors `reduced_motion` with a calm static ring).
-pub fn loading_spinner<M>(mut v: ui.View<M>, tok: ThemeTokens, id: str, reduced_motion: bool) {
-    let sp_accent = ui.Color.from_rgb(tok.accent, 1.0)
+/// `phase_ms` advances the 3-segment arc by one octant every 100 ms (800 ms full revolution).
+/// Uses `tok.focus_ring` for the active arc so non-text contrast stays >= 3:1 across all 10 themes.
+pub fn loading_spinner<M>(mut v: ui.View<M>, tok: ThemeTokens, id: str, reduced_motion: bool, phase_ms: u32) {
+    let sp_accent = ui.Color.from_rgb(tok.focus_ring, 1.0)
     let sp_track = ui.Color.from_rgb(tok.border_rgb, 0.35)
+    let start_oct: u64 = if reduced_motion { 0u64 } else { ((phase_ms / 100u32) % 8u32).to_u64() }
     v.canvas_static(id, ui.Size { w: 18.0, h: 18.0 }) { mut c =>
         let cx: f32 = 9.0
         let cy: f32 = 9.0
@@ -76,8 +79,9 @@ pub fn loading_spinner<M>(mut v: ui.View<M>, tok: ThemeTokens, id: str, reduced_
         if !reduced_motion {
             let s = 0u64
             while s < 3u64 {
-                let a0: f32 = s.to_f32() * 0.785398
-                let a1: f32 = (s + 1u64).to_f32() * 0.785398
+                let seg = (start_oct + s) % 8u64
+                let a0: f32 = seg.to_f32() * 0.785398
+                let a1: f32 = (seg + 1u64).to_f32() * 0.785398
                 c.line(
                     ui.canvas.Pt { x: cx + rad * std.f32.cos(a0), y: cy + rad * std.f32.sin(a0) },
                     ui.canvas.Pt { x: cx + rad * std.f32.cos(a1), y: cy + rad * std.f32.sin(a1) },

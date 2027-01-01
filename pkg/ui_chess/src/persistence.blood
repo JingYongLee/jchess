@@ -10,7 +10,16 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
             .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
             .None => match s.play_stashed_doc {
                 .Some(stashed) => (stashed.pgn.clone(), stashed.cursor, stashed.flipped, stashed.cursor_path.clone()),
-                .None => (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci()),
+                .None => {
+                    if s.retry_drill.is_active() {
+                        let dur_cur = s.retry_return_cursor ?? s.tree.cursor
+                        let dur_path = if !s.retry_return_path.is_empty() { s.retry_return_path.clone() } else { s.tree.cursor_path_uci() }
+                        let dur_flip = s.retry_saved_flipped ?? s.flipped
+                        (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), dur_cur, dur_flip, dur_path)
+                    } else {
+                        (chess.export_pgn_with_headers(s.tree, s.pgn_headers, "*"), s.tree.cursor, s.flipped, s.tree.cursor_path_uci())
+                    }
+                },
             },
         },
     }
@@ -473,7 +482,7 @@ pub fn BoardApp.flush_auto_save(mut s: BoardApp) -> bool needs { std.sys.Fs } {
         }
         return false
     }
-    if s.cursor_dirty && !s.broadcast.is_active() && s.srs_stashed_doc.is_none() {
+    if s.cursor_dirty && !s.broadcast.is_active() && s.srs_stashed_doc.is_none() && !s.retry_drill.is_active() {
         if s.storage_db_path is .Some(path) {
             if storage.try_update_session_cursor(path, s.tree.cursor, s.tree.cursor_path_uci()) {
                 s.cursor_dirty = false

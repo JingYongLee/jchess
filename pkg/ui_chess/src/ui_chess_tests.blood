@@ -688,19 +688,106 @@ test "docked_report_zero_obstruction_invariant_and_retry_drill" {
     // Playing best move e2e4 solves the mistake, formats as SAN/FAN (not raw UCI), and persists on board without mutating tree
     drill.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
     drill.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
-    assert drill.retry_drill is RetryDrillState.Active { solved: true, feedback } && feedback.contains("e4") && !feedback.contains("e2e4")
-    assert drill.retry_solved_pos.is_some()
-    assert drill.retry_solved_last_mv.is_some()
+    assert drill.retry_drill is RetryDrillState.Active { solved: true, feedback, .. } && feedback.contains("e4") && !feedback.contains("e2e4")
+    assert drill.retry_attempt.is_solved()
+    assert drill.retry_attempt.preview_last_mv().is_some()
     assert drill.tree.nodes.len() == nodes_before_drill
     // Advancing moves to the second mistake (pre-ply-3 = node 2, before 2. g4) and clears solved preview
     drill.update(Msg.RetryDrillNext)
     assert drill.tree.cursor == 2u64
-    assert drill.retry_solved_pos.is_none()
+    assert drill.retry_attempt is RetryAttemptState.Ready
     // Exiting Retry Mistakes restores the original cursor cleanly
     drill.update(Msg.ExitRetryDrill)
     assert !drill.retry_drill.is_active()
-    assert drill.retry_solved_pos.is_none()
+    assert drill.retry_attempt is RetryAttemptState.Ready
     assert drill.tree.cursor == end_cursor
+}
+
+test "retry_mistakes_promotion_grading_hold_rewind_persistence_and_spinner" {
+    // 1. Codex Probe 1: ChoosePromotion during Retry grades without mutating tree
+    let promo_app = BoardApp.new()
+    assert promo_app.import_fen("7k/P7/8/8/8/8/8/4K3 w - - 0 1")
+    let a7 = chess.Square { file: 0u8, rank: 6u8 }
+    let a8 = chess.Square { file: 0u8, rank: 7u8 }
+    promo_app.update(Msg.TapSquare { sq: a7 })
+    promo_app.update(Msg.TapSquare { sq: a8 })
+    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
+    let nodes_after_play = promo_app.tree.nodes.len()
+    assert nodes_after_play == 2u64
+    promo_app.record_review_eval(0u64, engine.Score.Cp { white_cp: 600i32 }, "a7a8q", .None, engine.ScoreBound.Exact, 16u32, .None, "")
+    promo_app.record_review_eval(1u64, engine.Score.Cp { white_cp: 0i32 }, "h8g7", .None, engine.ScoreBound.Exact, 16u32, .None, "")
+    promo_app.run_game_review()
+    promo_app.update(Msg.StartRetryDrill)
+    assert promo_app.retry_drill.is_active()
+    // Choose wrong underpromotion (Bishop): must enter Holding (550 ms) and NEVER grow the tree!
+    promo_app.update(Msg.TapSquare { sq: a7 })
+    promo_app.update(Msg.TapSquare { sq: a8 })
+    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
+    assert promo_app.tree.nodes.len() == nodes_after_play
+    assert promo_app.retry_attempt is RetryAttemptState.Holding { elapsed_ms: 0u32, .. }
+
+    // 2. Wrong-move 550 ms hold -> 180 ms rewind -> Ready
+    let _ = promo_app.tick_ui_animations(549i64)
+    assert promo_app.retry_attempt is RetryAttemptState.Holding { elapsed_ms: 549u32, .. }
+    assert promo_app.tick_ui_animations(1i64)
+    assert promo_app.retry_attempt is RetryAttemptState.Rewinding { elapsed_ms: 0u32, .. }
+    assert promo_app.tick_ui_animations(90i64)
+    assert promo_app.retry_attempt is RetryAttemptState.Rewinding { elapsed_ms: 90u32, .. }
+    assert promo_app.tick_ui_animations(90i64)
+    assert promo_app.retry_attempt is RetryAttemptState.Ready
+
+    // 3. Reduced motion: static 550 ms hold -> instant Ready (zero Rewinding)
+    promo_app.reduced_motion = true
+    promo_app.update(Msg.TapSquare { sq: a7 })
+    promo_app.update(Msg.TapSquare { sq: a8 })
+    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
+    assert promo_app.retry_attempt is RetryAttemptState.Holding { .. }
+    assert promo_app.tick_ui_animations(550i64)
+    assert promo_app.retry_attempt is RetryAttemptState.Ready
+
+    // 4. Codex Probe 2: Durable cursor & orientation projected into storage & encoded snapshot + Complete restores cursor
+    let snap_app = BoardApp.new()
+    assert snap_app.import_pgn("1. f3 e5 *")
+    snap_app.update(Msg.StepEnd)
+    let orig_cur = snap_app.tree.cursor
+    assert orig_cur == 2u64
+    snap_app.flipped = true
+    snap_app.record_review_eval(0u64, engine.Score.Cp { white_cp: 20i32 }, "e2e4", .None, engine.ScoreBound.Exact, 16u32, .None, "")
+    snap_app.record_review_eval(1u64, engine.Score.Cp { white_cp: -200i32 }, "e7e5", .None, engine.ScoreBound.Exact, 16u32, .None, "")
+    snap_app.run_game_review()
+    // Single-side White drill auto-orients flipped=false on entry while preserving durable flipped=true
+    snap_app.update(Msg.StartRetryDrillFiltered { side: RetrySideFilter.White })
+    assert snap_app.retry_drill.is_active()
+    assert !snap_app.flipped
+    assert snap_app.tree.cursor == 0u64
+    let st_snap = snap_app.to_storage_snapshot()
+    assert st_snap.cursor_node == orig_cur
+    assert st_snap.flipped
+    let enc = snap_app.encode_snapshot()
+    let restored = BoardApp.restore_snapshot(enc.view_of())
+    assert restored.tree.cursor == orig_cur
+    assert restored.flipped
+    // Show Best -> final Next enters summary-only Complete and restores original cursor + orientation
+    snap_app.update(Msg.RetryDrillShowBest)
+    snap_app.update(Msg.RetryDrillNext)
+    assert snap_app.retry_drill is RetryDrillState.Complete { total: 1u64 }
+    assert snap_app.retry_attempt is RetryAttemptState.Ready
+    assert snap_app.tree.cursor == orig_cur
+    assert snap_app.flipped
+
+    // 5. Slice 4: Animated spinner advances octant every 100 ms when mounted and stays static under reduced_motion
+    let sp_app = BoardApp.new()
+    sp_app.active_tab = PanelTab.Report
+    sp_app.review_state = ReviewState.Running { queue: [0u64, 1u64], idx: 0u64, sent_idx: .None }
+    assert sp_app.has_visible_loading_spinner()
+    assert sp_app.spinner_phase_ms == 0u32
+    assert sp_app.tick_ui_animations(100i64)
+    assert sp_app.spinner_phase_ms == 100u32
+    assert sp_app.tick_ui_animations(700i64)
+    assert sp_app.spinner_phase_ms == 0u32
+    sp_app.reduced_motion = true
+    assert !sp_app.tick_ui_animations(100i64)
+    assert sp_app.spinner_phase_ms == 0u32
 }
 
 test "single_premove_and_natural_ai_pacing_and_untimed_clamp" {
