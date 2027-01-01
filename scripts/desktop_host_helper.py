@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib-only Desktop Host Helper for jchess (Linux / macOS).
+"""Stdlib-only Desktop Host Helper for jchess (Linux / macOS / Windows).
 
 Handles Lichess Explorer (Masters / Lichess / Player), Cloud Eval, Tablebase,
 Lichess Game & Study PGN import, OAuth 2.0 PKCE loopback, clipboard, SFX, and
@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import base64
 import codecs
+import ctypes
 import gzip
 import hashlib
 import http.server
+import importlib
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -38,7 +41,46 @@ OAUTH_PORT = 41973
 REDIRECT_URI = f"http://127.0.0.1:{OAUTH_PORT}/oauth/lichess"
 
 
+def _ensure_win32_utf8_stdio() -> None:
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _win_no_window_flags() -> int:
+    if sys.platform != "win32":
+        return 0
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+
+def _replace_with_retry(src: Path, dst: Path, attempts: int = 8) -> None:
+    """Atomically replaces `dst` with `src`, retrying brief transient locks on Windows."""
+    if sys.platform != "win32":
+        src.replace(dst)
+        return
+    for idx in range(attempts):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if idx + 1 >= attempts:
+                raise
+            time.sleep(0.02 * (idx + 1))
+
+
 def config_dir() -> Path:
+    if sys.platform == "win32":
+        base_raw = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+        base = Path(base_raw) if base_raw else (Path.home() / "AppData" / "Roaming")
+        d = base / "jchess"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     d = base / "jchess"
     d.mkdir(parents=True, exist_ok=True)
@@ -46,6 +88,12 @@ def config_dir() -> Path:
 
 
 def cache_dir() -> Path:
+    if sys.platform == "win32":
+        base_raw = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        base = Path(base_raw) if base_raw else (Path.home() / "AppData" / "Local")
+        d = base / "jchess" / "cache"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     d = base / "jchess"
     d.mkdir(parents=True, exist_ok=True)
@@ -76,7 +124,7 @@ def save_auth(token: str, username: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(tmp, p)
+    _replace_with_retry(tmp, p)
 
 
 def clear_auth() -> None:
@@ -444,6 +492,14 @@ def _fetch_lichess_pgn(url: str, *, token: str | None = None, timeout: float = 1
 
 def _open_https_url(url: str) -> None:
     if not url.startswith("https://") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return
+    if sys.platform == "win32":
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            try:
+                startfile(url)
+            except OSError:
+                pass
         return
     opener = "open" if sys.platform == "darwin" else "xdg-open"
     exe = shutil.which(opener)
@@ -1012,7 +1068,14 @@ def cmd_oauth() -> str:
     result: dict[str, str] = {}
 
     class ReusableHTTPServer(http.server.HTTPServer):
-        allow_reuse_address = True
+        allow_reuse_address = sys.platform != "win32"
+
+        def server_bind(self) -> None:
+            if sys.platform == "win32":
+                excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if excl is not None:
+                    self.socket.setsockopt(socket.SOL_SOCKET, excl, 1)
+            super().server_bind()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -1178,6 +1241,12 @@ WEIGHT_SPECS: dict[str, tuple[str, str, int, str]] = {
 
 
 def _data_dir() -> Path:
+    if sys.platform == "win32":
+        base_raw = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        base = Path(base_raw) if base_raw else (Path.home() / "AppData" / "Local")
+        d = base / "jchess"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     d = base / "jchess"
     d.mkdir(parents=True, exist_ok=True)
@@ -1200,7 +1269,7 @@ def _write_dl_status(dl_id: str, line: str) -> None:
     st_path = _downloads_dir() / f"{dl_id}.status"
     tmp_path = _downloads_dir() / f"{dl_id}.status.tmp"
     tmp_path.write_text(line, encoding="utf-8")
-    tmp_path.replace(st_path)
+    _replace_with_retry(tmp_path, st_path)
 
 
 def _sha256_file(path: Path) -> str:
@@ -1257,11 +1326,17 @@ def cmd_download_start(dl_id: str) -> str:
     if cancel_flag.exists():
         cancel_flag.unlink()
     _write_dl_status(dl_id, "CONNECTING|0|0|0|")
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = _win_no_window_flags()
+    else:
+        popen_kwargs["start_new_session"] = True
     subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "download_worker", dl_id],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "download_worker", dl_id],
+        **popen_kwargs,
     )
     return "CONNECTING|0|0|0|"
 
@@ -1321,7 +1396,7 @@ def cmd_download_worker(dl_id: str) -> None:
             actual_sha = hasher.hexdigest()
             if actual_sha.lower() != expected_sha.lower():
                 raise RuntimeError(f"SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})")
-            os.replace(tmp, target)
+            _replace_with_retry(tmp, target)
             _write_dl_status(dl_id, f"READY|{target}|{downloaded}|0|")
     except Exception as exc:
         if tmp.exists():
@@ -1337,6 +1412,14 @@ def cmd_sfx(name: str) -> None:
     if name not in _ALLOWED_SFX:
         return
     wav = ensure_sfx_wav(name)
+    if sys.platform == "win32":
+        try:
+            winsound = importlib.import_module("winsound")
+            flags = winsound.SND_FILENAME | winsound.SND_NODEFAULT | winsound.SND_SYNC
+            winsound.PlaySound(str(wav), flags)
+        except Exception:
+            pass
+        return
     for player in ("paplay", "aplay", "afplay"):
         exe = shutil.which(player)
         if exe:
@@ -1618,24 +1701,61 @@ def _parse_macos_vram_mb(ram_mb: int, ioreg_output: str = "") -> int:
     return 0
 
 
+def _windows_total_ram_mb() -> int | None:
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    try:
+        stat = MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(stat)
+        if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            total_mb = int(stat.ullTotalPhys // (1024 * 1024))
+            if total_mb >= 512:
+                return total_mb
+    except Exception:
+        return None
+    return None
+
+
 def cmd_sys_caps() -> str:
     cpus = max(1, int(os.cpu_count() or 4))
     ram_mb = 8192
-    meminfo = Path("/proc/meminfo")
-    if meminfo.exists():
-        try:
-            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("MemTotal:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        ram_mb = max(512, int(parts[1]) // 1024)
-                    break
-        except Exception:
-            pass
-    elif sys.platform == "darwin" and shutil.which("sysctl"):
-        res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and res.stdout.strip().isdigit():
-            ram_mb = max(512, int(res.stdout.strip()) // (1024 * 1024))
+    if sys.platform == "win32":
+        win_ram = _windows_total_ram_mb()
+        if win_ram is not None:
+            ram_mb = win_ram
+    else:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.exists():
+            try:
+                for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            ram_mb = max(512, int(parts[1]) // 1024)
+                        break
+            except Exception:
+                pass
+        elif sys.platform == "darwin" and shutil.which("sysctl"):
+            res = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=False)
+            if res.returncode == 0 and res.stdout.strip().isdigit():
+                ram_mb = max(512, int(res.stdout.strip()) // (1024 * 1024))
 
     vram_mb = 0
     drm = Path("/sys/class/drm")
@@ -1653,6 +1773,7 @@ def cmd_sys_caps() -> str:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=_win_no_window_flags(),
         )
         if res.returncode == 0:
             for line in res.stdout.splitlines():
@@ -1675,6 +1796,7 @@ def cmd_sys_caps() -> str:
 
 
 def main(argv: list[str]) -> int:
+    _ensure_win32_utf8_stdio()
     if len(argv) < 2:
         return 1
     cmd = argv[1]
@@ -1723,6 +1845,9 @@ def main(argv: list[str]) -> int:
         print(cmd_pick_executable())
     elif cmd == "clip_paste":
         sys.stdout.write(cmd_clip_paste())
+    elif cmd == "clip_resolve":
+        raw_clip = argv[2] if len(argv) >= 3 else sys.stdin.read()
+        sys.stdout.write(resolve_clipboard_text(raw_clip))
     elif cmd == "clip_copy":
         cmd_clip_copy(sys.stdin.read())
     elif cmd == "sfx" and len(argv) >= 3:
@@ -1783,7 +1908,7 @@ SENTRY_ALLOWED_ENGINES = frozenset({
     "maia2",
 })
 SENTRY_ALLOWED_BUILD_TYPES = frozenset({"release", "debug", "dev"})
-SENTRY_ALLOWED_PLATFORMS = frozenset({"desktop", "linux", "macos", "android", "ios"})
+SENTRY_ALLOWED_PLATFORMS = frozenset({"desktop", "linux", "macos", "windows", "android", "ios"})
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1902,6 +2027,8 @@ def _normalize_sentry_platform(val: str) -> str:
         return "linux"
     if low.startswith("macos") or low.startswith("darwin"):
         return "macos"
+    if low.startswith("win"):
+        return "windows"
     return "desktop"
 
 
@@ -2074,8 +2201,63 @@ def cmd_open_github() -> None:
     _open_https_url("https://github.com/JingYongLee/jchess")
 
 
+def _pick_executable_win32() -> str:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return "PICK_UNAVAILABLE"
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [
+            ("lStructSize", ctypes.c_uint32),
+            ("hwndOwner", ctypes.c_void_p),
+            ("hInstance", ctypes.c_void_p),
+            ("lpstrFilter", ctypes.c_wchar_p),
+            ("lpstrCustomFilter", ctypes.c_wchar_p),
+            ("nMaxCustFilter", ctypes.c_uint32),
+            ("nFilterIndex", ctypes.c_uint32),
+            ("lpstrFile", ctypes.c_wchar_p),
+            ("nMaxFile", ctypes.c_uint32),
+            ("lpstrFileTitle", ctypes.c_wchar_p),
+            ("nMaxFileTitle", ctypes.c_uint32),
+            ("lpstrInitialDir", ctypes.c_wchar_p),
+            ("lpstrTitle", ctypes.c_wchar_p),
+            ("Flags", ctypes.c_uint32),
+            ("nFileOffset", ctypes.c_uint16),
+            ("nFileExtension", ctypes.c_uint16),
+            ("lpstrDefExt", ctypes.c_wchar_p),
+            ("lCustData", ctypes.c_ssize_t),
+            ("lpfnHook", ctypes.c_void_p),
+            ("lpTemplateName", ctypes.c_wchar_p),
+            ("pvReserved", ctypes.c_void_p),
+            ("dwReserved", ctypes.c_uint32),
+            ("FlagsEx", ctypes.c_uint32),
+        ]
+
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(ofn)
+        ofn.lpstrFilter = "Executable Files (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0"
+        ofn.nFilterIndex = 1
+        ofn.lpstrFile = ctypes.cast(buf, ctypes.c_wchar_p)
+        ofn.nMaxFile = len(buf)
+        ofn.lpstrTitle = "Choose local UCI chess engine executable"
+        # OFN_FILEMUSTEXIST (0x1000) | OFN_PATHMUSTEXIST (0x0800) | OFN_NOCHANGEDIR (0x0008)
+        ofn.Flags = 0x1000 | 0x0800 | 0x0008
+        ofn.lpstrDefExt = "exe"
+        ok = windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+        chosen = buf.value.strip()
+        if ok and chosen:
+            return f"PICK_OK|{chosen}"
+        return "PICK_CANCEL"
+    except Exception:
+        return "PICK_UNAVAILABLE"
+
+
 def cmd_pick_executable() -> str:
     """Opens a native desktop file chooser to select a local UCI engine executable (no execution)."""
+    if sys.platform == "win32":
+        return _pick_executable_win32()
     if sys.platform == "darwin":
         script = 'POSIX path of (choose file with prompt "Choose local UCI chess engine executable")'
         try:

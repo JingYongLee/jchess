@@ -125,8 +125,9 @@ priv fn sync_desktop_window_metrics(
     false
 }
 
-priv fn bind_desktop_fonts(mut win: ui.Window, assets_dir: str) -> bool needs { ui.WindowHost } {
-    let prefix = if assets_dir.is_empty() { "assets" } else { assets_dir }
+priv fn bind_desktop_fonts(mut win: ui.Window, assets_dir: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let raw_prefix = if assets_dir.is_empty() { "assets" } else { assets_dir }
+    let prefix = try { std.sys.Fs.resolve(raw_prefix)? } catch { std.sys.IoError { .. } => raw_prefix.clone() }
     let specs: [(u8, str, u8); 11] = [
         (ui.FACE_USER, "fonts/outfit_regular.ttf", 0u8),
         (ui.FACE_USER + 1u8, "fonts/outfit_medium.ttf", 1u8),
@@ -144,7 +145,7 @@ priv fn bind_desktop_fonts(mut win: ui.Window, assets_dir: str) -> bool needs { 
     let i = 0u64
     while i < 11u64 {
         let (slot, rel, weight) = specs[i]
-        let path = "${prefix}/${rel}"
+        let path = path_join(prefix, rel)
         if !win.font(slot, path, weight) {
             all_ok = false
         }
@@ -222,8 +223,9 @@ priv fn tick_desktop_frame(
     mut host: DesktopEngineHost,
     mut st: DesktopSyncState,
     mut jobs: DesktopAsyncJobs,
+    mut r: ui.app.Runner<ui.app.Main, ui_chess.Msg>,
     assets_dir: str,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let dirty = false
     let now_ns = std.sys.Clock.now()
     sync_desktop_auto_queries(mut s, mut st, now_ns)
@@ -291,7 +293,7 @@ priv fn tick_desktop_frame(
         }
     }
     let _ = s.observe_release_invariants_if_due(now_ns)
-    if drain_desktop_host_effects(mut s, mut host, mut jobs, assets_dir, now_ns) {
+    if drain_desktop_host_effects(mut s, mut host, mut jobs, mut r, assets_dir, now_ns) {
         dirty = true
     }
     dirty
@@ -337,7 +339,7 @@ priv fn run_desktop(
         }
 
         let dirty = sync_main_slot_metrics(mut r, mut s)
-        if tick_desktop_frame(mut s, mut host, mut sync_st, mut jobs, assets_dir) {
+        if tick_desktop_frame(mut s, mut host, mut sync_st, mut jobs, mut r, assets_dir) {
             dirty = true
         }
         if host.step(mut s) {
@@ -393,8 +395,10 @@ priv fn run_desktop(
                         // Reset debounce window so rapid arrow-key stepping never hits SQLite synchronously
                         sync_st.save_due_ns = std.sys.Clock.now() + 550_000_000u64
                     }
-                    let _ = drain_desktop_host_effects(mut s, mut host, mut jobs, assets_dir, std.sys.Clock.now())
                     pump = r.end_on_any(slot, move sink)
+                    if drain_desktop_host_effects(mut s, mut host, mut jobs, mut r, assets_dir, std.sys.Clock.now()) {
+                        invalidate_main_slot(mut r)
+                    }
                 }
                 .ShellChange { slot, info } => {
                     if sync_desktop_viewport(mut s, info) {
@@ -539,7 +543,7 @@ priv fn run_desktop_e2e_smoke(
         std.sys.Stdio.eprintln("E2E_SMOKE_FAIL: invariant violation after scenario")
         return 1u8
     }
-    std.sys.Stdio.eprintln("E2E_SMOKE_OK: real wgpu-native interactive scenario passed")
+    std.sys.Stdio.eprintln("E2E_SMOKE_OK: real desktop GPU interactive scenario passed")
     0u8
 }
 
@@ -603,14 +607,15 @@ pub fn count_syzygy_entries(entries: [std.sys.DirEntry]) -> u32 {
     total
 }
 
-/// Counts Syzygy tablebase files (`.rtbw` / `.rtbz`) across a path or `:`-separated path list.
+/// Counts Syzygy tablebase files (`.rtbw` / `.rtbz`) across a path or platform path list (`:` on POSIX, `;` on Windows).
 pub fn count_syzygy_tables(syzygy_path: str) -> u32 needs { std.sys.Fs } {
     let trimmed = syzygy_path.trim()
     if trimmed.is_empty() {
         return 0u32
     }
+    let sep = if std.os.target() is .Windows { ";" } else { ":" }
     let total: u32 = 0u32
-    for raw_dir in trimmed.split(":") {
+    for raw_dir in trimmed.split(sep) {
         let dir = raw_dir.trim()
         if dir.is_empty() {
             continue
@@ -626,22 +631,100 @@ pub fn count_syzygy_tables(syzygy_path: str) -> u32 needs { std.sys.Fs } {
     total
 }
 
+priv fn resolve_default_assets_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let env_dir = env_or_default("JCHESS_ASSETS_DIR", "")
+    if !env_dir.is_empty() {
+        return try { std.sys.Fs.resolve(env_dir)? } catch { std.sys.IoError { .. } => env_dir }
+    }
+    let exe_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exe_opt is .Some(exe_p) && !exe_p.is_empty() {
+        let exe_dir = parent_dir_of(exe_p)
+        if !exe_dir.is_empty() {
+            let beside_exe = path_join(exe_dir, "assets")
+            if path_exists(beside_exe) {
+                return try { std.sys.Fs.resolve(beside_exe)? } catch { std.sys.IoError { .. } => beside_exe }
+            }
+        }
+    }
+    try { std.sys.Fs.resolve("assets")? } catch { std.sys.IoError { .. } => "assets" }
+}
+
+priv fn resolve_default_openings_path(assets_dir: str) -> str needs { std.sys.Env } {
+    let env_op = env_or_default("JCHESS_OPENINGS_PATH", "")
+    if !env_op.is_empty() {
+        return env_op
+    }
+    path_join(path_join(assets_dir, "openings"), "names.tsv")
+}
+
+priv fn resolve_default_db_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_db = env_or_default("JCHESS_DB_PATH", "")
+    if !env_db.is_empty() {
+        let pdir = parent_dir_of(env_db)
+        if !pdir.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return env_db
+    }
+    if std.os.target() is .Windows {
+        let dir = desktop_data_dir()
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        return path_join(dir, "jchess_state.db")
+    }
+    "jchess_state.db"
+}
+
+priv fn detect_engine_id_and_label(engine_bin: str) -> (str, str) {
+    let low = engine_bin.trim().lower()
+    let stem = if low.ends_with(".exe") {
+        low[0u64..(low.len() - 4u64)].clone()
+    } else if low.ends_with(".com") {
+        low[0u64..(low.len() - 4u64)].clone()
+    } else {
+        low
+    }
+    if stem.contains("lc0") {
+        ("lc0", "Leela (Lc0)")
+    } else if stem.contains("patricia") {
+        ("patricia", "Patricia")
+    } else if stem.contains("berserk") {
+        ("berserk", "Berserk")
+    } else if stem.contains("plenty") {
+        ("plentychess", "PlentyChess")
+    } else {
+        ("stockfish", "Stockfish 19")
+    }
+}
+
 pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    let db_path = env_or_default("JCHESS_DB_PATH", "jchess_state.db")
-    let openings_path = env_or_default("JCHESS_OPENINGS_PATH", "assets/openings/names.tsv")
-    let assets_dir = env_or_default("JCHESS_ASSETS_DIR", "assets")
+    let db_path = resolve_default_db_path()
+    let assets_dir = resolve_default_assets_dir()
+    let openings_path = resolve_default_openings_path(assets_dir)
     let explicit_env_engine = match std.sys.Env.var("JCHESS_ENGINE_PATH") {
         .Some(v) => !v.trim().is_empty(),
         .None => false,
     }
     let engine_bin = match std.sys.Env.var("JCHESS_ENGINE_PATH") {
         .Some(v) => v,
-        .None => "stockfish",
+        .None => {
+            if std.os.target() is .Windows {
+                resolve_builtin_bin("stockfish", "stockfish", "") ?? "stockfish.exe"
+            } else {
+                "stockfish"
+            }
+        },
     }
     let syzygy_path = env_or_default("JCHESS_SYZYGY_PATH", "")
     let e2e_smoke = env_or_default("JCHESS_E2E_SMOKE", "")
     let app = ui_chess.BoardApp.bootstrap_with_modality(db_path, openings_path, ui_chess.InputModality.PointerDesktop)
     apply_desktop_cold_defaults(mut app)
+    if std.os.target() is .Windows {
+        app.ble_preflight = ui_chess.BlePreflightState.Unsupported
+    }
     app.viewport_w = 1280.0
     app.viewport_h = 800.0
     app.inset_top = 8.0
@@ -740,17 +823,7 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
         } catch {
             engine.TransportError { .. } => .None
         }
-        let (running_id, running_lbl) = if engine_bin.contains("lc0") {
-            ("lc0", "Leela (Lc0)")
-        } else if engine_bin.contains("patricia") {
-            ("patricia", "Patricia")
-        } else if engine_bin.contains("berserk") {
-            ("berserk", "Berserk")
-        } else if engine_bin.contains("plenty") {
-            ("plentychess", "PlentyChess")
-        } else {
-            ("stockfish", "Stockfish 19")
-        }
+        let (running_id, running_lbl) = detect_engine_id_and_label(engine_bin)
         if spawned.is_some() {
             app.running_engine_name = running_lbl.clone()
             // P1 #5: preserve restored custom/built-in selection unless user explicitly overrode via JCHESS_ENGINE_PATH

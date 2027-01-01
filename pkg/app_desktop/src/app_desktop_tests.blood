@@ -106,3 +106,70 @@ test "build_slot_option_cmds_guards_uci_elo_and_emits_berserk_normalize" {
     assert saw_lim
     assert saw_val
 }
+
+test "parent_dir_of_handles_posix_windows_drive_and_unc_paths" {
+    assert parent_dir_of("/usr/bin/stockfish") == "/usr/bin"
+    assert parent_dir_of("/stockfish") == "/"
+    assert parent_dir_of("/") == "/"
+    assert parent_dir_of("stockfish") == ""
+    assert parent_dir_of("C:\\Users\\alice\\jchess\\jchess.exe") == "C:\\Users\\alice\\jchess"
+    assert parent_dir_of("C:\\jchess.exe") == "C:\\"
+    assert parent_dir_of("C:/jchess.exe") == "C:/"
+    assert parent_dir_of("C:\\") == "C:\\"
+    assert parent_dir_of("C:\\dir\\") == "C:\\"
+    assert parent_dir_of("\\\\server\\share\\sf.exe") == "\\\\server\\share"
+    assert parent_dir_of("a/b\\c") == "a/b"
+}
+
+test "windows_path_policy_data_cache_and_export_dirs" {
+    assert desktop_data_dir_for(true, "", "", "C:\\Users\\a\\AppData\\Local", "C:\\Users\\a\\AppData\\Roaming", "C:\\Users\\a")
+        == "C:\\Users\\a\\AppData\\Local\\jchess"
+    assert desktop_data_dir_for(true, "", "", "", "C:\\Users\\a\\AppData\\Roaming", "C:\\Users\\a")
+        == "C:\\Users\\a\\AppData\\Roaming\\jchess"
+    assert desktop_cache_dir_for(true, "", "", "C:\\Users\\a\\AppData\\Local", "", "C:\\Users\\a")
+        == "C:\\Users\\a\\AppData\\Local\\jchess\\cache"
+    assert desktop_export_dir_for(true, "", "C:\\Users\\a", "", "", "C:\\Users\\a\\AppData\\Local\\jchess")
+        == "C:\\Users\\a\\Downloads"
+    assert desktop_data_dir_for(false, "/xdg/data", "/home/a", "", "", "") == "/xdg/data/jchess"
+    assert desktop_cache_dir_for(false, "", "/home/a", "", "", "") == "/home/a/.cache/jchess"
+}
+
+test "windows_engine_discovery_candidates_and_trust_compare" {
+    let cands = windows_engine_candidate_paths(
+        "stockfish",
+        "C:\\JChess",
+        "C:\\Users\\a\\AppData\\Local\\jchess",
+        "\"C:\\Tools\\Chess\";D:\\Engines;",
+    )
+    assert cands.len() == 5u64
+    assert cands[0u64] == "C:\\JChess\\engines\\stockfish.exe"
+    assert cands[1u64] == "C:\\JChess\\stockfish.exe"
+    assert cands[2u64] == "C:\\Users\\a\\AppData\\Local\\jchess\\engines\\stockfish.exe"
+    assert cands[3u64] == "C:\\Tools\\Chess\\stockfish.exe"
+    assert cands[4u64] == "D:\\Engines\\stockfish.exe"
+
+    assert paths_match_for_trust("C:\\Engines\\Stockfish.EXE", "c:/engines/stockfish.exe", true)
+    assert !paths_match_for_trust("C:\\Engines\\a.exe", "C:\\Engines\\b.exe", true)
+    assert !paths_match_for_trust("/usr/bin/Stockfish", "/usr/bin/stockfish", false)
+    assert paths_match_for_trust("/usr/bin/stockfish", "/usr/bin/stockfish", false)
+}
+
+test "engine_label_detection_strips_exe_and_validates_windows_ext" {
+    let (id1, lbl1) = detect_engine_id_and_label("C:\\Engines\\LC0.EXE")
+    assert id1 == "lc0" && lbl1 == "Leela (Lc0)"
+    let (id2, lbl2) = detect_engine_id_and_label("D:\\bin\\Patricia.exe")
+    assert id2 == "patricia" && lbl2 == "Patricia"
+    let (id3, lbl3) = detect_engine_id_and_label("C:\\sf\\Stockfish-19.EXE")
+    assert id3 == "stockfish" && lbl3 == "Stockfish 19"
+
+    assert has_windows_exe_ext("C:\\sf\\stockfish.exe")
+    assert has_windows_exe_ext("C:\\sf\\STOCKFISH.EXE")
+    assert has_windows_exe_ext("C:\\sf\\tool.com")
+    assert !has_windows_exe_ext("C:\\sf\\stockfish")
+    assert !has_windows_exe_ext("C:\\sf\\stockfish.bat")
+
+    assert is_windows_store_python_stub("C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe")
+    assert !is_windows_store_python_stub("C:\\Python312\\python.exe")
+    assert is_clipboard_url_candidate("https://lichess.org/abcdefgh")
+    assert !is_clipboard_url_candidate("1. e4 e5 2. Nf3 Nc6")
+}

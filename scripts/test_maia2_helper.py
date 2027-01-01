@@ -63,5 +63,85 @@ class DesktopHostCapsAndOAuthTests(unittest.TestCase):
             self.assertEqual(helper.cmd_oauth(), "LICHESS_ERR|PORT_BUSY")
 
 
+class WindowsHelperShimTests(unittest.TestCase):
+    def test_windows_dirs_align_with_localappdata_and_appdata(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_app = os.path.join(tmp, "LocalAppData")
+            roam_app = os.path.join(tmp, "RoamingAppData")
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": local_app, "APPDATA": roam_app}, clear=False),
+            ):
+                self.assertEqual(helper._data_dir(), Path(local_app) / "jchess")
+                self.assertEqual(helper.cache_dir(), Path(local_app) / "jchess" / "cache")
+                self.assertEqual(helper.config_dir(), Path(roam_app) / "jchess")
+
+    def test_open_https_url_uses_startfile_on_win32_and_blocks_non_https(self) -> None:
+        import os
+
+        calls: list[str] = []
+
+        def fake_startfile(url: str) -> None:
+            calls.append(url)
+
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(os, "startfile", fake_startfile, create=True),
+        ):
+            helper._open_https_url("https://lichess.org/oauth?x=1")
+            helper._open_https_url("http://insecure.example")
+            helper._open_https_url("https://bad.example/\nnewline")
+        self.assertEqual(calls, ["https://lichess.org/oauth?x=1"])
+
+    def test_replace_with_retry_recovers_from_transient_permission_error_on_win32(self) -> None:
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.tmp"
+            dst = Path(tmp) / "a.txt"
+            src.write_text("ok", encoding="utf-8")
+            attempts = {"n": 0}
+            real_replace = Path.replace
+
+            def flaky_replace(self_p: Path, target: Path) -> Path:
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("AV lock")
+                return real_replace(self_p, target)
+
+            with (
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(Path, "replace", flaky_replace),
+                mock.patch.object(time, "sleep", lambda _s: None),
+            ):
+                helper._replace_with_retry(src, dst)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(dst.read_text(encoding="utf-8"), "ok")
+
+    def test_sentry_allows_windows_platform(self) -> None:
+        self.assertIn("windows", helper.SENTRY_ALLOWED_PLATFORMS)
+        self.assertEqual(helper._normalize_sentry_platform("windows"), "windows")
+        self.assertEqual(helper._normalize_sentry_platform("win32"), "windows")
+
+    def test_win32_utf8_stdio_reconfigure(self) -> None:
+        fake_in = mock.Mock()
+        fake_out = mock.Mock()
+        fake_err = mock.Mock()
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(sys, "stdin", fake_in),
+            mock.patch.object(sys, "stdout", fake_out),
+            mock.patch.object(sys, "stderr", fake_err),
+        ):
+            helper._ensure_win32_utf8_stdio()
+        fake_in.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+        fake_out.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+        fake_err.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
     unittest.main()

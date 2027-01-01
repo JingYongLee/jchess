@@ -8,6 +8,9 @@ namespace engine
 ///    `bestmove`, and publishing only `gen 2` PVs
 /// 4. Clean `shutdown()` with zero leaked descriptors or zombies
 test "subprocess_engine_uci_handshake_multipv_and_generation_drain" {
+    if std.os.target() is .Windows {
+        return
+    }
     let script = "while IFS= read -r line; do case \"$$line\" in uci) echo 'id name Stockfish 19'; echo 'option name Threads type spin default 1 min 1 max 64'; echo 'option name Hash type spin default 16 min 1 max 2048'; echo 'option name MultiPV type spin default 1 min 1 max 16'; echo 'option name UCI_ShowWDL type check default false'; echo 'uciok' ;; isready) echo 'readyok' ;; position\\ fen\\ rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR*) pos=2 ;; position*) pos=1 ;; go*) if [ \"$$pos\" = \"2\" ]; then echo 'info depth 16 multipv 1 score cp 30 wdl 400 450 150 pv c7c5 g1f3'; else echo 'info depth 14 multipv 1 score cp 45 wdl 550 380 70 pv e2e4 e7e5'; echo 'info depth 14 multipv 2 score cp 15 pv d2d4 d7d5'; fi ;; stop) echo 'bestmove e2e4' ;; quit) exit 0 ;; esac; done"
 
     let args = Vec.new<str>()
@@ -92,6 +95,9 @@ test "subprocess_engine_uci_handshake_multipv_and_generation_drain" {
 }
 
 test "subprocess_admission_guard_blocks_invalid_fen_from_child" {
+    if std.os.target() is .Windows {
+        return
+    }
     let script = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; position*) echo 'SHOULD_NEVER_REACH_CHILD' >&2; exit 99 ;; quit) exit 0 ;; esac; done"
     let args = Vec.new<str>()
     args.push("-c")
@@ -137,6 +143,9 @@ test "subprocess_admission_guard_blocks_invalid_fen_from_child" {
 }
 
 test "subprocess_critical_stdout_diagnostic_and_exit_classification" {
+    if std.os.target() is .Windows {
+        return
+    }
     let script = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; go*) echo 'engine fatal stderr' >&2; echo 'info string CRITICAL ERROR: invalid position'; exit 1 ;; quit) exit 0 ;; esac; done"
     let args = Vec.new<str>()
     args.push("-c")
@@ -182,6 +191,9 @@ test "subprocess_critical_stdout_diagnostic_and_exit_classification" {
 }
 
 test "subprocess_bestmove_before_eof_delivered_once_and_stopping_death_clears" {
+    if std.os.target() is .Windows {
+        return
+    }
     // 1. bestmove immediately followed by EOF: bestmove must be delivered before Eof fault
     let script1 = "while IFS= read -r line; do case \"$$line\" in uci) echo 'uciok' ;; isready) echo 'readyok' ;; go*) echo 'bestmove e2e4'; exit 0 ;; esac; done"
     let args1 = Vec.new<str>()
@@ -285,4 +297,44 @@ test "subprocess_bestmove_before_eof_delivered_once_and_stopping_death_clears" {
         }
     }
     assert ok2
+}
+
+/// Windows-compatible OS subprocess UCI handshake and EOF test using `cmd.exe /c`.
+test "subprocess_engine_windows_cmd_uci_handshake_and_search" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let ok = provide { std.sys.SystemProcess } {
+        let args = Vec.new<str>()
+        args.push("/c")
+        args.push("echo id name Stockfish 19& echo option name Threads type spin default 1 min 1 max 64& echo option name Hash type spin default 16 min 1 max 2048& echo option name MultiPV type spin default 1 min 1 max 16& echo option name UCI_ShowWDL type check default false& echo uciok& echo readyok")
+        let cfg = Config {
+            hash_mb: 32u32,
+            threads: 2u32,
+            multipv: 1u32,
+            mobile_profile: true,
+        }
+        try {
+            let eng = SubprocessEngine.spawn("cmd.exe", args.view_of(), "", move cfg)?
+            let run_ok = try {
+                eng.start()?
+                let spins = 0u64
+                while eng.session.state != State.Ready && spins < 80u64 {
+                    let _ = eng.pump(50_000_000u64, 32u64)?
+                    spins = spins + 1u64
+                }
+                assert eng.session.state == State.Ready
+                assert eng.session.engine_kind == Kind.Stockfish
+                assert eng.session.caps.wdl
+                true
+            } catch {
+                TransportError { .. } => false
+            }
+            eng.shutdown()
+            run_ok
+        } catch {
+            TransportError { .. } => false
+        }
+    }
+    assert ok
 }

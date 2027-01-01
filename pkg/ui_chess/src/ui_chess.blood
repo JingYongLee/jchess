@@ -1137,7 +1137,9 @@ priv fn BoardApp.init_sheet_on_enter(mut s: BoardApp, kind: SheetKind) {
         s.play_setup_step = 0u8
         if kind == SheetKind.BluetoothPlay {
             s.play_hub_mode = 2u8
-            s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
+            if s.ble_preflight != BlePreflightState.Unsupported {
+                s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
+            }
         }
     } else if kind == SheetKind.ChessComImport {
         if s.chesscom_sheet_mode == 1u8 {
@@ -3589,6 +3591,10 @@ pub fn BoardApp.apply_ble_payload(mut s: BoardApp, payload: str) {
         s.ble_preflight = BlePreflightState.BluetoothOff
     } else if payload == "BLE_PREFLIGHT|PERM" {
         s.ble_preflight = BlePreflightState.PermissionNeeded
+    } else if payload == "BLE_PREFLIGHT|UNSUPPORTED" {
+        s.ble_preflight = BlePreflightState.Unsupported
+        s.ble = BleSessionState.Idle
+        s.ble_pending_challenge = .None
     } else if payload.starts_with("BLE_PREFLIGHT|") {
         let msg = payload.replace("BLE_PREFLIGHT|", "")
         if !msg.is_empty() {
@@ -7703,7 +7709,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             let raw_p = s.custom_engine_path_input.trim()
-            if raw_p.is_empty() || !raw_p.starts_with("/") {
+            if !is_valid_custom_engine_abs_path(raw_p, std.os.target() is .Windows) {
                 s.custom_engine_probe_gen = s.custom_engine_probe_gen + 1u64
                 s.custom_engine_probe = CustomEngineProbeStatus.Failed {
                     gen: s.custom_engine_probe_gen,
@@ -10440,7 +10446,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.play_draft.opponent = PlayOpponent.PassAndPlay
             } else if mode == 2u8 {
                 s.play_draft.opponent = PlayOpponent.BluetoothPeer
-                s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
+                if s.ble_preflight != BlePreflightState.Unsupported {
+                    s.push_effect(HostEffect.BleCommand { cmd: "CHECK_PREFLIGHT" })
+                }
             } else if s.play_draft.opponent == PlayOpponent.PassAndPlay
                 || s.play_draft.opponent == PlayOpponent.BluetoothPeer
                 || (s.ios_appstore_mit_only && (s.play_draft.opponent == PlayOpponent.Stockfish || s.play_draft.opponent == PlayOpponent.Berserk))
@@ -15465,7 +15473,12 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                     }
                                 } else {
                                     // Nearby (Offline BLE) with proactive Runtime Preflight Card
-                                    if s.ble_preflight == BlePreflightState.BluetoothOff {
+                                    if s.ble_preflight == BlePreflightState.Unsupported {
+                                        v.col("pf_bt_unsup", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: kit.metric_tile }) { mut v =>
+                                            v.text("pf_bt_unsup_t", "Nearby Match isn't available on Windows", kit.text_heading)
+                                            v.text_box("pf_bt_unsup_b", "Bluetooth Nearby Match isn't supported on Windows yet. Use Pass & Play or Computer to play locally.", .Fill, .Hug, kit.text_side_muted_wrap)
+                                        }
+                                    } else if s.ble_preflight == BlePreflightState.BluetoothOff {
                                         ui_kit.preflight_card(
                                             mut v,
                                             kit.base,

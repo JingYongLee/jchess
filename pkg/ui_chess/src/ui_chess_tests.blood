@@ -4982,3 +4982,39 @@ test "slice2_srs_due_date_grading_and_due_first_sorting" {
     assert app.repertoire_cards[0u64].interval_days == 0u32
     assert app.repertoire_cards[0u64].due_at_ms == now_ms
 }
+
+test "ble_preflight_unsupported_parses_and_skips_check_preflight_effect" {
+    let app = BoardApp.new()
+    app.apply_ble_payload("BLE_PREFLIGHT|UNSUPPORTED")
+    assert app.ble_preflight == BlePreflightState.Unsupported
+    assert app.ble is BleSessionState.Idle
+
+    let _ = app.drain_host_effects()
+    app.update(Msg.OpenSheet { kind: SheetKind.BluetoothPlay })
+    let effs1 = app.drain_host_effects()
+    for e in move effs1 {
+        assert !(e is HostEffect.BleCommand { .. })
+    }
+
+    app.update(Msg.PlaySetHubMode { mode: 2u8 })
+    let effs2 = app.drain_host_effects()
+    for e in move effs2 {
+        assert !(e is HostEffect.BleCommand { .. })
+    }
+}
+
+test "custom_engine_abs_path_validation_posix_and_windows" {
+    // POSIX
+    assert is_valid_custom_engine_abs_path("/usr/bin/stockfish", false)
+    assert !is_valid_custom_engine_abs_path("stockfish", false)
+    assert !is_valid_custom_engine_abs_path("C:\\engines\\stockfish.exe", false)
+
+    // Windows drive-letter & UNC
+    assert is_valid_custom_engine_abs_path("C:\\engines\\stockfish.exe", true)
+    assert is_valid_custom_engine_abs_path("d:/engines/lc0.exe", true)
+    assert is_valid_custom_engine_abs_path("\\\\fileserver\\chess\\sf.exe", true)
+    assert !is_valid_custom_engine_abs_path("stockfish.exe", true)
+    assert !is_valid_custom_engine_abs_path("C:relative.exe", true)
+    assert !is_valid_custom_engine_abs_path("/usr/bin/stockfish", true)
+    assert !is_valid_custom_engine_abs_path("\\\\", true)
+}

@@ -28,7 +28,50 @@ pub fn parse_host_caps(raw: str) -> engine.HostCaps {
     engine.HostCaps { cpus, ram_mb, vram_mb }
 }
 
-priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+priv fn windows_engine_candidate_paths(name: str, exe_dir: str, data_dir: str, path_env: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let exe_name = if name.lower().ends_with(".exe") { name.clone() } else { "${name}.exe" }
+    if !exe_dir.is_empty() {
+        out.push("${exe_dir}\\engines\\${exe_name}")
+        out.push("${exe_dir}\\${exe_name}")
+    }
+    if !data_dir.is_empty() {
+        out.push("${data_dir}\\engines\\${exe_name}")
+    }
+    if !path_env.is_empty() {
+        for raw_dir in path_env.split(";") {
+            let trimmed = raw_dir.trim()
+            let dir = if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+                trimmed[1u64..(trimmed.len() - 1u64)].trim().clone()
+            } else {
+                trimmed.clone()
+            }
+            if dir.is_empty() {
+                continue
+            }
+            out.push("${dir}\\${exe_name}")
+        }
+    }
+    out
+}
+
+priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let exe_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+        let exe_dir = match exe_opt {
+            .Some(p) => parent_dir_of(p),
+            .None => "",
+        }
+        let path_env = env_or_default("PATH", "")
+        let cands = windows_engine_candidate_paths(name, exe_dir, desktop_data_dir(), path_env)
+        for path in cands {
+            let ok = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if ok {
+                return .Some(path.clone())
+            }
+        }
+        return .None
+    }
     let candidates = [
         "/usr/games/${name}",
         "/opt/homebrew/bin/${name}",
@@ -56,7 +99,7 @@ priv fn probe_engine_bin(name: str) -> Option<str> needs { std.sys.Fs, std.sys.E
 
 /// Closed resolution of built-in engine IDs (never returns a bare command name when missing;
 /// keeps `Not installed` strictly separate from launch faults).
-priv fn resolve_builtin_bin(engine_id: str, initial_primary_id: str, fallback_primary_bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn resolve_builtin_bin(engine_id: str, initial_primary_id: str, fallback_primary_bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if engine_id == "stockfish" {
         let env_bin = env_or_default("JCHESS_ENGINE_STOCKFISH", "")
         if !env_bin.is_empty() {
@@ -105,7 +148,7 @@ priv fn resolve_builtin_bin(engine_id: str, initial_primary_id: str, fallback_pr
 }
 
 /// Cheap upfront discovery of installed built-in UCI engines on Desktop (zero startup subprocesses).
-pub fn discover_installed_desktop_builtins(initial_primary_id: str, fallback_primary_bin: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn discover_installed_desktop_builtins(initial_primary_id: str, fallback_primary_bin: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let ids: [str; 5] = ["stockfish", "lc0", "patricia", "berserk", "plentychess"]
     let found = Vec.new<str>()
     let i = 0u64
@@ -976,14 +1019,27 @@ priv fn flush_ready_options(mut slot: DesktopEngineSlot, mut eng: engine.Subproc
     true
 }
 
+priv fn normalize_win_trust_path(p: str) -> str {
+    p.trim().replace("/", "\\").lower()
+}
+
+priv fn paths_match_for_trust(actual: str, expected: str, is_windows: bool) -> bool {
+    if is_windows {
+        normalize_win_trust_path(actual) == normalize_win_trust_path(expected)
+    } else {
+        actual == expected
+    }
+}
+
 /// P0 #1: re-validates that a trusted custom executable still resolves to the exact canonical path
 /// confirmed during Run & Test (prevents post-trust symlink redirection).
 priv fn validate_trusted_custom_executable(expected_resolved: str) -> Option<(str, str)> needs { std.sys.Fs } {
     if expected_resolved.is_empty() {
         return .None
     }
+    let is_win = std.os.target() is .Windows
     match validate_local_executable(expected_resolved) {
-        .Some((res, def_cwd)) => if res == expected_resolved { .Some((res, def_cwd)) } else { .None },
+        .Some((res, def_cwd)) => if paths_match_for_trust(res, expected_resolved, is_win) { .Some((res, def_cwd)) } else { .None },
         .None => .None,
     }
 }
@@ -992,7 +1048,7 @@ priv fn resolve_kibitzer_spec(
     host: DesktopEngineHost,
     app: ui_chess.BoardApp,
     engine_id: str,
-) -> (str, str, bool) needs { std.sys.Env, std.sys.Fs } {
+) -> (str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if resolve_builtin_bin(engine_id, host.initial_primary_id, host.primary_bin) is .Some(b) {
         return (b, "", false)
     }
