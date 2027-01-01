@@ -4,8 +4,8 @@ A cross-platform chess analysis & play workbench written in **[Blood](https://gi
 
 ![JChess Desktop & Mobile Workbench](docs/hero_workbench.png)
 
-> **Live 5-Section Design System & VRT Review Site (CI-deployed to GitHub Pages):**
-> [Foundations](https://jingyonglee.github.io/jchess/#foundations) · [Components (60)](https://jingyonglee.github.io/jchess/#components) · [Screens (183)](https://jingyonglee.github.io/jchess/#screens) · [Platform Goldens (62)](https://jingyonglee.github.io/jchess/#platforms) · [Visual Diff](https://jingyonglee.github.io/jchess/#diff) · [Full 183-State Catalog](docs/UI_STATES_CATALOG.md)
+> **Project Site & Live Multi-Version Design System / VRT Portal (CI-deployed to GitHub Pages):**
+> [Landing Page](https://jingyonglee.github.io/jchess/) · [VRT Portal](https://jingyonglee.github.io/jchess/vrt/) · [Foundations](https://jingyonglee.github.io/jchess/vrt/#foundations) · [Components (60)](https://jingyonglee.github.io/jchess/vrt/#components) · [Screens (183)](https://jingyonglee.github.io/jchess/vrt/#screens) · [Platform Goldens (62)](https://jingyonglee.github.io/jchess/vrt/#platforms) · [Visual Diff](https://jingyonglee.github.io/jchess/vrt/#diff) · [Full 183-State Catalog](docs/UI_STATES_CATALOG.md)
 > *(The Platform Goldens gallery combines 4-platform CI captures with 28 L1 foldable/motion entries; physical-phone captures are not published on GitHub Pages.)*
 
 | Target | Host Surface | Packaging / Artifact |

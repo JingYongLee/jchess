@@ -100,6 +100,8 @@ def check_python_syntax_and_lint(is_ci: bool) -> None:
         sh_files = [str(p.relative_to(ROOT)) for p in sorted((ROOT / "scripts").glob("*.sh"))]
         hooks = [str(p.relative_to(ROOT)) for p in sorted((ROOT / ".githooks").glob("*")) if p.is_file()]
         run(["shellcheck", *sh_files, *hooks])
+    elif is_ci:
+        raise RuntimeError("shellcheck not available in CI")
     else:
         print("SKIP: shellcheck not installed locally")
 
@@ -165,11 +167,27 @@ def main(argv: list[str]) -> int:
     check_blood_core()
     check_python_syntax_and_lint(is_ci=is_ci)
     run_blood_tests(args.profile)
-    print("=== Python broadcast, sentry, clipboard & design-site unit tests ===", flush=True)
+    print("=== Python broadcast, sentry, clipboard, VRT archive & installer unit tests ===", flush=True)
     run([sys.executable, str(ROOT / "scripts/test_broadcast_helper.py")])
     run([sys.executable, str(ROOT / "scripts/test_sentry_helper.py")])
     run([sys.executable, str(ROOT / "scripts/test_clipboard_import.py")])
     run([sys.executable, str(ROOT / "scripts/test_maia2_helper.py")])
+    env_py = os.environ.copy()
+    env_py["PYTHONPATH"] = str(ROOT / "scripts")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "unittest",
+            "-v",
+            str(ROOT / "scripts/test_gen_design_site.py"),
+            str(ROOT / "scripts/test_vrt_archive.py"),
+            str(ROOT / "scripts/test_install_scripts.py"),
+        ],
+        cwd=ROOT,
+        env=env_py,
+        check=True,
+    )
     print("=== C23 Android host unit tests (ASan + UBSan) ===", flush=True)
     run([str(ROOT / "scripts/run_c_host_tests.sh")])
     if args.profile == "pre-push":

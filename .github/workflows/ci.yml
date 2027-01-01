@@ -58,6 +58,8 @@ jobs:
 
       - name: Install Linux UI, C23 ASan & Vulkan dev headers
         uses: ./.github/actions/setup-linux
+        with:
+          extra_apt: shellcheck
 
       - name: Verify Blood workspace, unit tests, pkg/verify, C23 ASan/UBSan & Python tooling
         run: |
@@ -602,32 +604,85 @@ jobs:
           path: vrt-out/android-fold/
           retention-days: 14
 
-  publish-review-site:
+  assemble-pages:
     needs: [ui-review]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download unified 4-platform Design System review site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-review-site
+          path: review-in
+
+      - name: Restore prior deployed VRT archive checkpoint and ingest latest snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          CAPTURED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 scripts/vrt_archive.py restore \
+            --repo "${REPO}" \
+            --dest vrt-archive \
+            --current-run-id "${RUN_ID}" \
+            --allow-empty
+          python3 scripts/vrt_archive.py update \
+            --review-dir review-in \
+            --archive-dir vrt-archive \
+            --kind main \
+            --commit "${COMMIT_SHA}" \
+            --captured-at "${CAPTURED_AT}" \
+            --run-id "${RUN_ID}" \
+            --run-attempt "${RUN_ATTEMPT}"
+
+      - name: Upload rolling 90-day VRT archive checkpoint
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vrt-archive
+          path: vrt-archive/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Assemble complete GitHub Pages site (_site)
+        run: |
+          set -euo pipefail
+          python3 scripts/assemble_pages.py \
+            --out _site \
+            --archive-dir vrt-archive \
+            --review-dir review-in \
+            --require-installer
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  publish-review-site:
+    needs: [assemble-pages]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Download unified 4-platform Design System review site
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ui-review-site
-          path: _site
-
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        with:
-          path: _site
 
       - name: Wait for GitHub Pages artifact indexing
         run: sleep 5
