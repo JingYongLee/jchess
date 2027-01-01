@@ -105,6 +105,8 @@ pub enum StatusBanner {
     ImportFetchFailed
     ImportRateLimited
     ExportComplete
+    ExportFailed
+    ExportCancelled
     MatchDisputed
 }
 
@@ -232,6 +234,8 @@ pub enum Msg {
     RequestCopyPgn
     RequestExportGif
     RequestExportPng
+    ExportFinished { ok: bool, detail: str }
+    ExportCancelled { detail: str }
     NewGameSet960 { enabled: bool }
     NewGameStepNum { delta: i32 }
     NewGameRandomNum
@@ -507,6 +511,7 @@ pub struct BoardApp {
     pub repertoire_cards: Vec<RepertoireCard> = Vec.new<RepertoireCard>()
     pub active_srs_card_id: i64 = 0i64
     pub active_srs_expected_uci: str = ""
+    pub active_srs_start_epd: str = ""
     pub active_srs_feedback: str = ""
     pub srs_stashed_doc: Option<StashedDocument> = .None
     /// Durable pre-play Analysis document stashed on Analysis -> Play entry and preserved across rematches.
@@ -555,6 +560,7 @@ pub struct BoardApp {
     pub sheet_back_stack: Vec<SheetKind> = Vec.new<SheetKind>()
     pub confirm_dialog: ConfirmDialogState = ConfirmDialogState.None
     pub banner: StatusBanner = StatusBanner.None
+    pub export_status_detail: str = ""
     pub opening_eco: str = ""
     pub opening_name: str = ""
     pub opening_book: Option<openings.OpeningBook> = .None
@@ -625,6 +631,9 @@ pub struct BoardApp {
     pub desk_left_pointer_down: bool = false
     pub desk_left_down_prev_sel: Option<chess.Square> = .None
     pub last_tick_ns: u64 = 0u64
+    /// Wall-clock Unix epoch time in milliseconds injected by hosts for persistent SRS due-date scheduling.
+    /// Kept strictly separate from monotonic `last_tick_ns` (used for animations, timers, and chess clocks).
+    pub wall_now_ms: u64 = 0u64
     pub maia_elo: u32 = 1500u32
     pub maia_elo_oppo: u32 = 1500u32
     pub maia_blitz: bool = false
@@ -4236,28 +4245,49 @@ pub fn BoardApp.banner_text(s: BoardApp) -> str {
         StatusBanner.ImportChessComHint => i18n.t_common(loc, i18n.CommonKey.BannerImportChesscom),
         StatusBanner.ImportFetchFailed => i18n.t_common(loc, i18n.CommonKey.BannerImportFetchFailed),
         StatusBanner.ImportRateLimited => i18n.t_common(loc, i18n.CommonKey.BannerImportRateLimited),
-        StatusBanner.ExportComplete => "Exported successfully",
+        StatusBanner.ExportComplete => if !s.export_status_detail.is_empty() { s.export_status_detail.clone() } else { "Exported successfully" },
+        StatusBanner.ExportFailed => if !s.export_status_detail.is_empty() { s.export_status_detail.clone() } else { "Export failed" },
+        StatusBanner.ExportCancelled => if !s.export_status_detail.is_empty() { s.export_status_detail.clone() } else { "Export cancelled" },
         StatusBanner.MatchDisputed => "Match result disputed (PGN preserved)",
         StatusBanner.None => "",
     }
 }
 
+/// Reports the terminal host I/O outcome of a PGN/PNG/GIF/clipboard export without
+/// touching `engine_host_note` or interrupting live engine analysis.
+pub fn BoardApp.apply_export_result(mut s: BoardApp, outcome: ExportOutcome, detail: str) {
+    s.export_status_detail = detail.trim().clone()
+    s.banner = match outcome {
+        ExportOutcome.Success => StatusBanner.ExportComplete,
+        ExportOutcome.Cancelled => StatusBanner.ExportCancelled,
+        ExportOutcome.Failed => StatusBanner.ExportFailed,
+    }
+}
+
+priv fn BoardApp.clear_export_banner(mut s: BoardApp) {
+    if s.banner == StatusBanner.ExportComplete || s.banner == StatusBanner.ExportFailed || s.banner == StatusBanner.ExportCancelled {
+        s.banner = StatusBanner.None
+    }
+    s.export_status_detail = ""
+}
+
 /// Extracts the first game/chapter from a multi-chapter PGN (e.g. a Lichess study export).
-/// Stops before any subsequent `[Event "` header once movetext has been seen.
+/// Stops before any subsequent `[Event "` header once movetext has been seen (ignoring lines inside `{ ... }` comments).
 priv fn extract_first_pgn_chapter(pgn: str) -> str {
     let trimmed = pgn.trim()
     if trimmed.is_empty() {
         return ""
     }
     let seen_non_header = false
+    let in_brace_comment = false
     let out = std.bytes.Bytes.new()
     let first = true
     for line in trimmed.split("\n") {
         let lt = line.trim()
-        if seen_non_header && lt.starts_with("[Event \"") {
+        if !in_brace_comment && seen_non_header && lt.starts_with("[Event \"") {
             break
         }
-        if !lt.is_empty() && !lt.starts_with("[") {
+        if !in_brace_comment && !lt.is_empty() && !lt.starts_with("[") {
             seen_non_header = true
         }
         if !first {
@@ -4265,6 +4295,16 @@ priv fn extract_first_pgn_chapter(pgn: str) -> str {
         }
         first = false
         out.push_str(line)
+        let li = 0u64
+        while li < line.len() {
+            let b = line.byte(li)
+            if !in_brace_comment && b == 123u8 { // '{'
+                in_brace_comment = true
+            } else if in_brace_comment && b == 125u8 { // '}'
+                in_brace_comment = false
+            }
+            li = li + 1u64
+        }
     }
     try { out.to_str()? } catch { std.Malformed { .. } => trimmed.clone() }
 }
@@ -4871,9 +4911,11 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
                     }
                     if played_q {
                         let was_cap = pos.piece_at(lm.to).is_some() || lm.is_ep
+                        let played_uci = lm.to_uci(pos.chess960)
                         s.underpromote_once = false
                         s.interaction = BoardInteraction.Idle
-                        s.after_move_played(pos.side, lm.to_uci(pos.chess960), was_cap, false)
+                        s.after_move_played(pos.side, played_uci.clone(), was_cap, false)
+                        s.grade_srs_move(pos.to_epd(), played_uci)
                         return true
                     }
                 }
@@ -4913,57 +4955,81 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
         let played_uci = mv.to_uci(pos.chess960)
         s.underpromote_once = false
         s.interaction = BoardInteraction.Idle
-        s.after_move_played(pos.side, played_uci, was_capture, was_castle)
-        if !s.play.is_active() && !s.active_srs_expected_uci.is_empty() {
-            let now_ms = s.srs_now_ms()
-            if played_uci == s.active_srs_expected_uci {
-                let next_lv = 2u32
-                let next_days = storage.srs_interval_days_for_level(next_lv)
-                let ci = 0u64
-                while ci < s.repertoire_cards.len() {
-                    if s.repertoire_cards[ci].id == s.active_srs_card_id && s.repertoire_cards[ci].expected_uci == played_uci {
-                        next_lv = s.repertoire_cards[ci].srs_level + 1u32
-                        next_days = storage.srs_interval_days_for_level(next_lv)
-                        s.repertoire_cards[ci].srs_level = next_lv
-                        s.repertoire_cards[ci].interval_days = next_days
-                        s.repertoire_cards[ci].due_at_ms = storage.srs_next_due_ms(now_ms, next_days)
-                        break
-                    }
-                    ci = ci + 1u64
-                }
-                sort_repertoire_cards_due_first(mut s.repertoire_cards)
-                s.active_srs_feedback = "Correct! Promoted to Lv.${next_lv} (next review in ${next_days}d)"
-                s.active_srs_expected_uci = ""
-                if s.active_srs_card_id > 0i64 {
-                    s.push_effect(HostEffect.UpdateSrsLevel { id: s.active_srs_card_id, srs_level: next_lv })
-                }
-                s.active_srs_card_id = 0i64
-            } else {
-                let ci = 0u64
-                while ci < s.repertoire_cards.len() {
-                    if s.repertoire_cards[ci].id == s.active_srs_card_id && s.repertoire_cards[ci].expected_uci == s.active_srs_expected_uci {
-                        s.repertoire_cards[ci].srs_level = 1u32
-                        s.repertoire_cards[ci].interval_days = 0u32
-                        s.repertoire_cards[ci].due_at_ms = now_ms
-                        break
-                    }
-                    ci = ci + 1u64
-                }
-                sort_repertoire_cards_due_first(mut s.repertoire_cards)
-                if s.active_srs_card_id > 0i64 {
-                    s.push_effect(HostEffect.UpdateSrsLevel { id: s.active_srs_card_id, srs_level: 1u32 })
-                }
-                s.active_srs_feedback = "Not the repertoire move (expected ${s.active_srs_expected_uci}) — reset to Lv.1"
-            }
-        }
+        s.after_move_played(pos.side, played_uci.clone(), was_capture, was_castle)
+        s.grade_srs_move(pos.to_epd(), played_uci)
     }
     played
 }
 
-/// Returns current monotonic wall-clock timestamp in milliseconds for SRS due-date scheduling.
+/// Grades a played move against the active Repertoire SRS card iff the pre-move position matches
+/// the card's starting EPD. Always ends the active grading attempt after grading (or on mismatch)
+/// so unrelated subsequent moves can never re-grade, repeatedly reset, or falsely promote the card.
+priv fn BoardApp.grade_srs_move(mut s: BoardApp, pre_move_epd: str, played_uci: str) {
+    if s.play.is_active() || s.active_srs_expected_uci.is_empty() {
+        return
+    }
+    if s.active_srs_start_epd.is_empty() || pre_move_epd != s.active_srs_start_epd {
+        s.active_srs_card_id = 0i64
+        s.active_srs_expected_uci = ""
+        s.active_srs_start_epd = ""
+        return
+    }
+    let now_ms = s.srs_now_ms()
+    let card_id = s.active_srs_card_id
+    let expected_uci = s.active_srs_expected_uci.clone()
+    if played_uci == expected_uci {
+        let next_lv = 2u32
+        let next_days = storage.srs_interval_days_for_level(next_lv)
+        let ci = 0u64
+        while ci < s.repertoire_cards.len() {
+            if s.repertoire_cards[ci].id == card_id && s.repertoire_cards[ci].expected_uci == played_uci {
+                next_lv = s.repertoire_cards[ci].srs_level + 1u32
+                next_days = storage.srs_interval_days_for_level(next_lv)
+                s.repertoire_cards[ci].srs_level = next_lv
+                s.repertoire_cards[ci].interval_days = next_days
+                s.repertoire_cards[ci].due_at_ms = storage.srs_next_due_ms(now_ms, next_days)
+                break
+            }
+            ci = ci + 1u64
+        }
+        sort_repertoire_cards_due_first(mut s.repertoire_cards)
+        s.active_srs_feedback = "Correct! Promoted to Lv.${next_lv} (next review in ${next_days}d)"
+        if card_id > 0i64 {
+            s.push_effect(HostEffect.UpdateSrsLevel { id: card_id, srs_level: next_lv })
+        }
+    } else {
+        let ci = 0u64
+        while ci < s.repertoire_cards.len() {
+            if s.repertoire_cards[ci].id == card_id && s.repertoire_cards[ci].expected_uci == expected_uci {
+                s.repertoire_cards[ci].srs_level = 1u32
+                s.repertoire_cards[ci].interval_days = 0u32
+                s.repertoire_cards[ci].due_at_ms = now_ms
+                break
+            }
+            ci = ci + 1u64
+        }
+        sort_repertoire_cards_due_first(mut s.repertoire_cards)
+        if card_id > 0i64 {
+            s.push_effect(HostEffect.UpdateSrsLevel { id: card_id, srs_level: 1u32 })
+        }
+        s.active_srs_feedback = "Not the repertoire move (expected ${expected_uci}) — reset to Lv.1"
+    }
+    s.active_srs_card_id = 0i64
+    s.active_srs_expected_uci = ""
+    s.active_srs_start_epd = ""
+}
+
+/// Updates the wall-clock Unix epoch timestamp in milliseconds for SRS due-date scheduling.
+/// Monotonic `last_tick_ns` remains dedicated to animations, timers, and chess clocks.
+pub fn BoardApp.set_wall_time_ms(mut s: BoardApp, ms: u64) {
+    s.wall_now_ms = ms
+}
+
+/// Returns current wall-clock Unix epoch timestamp in milliseconds for SRS due-date scheduling.
+/// Never derives SRS deadlines from monotonic uptime (`last_tick_ns`); returns `0` when unset.
 pub fn BoardApp.srs_now_ms(s: BoardApp) -> i64 {
-    if s.last_tick_ns > 0u64 {
-        (s.last_tick_ns / 1_000_000u64).to_i64()
+    if s.wall_now_ms >= storage.SRS_MIN_WALL_EPOCH_MS.to_u64() {
+        s.wall_now_ms.to_i64()
     } else {
         0i64
     }
@@ -5828,6 +5894,7 @@ pub fn BoardApp.sync_broadcast_cursor_mode(mut s: BoardApp) {
 pub fn BoardApp.detach_srs_drill(mut s: BoardApp, restore: bool) {
     s.active_srs_card_id = 0i64
     s.active_srs_expected_uci = ""
+    s.active_srs_start_epd = ""
     s.active_srs_feedback = ""
     let restored_opt: Option<StashedDocument> = match s.srs_stashed_doc {
         .Some(stashed) => .Some(StashedDocument {
@@ -8002,6 +8069,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
         },
         Msg.DismissBanner => {
             s.banner = StatusBanner.None
+            s.export_status_detail = ""
         },
         Msg.RetrySave => {
             s.storage_dirty = true
@@ -8018,21 +8086,22 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.push_effect(HostEffect.ClipboardCopyFen { fen: s.current_position().to_fen() })
         },
         Msg.RequestCopyPgn => {
+            s.clear_export_banner()
             s.push_effect(HostEffect.CopyPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
-            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
         },
         Msg.RequestExportPng => {
+            s.clear_export_banner()
             s.push_effect(HostEffect.ExportPng {
                 fen: s.current_position().to_fen(),
                 theme_id: s.board_theme.id(),
                 piece_theme: s.piece_theme.id(),
                 flipped: s.flipped,
             })
-            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
         },
         Msg.RequestExportGif => {
+            s.clear_export_banner()
             let path = s.tree.branch_path()
             let fens = Vec.with_capacity<str>(path.len())
             for nid in path {
@@ -8044,8 +8113,13 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 piece_theme: s.piece_theme.id(),
                 flipped: s.flipped,
             })
-            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
+        },
+        Msg.ExportFinished { ok, detail } => {
+            s.apply_export_result(if ok { ExportOutcome.Success } else { ExportOutcome.Failed }, detail)
+        },
+        Msg.ExportCancelled { detail } => {
+            s.apply_export_result(ExportOutcome.Cancelled, detail)
         },
         Msg.NewGameSet960 { enabled } => {
             s.new_game_960 = enabled
@@ -8210,21 +8284,29 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             if index < s.game_tabs.len() && index != s.active_game_tab {
                 s.detach_transient_sessions(true)
-                if s.active_game_tab < s.game_tabs.len() {
-                    s.game_tabs[s.active_game_tab].pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                    s.game_tabs[s.active_game_tab].cursor = s.tree.cursor
-                    s.game_tabs[s.active_game_tab].cursor_path = s.tree.cursor_path_uci()
-                    s.game_tabs[s.active_game_tab].title = if s.opening_name.is_empty() { "Game ${s.active_game_tab + 1u64}" } else { s.opening_name.clone() }
-                }
-                s.active_game_tab = index
+                let prev_active = s.active_game_tab
+                let cur_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+                let cur_cursor = s.tree.cursor
+                let cur_cursor_path = s.tree.cursor_path_uci()
+                let cur_title = if s.opening_name.is_empty() { "Game ${prev_active + 1u64}" } else { s.opening_name.clone() }
                 let target_pgn = s.game_tabs[index].pgn.clone()
                 let target_cur = s.game_tabs[index].cursor
                 let target_cur_path = s.game_tabs[index].cursor_path.clone()
                 if !target_pgn.is_empty() {
-                    let _ = s.import_pgn(target_pgn)
+                    if !s.import_pgn(target_pgn) {
+                        // Parse failed: keep active tab index & current tree intact (import_pgn sets StatusBanner.ImportError).
+                        return
+                    }
                     s.restore_tree_cursor(target_cur_path, target_cur)
                     s.on_position_changed()
                 }
+                if prev_active < s.game_tabs.len() {
+                    s.game_tabs[prev_active].pgn = cur_pgn
+                    s.game_tabs[prev_active].cursor = cur_cursor
+                    s.game_tabs[prev_active].cursor_path = cur_cursor_path
+                    s.game_tabs[prev_active].title = cur_title
+                }
+                s.active_game_tab = index
                 s.storage_dirty = true
             }
         },
@@ -8290,9 +8372,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     let cur = s.game_tabs[s.active_game_tab].cursor
                     let cur_path = s.game_tabs[s.active_game_tab].cursor_path.clone()
                     if !pgn.is_empty() {
-                        let _ = s.import_pgn(pgn)
-                        s.restore_tree_cursor(cur_path, cur)
-                        s.on_position_changed()
+                        if s.import_pgn(pgn) {
+                            s.restore_tree_cursor(cur_path, cur)
+                            s.on_position_changed()
+                        }
                     }
                 }
                 s.storage_dirty = true
@@ -8537,6 +8620,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.flipped = !card.for_white
                     s.active_srs_card_id = card.id
                     s.active_srs_expected_uci = card.expected_uci.clone()
+                    s.active_srs_start_epd = s.current_position().to_epd()
                     s.active_srs_feedback = "Drill: find the move for ${card.line_name}"
                     if s.sheet == (SheetState.Open { kind: SheetKind.RepertoireTrainer }) {
                         s.close_desktop_sidebar()
@@ -10734,8 +10818,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
         },
         Msg.RequestSafExportPgn => {
+            s.clear_export_banner()
             s.push_effect(HostEffect.SafExportPgn { pgn: chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag()) })
-            s.banner = StatusBanner.ExportComplete
             s.close_all_sheets()
         },
         Msg.RequestSharePgn => {
@@ -11076,7 +11160,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 }
                 s.interaction = BoardInteraction.Idle
                 if !played_uci.is_empty() {
-                    s.after_move_played(pos.side, played_uci, was_cap, false)
+                    s.after_move_played(pos.side, played_uci.clone(), was_cap, false)
+                    s.grade_srs_move(pos.to_epd(), played_uci)
                 } else {
                     s.on_position_changed()
                 }

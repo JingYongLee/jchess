@@ -15,6 +15,20 @@ pub struct RefGameRow {
 /// Milliseconds in one SRS review day (24h).
 pub const SRS_DAY_MS: i64 = 86_400_000i64
 
+/// Minimum valid wall-clock Unix epoch timestamp (ms) for SRS deadlines (2023-11-14 UTC).
+/// Any positive `due_at_ms` below this threshold is a legacy monotonic-uptime timestamp
+/// and is migrated to due-now (`0`) while preserving card mastery level.
+pub const SRS_MIN_WALL_EPOCH_MS: i64 = 1_700_000_000_000i64
+
+/// Normalizes a persisted SRS `due_at_ms` timestamp to wall-clock epoch ms or due-now (`0`).
+pub fn normalize_srs_due_at_ms(due_at_ms: i64) -> i64 {
+    if due_at_ms <= 0i64 || due_at_ms < SRS_MIN_WALL_EPOCH_MS {
+        0i64
+    } else {
+        due_at_ms
+    }
+}
+
 /// Computes the spaced-repetition interval (in days) for a mastery level.
 /// Level 0 -> 0d (due immediately), 1 -> 1d, 2 -> 3d, 3 -> 7d, 4 -> 14d, 5 -> 30d, 6+ -> 60d.
 pub fn srs_interval_days_for_level(level: u32) -> u32 {
@@ -35,10 +49,13 @@ pub fn srs_interval_days_for_level(level: u32) -> u32 {
     }
 }
 
-/// Computes the next review timestamp (ms) from `now_ms` and `interval_days`.
-pub fn srs_next_due_ms(now_ms: i64, interval_days: u32) -> i64 {
-    let base = if now_ms < 0i64 { 0i64 } else { now_ms }
-    base + interval_days.to_i64() * SRS_DAY_MS
+/// Computes the next review wall-clock epoch timestamp (ms) from `wall_now_ms` and `interval_days`.
+/// Returns `0` (due immediately) if wall-clock time is unset (`< SRS_MIN_WALL_EPOCH_MS`).
+pub fn srs_next_due_ms(wall_now_ms: i64, interval_days: u32) -> i64 {
+    if wall_now_ms < SRS_MIN_WALL_EPOCH_MS {
+        return 0i64
+    }
+    wall_now_ms + interval_days.to_i64() * SRS_DAY_MS
 }
 
 /// Persisted Spaced-Repetition System (SRS) Repertoire card.
@@ -75,6 +92,8 @@ pub fn init_ref_db_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     if present.get_view("interval_days").is_none() {
         let _ = db.exec("ALTER TABLE repertoire_srs ADD COLUMN interval_days INTEGER NOT NULL DEFAULT 0")?
     }
+    // Migrate legacy monotonic-uptime deadlines (< 2023-11-14 epoch ms) to due-now (0) while preserving mastery level.
+    let _ = db.exec("UPDATE repertoire_srs SET due_at_ms = 0 WHERE due_at_ms > 0 AND due_at_ms < 1700000000000")?
 }
 
 /// Imports one PGN game into `jchess_db.sqlite` and indexes every mainline position EPD for instant lookup.
@@ -165,7 +184,7 @@ pub fn save_srs_card(path: str, card: SrsCardRow) needs { std.sys.Fs } fails { b
     params.push(text_param(card.line_name))
     params.push(bsqlite.OwnedVal.Int(if card.for_white { 1i64 } else { 0i64 }))
     params.push(bsqlite.OwnedVal.Int(card.srs_level.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(card.due_at_ms))
+    params.push(bsqlite.OwnedVal.Int(normalize_srs_due_at_ms(card.due_at_ms)))
     params.push(bsqlite.OwnedVal.Int(card.interval_days.to_i64()))
     let _ = db.exec_params("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level, due_at_ms, interval_days) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
 }
@@ -187,7 +206,7 @@ pub fn list_srs_cards(path: str) -> Vec<SrsCardRow> needs { std.sys.Fs } fails {
             line_name: cell_text(rows, i, 4u64),
             for_white: cell_i64(rows, i, 5u64) != 0i64,
             srs_level: std.num.max(cell_i64(rows, i, 6u64), 1i64).to_u32(),
-            due_at_ms: std.num.max(cell_i64(rows, i, 7u64), 0i64),
+            due_at_ms: normalize_srs_due_at_ms(cell_i64(rows, i, 7u64)),
             interval_days: std.num.max(cell_i64(rows, i, 8u64), 0i64).to_u32(),
         })
         i = i + 1u64
@@ -202,7 +221,7 @@ pub fn update_srs_card_schedule(path: str, id: i64, srs_level: u32, due_at_ms: i
     init_ref_db_schema(mut db)?
     let params = Vec.with_capacity<bsqlite.OwnedVal>(4u64)
     params.push(bsqlite.OwnedVal.Int(srs_level.to_i64()))
-    params.push(bsqlite.OwnedVal.Int(due_at_ms))
+    params.push(bsqlite.OwnedVal.Int(normalize_srs_due_at_ms(due_at_ms)))
     params.push(bsqlite.OwnedVal.Int(interval_days.to_i64()))
     params.push(bsqlite.OwnedVal.Int(id))
     let _ = db.exec_params("UPDATE repertoire_srs SET srs_level = ?1, due_at_ms = ?2, interval_days = ?3 WHERE id = ?4", params.view_of())?

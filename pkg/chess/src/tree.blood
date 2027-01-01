@@ -642,10 +642,55 @@ priv fn sq_from_alg(s: str) -> Option<Square> {
     .Some(Square { file: fb - 97u8, rank: rb - 49u8 })
 }
 
+priv fn sanitize_pgn_comment_prose(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 123u8 { // '{'
+            out.push_byte(40u8) // '('
+        } else if b == 125u8 { // '}'
+            out.push_byte(41u8) // ')'
+        } else if b == 13u8 { // '\r'
+            if i + 1u64 < n && raw.byte(i + 1u64) == 10u8 {
+                // Skip CR in CRLF; the following LF will be emitted
+            } else {
+                out.push_byte(10u8)
+            }
+        } else if b == 91u8 && i + 1u64 < n && raw.byte(i + 1u64) == 37u8 { // "[%"
+            // Neutralize command-tag prefix in free-text prose so annotation-like text
+            // is never misparsed as [%cal]/[%csl]/[%clk]/[%eval] on re-import.
+            out.push_byte(91u8)
+            out.push_byte(32u8)
+            out.push_byte(37u8)
+            i = i + 1u64
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sanitize_pgn_clk_value(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b != 123u8 && b != 125u8 && b != 93u8 && b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
 priv fn format_node_comment_block(node: MoveNode) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
     if !node.comment.is_empty() {
-        out.push_str(node.comment)
+        out.push_str(sanitize_pgn_comment_prose(node.comment))
     }
     if !node.arrows.is_empty() {
         if !out.is_empty() { out.push_byte(32u8) }
@@ -675,10 +720,13 @@ priv fn format_node_comment_block(node: MoveNode) -> str {
         out.push_str("]")
     }
     if !node.clk.is_empty() {
-        if !out.is_empty() { out.push_byte(32u8) }
-        out.push_str("[%clk ")
-        out.push_str(node.clk)
-        out.push_str("]")
+        let safe_clk = sanitize_pgn_clk_value(node.clk)
+        if !safe_clk.is_empty() {
+            if !out.is_empty() { out.push_byte(32u8) }
+            out.push_str("[%clk ")
+            out.push_str(safe_clk)
+            out.push_str("]")
+        }
     }
     out.to_str() ?? ""
 }
@@ -899,42 +947,59 @@ priv fn parse_comment_into_node(raw: str, mut node: MoveNode) {
         if raw.byte(i) == 91u8 && i + 1u64 < len && raw.byte(i + 1u64) == 37u8 { // "[%"
             let end = i + 2u64
             while end < len && raw.byte(end) != 93u8 { end = end + 1u64 }
-            let tag = raw[(i + 2u64)..end].trim()
-            if tag.starts_with("cal ") {
-                let body = tag[4u64..tag.len()].trim()
-                for item in body.split(",") {
-                    let t = item.trim()
-                    if t.len() >= 5u64 {
-                        if AnnotColor.from_byte(t.byte(0u64)) is .Some(col) {
-                            if sq_from_alg(t[1u64..3u64]) is .Some(fr) {
-                                if sq_from_alg(t[3u64..5u64]) is .Some(to) {
-                                    node.arrows.push(BoardArrow { color: col, from: fr, to })
+            if end < len {
+                let tag = raw[(i + 2u64)..end].trim()
+                if tag.starts_with("cal ") {
+                    let body = tag[4u64..tag.len()].trim()
+                    for item in body.split(",") {
+                        let t = item.trim()
+                        if t.len() >= 5u64 {
+                            if AnnotColor.from_byte(t.byte(0u64)) is .Some(col) {
+                                if sq_from_alg(t[1u64..3u64]) is .Some(fr) {
+                                    if sq_from_alg(t[3u64..5u64]) is .Some(to) {
+                                        node.arrows.push(BoardArrow { color: col, from: fr, to })
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            } else if tag.starts_with("csl ") {
-                let body = tag[4u64..tag.len()].trim()
-                for item in body.split(",") {
-                    let t = item.trim()
-                    if t.len() >= 3u64 {
-                        if AnnotColor.from_byte(t.byte(0u64)) is .Some(col) {
-                            if sq_from_alg(t[1u64..3u64]) is .Some(sq) {
-                                node.highlights.push(SquareHighlight { color: col, sq })
+                    i = end + 1u64
+                } else if tag.starts_with("csl ") {
+                    let body = tag[4u64..tag.len()].trim()
+                    for item in body.split(",") {
+                        let t = item.trim()
+                        if t.len() >= 3u64 {
+                            if AnnotColor.from_byte(t.byte(0u64)) is .Some(col) {
+                                if sq_from_alg(t[1u64..3u64]) is .Some(sq) {
+                                    node.highlights.push(SquareHighlight { color: col, sq })
+                                }
                             }
                         }
                     }
+                    i = end + 1u64
+                } else if tag.starts_with("clk ") {
+                    node.clk = tag[4u64..tag.len()].trim()
+                    i = end + 1u64
+                } else if tag.starts_with("eval ") {
+                    let raw_eval = tag[5u64..tag.len()].trim()
+                    if parse_pgn_eval_tag(raw_eval) is .Some(ev) {
+                        node.eval_tag = .Some(ev)
+                    }
+                    i = end + 1u64
+                } else {
+                    // Unknown [%...] token: preserve verbatim in prose.
+                    let k = i
+                    while k <= end {
+                        prose.push_byte(raw.byte(k))
+                        k = k + 1u64
+                    }
+                    i = end + 1u64
                 }
-            } else if tag.starts_with("clk ") {
-                node.clk = tag[4u64..tag.len()].trim()
-            } else if tag.starts_with("eval ") {
-                let raw_eval = tag[5u64..tag.len()].trim()
-                if parse_pgn_eval_tag(raw_eval) is .Some(ev) {
-                    node.eval_tag = .Some(ev)
-                }
+            } else {
+                // Unclosed "[%" in prose: preserve verbatim.
+                prose.push_byte(raw.byte(i))
+                i = i + 1u64
             }
-            i = if end < len { end + 1u64 } else { len }
         } else {
             prose.push_byte(raw.byte(i))
             i = i + 1u64
@@ -1366,4 +1431,60 @@ pub fn MoveTree.reconcile_authoritative_line(
         line_changed,
         cursor_moved,
     }
+}
+
+test "p1_14_pgn_comment_braces_annotation_like_and_multiline_roundtrip" {
+    let base = parse_pgn("1. e4 e5 2. Nf3 Nc6 *")?
+    let t = base.tree
+    assert t.nodes.len() == 5u64
+
+    // 1. Braces in root and move notes must never terminate PGN comments early or corrupt movetext
+    t.nodes[0u64].comment = "Root {setup} note } safe"
+    t.nodes[1u64].comment = "Closing brace } 99. Zz9 ??? and {open} brace"
+
+    // 2. Annotation-like prose must not inject fake arrows/highlights/clocks/evals, while real arrows survive
+    t.nodes[2u64].comment = "Compare [%cal Ge2e4] [%csl Ye4] [%clk 0:05:00] [%eval +1.23] [%custom foo]"
+    t.nodes[2u64].arrows.push(BoardArrow {
+        color: AnnotColor.Green,
+        from: Square { file: 4u8, rank: 6u8 },
+        to: Square { file: 4u8, rank: 4u8 },
+    })
+
+    // 3. Multiline note (CRLF + header-like line) must serialize cleanly and round-trip intact
+    t.nodes[3u64].comment = "Line 1\r\nLine 2\n[Event \"Not a header\"]\nLine 4"
+
+    let exported = export_pgn_with_headers(t, base.headers, "*")
+    // Verify zero nested/unbalanced braces inside exported PGN
+    let depth = 0i32
+    let idx = 0u64
+    while idx < exported.len() {
+        let ch = exported.byte(idx)
+        if ch == 123u8 {
+            depth = depth + 1i32
+            assert depth == 1i32
+        } else if ch == 125u8 {
+            depth = depth - 1i32
+            assert depth == 0i32
+        }
+        idx = idx + 1u64
+    }
+    assert depth == 0i32
+
+    let reparsed = parse_pgn(exported)?
+    assert reparsed.tree.nodes.len() == 5u64
+    assert reparsed.tree.nodes[0u64].comment == "Root (setup) note ) safe"
+    assert reparsed.tree.nodes[1u64].comment == "Closing brace ) 99. Zz9 ??? and (open) brace"
+    assert reparsed.tree.nodes[2u64].arrows.len() == 1u64
+    assert reparsed.tree.nodes[2u64].arrows[0u64].from == Square { file: 4u8, rank: 6u8 }
+    assert reparsed.tree.nodes[2u64].highlights.is_empty()
+    assert reparsed.tree.nodes[2u64].clk.is_empty()
+    assert reparsed.tree.nodes[2u64].eval_tag.is_none()
+    assert reparsed.tree.nodes[2u64].comment.contains("cal Ge2e4")
+    assert reparsed.tree.nodes[2u64].comment.contains("custom foo")
+    assert reparsed.tree.nodes[3u64].comment == "Line 1\nLine 2\n[Event \"Not a header\"]\nLine 4"
+    assert reparsed.tree.nodes[4u64].san == "Nc6"
+
+    // 4. Direct import of unknown / unclosed [%...] tokens preserves prose instead of dropping it
+    let ext = parse_pgn("1. e4 {Keep [%unknown foo] and [%unclosed} e5 *")?
+    assert ext.tree.nodes[1u64].comment == "Keep [%unknown foo] and [%unclosed"
 }

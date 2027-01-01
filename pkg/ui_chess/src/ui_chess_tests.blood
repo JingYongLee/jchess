@@ -4923,14 +4923,17 @@ test "slice2_free_text_notes_clear_comment_only_and_small_fixes" {
 
     app.open_sheet_root(SheetKind.ImportExport)
     app.update(Msg.RequestSafExportPgn)
-    assert app.banner == StatusBanner.ExportComplete
+    assert app.banner != StatusBanner.ExportComplete
     assert app.sheet == SheetState.Closed
+    app.update(Msg.ExportFinished { ok: true, detail: "Saved game.pgn" })
+    assert app.banner == StatusBanner.ExportComplete
+    assert app.banner_text() == "Saved game.pgn"
 }
 
 test "slice2_srs_due_date_grading_and_due_first_sorting" {
     let app = BoardApp.new()
     app.input_modality = InputModality.PointerDesktop
-    app.last_tick_ns = 1_700_000_000_000_000_000u64
+    app.set_wall_time_ms(1_700_000_000_000u64)
     let now_ms = app.srs_now_ms()
     assert now_ms == 1_700_000_000_000i64
 
@@ -5017,4 +5020,260 @@ test "custom_engine_abs_path_validation_posix_and_windows" {
     assert !is_valid_custom_engine_abs_path("C:relative.exe", true)
     assert !is_valid_custom_engine_abs_path("/usr/bin/stockfish", true)
     assert !is_valid_custom_engine_abs_path("\\\\", true)
+}
+
+test "p1_11_srs_wall_clock_survives_simulated_reboot_independent_of_monotonic_uptime" {
+    // 1. Unset wall clock NEVER falls back to monotonic uptime
+    let unset_app = BoardApp.new()
+    unset_app.last_tick_ns = 864_000_000_000_000u64 // 10 days monotonic uptime
+    assert unset_app.srs_now_ms() == 0i64
+
+    // 2. Boot 1: 10 days monotonic uptime, wall clock = 1_750_000_000_000 ms
+    let boot1 = BoardApp.new()
+    boot1.input_modality = InputModality.PointerDesktop
+    boot1.last_tick_ns = 864_000_000_000_000u64
+    let t0: u64 = 1_750_000_000_000u64
+    boot1.set_wall_time_ms(t0)
+    assert boot1.srs_now_ms() == t0.to_i64()
+
+    // Create card via AddCurrentToRepertoire -> due_at_ms uses wall clock, NOT uptime
+    assert boot1.import_pgn("1. e4 *")
+    assert boot1.tree.step_forward()
+    let _ = boot1.drain_host_effects()
+    boot1.update(Msg.AddCurrentToRepertoire)
+    assert boot1.repertoire_cards.len() == 1u64
+    boot1.repertoire_cards[0u64].id = 11i64
+    assert boot1.repertoire_cards[0u64].due_at_ms == t0.to_i64()
+    let _ = boot1.drain_host_effects()
+
+    // Practice card and answer correctly -> promoted to Lv.2, due at t0 + 3d (NOT uptime + 3d)
+    boot1.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    boot1.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } })
+    boot1.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } })
+    let expected_due = t0.to_i64() + 3i64 * storage.SRS_DAY_MS
+    assert boot1.repertoire_cards[0u64].srs_level == 2u32
+    assert boot1.repertoire_cards[0u64].interval_days == 3u32
+    assert boot1.repertoire_cards[0u64].due_at_ms == expected_due
+    let persisted_due = storage.normalize_srs_due_at_ms(boot1.repertoire_cards[0u64].due_at_ms)
+    assert persisted_due == expected_due
+
+    // 3. Boot 2 (simulated reboot): monotonic clock resets to 5s, wall clock advances by 1 hour
+    let boot2 = BoardApp.new()
+    boot2.input_modality = InputModality.PointerDesktop
+    boot2.last_tick_ns = 5_000_000_000u64
+    boot2.set_wall_time_ms(t0 + 3_600_000u64)
+    // Reload promoted card + a legacy uptime card (due_at_ms = 900_000_000, Lv.5) through normalization
+    boot2.repertoire_cards.push(RepertoireCard {
+        id: 11i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "e2e4",
+        expected_san: "e4",
+        line_name: "King Pawn",
+        for_white: true,
+        srs_level: 2u32,
+        due_at_ms: storage.normalize_srs_due_at_ms(persisted_due),
+        interval_days: 3u32,
+    })
+    boot2.repertoire_cards.push(RepertoireCard {
+        id: 12i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "d2d4",
+        expected_san: "d4",
+        line_name: "Legacy Uptime",
+        for_white: true,
+        srs_level: 5u32,
+        due_at_ms: storage.normalize_srs_due_at_ms(900_000_000i64),
+        interval_days: 30u32,
+    })
+    sort_repertoire_cards_due_first(mut boot2.repertoire_cards)
+
+    // Legacy uptime card normalized to due-now (0) while preserving Lv.5, sorted first
+    assert boot2.repertoire_cards[0u64].line_name == "Legacy Uptime"
+    assert boot2.repertoire_cards[0u64].due_at_ms == 0i64
+    assert boot2.repertoire_cards[0u64].srs_level == 5u32
+    // Promoted card retains exact wall-clock deadline and is NOT due yet (+1h < +3d)
+    assert boot2.repertoire_cards[1u64].line_name == "King Pawn"
+    assert boot2.repertoire_cards[1u64].srs_level == 2u32
+    assert boot2.repertoire_cards[1u64].due_at_ms == expected_due
+    assert boot2.repertoire_cards[1u64].due_at_ms > boot2.srs_now_ms()
+
+    // 4. Advance wall clock to +3d -> promoted card becomes due independently of monotonic uptime
+    boot2.set_wall_time_ms(expected_due.to_u64())
+    assert boot2.repertoire_cards[1u64].due_at_ms <= boot2.srs_now_ms()
+}
+
+test "p1_12_srs_wrong_move_ends_grading_and_requires_matching_pre_move_position" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    app.set_wall_time_ms(1_750_000_000_000u64)
+    app.repertoire_cards.push(RepertoireCard {
+        id: 7i64,
+        fen: chess.Position.startpos().to_fen(),
+        expected_uci: "e2e4",
+        expected_san: "e4",
+        line_name: "King Pawn",
+        for_white: true,
+        srs_level: 3u32,
+        due_at_ms: 0i64,
+        interval_days: 7u32,
+    })
+
+    // 1. Practice card and play wrong move d2d4 -> resets once to Lv.1 and ends grading attempt cleanly
+    app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    assert app.active_srs_card_id == 7i64
+    assert app.active_srs_expected_uci == "e2e4"
+    assert !app.active_srs_start_epd.is_empty()
+    let _ = app.drain_host_effects()
+
+    app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 1u8 } }) // d2
+    app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 3u8 } }) // d4
+    assert app.repertoire_cards[0u64].srs_level == 1u32
+    assert app.active_srs_card_id == 0i64
+    assert app.active_srs_expected_uci.is_empty()
+    assert app.active_srs_start_epd.is_empty()
+    let eff1 = app.drain_host_effects()
+    let up1 = 0u64
+    for e in move eff1 {
+        if e is HostEffect.UpdateSrsLevel { id, srs_level } {
+            if id == 7i64 && srs_level == 1u32 { up1 = up1 + 1u64 }
+        }
+    }
+    assert up1 == 1u64
+
+    // 2. Subsequent unrelated moves (1... d5, 2. e4) must NOT re-grade or falsely promote card 7
+    app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 6u8 } }) // d7
+    app.update(Msg.TapSquare { sq: chess.Square { file: 3u8, rank: 4u8 } }) // d5
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } }) // e2
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } }) // e4
+    assert app.repertoire_cards[0u64].srs_level == 1u32
+    let eff2 = app.drain_host_effects()
+    for e in move eff2 {
+        assert !(e is HostEffect.UpdateSrsLevel { .. })
+    }
+
+    // 3. Starting position mismatch guard: if board position changes before move is played, never write a grade
+    app.update(Msg.PracticeRepertoireCard { index: 0u64 })
+    let _ = app.drain_host_effects()
+    // Load a different position where e2e4 is still legal (Black has already played e5)
+    assert app.import_fen("rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 2")
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 1u8 } }) // e2
+    app.update(Msg.TapSquare { sq: chess.Square { file: 4u8, rank: 3u8 } }) // e4
+    assert app.repertoire_cards[0u64].srs_level == 1u32
+    assert app.active_srs_card_id == 0i64
+    assert app.active_srs_expected_uci.is_empty()
+    let eff3 = app.drain_host_effects()
+    for e in move eff3 {
+        assert !(e is HostEffect.UpdateSrsLevel { .. })
+    }
+}
+
+test "p1_14_free_text_notes_and_atomic_tab_switch_on_parse_failure" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 e5 2. Nf3 Nc6 *")
+    let e4_id = app.tree.nodes[0u64].children[0u64]
+    let e5_id = app.tree.nodes[e4_id].children[0u64]
+    let nf3_id = app.tree.nodes[e5_id].children[0u64]
+
+    // Add notes with closing braces, annotation-like text, and multiline [Event "..."] text
+    app.update(Msg.SetMoveCommentText {
+        node_id: e4_id,
+        value: "Idea } 99. Zz9 and {braces}",
+        rev: 1u64,
+        anchor: 27u64,
+        caret: 27u64,
+    })
+    app.update(Msg.SetMoveCommentText {
+        node_id: e5_id,
+        value: "Text [%cal Ge2e4] [%eval +2.0] stays prose",
+        rev: 2u64,
+        anchor: 42u64,
+        caret: 42u64,
+    })
+    app.update(Msg.SetMoveCommentText {
+        node_id: nf3_id,
+        value: "Line 1\n[Event \"Not a second game\"]\nLine 3",
+        rev: 3u64,
+        anchor: 41u64,
+        caret: 41u64,
+    })
+
+    // Create Tab 2 and switch back to Tab 1 -> round-trips cleanly without corruption
+    app.update(Msg.NewGameTab)
+    assert app.active_game_tab == 1u64
+    assert app.import_pgn("1. d4 d5 *")
+
+    app.update(Msg.SwitchGameTab { index: 0u64 })
+    assert app.active_game_tab == 0u64
+    assert app.banner != StatusBanner.ImportError
+    assert app.tree.nodes.len() == 5u64
+    let r_e4 = app.tree.nodes[0u64].children[0u64]
+    let r_e5 = app.tree.nodes[r_e4].children[0u64]
+    let r_nf3 = app.tree.nodes[r_e5].children[0u64]
+    assert app.tree.nodes[r_e4].comment == "Idea ) 99. Zz9 and (braces)"
+    assert app.tree.nodes[r_e5].arrows.is_empty()
+    assert app.tree.nodes[r_e5].eval_tag.is_none()
+    assert app.tree.nodes[r_e5].comment.contains("cal Ge2e4")
+    assert app.tree.nodes[r_nf3].comment == "Line 1\n[Event \"Not a second game\"]\nLine 3"
+
+    // Corrupt Tab 2's stored PGN: SwitchGameTab MUST keep active tab 0 and its tree intact
+    app.game_tabs[1u64].pgn = "1. e4 } totally_illegal_movetext *"
+    app.update(Msg.SwitchGameTab { index: 1u64 })
+    assert app.active_game_tab == 0u64
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes.len() == 5u64
+    assert app.tree.nodes[r_nf3].comment == "Line 1\n[Event \"Not a second game\"]\nLine 3"
+}
+
+test "p1_16_export_defers_banner_and_decouples_errors_from_engine_host_note" {
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    assert app.import_pgn("1. e4 e5 *")
+    // Simulate active live engine analysis with PVs and clean engine_host_note
+    app.engine_host_note = ""
+    let pv = Vec.new<engine.PvLine>()
+    pv.push(engine.PvLine {
+        rank: 1u32,
+        depth: 20u32,
+        score: engine.Score.Cp { white_cp: 35i32 },
+        bound: engine.ScoreBound.Exact,
+        pv_uci: ["g1f3", "b8c6"],
+    })
+    app.live_analysis.pvs = pv
+    let _ = app.drain_host_effects()
+
+    // 1. Enqueueing exports must NOT announce ExportComplete prematurely
+    app.update(Msg.RequestCopyPgn)
+    assert app.banner == StatusBanner.None
+    app.update(Msg.RequestExportPng)
+    assert app.banner == StatusBanner.None
+    app.update(Msg.RequestExportGif)
+    assert app.banner == StatusBanner.None
+    app.update(Msg.RequestSafExportPgn)
+    assert app.banner == StatusBanner.None
+    assert app.drain_host_effects().len() == 4u64
+
+    // 2. Host reports I/O failure -> StatusBanner.ExportFailed, engine_host_note stays empty, PVs stay live
+    app.update(Msg.ExportFinished { ok: false, detail: "Failed to export PGN to /readonly/out.pgn" })
+    assert app.banner == StatusBanner.ExportFailed
+    assert app.banner_text() == "Failed to export PGN to /readonly/out.pgn"
+    assert app.engine_host_note.is_empty()
+    assert app.live_analysis.pvs.len() == 1u64
+
+    // 3. Host reports cancellation -> StatusBanner.ExportCancelled, engine_host_note stays empty
+    app.update(Msg.ExportCancelled { detail: "" })
+    assert app.banner == StatusBanner.ExportCancelled
+    assert app.banner_text() == "Export cancelled"
+    assert app.engine_host_note.is_empty()
+
+    // 4. Host reports success via direct helper -> StatusBanner.ExportComplete
+    app.apply_export_result(ExportOutcome.Success, "Saved jchess_export.png")
+    assert app.banner == StatusBanner.ExportComplete
+    assert app.banner_text() == "Saved jchess_export.png"
+    assert app.engine_host_note.is_empty()
+
+    // 5. Dismissing clears both banner and detail
+    app.update(Msg.DismissBanner)
+    assert app.banner == StatusBanner.None
+    assert app.export_status_detail.is_empty()
 }

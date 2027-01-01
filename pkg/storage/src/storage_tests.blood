@@ -485,3 +485,169 @@ test "srs_due_date_intervals_migration_and_due_first_ordering" {
         assert ordered[1u64].interval_days == 7u32
     }
 }
+
+priv fn make_exact_size_pgn(target_len: u64) -> str {
+    let prefix = "1. e4 {"
+    let suffix = "} e5 *"
+    let overhead = prefix.len() + suffix.len()
+    let fill_len = if target_len > overhead { target_len - overhead } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(target_len)
+    out.push_str(prefix)
+    let i = 0u64
+    while i < fill_len {
+        out.push_byte(97u8 + (i % 26u64).to_u8())
+        i = i + 1u64
+    }
+    out.push_str(suffix)
+    try { out.to_str()? } catch { std.Malformed { .. } => "*" }
+}
+
+test "p1_11_legacy_uptime_srs_due_at_ms_migrates_preserving_level" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-srs-uptime-")?
+        defer {
+            let cleaned = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+            assert cleaned
+        }
+        let ref_db = dir.join("uptime_ref.sqlite")?
+        let modern_due = 1_750_000_000_000i64 + 7i64 * SRS_DAY_MS
+        {
+            let db = bsqlite.Database.open_rw(ref_db)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE repertoire_srs (id INTEGER PRIMARY KEY AUTOINCREMENT, fen TEXT NOT NULL, expected_uci TEXT NOT NULL, expected_san TEXT NOT NULL, line_name TEXT NOT NULL, for_white INTEGER NOT NULL, srs_level INTEGER NOT NULL, due_at_ms INTEGER NOT NULL DEFAULT 0, interval_days INTEGER NOT NULL DEFAULT 0)")?
+            // Legacy monotonic-uptime deadline (~10 days uptime + 14d interval = 2_073_600_000 ms << 1_700_000_000_000)
+            let _ = db.exec("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level, due_at_ms, interval_days) VALUES ('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', 'e2e4', 'e4', 'Legacy Uptime Card', 1, 4, 2073600000, 14)")?
+            // Modern wall-clock epoch deadline (>= SRS_MIN_WALL_EPOCH_MS)
+            let _ = db.exec("INSERT INTO repertoire_srs (fen, expected_uci, expected_san, line_name, for_white, srs_level, due_at_ms, interval_days) VALUES ('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', 'd2d4', 'd4', 'Wall Clock Card', 1, 3, ${modern_due}, 7)")?
+        }
+
+        // Listing migrates legacy uptime deadline to 0 (due now) while preserving mastery level 4
+        let cards = list_srs_cards(ref_db)?
+        assert cards.len() == 2u64
+        assert cards[0u64].line_name == "Legacy Uptime Card"
+        assert cards[0u64].due_at_ms == 0i64
+        assert cards[0u64].srs_level == 4u32
+        assert cards[0u64].interval_days == 14u32
+        assert cards[1u64].line_name == "Wall Clock Card"
+        assert cards[1u64].due_at_ms == modern_due
+        assert cards[1u64].srs_level == 3u32
+
+        // Unset / uptime wall clock returns 0 (due immediately), never a bogus 1970 deadline
+        assert srs_next_due_ms(0i64, 3u32) == 0i64
+        assert srs_next_due_ms(864_000_000i64, 3u32) == 0i64
+        assert normalize_srs_due_at_ms(864_000_000i64) == 0i64
+        assert normalize_srs_due_at_ms(modern_due) == modern_due
+    }
+}
+
+test "p1_13_large_inactive_pinned_tab_roundtrip_131072_and_131073_and_oversize_refusal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jchess-large-tab-")?
+        defer {
+            let cleaned = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+            assert cleaned
+        }
+        let db_path = dir.join("large_tabs.sqlite")?
+
+        // 1. Exact 131,072-byte inactive pinned tab round-trips intact
+        let pgn_131072 = make_exact_size_pgn(131_072u64)
+        assert pgn_131072.len() == 131_072u64
+        let tabs1 = Vec.new<GameTabSnapshot>()
+        tabs1.push(GameTabSnapshot {
+            title: "Pinned Study 128K",
+            pgn: pgn_131072.clone(),
+            cursor: 2u64,
+            cursor_path: "e2e4,e7e5",
+            pinned: true,
+        })
+        tabs1.push(GameTabSnapshot {
+            title: "Active Scratch",
+            pgn: "1. d4 d5 *",
+            cursor: 2u64,
+            cursor_path: "d2d4,d7d5",
+            pinned: false,
+        })
+        save_session(db_path, SessionSnapshot {
+            pgn: "1. d4 d5 *",
+            cursor_node: 2u64,
+            game_tabs: tabs1,
+            active_game_tab: 1u64,
+        })?
+        let loaded1 = load_session(db_path)?
+        assert loaded1 is .Some(_)
+        if loaded1 is .Some(r1) {
+            assert r1.game_tabs.len() == 2u64
+            assert r1.active_game_tab == 1u64
+            assert r1.game_tabs[0u64].pinned
+            assert r1.game_tabs[0u64].pgn.len() == 131_072u64
+            assert r1.game_tabs[0u64].pgn == pgn_131072
+            assert r1.game_tabs[0u64].cursor == 2u64
+            assert r1.game_tabs[0u64].cursor_path == "e2e4,e7e5"
+            let parsed1 = chess.parse_pgn(r1.game_tabs[0u64].pgn)?
+            assert parsed1.tree.nodes.len() == 3u64
+        }
+
+        // 2. Exact 131,073-byte inactive pinned tab (1 byte above old cap) round-trips intact (NOT replaced with "*")
+        let pgn_131073 = make_exact_size_pgn(131_073u64)
+        assert pgn_131073.len() == 131_073u64
+        let tabs2 = Vec.new<GameTabSnapshot>()
+        tabs2.push(GameTabSnapshot {
+            title: "Pinned Study 128K+1",
+            pgn: pgn_131073.clone(),
+            cursor: 2u64,
+            cursor_path: "e2e4,e7e5",
+            pinned: true,
+        })
+        tabs2.push(GameTabSnapshot {
+            title: "Active Scratch",
+            pgn: "1. c4 e5 *",
+            cursor: 2u64,
+            cursor_path: "c2c4,e7e5",
+            pinned: false,
+        })
+        save_session(db_path, SessionSnapshot {
+            pgn: "1. c4 e5 *",
+            cursor_node: 2u64,
+            game_tabs: tabs2,
+            active_game_tab: 1u64,
+        })?
+        let loaded2 = load_session(db_path)?
+        assert loaded2 is .Some(_)
+        if loaded2 is .Some(r2) {
+            assert r2.game_tabs.len() == 2u64
+            assert r2.active_game_tab == 1u64
+            assert r2.game_tabs[0u64].pinned
+            assert r2.game_tabs[0u64].pgn.len() == 131_073u64
+            assert r2.game_tabs[0u64].pgn == pgn_131073
+            assert r2.game_tabs[0u64].cursor == 2u64
+            assert r2.game_tabs[0u64].cursor_path == "e2e4,e7e5"
+            let parsed2 = chess.parse_pgn(r2.game_tabs[0u64].pgn)?
+            assert parsed2.tree.nodes.len() == 3u64
+        }
+
+        // 3. Oversized tab PGN (> MAX_TAB_PGN_BYTES) is rejected cleanly WITHOUT deleting the previous good snapshot
+        let oversized = make_exact_size_pgn(MAX_TAB_PGN_BYTES + 1u64)
+        assert oversized.len() == MAX_TAB_PGN_BYTES + 1u64
+        let tabs3 = Vec.new<GameTabSnapshot>()
+        tabs3.push(GameTabSnapshot {
+            title: "Too Big",
+            pgn: oversized,
+            cursor: 2u64,
+            cursor_path: "e2e4,e7e5",
+            pinned: true,
+        })
+        assert !try_save_session(db_path, SessionSnapshot {
+            pgn: "1. Nf3 *",
+            game_tabs: tabs3,
+            active_game_tab: 0u64,
+        })
+        let preserved = load_session(db_path)?
+        assert preserved is .Some(_)
+        if preserved is .Some(rp) {
+            assert rp.game_tabs.len() == 2u64
+            assert rp.game_tabs[0u64].title == "Pinned Study 128K+1"
+            assert rp.game_tabs[0u64].pgn == pgn_131073
+            assert rp.game_tabs[0u64].pinned
+        }
+    }
+}

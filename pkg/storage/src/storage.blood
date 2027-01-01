@@ -1,5 +1,12 @@
 namespace storage
 
+/// Maximum supported PGN byte length per session/tab snapshot (matches `chess.parse_pgn`'s 2 MiB limit).
+/// Snapshots exceeding this ceiling are rejected BEFORE modifying SQLite so prior data is never clobbered.
+pub const MAX_TAB_PGN_BYTES: u64 = 2_097_152u64
+
+/// Maximum supported UCI cursor-path byte length per tab snapshot.
+pub const MAX_TAB_CURSOR_PATH_BYTES: u64 = 262_144u64
+
 pub struct GameTabSnapshot {
     pub title: str
     pub pgn: str
@@ -275,6 +282,20 @@ priv fn insert_pref(mut db: bsqlite.Database, k: str, v: str) needs { std.sys.Fs
 }
 
 pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Validate snapshot size bounds BEFORE opening a write transaction or deleting any prior tab snapshots
+    // so oversized PGNs fail cleanly without replacing the last good persisted copy with "*".
+    if snap.pgn.len() > MAX_TAB_PGN_BYTES || snap.cursor_path.len() > MAX_TAB_CURSOR_PATH_BYTES {
+        fail bsqlite.Error.ResourceLimit
+    }
+    let tab_count = std.num.min(snap.game_tabs.len(), 6u64)
+    let vti = 0u64
+    while vti < tab_count {
+        let vgt = snap.game_tabs[vti]
+        if vgt.pgn.len() > MAX_TAB_PGN_BYTES || vgt.cursor_path.len() > MAX_TAB_CURSOR_PATH_BYTES {
+            fail bsqlite.Error.ResourceLimit
+        }
+        vti = vti + 1u64
+    }
     let db = bsqlite.Database.open_rw(path)?
     defer db.close()
     init_schema(mut db)?
@@ -326,7 +347,6 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
         ep = ep + 1u64
     }
     let _ = db.exec("DELETE FROM app_prefs WHERE k LIKE 'game_tab_%'")?
-    let tab_count = std.num.min(snap.game_tabs.len(), 6u64)
     let active_tab = if tab_count > 0u64 {
         std.num.min(snap.active_game_tab, tab_count - 1u64)
     } else {
@@ -338,9 +358,9 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     while ti < tab_count {
         let gt = snap.game_tabs[ti]
         let safe_title = if gt.title.len() <= 128u64 { gt.title.clone() } else { "Game ${ti + 1u64}" }
-        let safe_pgn = if gt.pgn.len() <= 131_072u64 { gt.pgn.clone() } else { "*" }
-        let safe_cpath = if gt.cursor_path.len() <= 4096u64 { gt.cursor_path.clone() } else { "" }
-        let safe_cur = if gt.pgn.len() <= 131_072u64 { gt.cursor } else { 0u64 }
+        let safe_pgn = if gt.pgn.is_empty() { "*" } else { gt.pgn.clone() }
+        let safe_cpath = gt.cursor_path.clone()
+        let safe_cur = if gt.pgn.is_empty() { 0u64 } else { gt.cursor }
         insert_pref(mut db, "game_tab_${ti}_title", safe_title)?
         insert_pref(mut db, "game_tab_${ti}_pgn", safe_pgn)?
         insert_pref(mut db, "game_tab_${ti}_cursor", "${safe_cur}")?
@@ -505,7 +525,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             .None => "Game ${ti + 1u64}",
         }
         let pgn: str = match tab_kv.get_view("game_tab_${ti}_pgn") {
-            .Some(v) => if v.len() <= 131_072u64 && !v.is_empty() { "${v}" } else { "*" },
+            .Some(v) => if !v.is_empty() { "${v}" } else { "*" },
             .None => "*",
         }
         let cursor = match tab_kv.get_view("game_tab_${ti}_cursor") {
@@ -513,7 +533,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             .None => 0u64,
         }
         let cpath: str = match tab_kv.get_view("game_tab_${ti}_cursor_path") {
-            .Some(v) => if v.len() <= 4096u64 { "${v}" } else { "" },
+            .Some(v) => "${v}",
             .None => "",
         }
         let pinned = match tab_kv.get_view("game_tab_${ti}_pinned") {
