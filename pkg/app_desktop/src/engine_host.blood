@@ -215,6 +215,7 @@ pub struct DesktopEngineHost {
     pub review_recheck_idx: u64 = 0u64
     pub review_recheck_active: bool = false
     pub review_recheck_sent: bool = false
+    pub retry_eval_active: Option<(u64, u64)> = .None
     pub rr_cursor: u64 = 0u64
 }
 
@@ -1483,6 +1484,37 @@ pub fn DesktopEngineHost.step(
                 send_raw_safe(mut eng, cc)
             }
 
+            // Tier 2 on-demand Retry Mistakes quick engine verification (~35k nodes)
+            let retry_eval_active_now = app.retry_attempt.is_evaluating()
+            if app.retry_attempt is ui_chess.RetryAttemptState.Evaluating { after_pos: ev_pos, gen: ev_gen, .. } {
+                let already = match host.retry_eval_active {
+                    .Some((g, _)) => g == ev_gen,
+                    .None => false,
+                }
+                if !already && !host.slots[0u64].pending_opts_sync {
+                    let next_sgen = eng.session.focus_gen + 1u64
+                    let ev_req = engine.SearchRequest {
+                        gen: next_sgen,
+                        root_fen: ev_pos.to_fen(),
+                        moves_uci: Vec.new<str>(),
+                        side_to_move: ev_pos.side,
+                        movetime_ms: .None,
+                        nodes: .Some(35_000u64),
+                    }
+                    let ok = try { eng.request_search(move ev_req)?; true } catch { engine.TransportError { .. } => false }
+                    if ok {
+                        host.retry_eval_active = .Some((ev_gen, next_sgen))
+                        host.slots[0u64].is_bounded_search = true
+                    } else {
+                        let _ = app.apply_retry_move_eval(ev_gen, .None, .None)
+                        host.retry_eval_active = .None
+                        dirty = true
+                    }
+                }
+            } else if host.retry_eval_active.is_some() {
+                host.retry_eval_active = .None
+            }
+
             // Normal live / AI search when not in review and options are synced.
             // Maia-2 opponent turns are handled exclusively by the ONNX worker (never dual-dispatched to UCI).
             let cur_pos_p = app.current_position()
@@ -1490,7 +1522,7 @@ pub fn DesktopEngineHost.step(
                 && (app.play.opponent != ui_chess.PlayOpponent.Maia2 || cur_pos_p.chess960)
             let suppressed = app.is_analysis_suppressed()
             let p_plan_active = !plans.is_empty() && plans[0u64].status == engine.SlotStatus.Active
-            if suppressed && !is_uci_ai_turn && !review_running {
+            if suppressed && !is_uci_ai_turn && !review_running && !retry_eval_active_now {
                 if eng.session.state is engine.State.Searching { .. } {
                     stop_safe(mut eng)
                     dirty = true
@@ -1758,6 +1790,25 @@ pub fn DesktopEngineHost.step(
                                     if top.wdl is .Some(w) {
                                         app.kibitzers[ki].wdl_text = "${w.win / 10u16}/${w.draw / 10u16}/${w.loss / 10u16}"
                                     }
+                                    dirty = true
+                                }
+                            }
+                        }
+                        if idx == 0u64 && host.retry_eval_active is .Some((ev_g, s_g)) {
+                            if eng.session.snapshot.gen == s_g && eng.session.snapshot.bestmove.is_some() {
+                                host.retry_eval_active = .None
+                                host.slots[0u64].is_bounded_search = false
+                                let sc_opt: Option<engine.Score> = if !eng.session.snapshot.pvs.is_empty() {
+                                    .Some(eng.session.snapshot.pvs[0u64].score)
+                                } else {
+                                    .None
+                                }
+                                let wdl_opt: Option<engine.Wdl> = if !eng.session.snapshot.pvs.is_empty() {
+                                    eng.session.snapshot.pvs[0u64].wdl
+                                } else {
+                                    .None
+                                }
+                                if app.apply_retry_move_eval(ev_g, sc_opt, wdl_opt) {
                                     dirty = true
                                 }
                             }

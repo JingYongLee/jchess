@@ -719,10 +719,10 @@ test "retry_mistakes_promotion_grading_hold_rewind_persistence_and_spinner" {
     promo_app.run_game_review()
     promo_app.update(Msg.StartRetryDrill)
     assert promo_app.retry_drill.is_active()
-    // Choose wrong underpromotion (Bishop): must enter Holding (550 ms) and NEVER grow the tree!
+    // Choose wrong underpromotion (Knight = played in game): must enter Holding (550 ms) immediately and NEVER grow the tree!
     promo_app.update(Msg.TapSquare { sq: a7 })
     promo_app.update(Msg.TapSquare { sq: a8 })
-    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
+    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
     assert promo_app.tree.nodes.len() == nodes_after_play
     assert promo_app.retry_attempt is RetryAttemptState.Holding { elapsed_ms: 0u32, .. }
 
@@ -740,7 +740,7 @@ test "retry_mistakes_promotion_grading_hold_rewind_persistence_and_spinner" {
     promo_app.reduced_motion = true
     promo_app.update(Msg.TapSquare { sq: a7 })
     promo_app.update(Msg.TapSquare { sq: a8 })
-    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Bishop })
+    promo_app.update(Msg.ChoosePromotion { kind: chess.PieceKind.Knight })
     assert promo_app.retry_attempt is RetryAttemptState.Holding { .. }
     assert promo_app.tick_ui_animations(550i64)
     assert promo_app.retry_attempt is RetryAttemptState.Ready
@@ -788,6 +788,54 @@ test "retry_mistakes_promotion_grading_hold_rewind_persistence_and_spinner" {
     sp_app.reduced_motion = true
     assert !sp_app.tick_ui_animations(100i64)
     assert sp_app.spinner_phase_ms == 0u32
+
+    // 6. Slice B: Multi-Answer Retry Grading (Tier 1 MultiPV #2 + Opening Book + Tier 2 Evaluating -> Solved / Playable / TryAgain / Stale)
+    let ma_app = BoardApp.new()
+    assert ma_app.import_pgn("1. d4 d5 2. c4 f6 *")
+    ma_app.update(Msg.StepEnd)
+    // Node 3 is before 2...f6 (blunder); #1 best is e7e6 (+25 cp), #2 MultiPV is c7c6 (+35 cp, <= 3.5 pp loss)
+    ma_app.record_review_eval(
+        3u64,
+        engine.Score.Cp { white_cp: 25i32 },
+        "e7e6",
+        .None,
+        engine.ScoreBound.Exact,
+        18u32,
+        .Some(engine.Score.Cp { white_cp: 35i32 }),
+        "c7c6",
+    )
+    ma_app.record_review_eval(4u64, engine.Score.Cp { white_cp: 350i32 }, "e2e4", .None, engine.ScoreBound.Exact, 18u32, .None, "")
+    ma_app.run_game_review()
+    ma_app.update(Msg.StartRetryDrill)
+    assert ma_app.retry_drill.is_active()
+    // 6a. Tier 1 MultiPV #2 (c7c6) solves immediately with Good move! (Best: ...)
+    ma_app.update(Msg.TapSquare { sq: chess.Square { file: 2u8, rank: 6u8 } })
+    ma_app.update(Msg.TapSquare { sq: chess.Square { file: 2u8, rank: 5u8 } })
+    assert ma_app.retry_attempt.is_solved()
+    assert ma_app.retry_drill is RetryDrillState.Active { solved: true, feedback, .. } && feedback.contains("Good move")
+
+    // 6b. Restart & test Tier 2 Evaluating -> Solved (<= 3.5 pp), Playable (3.5-7.0 pp), TryAgain (> 7.0 pp), and stale gen ignored
+    ma_app.update(Msg.ExitRetryDrill)
+    ma_app.update(Msg.StartRetryDrill)
+    // Play 2...Nf6 (g8f6): not #1/#2/child/book -> enters Evaluating
+    ma_app.update(Msg.TapSquare { sq: chess.Square { file: 6u8, rank: 7u8 } })
+    ma_app.update(Msg.TapSquare { sq: chess.Square { file: 5u8, rank: 5u8 } })
+    assert ma_app.retry_attempt.is_evaluating()
+    let g1 = ma_app.retry_eval_gen
+    // Stale generation ignored
+    assert !ma_app.apply_retry_move_eval(g1 + 99u64, .Some(engine.Score.Cp { white_cp: 25i32 }), .None)
+    assert ma_app.retry_attempt.is_evaluating()
+    // Playable (~5 pp loss: +25 -> +80 cp for White) -> Holding with "Playable"
+    assert ma_app.apply_retry_move_eval(g1, .Some(engine.Score.Cp { white_cp: 80i32 }), .None)
+    assert ma_app.retry_attempt is RetryAttemptState.Holding { .. }
+    assert ma_app.retry_drill is RetryDrillState.Active { solved: false, feedback, .. } && feedback.contains("Playable")
+    // Now play g8f6 again and return strong eval (+30 cp -> <= 3.5 pp loss) -> Solved!
+    ma_app.update(Msg.TapSquare { sq: chess.Square { file: 6u8, rank: 7u8 } })
+    ma_app.update(Msg.TapSquare { sq: chess.Square { file: 5u8, rank: 5u8 } })
+    assert ma_app.retry_attempt.is_evaluating()
+    let g2 = ma_app.retry_eval_gen
+    assert ma_app.apply_retry_move_eval(g2, .Some(engine.Score.Cp { white_cp: 30i32 }), .None)
+    assert ma_app.retry_attempt.is_solved()
 }
 
 test "single_premove_and_natural_ai_pacing_and_untimed_clamp" {

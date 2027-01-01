@@ -67,6 +67,7 @@ pub struct Session {
     pub review_multipv_overridden: bool = false
     pub review_phase: AndroidReviewPhase = AndroidReviewPhase.Idle
     pub review_node_retries: u32 = 0u32
+    pub retry_eval_active: Option<(u64, u64)> = .None
     pub threat_requested_gen: Option<u64> = .None
     pub threat_active_gen: u64 = 0u64
     pub threat_focus_gen: u64 = 0u64
@@ -569,6 +570,53 @@ priv fn sync_android_engine_focus(mut s: Session) {
         },
     }
 
+    // 1b-ii. Tier 2 on-demand Retry Mistakes quick engine verification (~35k nodes, MultiPV 1)
+    if s.app.retry_attempt is ui_chess.RetryAttemptState.Evaluating { after_pos: ev_pos, gen: ev_gen, .. } {
+        if s.engine_waiting_for_start || s.engine_session.state == engine.State.Idle || s.engine_session.state == engine.State.Faulted {
+            let _ = s.app.apply_retry_move_eval(ev_gen, .None, .None)
+            s.retry_eval_active = .None
+            s.dirty = true
+            return
+        }
+        let already_running = match s.retry_eval_active {
+            .Some((g, _)) => g == ev_gen,
+            .None => false,
+        }
+        if !already_running && s.engine_session.state == engine.State.Ready {
+            let next_sgen = s.engine_session.focus_gen + 1u64
+            let c960_ev = s.engine_session.set_chess960(ev_pos.chess960)
+            enqueue_uci_cmds(mut s, move c960_ev)
+            let ev_req = engine.SearchRequest {
+                gen: next_sgen,
+                root_fen: ev_pos.to_fen(),
+                moves_uci: Vec.new<str>(),
+                side_to_move: ev_pos.side,
+                movetime_ms: .None,
+                nodes: .Some(35_000u64),
+            }
+            match s.engine_session.request_search(move ev_req) {
+                engine.RequestOutcome.Emit { cmds } => {
+                    enqueue_uci_cmds(mut s, move cmds)
+                    s.retry_eval_active = .Some((ev_gen, next_sgen))
+                    s.engine_is_bounded = true
+                },
+                engine.RequestOutcome.Queued => {
+                    s.retry_eval_active = .Some((ev_gen, next_sgen))
+                    s.engine_is_bounded = true
+                },
+                engine.RequestOutcome.Rejected { .. } => {
+                    let _ = s.app.apply_retry_move_eval(ev_gen, .None, .None)
+                    s.retry_eval_active = .None
+                    s.dirty = true
+                },
+            }
+        }
+        return
+    } else if s.retry_eval_active.is_some() {
+        s.retry_eval_active = .None
+        s.engine_is_bounded = false
+    }
+
     // 1c. Play mode: AI move generation (Maia-2 or Stockfish/Patricia/Berserk)
     let pos_now = s.app.current_position()
     let c960_cmds = s.engine_session.set_chess960(pos_now.chess960)
@@ -896,6 +944,10 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                     run_id == s.app.review_gen && epoch == s.active_engine_epoch,
                 _ => false,
             }
+            let was_retry_eval_gen: Option<u64> = match s.retry_eval_active {
+                .Some((ev_g, s_g)) => if s.engine_session.state == (engine.State.Searching { gen: s_g }) { .Some(ev_g) } else { .None },
+                .None => .None,
+            }
             let was_threat_gen = s.threat_active_gen > 0u64
                 && s.engine_session.state == engine.State.Searching { gen: s.threat_active_gen }
             let follow_up = s.engine_session.on_line(line)
@@ -919,7 +971,23 @@ priv fn flush_engine_bridge(mut s: Session) needs { Bridge, std.sys.Fs } {
                     s.dirty = true
                 }
             }
-            if was_threat_gen {
+            if was_retry_eval_gen is .Some(ev_g) && line.starts_with("bestmove ") {
+                s.retry_eval_active = .None
+                s.engine_is_bounded = false
+                let sc_opt: Option<engine.Score> = if !s.engine_session.snapshot.pvs.is_empty() {
+                    .Some(s.engine_session.snapshot.pvs[0u64].score)
+                } else {
+                    .None
+                }
+                let wdl_opt: Option<engine.Wdl> = if !s.engine_session.snapshot.pvs.is_empty() {
+                    s.engine_session.snapshot.pvs[0u64].wdl
+                } else {
+                    .None
+                }
+                if s.app.apply_retry_move_eval(ev_g, sc_opt, wdl_opt) {
+                    s.dirty = true
+                }
+            } else if was_threat_gen {
                 if line.starts_with("bestmove ") {
                     let parts = line.split(" ")
                     let bm = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }

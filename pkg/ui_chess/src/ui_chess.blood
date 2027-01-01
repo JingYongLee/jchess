@@ -692,6 +692,7 @@ pub struct BoardApp {
     pub review_state: ReviewState = ReviewState.Idle
     pub retry_drill: RetryDrillState = RetryDrillState.Idle
     pub retry_attempt: RetryAttemptState = RetryAttemptState.Ready
+    pub retry_eval_gen: u64 = 0u64
     pub retry_return_cursor: Option<u64> = .None
     pub retry_return_path: str = ""
     pub retry_saved_flipped: Option<bool> = .None
@@ -4472,9 +4473,10 @@ pub fn BoardApp.tick_ui_animations(mut s: BoardApp, dt_ms: i64) -> bool {
     dirty
 }
 
-/// Immediately cancels any active Retry wrong-move hold/rewind so new user input is never swallowed.
+/// Immediately cancels any active Retry wrong-move hold/rewind or pending Tier-2 engine check
+/// so new user input is never swallowed.
 pub fn BoardApp.cancel_retry_wrong_motion(mut s: BoardApp) {
-    if s.retry_attempt.is_wrong_motion() {
+    if s.retry_attempt.is_wrong_motion() || s.retry_attempt.is_evaluating() {
         s.retry_attempt = RetryAttemptState.Ready
     }
 }
@@ -4576,6 +4578,8 @@ pub fn BoardApp.active_retry_mover(s: BoardApp) -> Option<chess.Side> {
 }
 
 /// Single authoritative Retry Mistakes grading boundary (covers ordinary moves, auto-queen, AND ChoosePromotion).
+/// Tier 1 (instant): Checkmate, exact #1 best, MultiPV #2 (<= 3.5 pp), evaluated child (<= 3.5 pp), or opening theory edge.
+/// Tier 2 (on-demand local UCI): enters `RetryAttemptState.Evaluating` when a local engine is available to verify other alternatives.
 /// Never mutates `s.tree`.
 priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
     if !(s.retry_drill is RetryDrillState.Active { .. }) {
@@ -4591,12 +4595,14 @@ priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
         }
         if cur < km_indices.len() {
             let expected_best = ""
+            let expected_best_san = ""
             let game_played_uci = ""
             if s.review_state is ReviewState.Complete { summary, reviewed_path, .. } {
                 let ki = km_indices[cur]
                 if ki < summary.key_moments.len() {
                     let km = summary.key_moments[ki]
                     expected_best = km.best_uci.clone()
+                    expected_best_san = km.best_san.clone()
                     let played_ply = km.ply.to_u64()
                     if played_ply < reviewed_path.len() {
                         let played_nid = reviewed_path[played_ply]
@@ -4610,33 +4616,65 @@ priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
             }
             let after_pos = chess.apply_move_unchecked(pos, mv)
             let mv_fmt = s.fmt_move(chess.move_to_san(pos, mv))
+            let best_fmt = if !expected_best_san.is_empty() { s.fmt_move(expected_best_san) } else { mv_fmt.clone() }
             let loc = s.active_locale()
             let is_mate_mv = chess.is_in_check(after_pos, after_pos.side) && chess.legal_moves(after_pos).is_empty()
+            let is_exact_best = !expected_best.is_empty() && mv_uci == expected_best
+
+            // Tier 1 alternative checks: MultiPV #2 (<= 3.5 pp), evaluated tree child (<= 3.5 pp), or opening theory edge.
             let is_strong_alt = false
-            if !is_mate_mv && mv_uci != expected_best {
+            let has_pre_eval = false
+            if !is_mate_mv && !is_exact_best {
                 if s.lookup_review_eval(s.tree.cursor) is .Some((pre_sc, _)) {
+                    has_pre_eval = true
                     let (pre_wdl, _, _) = s.lookup_review_eval_meta(s.tree.cursor)
                     let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pos.side)
-                    let ch_i = 0u64
-                    let cur_children = s.tree.nodes[s.tree.cursor].children
-                    while ch_i < cur_children.len() {
-                        let cid = cur_children[ch_i]
-                        if s.tree.nodes[cid].mv is .Some(cmv) && cmv.to_uci(pos.chess960) == mv_uci {
-                            if s.lookup_review_eval(cid) is .Some((alt_sc, _)) {
-                                let (alt_wdl, _, _) = s.lookup_review_eval_meta(cid)
-                                let alt_ep = analysis.expected_points_pct(alt_sc, alt_wdl, pos.side)
-                                if pre_ep - alt_ep <= 2.0 {
-                                    is_strong_alt = true
-                                }
+                    // 1a. Stored MultiPV #2 check
+                    if s.lookup_review_second_eval(s.tree.cursor) is .Some((sec_sc, sec_u)) {
+                        if !sec_u.is_empty() && sec_u == mv_uci {
+                            let sec_ep = analysis.expected_points_pct(sec_sc, .None, pos.side)
+                            if pre_ep - sec_ep <= 3.5 {
+                                is_strong_alt = true
                             }
-                            break
                         }
-                        ch_i = ch_i + 1u64
+                    }
+                    // 1b. Already-evaluated tree child check
+                    if !is_strong_alt {
+                        let ch_i = 0u64
+                        let cur_children = s.tree.nodes[s.tree.cursor].children
+                        while ch_i < cur_children.len() {
+                            let cid = cur_children[ch_i]
+                            if s.tree.nodes[cid].mv is .Some(cmv) && cmv.to_uci(pos.chess960) == mv_uci {
+                                if s.lookup_review_eval(cid) is .Some((alt_sc, _)) {
+                                    let (alt_wdl, _, _) = s.lookup_review_eval_meta(cid)
+                                    let alt_ep = analysis.expected_points_pct(alt_sc, alt_wdl, pos.side)
+                                    if pre_ep - alt_ep <= 3.5 {
+                                        is_strong_alt = true
+                                    }
+                                }
+                                break
+                            }
+                            ch_i = ch_i + 1u64
+                        }
+                    }
+                }
+                // 1c. Opening theory edge check (when pre-move position is still in theory, e.g. 2...dxc4 / 2...c6 / 2...Nf6)
+                if !is_strong_alt && mv_uci != game_played_uci {
+                    if s.opening_book is .Some(book) {
+                        let in_book = if book.edge_len() > 0u64 {
+                            book.has_edge(pos.to_epd(), mv_uci)
+                        } else {
+                            book.by_epd.get_view(after_pos.to_epd()).is_some()
+                        }
+                        if in_book {
+                            is_strong_alt = true
+                        }
                     }
                 }
             }
+
             s.interaction = BoardInteraction.Idle
-            if is_mate_mv || (!expected_best.is_empty() && mv_uci == expected_best) || is_strong_alt {
+            if is_mate_mv || is_exact_best {
                 let ok_lbl = i18n.t_analysis(loc, i18n.AnalysisKey.RetryCorrect)
                 s.retry_attempt = RetryAttemptState.Solved { mv, after_pos: move after_pos }
                 s.retry_drill = RetryDrillState.Active {
@@ -4647,12 +4685,17 @@ priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
                     solved: true,
                     feedback: "${ok_lbl} (${mv_fmt})",
                 }
-            } else {
-                let fb_lbl = if !game_played_uci.is_empty() && mv_uci == game_played_uci {
-                    "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryPlayedInGame)} (${mv_fmt})"
-                } else {
-                    "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryTryAgain)} (${mv_fmt})"
+            } else if is_strong_alt {
+                s.retry_attempt = RetryAttemptState.Solved { mv, after_pos: move after_pos }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: true,
+                    feedback: i18n.fmt_retry_good_alt(loc, best_fmt),
                 }
+            } else if !game_played_uci.is_empty() && mv_uci == game_played_uci {
                 s.retry_attempt = RetryAttemptState.Holding { mv, after_pos: move after_pos, elapsed_ms: 0u32 }
                 s.retry_drill = RetryDrillState.Active {
                     side_filter,
@@ -4660,13 +4703,115 @@ priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
                     cur,
                     hint_shown,
                     solved: false,
-                    feedback: fb_lbl,
+                    feedback: "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryPlayedInGame)} (${mv_fmt})",
+                }
+            } else if s.has_any_local_uci_engine() && has_pre_eval {
+                // Tier 2: queue quick on-demand local UCI verification (~80-150 ms)
+                s.retry_eval_gen = s.retry_eval_gen + 1u64
+                let eval_gen = s.retry_eval_gen
+                s.retry_attempt = RetryAttemptState.Evaluating { mv, after_pos: move after_pos, gen: eval_gen }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: false,
+                    feedback: i18n.t_analysis(loc, i18n.AnalysisKey.RetryChecking),
+                }
+            } else {
+                s.retry_attempt = RetryAttemptState.Holding { mv, after_pos: move after_pos, elapsed_ms: 0u32 }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: false,
+                    feedback: "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryTryAgain)} (${mv_fmt})",
                 }
             }
             return true
         }
     }
     true
+}
+
+/// Applies the result of a Tier 2 on-demand Retry Mistakes engine evaluation.
+/// Stale or cancelled generations are silently ignored.
+pub fn BoardApp.apply_retry_move_eval(
+    mut s: BoardApp,
+    eval_gen: u64,
+    score_opt: Option<engine.Score>,
+    wdl_opt: Option<engine.Wdl>,
+) -> bool {
+    if !s.retry_drill.is_active() {
+        return false
+    }
+    let matched = match s.retry_attempt {
+        RetryAttemptState.Evaluating { gen, .. } => gen == eval_gen,
+        _ => false,
+    }
+    if !matched {
+        return false
+    }
+    let prev_att = std.mem.replace(mut s.retry_attempt, RetryAttemptState.Ready)
+    if move prev_att is RetryAttemptState.Evaluating { mv, after_pos, .. } {
+        let pre_pos = s.current_position()
+        let mv_fmt = s.fmt_move(chess.move_to_san(pre_pos, mv))
+        let loc = s.active_locale()
+        if s.retry_drill is RetryDrillState.Active { side_filter, km_indices, cur, hint_shown, .. } {
+            let best_fmt = mv_fmt.clone()
+            if cur < km_indices.len() {
+                if s.review_state is ReviewState.Complete { summary, .. } {
+                    let ki = km_indices[cur]
+                    if ki < summary.key_moments.len() && !summary.key_moments[ki].best_san.is_empty() {
+                        best_fmt = s.fmt_move(summary.key_moments[ki].best_san)
+                    }
+                }
+            }
+            let loss = 100.0f64
+            if score_opt is .Some(alt_sc) {
+                if s.lookup_review_eval(s.tree.cursor) is .Some((pre_sc, _)) {
+                    let (pre_wdl, _, _) = s.lookup_review_eval_meta(s.tree.cursor)
+                    let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pre_pos.side)
+                    let alt_ep = analysis.expected_points_pct(alt_sc, wdl_opt, pre_pos.side)
+                    loss = if pre_ep > alt_ep { pre_ep - alt_ep } else { 0.0f64 }
+                }
+            }
+            if loss <= 3.5 {
+                s.retry_attempt = RetryAttemptState.Solved { mv, after_pos: move after_pos }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: true,
+                    feedback: i18n.fmt_retry_good_alt(loc, best_fmt),
+                }
+            } else if loss <= 7.0 {
+                s.retry_attempt = RetryAttemptState.Holding { mv, after_pos: move after_pos, elapsed_ms: 0u32 }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: false,
+                    feedback: i18n.fmt_retry_playable(loc, mv_fmt),
+                }
+            } else {
+                s.retry_attempt = RetryAttemptState.Holding { mv, after_pos: move after_pos, elapsed_ms: 0u32 }
+                s.retry_drill = RetryDrillState.Active {
+                    side_filter,
+                    km_indices: km_indices.clone(),
+                    cur,
+                    hint_shown,
+                    solved: false,
+                    feedback: "${i18n.t_analysis(loc, i18n.AnalysisKey.RetryTryAgain)} (${mv_fmt})",
+                }
+            }
+            return true
+        }
+    }
+    false
 }
 
 /// Attempts to play a move from `from` to `to`.
@@ -12823,6 +12968,7 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
     let fx_callout_txt = ""
     let fx_accent_rgb: u32 = 0x06B6D4u32
     let retry_preview_pos_opt: Option<chess.Position> = match s.retry_attempt {
+        RetryAttemptState.Evaluating { after_pos, .. } => .Some(after_pos.duplicate()),
         RetryAttemptState.Holding { after_pos, .. } => .Some(after_pos.duplicate()),
         RetryAttemptState.Rewinding { after_pos, .. } => .Some(after_pos.duplicate()),
         RetryAttemptState.Solved { after_pos, .. } => .Some(after_pos.duplicate()),
