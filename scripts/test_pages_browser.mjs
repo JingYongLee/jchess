@@ -289,13 +289,31 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       throw new Error(`Demo dialog check failed: ${JSON.stringify(demoOpen)}`);
     }
 
-    // 2. Check VRT Portal #diff — ZERO PNG blob requests + Visual vs Noise filtering!
+    // 2. Check VRT Portal #diff — ZERO PNG blob requests + Obsidian Ruby dark-first + Light toggle + Visual vs Noise!
     requests.length = 0;
     await send("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, deviceScaleFactor: 1, mobile: true });
     await send("Page.navigate", { url: `${baseUrl}/jchess/vrt/#diff` });
     await new Promise((r) => setTimeout(r, 500));
     const blobReqs = requests.filter((u) => u.includes("/vrt/blobs/"));
     if (blobReqs.length !== 0) throw new Error(`Expected 0 blob PNG requests on unopened #diff, got ${blobReqs.length}`);
+
+    const vrtThemeCheck = await evalJs(`(() => {
+      const initTheme = document.documentElement.getAttribute('data-theme');
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const btn = document.querySelector('[data-theme-toggle]');
+      btn.click();
+      const lightTheme = document.documentElement.getAttribute('data-theme');
+      btn.click();
+      const darkAgain = document.documentElement.getAttribute('data-theme');
+      localStorage.removeItem('jchess.theme');
+      return { initTheme, overflow, lightTheme, darkAgain };
+    })()`);
+    if (vrtThemeCheck.initTheme !== "dark" || vrtThemeCheck.lightTheme !== "light" || vrtThemeCheck.darkAgain !== "dark") {
+      throw new Error(`VRT theme toggle check failed: ${JSON.stringify(vrtThemeCheck)}`);
+    }
+    if (vrtThemeCheck.overflow > 1) {
+      throw new Error(`VRT portal overflow at 320px: ${vrtThemeCheck.overflow}px`);
+    }
 
     const filterCheck = await evalJs(`(async () => {
       const visualCards = Array.from(document.querySelectorAll('.item-card')).map(c => c.dataset.status);
