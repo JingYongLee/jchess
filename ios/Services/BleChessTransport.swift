@@ -39,7 +39,10 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     private var isHosting: Bool = false
 
     private var acceptedCentral: CBCentral?
-    private var acceptedPeerId: UUID?
+    /// Bound match peer identity retained across transient unsubscribes until explicit `stop()`,
+    /// preventing a second central from hijacking the 60s `RESUME` sync window.
+    private var acceptedCentralIdentifier: UUID?
+    private var isAcceptedPeerSubscribed: Bool = false
     private var acceptedPeerMaxUpdateLength: Int?
     private var pendingNotifyQueue: [Data] = []
     private var pendingWriteQueue: [Data] = []
@@ -118,7 +121,7 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
             }
             pendingWriteQueue.append(data)
             drainWriteQueue(peripheral: p, characteristic: ch)
-        } else if let targetId = acceptedPeerId {
+        } else if isAcceptedPeerSubscribed, let targetId = acceptedCentralIdentifier {
             let negotiated = acceptedCentral?.maximumUpdateValueLength ?? acceptedPeerMaxUpdateLength ?? 0
             let effectiveLimit = negotiated > 0
                 ? min(Self.maxWirePayloadBytes, negotiated)
@@ -156,7 +159,8 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         peripheralMgr?.removeAllServices()
         hostRxTxChar = nil
         acceptedCentral = nil
-        acceptedPeerId = nil
+        acceptedCentralIdentifier = nil
+        isAcceptedPeerSubscribed = false
         acceptedPeerMaxUpdateLength = nil
         pendingNotifyQueue.removeAll()
         lastNotifyValue = Data()
@@ -434,23 +438,31 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     // MARK: - Internal Host Peer Isolation Helpers (shared by delegate & XCTest)
 
     internal func handleHostSubscribePeer(id: UUID, maxUpdateValueLength: Int, central: CBCentral? = nil) {
-        if acceptedPeerId == nil {
+        if acceptedCentralIdentifier == nil {
             acceptedCentral = central
-            acceptedPeerId = id
+            acceptedCentralIdentifier = id
+            isAcceptedPeerSubscribed = true
             acceptedPeerMaxUpdateLength = maxUpdateValueLength
             onEvent?("BLE_LINK_RECONNECTED")
             onEvent?("BLE_STATUS|Challenger connected · Waiting for accept")
-        } else if acceptedPeerId == id {
+        } else if acceptedCentralIdentifier == id {
             acceptedCentral = central
             acceptedPeerMaxUpdateLength = maxUpdateValueLength
+            if !isAcceptedPeerSubscribed {
+                isAcceptedPeerSubscribed = true
+                onEvent?("BLE_LINK_RECONNECTED")
+            }
         }
-        // Ignore any second central attempting to subscribe while a match peer is already bound.
+        // Reject/ignore any second central attempting to subscribe while a match peer is bound
+        // (including during transient disconnect / RESUME recovery windows).
     }
 
     internal func handleHostUnsubscribePeer(id: UUID) {
-        guard acceptedPeerId == id else { return }
+        guard acceptedCentralIdentifier == id, isAcceptedPeerSubscribed else { return }
+        // Retain `acceptedCentralIdentifier` until explicit match end / stop() so only the
+        // original peer can reconnect and receive RESUME sync state.
         acceptedCentral = nil
-        acceptedPeerId = nil
+        isAcceptedPeerSubscribed = false
         acceptedPeerMaxUpdateLength = nil
         pendingNotifyQueue.removeAll()
         lastNotifyValue = Data()
@@ -458,7 +470,7 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     }
 
     internal func handleHostReadRxTx(fromPeerId peerId: UUID, offset: Int) -> (CBATTError.Code, Data?) {
-        guard let acceptedId = acceptedPeerId, peerId == acceptedId else {
+        guard isAcceptedPeerSubscribed, let acceptedId = acceptedCentralIdentifier, peerId == acceptedId else {
             return (.readNotPermitted, nil)
         }
         if offset > lastNotifyValue.count {
@@ -468,7 +480,7 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
     }
 
     internal func handleHostWriteRxTx(fromPeerId peerId: UUID, offset: Int, value: Data?) -> CBATTError.Code {
-        guard let acceptedId = acceptedPeerId, peerId == acceptedId else {
+        guard isAcceptedPeerSubscribed, let acceptedId = acceptedCentralIdentifier, peerId == acceptedId else {
             return .writeNotPermitted
         }
         if offset != 0 {
@@ -651,7 +663,7 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
         }
 
         if peripheral.state == .poweredOff {
-            let hadLink = acceptedPeerId != nil
+            let hadLink = acceptedCentralIdentifier != nil
             let wasHosting = isHosting
             onEvent?("BLE_PREFLIGHT|BT_OFF")
             if hadLink {
@@ -750,7 +762,7 @@ final class BleChessTransport: NSObject, BleChessTransportProtocol, CBCentralMan
                 peripheral.respond(to: first, withResult: .attributeNotFound)
                 return
             }
-            guard let acceptedId = acceptedPeerId, req.central.identifier == acceptedId else {
+            guard isAcceptedPeerSubscribed, let acceptedId = acceptedCentralIdentifier, req.central.identifier == acceptedId else {
                 peripheral.respond(to: first, withResult: .writeNotPermitted)
                 return
             }

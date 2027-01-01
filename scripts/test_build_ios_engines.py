@@ -7,13 +7,18 @@ import contextlib
 import io
 import json
 import plistlib
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
 
-import build_ios_engines
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import build_ios_engines  # noqa: E402
 
 VALID_PRIVACY_XML = (Path(__file__).resolve().parent.parent / "ios/PrivacyInfo.xcprivacy").read_bytes()
 
@@ -151,8 +156,13 @@ class BuildIosEnginesTests(unittest.TestCase):
                 "# Object files:\n"
                 "[  0] linker synthesized\n"
                 "[  1] /build/ios/device-arm64/libjchess_ios.a(app_ios.o)\n"
-                "[  2] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
-                "[  3] /build/ios/frameworks/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime(session.o)\n"
+                "[  2] /build/ios/device-arm64/libblood_metal_ios.a(metal_host.o)\n"
+                "[  3] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "[  4] /build/ios/frameworks/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime(session.o)\n"
+                "[  5] /build/ios/dd-JChess-AppStoreMit/Build/Intermediates.noindex/JChess.build/Release-iphoneos/JChess-AppStoreMit.build/Objects-normal/arm64/JChessApp.o\n"
+                "[  6] /build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos/Sentry.o\n"
+                "[  7] /Applications/Xcode_16.2.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/System/Library/Frameworks/Metal.framework/Metal.tbd\n"
+                "[  8] /Applications/Xcode_16.2.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a(addtf3.c.o)\n"
                 "# Sections:\n",
                 encoding="utf-8",
             )
@@ -169,6 +179,19 @@ class BuildIosEnginesTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "forbidden engine inputs"):
                 build_ios_engines.verify_link_map_compliance(bad_map, "appstore_mit")
 
+            # P1-10: Any unexpected non-allowlisted static archive alongside Patricia MUST fail
+            unexpected_map = Path(td) / "unexpected.map"
+            unexpected_map.write_text(
+                "# Object files:\n"
+                "[  0] linker synthesized\n"
+                "[  1] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "[  2] /build/ios/frameworks/libunexpected_engine.a(search.o)\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "unapproved archive/object"):
+                build_ios_engines.verify_link_map_compliance(unexpected_map, "appstore_mit")
+
             missing_patricia_map = Path(td) / "nopat.map"
             missing_patricia_map.write_text(
                 "# Object files:\n"
@@ -178,6 +201,71 @@ class BuildIosEnginesTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "does not reference static Patricia bridge"):
                 build_ios_engines.verify_link_map_compliance(missing_patricia_map, "appstore_mit")
+
+    def test_privacy_manifest_rejects_bogus_reason_and_missing_collected_purposes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base_privacy = plistlib.loads(VALID_PRIVACY_XML)
+            self.assertIsInstance(base_privacy, dict)
+
+            # 1. Bogus API reason code ("bogus") MUST fail loudly
+            bogus_reason = plistlib.loads(VALID_PRIVACY_XML)
+            bogus_reason["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"] = ["bogus"]
+            bogus_ipa = _write_ipa(
+                Path(td) / "bogus-reason.ipa",
+                _valid_app_entries(
+                    **{"Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(bogus_reason, fmt=plistlib.FMT_XML)}
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "invalid reason code"):
+                build_ios_engines.verify_ipa_flavor_compliance(bogus_ipa, "appstore_mit")
+
+            # 2. Missing NSPrivacyCollectedDataTypePurposes MUST fail loudly
+            missing_purposes = plistlib.loads(VALID_PRIVACY_XML)
+            del missing_purposes["NSPrivacyCollectedDataTypes"][0]["NSPrivacyCollectedDataTypePurposes"]
+            missing_purposes_ipa = _write_ipa(
+                Path(td) / "missing-purposes.ipa",
+                _valid_app_entries(
+                    **{
+                        "Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(
+                            missing_purposes, fmt=plistlib.FMT_XML
+                        )
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing NSPrivacyCollectedDataTypePurposes"):
+                build_ios_engines.verify_ipa_flavor_compliance(missing_purposes_ipa, "appstore_mit")
+
+            # 3. Empty NSPrivacyCollectedDataTypePurposes array MUST also fail loudly
+            empty_purposes = plistlib.loads(VALID_PRIVACY_XML)
+            empty_purposes["NSPrivacyCollectedDataTypes"][0]["NSPrivacyCollectedDataTypePurposes"] = []
+            empty_purposes_ipa = _write_ipa(
+                Path(td) / "empty-purposes.ipa",
+                _valid_app_entries(
+                    **{
+                        "Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(
+                            empty_purposes, fmt=plistlib.FMT_XML
+                        )
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing NSPrivacyCollectedDataTypePurposes"):
+                build_ios_engines.verify_ipa_flavor_compliance(empty_purposes_ipa, "appstore_mit")
+
+            # 4. Unexpected tracking domain MUST fail loudly
+            tracking_domain = plistlib.loads(VALID_PRIVACY_XML)
+            tracking_domain["NSPrivacyTrackingDomains"] = ["tracker.example.com"]
+            tracking_ipa = _write_ipa(
+                Path(td) / "tracking-domain.ipa",
+                _valid_app_entries(
+                    **{
+                        "Payload/JChess.app/PrivacyInfo.xcprivacy": plistlib.dumps(
+                            tracking_domain, fmt=plistlib.FMT_XML
+                        )
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(RuntimeError, "empty NSPrivacyTrackingDomains"):
+                build_ios_engines.verify_ipa_flavor_compliance(tracking_ipa, "appstore_mit")
 
     def test_verify_ipa_cli_returns_without_rebuilding_frameworks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

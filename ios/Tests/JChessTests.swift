@@ -1,4 +1,5 @@
 import CoreBluetooth
+import CryptoKit
 import XCTest
 @testable import JChess
 
@@ -172,33 +173,48 @@ final class JChessTests: XCTestCase {
         }
         let shared = FakeSingletonQueue()
         let oldReaderEntered = DispatchSemaphore(value: 0)
+        let restartStopEntered = DispatchSemaphore(value: 0)
         let releaseOldReader = DispatchSemaphore(value: 0)
-        var pausedEpoch1Once = false
-        let hookLock = NSLock()
+        let stateLock = NSLock()
+        var startedEpochs: [UInt64] = []
+        var pausedFirstEpochOnce = false
 
         let supervisor = EngineSupervisor()
         var receivedLines: [String] = []
         let rxLock = NSLock()
-        let gotEpoch2UciOk = expectation(description: "Epoch 2 receives uciok")
+        let gotReplacementUciOk = expectation(description: "Replacement reader receives uciok")
 
+        supervisor.onLifecycle = { ev in
+            let parts = ev.split(separator: "|")
+            if parts.count >= 2, parts[0] == "ENGINE_STARTED", let ep = UInt64(parts[1]) {
+                stateLock.lock()
+                startedEpochs.append(ep)
+                stateLock.unlock()
+            }
+        }
         supervisor.onLine = { line in
             rxLock.lock()
             receivedLines.append(line)
             rxLock.unlock()
-            if line == "UCI_LINE|2|uciok" {
-                gotEpoch2UciOk.fulfill()
+
+            stateLock.lock()
+            let secondEpoch: UInt64? = startedEpochs.count >= 2 ? startedEpochs[1] : nil
+            stateLock.unlock()
+            if let secondEpoch, line == "UCI_LINE|\(secondEpoch)|uciok" {
+                gotReplacementUciOk.fulfill()
             }
         }
         supervisor.onBeforeReaderDequeueForTesting = { ep in
-            if ep == 1 {
-                hookLock.lock()
-                let shouldPause = !pausedEpoch1Once
-                pausedEpoch1Once = true
-                hookLock.unlock()
-                if shouldPause {
-                    oldReaderEntered.signal()
-                    _ = releaseOldReader.wait(timeout: .now() + 2.0)
-                }
+            stateLock.lock()
+            let firstEpoch = startedEpochs.first
+            let shouldPause = (firstEpoch == ep) && !pausedFirstEpochOnce
+            if shouldPause {
+                pausedFirstEpochOnce = true
+            }
+            stateLock.unlock()
+            if shouldPause {
+                oldReaderEntered.signal()
+                _ = releaseOldReader.wait(timeout: .now() + 2.0)
             }
         }
 
@@ -231,31 +247,128 @@ final class JChessTests: XCTestCase {
             shared.running = false
             shared.lines.removeAll()
             shared.lock.unlock()
+            restartStopEntered.signal()
         }
 
         XCTAssertTrue(supervisor.loadEngineForTesting(start: startFn, send: sendFn, read: readFn, stop: stopFn))
         XCTAssertEqual(oldReaderEntered.wait(timeout: .now() + 2.0), .success)
 
-        // Trigger restart while epoch 1 reader is paused immediately before dequeue, then release it.
+        // Trigger restart while first reader is paused immediately before dequeue; wait until
+        // invalidation/stopFn executes, then release the old reader so only the replacement delivers uciok.
         let restartDone = expectation(description: "Restart completed")
         DispatchQueue.global(qos: .userInitiated).async {
             let ok = supervisor.loadEngineForTesting(start: startFn, send: sendFn, read: readFn, stop: stopFn)
             XCTAssertTrue(ok)
             restartDone.fulfill()
         }
-        Thread.sleep(forTimeInterval: 0.03)
+        XCTAssertEqual(restartStopEntered.wait(timeout: .now() + 2.0), .success)
         releaseOldReader.signal()
 
-        wait(for: [restartDone, gotEpoch2UciOk], timeout: 3.0)
+        wait(for: [restartDone, gotReplacementUciOk], timeout: 3.0)
         supervisor.shutdownSync()
+
+        stateLock.lock()
+        let epochs = startedEpochs
+        stateLock.unlock()
+        XCTAssertEqual(epochs.count, 2)
+        XCTAssertGreaterThan(epochs[1], epochs[0])
+
+        rxLock.lock()
+        let lines = receivedLines
+        rxLock.unlock()
+        XCTAssertTrue(lines.contains("UCI_LINE|\(epochs[1])|uciok"), "Expected second reader handshake in \(lines)")
+        XCTAssertFalse(lines.contains("UCI_LINE|\(epochs[0])|uciok"), "First reader must not deliver replacement handshake in \(lines)")
     }
 
-    func testSuspensionFlushesNativeStopAndIdleSurfacePumpsLoneMaiaReply() {
+    func testEngineSupervisorDeinitOnReaderThreadDoesNotDeadlock() {
+        let readerEntered = DispatchSemaphore(value: 0)
+        let ownerDropped = DispatchSemaphore(value: 0)
+        let stopCalled = expectation(description: "Engine stopFn called from reader-thread deinit without deadlock")
+        let stateLock = NSLock()
+        var signalledOnce = false
+
+        var supervisor: EngineSupervisor? = EngineSupervisor()
+        supervisor?.onBeforeReaderDequeueForTesting = { _ in
+            stateLock.lock()
+            let first = !signalledOnce
+            signalledOnce = true
+            stateLock.unlock()
+            if first {
+                readerEntered.signal()
+                _ = ownerDropped.wait(timeout: .now() + 2.0)
+            }
+        }
+
+        let loaded = supervisor?.loadEngineForTesting(
+            start: { _ in 0 },
+            send: { _ in 0 },
+            read: { _, _ in -1 },
+            stop: { stopCalled.fulfill() }
+        )
+        XCTAssertEqual(loaded, true)
+        XCTAssertEqual(readerEntered.wait(timeout: .now() + 2.0), .success)
+
+        // Drop the sole external strong reference while the reader thread holds the last strong
+        // `self` binding; releasing it at loop exit enters `deinit` on the reader thread itself.
+        supervisor = nil
+        ownerDropped.signal()
+
+        wait(for: [stopCalled], timeout: 3.0)
+    }
+
+    func testSuspensionFlushesNativeStopBehindMoreThan64QueuedEffects() {
         let handle = jchess_ios_open(nil, 0)
         XCTAssertNotEqual(handle, 0)
         defer { _ = jchess_ios_close(handle) }
 
         let coord = JChessSurfaceContainer.Coordinator()
+        let cmdLock = NSLock()
+        var sentCommands: [String] = []
+        var stopFulfilled = false
+        let epochLock = NSLock()
+        var engineEpoch: UInt64 = 0
+        let sawTrailingStop = expectation(description: "Trailing UCI stop behind >64 effects delivered to engine")
+        let expectedMinCommands = 76 // 15 cycles * 5 UCI commands + trailing stop
+
+        coord.services.engines.onLifecycle = { ev in
+            let parts = ev.split(separator: "|")
+            if parts.count >= 2, parts[0] == "ENGINE_STARTED", let ep = UInt64(parts[1]) {
+                epochLock.lock()
+                engineEpoch = ep
+                epochLock.unlock()
+            }
+        }
+
+        XCTAssertTrue(
+            coord.services.engines.loadEngineForTesting(
+                start: { _ in 0 },
+                send: { cStr in
+                    if let cStr {
+                        let line = String(cString: cStr)
+                        cmdLock.lock()
+                        sentCommands.append(line)
+                        let shouldFulfill = !stopFulfilled && sentCommands.count >= expectedMinCommands && line == "stop\n"
+                        if shouldFulfill {
+                            stopFulfilled = true
+                        }
+                        cmdLock.unlock()
+                        if shouldFulfill {
+                            sawTrailingStop.fulfill()
+                        }
+                    }
+                    return 0
+                },
+                read: { _, _ in 0 },
+                stop: {}
+            )
+        )
+        defer { coord.services.engines.shutdownSync() }
+
+        epochLock.lock()
+        let ep = engineEpoch
+        epochLock.unlock()
+        XCTAssertGreaterThan(ep, 0)
+
         // 1. P1-6: Lone Maia-2 reply enqueued on an idle surface is transferred by pumpInbound
         // BEFORE jchess_ios_event so it is never stranded waiting for unrelated user input.
         coord.services.inboundRing.enqueue("MAIA2|MAIA2_READY")
@@ -264,21 +377,41 @@ final class JChessTests: XCTestCase {
         XCTAssertFalse(coord.services.inboundRing.hasPendingItems)
         _ = jchess_ios_event(handle, 3, 0, -1, -1, 1_000_000_000, false, nil, 0)
 
-        // 2. P1-3: Start Patricia handshake -> searching -> suspend flushes UCI stop immediately
-        // without needing another display frame!
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "ENGINE_STARTED|1|patricia"))
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|1|option name Hash type spin default 32 min 8 max 128"))
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|1|option name Skill_Level type spin default 21 min 1 max 21"))
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|1|option name Move_Overhead type spin default 50 min 0 max 5000"))
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|1|uciok"))
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|1|readyok"))
-        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|1|readyok"))
+        // 2. Complete Patricia handshake and drain initial startup effects (including ENGINE_START).
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "ENGINE_STARTED|\(ep)|patricia"))
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|option name Hash type spin default 32 min 8 max 128"))
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|option name Skill_Level type spin default 21 min 1 max 21"))
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|option name Move_Overhead type spin default 50 min 0 max 5000"))
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|uciok"))
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|readyok"))
+        XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|readyok"))
         _ = jchess_ios_event(handle, 3, 0, -1, -1, 2_000_000_000, false, nil, 0)
         _ = BloodFFI.drainOutboundEffects(handle: handle)
 
+        // 3. P1-3: Queue >64 outbound UCI effects (15 pressure/drain/restart cycles = 75 effects)
+        // WITHOUT draining, leaving engine in Searching, then append lifecycle stop at the tail.
+        for cycle in 0..<15 {
+            let baseNs = UInt64(3 + cycle) * 1_000_000_000
+            XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "ENGINE_PRESSURE|memory"))
+            _ = jchess_ios_event(handle, 3, 0, -1, -1, baseNs, false, nil, 0)
+            XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|bestmove e2e4"))
+            _ = jchess_ios_event(handle, 3, 0, -1, -1, baseNs + 100, false, nil, 0)
+            XCTAssertTrue(BloodFFI.pushInbound(handle: handle, payload: "UCI_LINE|\(ep)|readyok"))
+            _ = jchess_ios_event(handle, 3, 0, -1, -1, baseNs + 200, false, nil, 0)
+        }
+
         XCTAssertTrue(jchess_ios_flush_lifecycle(handle))
-        let suspendEffects = BloodFFI.drainOutboundEffects(handle: handle)
-        XCTAssertTrue(suspendEffects.contains("UCI_CMD|1|stop"), "Expected immediate UCI stop on suspend in \(suspendEffects)")
+        coord.flushOutboundEffects(handle: handle)
+
+        // Queue MUST be fully drained (not truncated at 64 items) and trailing stop delivered!
+        XCTAssertTrue(BloodFFI.drainOutboundEffects(handle: handle).isEmpty)
+        wait(for: [sawTrailingStop], timeout: 3.0)
+
+        cmdLock.lock()
+        let delivered = sentCommands
+        cmdLock.unlock()
+        XCTAssertGreaterThanOrEqual(delivered.count, expectedMinCommands)
+        XCTAssertEqual(delivered.last, "stop\n")
         XCTAssertTrue(jchess_ios_resume_lifecycle(handle))
     }
 
@@ -324,6 +457,221 @@ final class JChessTests: XCTestCase {
         // Replacement task progress IS still delivered
         service.handleDownloadProgress(task: replacementTask, totalBytesWritten: 500, totalBytesExpectedToWrite: 1000)
         XCTAssertEqual(events.last, "MAIA2|MAIA2_PROGRESS|50")
+    }
+
+    func testMaia2InstallMoveFailureDoesNotDeadlockAndAllowsSubsequentDownload() throws {
+        final class FakeDownloadTask: MaiaDownloadTaskHandle {
+            var response: URLResponse?
+            var cancelCalls = 0
+            var resumeCalls = 0
+            func cancel() { cancelCalls += 1 }
+            func resume() { resumeCalls += 1 }
+        }
+
+        let service = Maia2Service()
+        let payload = Data("fake-maia2-model-payload".utf8)
+        let shaHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        service.expectedSHA256OverrideForTesting = shaHex
+
+        let tmpDownload = FileManager.default.temporaryDirectory
+            .appendingPathComponent("maia2_tmp_\(UUID().uuidString).onnx")
+        try payload.write(to: tmpDownload)
+
+        // Destination inside a non-existent parent directory guarantees FileManager.moveItem throws.
+        let badDst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nonexistent_dir_\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("maia2_rapid.onnx")
+        service.modelFileURLOverride = badDst
+
+        var createdTasks: [FakeDownloadTask] = []
+        service.downloadTaskFactoryForTesting = { url in
+            let t = FakeDownloadTask()
+            t.response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            createdTasks.append(t)
+            return t
+        }
+
+        let eventsLock = NSLock()
+        var events: [String] = []
+        service.startDownload { msg in
+            eventsLock.lock()
+            events.append(msg)
+            eventsLock.unlock()
+        }
+        XCTAssertEqual(createdTasks.count, 1)
+        let firstTask = createdTasks[0]
+
+        // Run handleDownloadFinished off-main with an expectation so any lock self-deadlock fails fast.
+        let finishedDone = expectation(description: "Throwing install reports terminal error without deadlock")
+        DispatchQueue.global(qos: .userInitiated).async {
+            service.handleDownloadFinished(task: firstTask, location: tmpDownload)
+            finishedDone.fulfill()
+        }
+        wait(for: [finishedDone], timeout: 3.0)
+
+        eventsLock.lock()
+        let firstEvents = events
+        eventsLock.unlock()
+        XCTAssertEqual(firstEvents.count, 1)
+        XCTAssertTrue(firstEvents[0].hasPrefix("MAIA2|MAIA2_ERR|"), "Expected terminal MAIA2_ERR, got \(firstEvents)")
+        XCTAssertFalse(service.hasActiveDownloadForTesting)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tmpDownload.path))
+
+        // Subsequent startDownload MUST succeed cleanly without blocking on a poisoned lock.
+        let restartDone = expectation(description: "Subsequent download starts without deadlock")
+        DispatchQueue.global(qos: .userInitiated).async {
+            service.startDownload { msg in
+                eventsLock.lock()
+                events.append(msg)
+                eventsLock.unlock()
+            }
+            restartDone.fulfill()
+        }
+        wait(for: [restartDone], timeout: 3.0)
+        XCTAssertEqual(createdTasks.count, 2)
+        XCTAssertTrue(service.activeDownloadTaskForTesting() === createdTasks[1])
+    }
+
+    func testMaia2ProgressPublicationSerializedWithCancelAndReplacement() {
+        final class FakeDownloadTask: MaiaDownloadTaskHandle {
+            var response: URLResponse?
+            func cancel() {}
+            func resume() {}
+        }
+
+        let service = Maia2Service()
+        service.modelFileURLOverride = FileManager.default.temporaryDirectory
+            .appendingPathComponent("maia2_race_\(UUID().uuidString).onnx")
+        var createdTasks: [FakeDownloadTask] = []
+        service.downloadTaskFactoryForTesting = { _ in
+            let t = FakeDownloadTask()
+            createdTasks.append(t)
+            return t
+        }
+
+        let eventsLock = NSLock()
+        var events: [String] = []
+        let progressEntered = DispatchSemaphore(value: 0)
+        let allowProgressReturn = DispatchSemaphore(value: 0)
+        var pausedOnce = false
+
+        service.startDownload { msg in
+            eventsLock.lock()
+            events.append(msg)
+            let shouldPause = msg.hasPrefix("MAIA2|MAIA2_PROGRESS|") && !pausedOnce
+            if shouldPause { pausedOnce = true }
+            eventsLock.unlock()
+            if shouldPause {
+                progressEntered.signal()
+                _ = allowProgressReturn.wait(timeout: .now() + 2.0)
+            }
+        }
+        let firstTask = createdTasks[0]
+
+        // 1. Start progress delivery on thread A, pause inside callback, issue cancelDownload on thread B.
+        // Serialization guarantees PROGRESS completes strictly BEFORE IDLE (never reordered after IDLE).
+        let progDone = expectation(description: "Progress callback done")
+        let cancelDone = expectation(description: "Cancel done")
+        DispatchQueue.global(qos: .userInitiated).async {
+            service.handleDownloadProgress(task: firstTask, totalBytesWritten: 40, totalBytesExpectedToWrite: 100)
+            progDone.fulfill()
+        }
+        XCTAssertEqual(progressEntered.wait(timeout: .now() + 2.0), .success)
+        DispatchQueue.global(qos: .userInitiated).async {
+            service.cancelDownload()
+            cancelDone.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        allowProgressReturn.signal()
+        wait(for: [progDone, cancelDone], timeout: 3.0)
+
+        // 2. Reverse race: pause inside cancelDownload's IDLE delivery while stale progress arrives
+        // concurrently on another thread. Stale progress waits on publishLock, sees cleared ownership,
+        // and NEVER lands after IDLE.
+        let idleEntered = DispatchSemaphore(value: 0)
+        let allowIdleReturn = DispatchSemaphore(value: 0)
+        var pausedIdleOnce = false
+        service.startDownload { msg in
+            eventsLock.lock()
+            events.append(msg)
+            let shouldPauseIdle = (msg == "MAIA2|MAIA2_IDLE") && !pausedIdleOnce
+            if shouldPauseIdle { pausedIdleOnce = true }
+            eventsLock.unlock()
+            if shouldPauseIdle {
+                idleEntered.signal()
+                _ = allowIdleReturn.wait(timeout: .now() + 2.0)
+            }
+        }
+        let secondTask = createdTasks[1]
+        let cancel2Done = expectation(description: "Second cancel done")
+        let staleProgDone = expectation(description: "Stale progress attempt done")
+        DispatchQueue.global(qos: .userInitiated).async {
+            service.cancelDownload()
+            cancel2Done.fulfill()
+        }
+        XCTAssertEqual(idleEntered.wait(timeout: .now() + 2.0), .success)
+        DispatchQueue.global(qos: .userInitiated).async {
+            service.handleDownloadProgress(task: secondTask, totalBytesWritten: 75, totalBytesExpectedToWrite: 100)
+            staleProgDone.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        allowIdleReturn.signal()
+        wait(for: [cancel2Done, staleProgDone], timeout: 3.0)
+
+        // 3. Replacement download receives only its own progress, never stale first/second task progress.
+        service.startDownload { msg in
+            eventsLock.lock()
+            events.append(msg)
+            eventsLock.unlock()
+        }
+        let thirdTask = createdTasks[2]
+        service.handleDownloadProgress(task: firstTask, totalBytesWritten: 90, totalBytesExpectedToWrite: 100)
+        service.handleDownloadProgress(task: secondTask, totalBytesWritten: 95, totalBytesExpectedToWrite: 100)
+        service.handleDownloadProgress(task: thirdTask, totalBytesWritten: 10, totalBytesExpectedToWrite: 100)
+
+        eventsLock.lock()
+        let recorded = events
+        eventsLock.unlock()
+        XCTAssertEqual(
+            recorded,
+            ["MAIA2|MAIA2_PROGRESS|40", "MAIA2|MAIA2_IDLE", "MAIA2|MAIA2_IDLE", "MAIA2|MAIA2_PROGRESS|10"],
+            "Progress must never land after IDLE or from a superseded task: \(recorded)"
+        )
+    }
+
+    func testSystemServicesExportShareReportsSuccessCancelAndFailure() {
+        let services = SystemServices()
+        // Drain launch-time LOCALE / NET_STATUS / MAIA2_READY events first.
+        _ = services.inboundRing.drain()
+
+        // 1. COPY_PGN reports EXPORT_OK
+        services.dispatch(effectLine: "COPY_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
+        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_OK|PGN copied to clipboard"])
+
+        // 2. SHARE_PGN completed -> EXPORT_OK
+        services.sharePresenterForTesting = { _, _, done in done(true, nil) }
+        services.dispatch(effectLine: "SHARE_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
+        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_OK|Shared PGN"])
+
+        // 3. SHARE_PGN cancelled -> EXPORT_CANCELLED
+        services.sharePresenterForTesting = { _, _, done in done(false, nil) }
+        services.dispatch(effectLine: "SHARE_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
+        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_CANCELLED|PGN share cancelled"])
+
+        // 4. SHARE_PGN error -> EXPORT_FAILED
+        let shareErr = NSError(domain: "JChessTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "Disk full"])
+        services.sharePresenterForTesting = { _, _, done in done(false, shareErr) }
+        services.dispatch(effectLine: "SHARE_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
+        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_FAILED|PGN export failed: Disk full"])
+
+        // 5. Missing presenter without test hook -> EXPORT_FAILED (never silently dropped)
+        services.sharePresenterForTesting = nil
+        services.dispatch(effectLine: "SAF_EXPORT_PGN|1. d4 d5 *", assetsDir: "", presenter: nil)
+        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_FAILED|Unable to present PGN share sheet"])
+
+        // 6. Malformed EXPORT_PNG payload -> EXPORT_FAILED
+        services.dispatch(effectLine: "EXPORT_PNG|bad_payload", assetsDir: "", presenter: nil)
+        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_FAILED|Invalid PNG export parameters"])
     }
 
     func testBleHostIsolatesAcceptedCentralAndEnforcesMtuLimit() {
@@ -382,9 +730,43 @@ final class JChessTests: XCTestCase {
         transport.handleHostUnsubscribePeer(id: centralB)
         XCTAssertFalse(events.contains("BLE_LINK_LOST|gatt_disc"))
 
-        // Central A unsubscribing DOES end the match.
+        // Central A transiently unsubscribing emits BLE_LINK_LOST but retains Central A's peer identity!
         transport.handleHostUnsubscribePeer(id: centralA)
         XCTAssertTrue(events.contains("BLE_LINK_LOST|gatt_disc"))
+
+        // P1-18: Central B arriving during Central A's 60s RESUME window MUST be rejected!
+        let eventsAfterAUnsub = events.count
+        let deliveredAfterAUnsub = delivered.count
+        transport.handleHostSubscribePeer(id: centralB, maxUpdateValueLength: 180)
+        XCTAssertEqual(events.count, eventsAfterAUnsub, "Central B must not trigger BLE_LINK_RECONNECTED during A's recovery window")
+        transport.sendPacket("BLE_RESUME|secret_sync")
+        XCTAssertEqual(delivered.count, deliveredAfterAUnsub, "Must not send match RESUME payload to Central B")
+        XCTAssertEqual(transport.handleHostReadRxTx(fromPeerId: centralB, offset: 0).0, .readNotPermitted)
+        XCTAssertEqual(
+            transport.handleHostWriteRxTx(fromPeerId: centralB, offset: 0, value: Data("BLE_MOVE|a7a5".utf8)),
+            .writeNotPermitted
+        )
+
+        // Central A returning during recovery window IS accepted and receives RESUME sync packets!
+        transport.handleHostSubscribePeer(id: centralA, maxUpdateValueLength: 180)
+        XCTAssertEqual(events.last, "BLE_LINK_RECONNECTED")
+        transport.sendPacket("BLE_RESUME|sync_state")
+        XCTAssertEqual(delivered.count, deliveredAfterAUnsub + 1)
+        XCTAssertEqual(delivered.last?.0, "BLE_RESUME|sync_state")
+        XCTAssertEqual(delivered.last?.1, centralA)
+        XCTAssertEqual(
+            transport.handleHostWriteRxTx(fromPeerId: centralA, offset: 0, value: Data("BLE_MOVE|d7d5".utf8)),
+            .success
+        )
+        XCTAssertEqual(events.last, "BLE_MOVE|d7d5")
+
+        // Explicit stop() clears match peer identity so a fresh session can accept Central B.
+        transport.stop()
+        transport.handleHostSubscribePeer(id: centralB, maxUpdateValueLength: 180)
+        XCTAssertTrue(events.contains("BLE_LINK_RECONNECTED"))
+        transport.sendPacket("BLE_MOVE|d2d4")
+        XCTAssertEqual(delivered.last?.0, "BLE_MOVE|d2d4")
+        XCTAssertEqual(delivered.last?.1, centralB)
     }
 
     func testBloodFfiUciAndMaia2RoundTrip() {

@@ -657,10 +657,195 @@ test "ios_suspension_stops_gates_searches_and_rebases_watchdog_on_resume" {
     assert apply_inbound_message(mut app, mut rt, "APP_FOREGROUND")
     assert !rt.app_suspended
     assert rt.watchdog_needs_rebase
+    // Non-tick watchdog check before fresh tick must NOT spend watchdog_needs_rebase!
+    tick_ios_engine_watchdog(mut app, mut rt)
+    assert rt.watchdog_needs_rebase
+    assert rt.engine_session.state != engine.State.Faulted
+
+    // First fresh tick after resume rebases watchdogs from the fresh timestamp.
+    note_ios_fresh_tick(mut rt, 61_000_000_000u64)
     tick_ios_engine_watchdog(mut app, mut rt)
     assert !rt.watchdog_needs_rebase
     assert rt.engine_state_entered_ns == 61_000_000_000u64
     assert rt.engine_session.state != engine.State.Faulted
+}
+
+test "ios_resume_pre_tick_input_before_first_fresh_tick_does_not_falsely_fault_starting" {
+    let (app, rt) = make_test_ios_pair()
+    note_ios_fresh_tick(mut rt, 1_000_000_000u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    rt.outbound_effects.clear()
+
+    // Enter Starting at t = 1s (handshake not finished yet)
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_STARTED|1|patricia")
+    assert rt.engine_session.state == engine.State.Starting
+    assert rt.engine_state_entered_ns == 1_000_000_000u64
+
+    // Suspend -> resume while last_tick_ns is still the stale pre-suspend 1s timestamp
+    assert apply_inbound_message(mut app, mut rt, "APP_BACKGROUND")
+    assert apply_inbound_message(mut app, mut rt, "APP_FOREGROUND")
+    assert !rt.app_suspended
+    assert rt.watchdog_needs_rebase
+    assert rt.last_tick_ns == 1_000_000_000u64
+
+    // Non-tick input event runs watchdog/focus BEFORE the first fresh EV_TICK arrives:
+    // MUST NOT spend watchdog_needs_rebase on stale last_tick_ns!
+    tick_ios_engine_watchdog(mut app, mut rt)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.watchdog_needs_rebase
+    assert rt.engine_session.state == engine.State.Starting
+
+    // 60 seconds later, the first fresh EV_TICK arrives: rebases to 61s and stays Starting (not Faulted!)
+    note_ios_fresh_tick(mut rt, 61_000_000_000u64)
+    tick_ios_engine_watchdog(mut app, mut rt)
+    assert !rt.watchdog_needs_rebase
+    assert rt.engine_state_entered_ns == 61_000_000_000u64
+    assert rt.engine_session.state == engine.State.Starting
+
+    // Subsequent genuine timeout (+11s after rebase) still faults cleanly
+    note_ios_fresh_tick(mut rt, 72_000_000_000u64)
+    tick_ios_engine_watchdog(mut app, mut rt)
+    assert rt.engine_session.state == engine.State.Faulted
+}
+
+test "ios_play_black_vs_patricia_from_continuous_analysis_stops_and_dispatches_ai_go" {
+    let (app, rt) = make_test_ios_pair()
+    note_ios_fresh_tick(mut rt, 1_000_000_000u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    rt.outbound_effects.clear()
+
+    // Start unbounded continuous analysis (go infinite)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    assert !rt.engine_is_bounded
+    rt.outbound_effects.clear()
+
+    // Select Patricia + Black and start game -> White (AI) is immediately to move!
+    app.update(ui_chess.Msg.PlaySelectOpponent { opp: ui_chess.PlayOpponent.Patricia })
+    app.update(ui_chess.Msg.PlaySelectSide { side: ui_chess.PlaySideChoice.Black })
+    app.update(ui_chess.Msg.PlayStartGame)
+    assert app.play.is_ai_turn(app.current_position().side)
+
+    // First sync MUST stop unrelated continuous analysis (entering Stopping)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Stopping { .. }
+    assert rt.outbound_effects.len() == 1u64
+    assert rt.outbound_effects[0u64] == "UCI_CMD|1|stop"
+
+    // Second sync while draining MUST NOT emit duplicate stop or premature go
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.outbound_effects.len() == 1u64
+    rt.outbound_effects.clear()
+
+    // Drained bestmove from continuous analysis is discarded and engine returns to Ready
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove g1f3")
+    assert rt.engine_session.state == engine.State.Ready
+    assert app.play.pending_ai_move.is_none()
+
+    // Next sync dispatches bounded AI go movetime 350 ONCE and completes on bestmove
+    sync_ios_engine_focus(mut app, mut rt)
+    let go_count = 0u64
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go movetime 350" {
+            go_count = go_count + 1u64
+        }
+    }
+    assert go_count == 1u64
+    assert app.play.ai_requested_cursor == .Some(app.tree.cursor)
+    assert rt.engine_is_bounded
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e2e4")
+    assert app.play.pending_ai_move == .Some("e2e4")
+}
+
+test "ios_chess960_queued_retry_plus_memory_pressure_emits_single_go_nodes_35000" {
+    let (app, rt) = make_test_ios_pair()
+    note_ios_fresh_tick(mut rt, 1_000_000_000u64)
+    sync_ios_engine_focus(mut app, mut rt)
+    complete_patricia_handshake(mut app, mut rt, 1u64)
+    assert !rt.engine_session.synced_chess960
+    rt.outbound_effects.clear()
+
+    // Build a Chess960 start 518 position for Retry Mistakes evaluation (forces UCI_Chess960 barrier!)
+    let start_960 = chess.chess960_startpos(518u32)
+    assert start_960.chess960
+    let legals = chess.legal_moves(start_960)
+    assert !legals.is_empty()
+    let mv = legals[0u64]
+    let after_pos = chess.apply_move_unchecked(start_960, mv)
+    assert after_pos.chess960
+
+    app.retry_drill = ui_chess.RetryDrillState.Active {
+        side_filter: ui_chess.RetrySideFilter.Both,
+        km_indices: Vec.new<u64>(),
+        cur: 0u64,
+        hint_shown: false,
+        solved: false,
+        feedback: "",
+    }
+    app.retry_eval_gen = 9u64
+    app.retry_attempt = ui_chess.RetryAttemptState.Evaluating {
+        mv,
+        after_pos: after_pos.clone(),
+        gen: 9u64,
+    }
+
+    // First sync queues the retry behind the UCI_Chess960 SyncingOptions barrier (no go emitted yet)
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state == engine.State.SyncingOptions
+    assert rt.engine_session.pending_req.is_some()
+    assert rt.retry_eval_active is .Some((9u64, _))
+
+    // Memory pressure arrives while retry is queued behind the variant barrier:
+    // MUST cancel pending_req so two `go nodes 35000` commands are NEVER emitted!
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_PRESSURE|memory")
+    assert rt.retry_eval_active.is_none()
+    assert rt.engine_session.pending_req.is_none()
+
+    // First readyok (UCI_Chess960) flushes Hash=16 + isready; second readyok reaches Ready with NO orphan go
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state == engine.State.SyncingOptions
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    assert rt.engine_session.state == engine.State.Ready
+
+    // Sync now dispatches the single authoritative `go nodes 35000`
+    sync_ios_engine_focus(mut app, mut rt)
+    assert rt.engine_session.state is engine.State.Searching { .. }
+    assert rt.retry_eval_active is .Some((9u64, _))
+
+    let total_go_count = 0u64
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|go nodes 35000" {
+            total_go_count = total_go_count + 1u64
+        }
+    }
+    assert total_go_count == 1u64
+
+    // Single search completes cleanly and applies retry evaluation
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|info depth 10 multipv 1 score cp 18 nodes 35000 pv e7e5")
+    assert apply_inbound_message(mut app, mut rt, "UCI_LINE|1|bestmove e7e5")
+    assert rt.retry_eval_active.is_none()
+    assert !(app.retry_attempt is ui_chess.RetryAttemptState.Evaluating { .. })
+}
+
+test "ios_export_inbound_feedback_wires_success_cancel_and_failure" {
+    let (app, rt) = make_test_ios_pair()
+    assert app.engine_host_note.is_empty()
+
+    assert apply_inbound_message(mut app, mut rt, "EXPORT_OK|Shared PNG")
+    assert app.banner == ui_chess.StatusBanner.ExportComplete
+    assert app.export_status_detail == "Shared PNG"
+    assert app.engine_host_note.is_empty()
+
+    assert apply_inbound_message(mut app, mut rt, "EXPORT_CANCELLED|PNG share cancelled")
+    assert app.banner == ui_chess.StatusBanner.ExportCancelled
+    assert app.export_status_detail == "PNG share cancelled"
+    assert app.engine_host_note.is_empty()
+
+    assert apply_inbound_message(mut app, mut rt, "EXPORT_FAILED|Failed to render board PNG")
+    assert app.banner == ui_chess.StatusBanner.ExportFailed
+    assert app.export_status_detail == "Failed to render board PNG"
+    assert app.engine_host_note.is_empty()
 }
 
 test "ios_appstore_mit_review_auto_switches_maia2_to_patricia_never_stockfish" {

@@ -462,11 +462,18 @@ priv fn clear_interrupted_bounded_searches(mut app: ui_chess.BoardApp, mut rt: I
             },
         }
     }
+    // Cancel any queued search request (e.g., behind a UCI_Chess960 or Stopping barrier)
+    // so interrupted work is never dispatched as an orphaned duplicate after options drain.
+    rt.engine_session.pending_req = .None
+    if rt.engine_session.state is engine.State.Stopping { draining_gen, .. } {
+        rt.engine_session.state = engine.State.Stopping { draining_gen, pending_next_gen: .None }
+    }
     rt.engine_is_bounded = false
 }
 
 priv fn rebase_ios_watchdogs(mut rt: IosEngineRuntime, now_ns: u64) {
     rt.engine_state_entered_ns = now_ns
+    rt.engine_last_state = rt.engine_session.state
     rt.review_phase = match rt.review_phase {
         IosReviewPhase.WaitingForStart { .. } => IosReviewPhase.WaitingForStart { started_ns: now_ns },
         IosReviewPhase.Searching { run_id, epoch, idx, nid, gen, .. } => IosReviewPhase.Searching {
@@ -480,6 +487,13 @@ priv fn rebase_ios_watchdogs(mut rt: IosEngineRuntime, now_ns: u64) {
         other => other,
     }
     rt.watchdog_needs_rebase = false
+}
+
+priv fn note_ios_fresh_tick(mut rt: IosEngineRuntime, now_ns: u64) {
+    rt.last_tick_ns = now_ns
+    if rt.watchdog_needs_rebase && now_ns > 0u64 {
+        rebase_ios_watchdogs(mut rt, now_ns)
+    }
 }
 
 priv fn handle_ios_engine_fault(
@@ -828,13 +842,7 @@ priv fn handle_ios_uci_line(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime
 }
 
 priv fn tick_ios_engine_watchdog(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) {
-    if rt.app_suspended {
-        return
-    }
-    if rt.watchdog_needs_rebase {
-        if rt.last_tick_ns > 0u64 {
-            rebase_ios_watchdogs(mut rt, rt.last_tick_ns)
-        }
+    if rt.app_suspended || rt.watchdog_needs_rebase {
         return
     }
     if rt.engine_session.state != rt.engine_last_state {
@@ -1216,6 +1224,13 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
             .Some((g, _)) => g == ev_gen,
             .None => false,
         }
+        if !already_running && rt.engine_session.state is engine.State.Searching { .. } {
+            let stop_cmds = rt.engine_session.request_stop()
+            emit_uci_cmds(mut rt, move stop_cmds)
+            rt.last_engine_gen = .None
+            rt.engine_is_bounded = false
+            return
+        }
         if !already_running && rt.engine_session.state == engine.State.Ready {
             let next_sgen = rt.engine_session.focus_gen + 1u64
             let c960_ev = rt.engine_session.set_chess960(ev_pos.chess960)
@@ -1259,6 +1274,12 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
     }
     if app.play.is_ai_turn(pos_now.side) {
         if app.play.opponent == ui_chess.PlayOpponent.Maia2 && !pos_now.chess960 {
+            if is_ios_local_uci_engine(app, rt.synced_engine_id) && rt.engine_session.state is engine.State.Searching { .. } {
+                let stop_cmds = rt.engine_session.request_stop()
+                emit_uci_cmds(mut rt, move stop_cmds)
+                rt.last_engine_gen = .None
+                rt.engine_is_bounded = false
+            }
             if app.maia2 is ui_chess.Maia2State.Ready { pred: .Some(mp) } {
                 if !mp.top_moves.is_empty() && app.play.pending_ai_move.is_none() {
                     let mv_uci = mp.top_moves[0u64].uci_move.clone()
@@ -1277,10 +1298,22 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
                 return
             }
         }
-        if !is_ios_local_uci_engine(app, rt.synced_engine_id)
-            || rt.engine_waiting_for_start
-            || rt.engine_session.state != engine.State.Ready
+        if !is_ios_local_uci_engine(app, rt.synced_engine_id) || rt.engine_waiting_for_start {
+            return
+        }
+        // Stop unrelated continuous analysis (or stale search) before dispatching the AI turn
+        // once the engine drains back to Ready.
+        if rt.engine_session.state is engine.State.Searching { .. }
+            && app.play.pending_ai_move.is_none()
+            && app.play.ai_requested_cursor != .Some(app.tree.cursor)
         {
+            let stop_cmds = rt.engine_session.request_stop()
+            emit_uci_cmds(mut rt, move stop_cmds)
+            rt.last_engine_gen = .None
+            rt.engine_is_bounded = false
+            return
+        }
+        if rt.engine_session.state != engine.State.Ready {
             return
         }
         if app.play.pending_ai_move.is_none() && app.play.ai_requested_cursor != .Some(app.tree.cursor) {
@@ -1394,6 +1427,33 @@ priv fn apply_inbound_message(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
     }
     if trimmed.starts_with("CLIP_IN|") || trimmed.starts_with("CLIP_ERR|") {
         return app.apply_clipboard_payload(trimmed, 0u64)
+    }
+    if trimmed == "EXPORT_OK" || trimmed.starts_with("EXPORT_OK|") {
+        let detail = if trimmed.starts_with("EXPORT_OK|") {
+            trimmed[10u64..trimmed.len()].clone()
+        } else {
+            ""
+        }
+        app.update(ui_chess.Msg.ExportFinished { ok: true, detail })
+        return true
+    }
+    if trimmed == "EXPORT_CANCELLED" || trimmed.starts_with("EXPORT_CANCELLED|") {
+        let detail = if trimmed.starts_with("EXPORT_CANCELLED|") {
+            trimmed[17u64..trimmed.len()].clone()
+        } else {
+            ""
+        }
+        app.update(ui_chess.Msg.ExportCancelled { detail })
+        return true
+    }
+    if trimmed == "EXPORT_FAILED" || trimmed.starts_with("EXPORT_FAILED|") {
+        let detail = if trimmed.starts_with("EXPORT_FAILED|") {
+            trimmed[14u64..trimmed.len()].clone()
+        } else {
+            ""
+        }
+        app.update(ui_chess.Msg.ExportFinished { ok: false, detail })
+        return true
     }
     if trimmed.starts_with("LICHESS_AUTH|") {
         app.apply_masters_payload(trimmed)
@@ -2202,10 +2262,7 @@ pub fn jchess_ios_event(
             } else {
                 0i64
             }
-            s.rt.last_tick_ns = t_ns
-            if s.rt.watchdog_needs_rebase && t_ns > 0u64 {
-                rebase_ios_watchdogs(mut s.rt, t_ns)
-            }
+            note_ios_fresh_tick(mut s.rt, t_ns)
             if ui_chess.android_tick_state(mut s.app, t_ns, dt_ms) {
                 s.rt.dirty = true
             }

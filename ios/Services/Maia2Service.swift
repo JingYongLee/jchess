@@ -25,10 +25,16 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
     private let ortQueue = DispatchQueue(label: "com.jchess.maia2.ort", qos: .userInitiated)
     private let genLock = NSLock()
     private var latestGen: UInt64 = 0
+    /// Serializes download ownership transitions with `onInbound` publication so stale
+    /// progress or completion callbacks can never interleave after `MAIA2_IDLE` or replacement.
+    /// Lock hierarchy: always acquire `publishLock` before `downloadLock`.
+    private let publishLock = NSLock()
     private let downloadLock = NSLock()
     private var downloadTask: MaiaDownloadTaskHandle?
+    private var downloadGeneration: UInt64 = 0
     private var onInbound: ((String) -> Void)?
     internal var modelFileURLOverride: URL?
+    internal var expectedSHA256OverrideForTesting: String?
     internal var downloadTaskFactoryForTesting: ((URL) -> MaiaDownloadTaskHandle)?
     private lazy var dlSession: URLSession = {
         URLSession(configuration: .default, delegate: self, delegateQueue: nil)
@@ -94,35 +100,49 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
 
     func startDownload(onInbound: @escaping (String) -> Void) {
         if isInstalled {
+            let previous: MaiaDownloadTaskHandle?
+            publishLock.lock()
             downloadLock.lock()
-            let previous = downloadTask
+            previous = downloadTask
             downloadTask = nil
+            downloadGeneration &+= 1
             self.onInbound = onInbound
             downloadLock.unlock()
-            previous?.cancel()
             onInbound("MAIA2|MAIA2_READY")
+            publishLock.unlock()
+            previous?.cancel()
             return
         }
         let task = downloadTaskFactoryForTesting?(Self.modelURL) ?? dlSession.downloadTask(with: Self.modelURL)
+        let previous: MaiaDownloadTaskHandle?
+        publishLock.lock()
         downloadLock.lock()
-        let previous = downloadTask
+        previous = downloadTask
         self.onInbound = onInbound
         self.downloadTask = task
+        downloadGeneration &+= 1
         downloadLock.unlock()
+        publishLock.unlock()
         previous?.cancel()
         task.resume()
     }
 
     func cancelDownload() {
+        let cancelledTask: MaiaDownloadTaskHandle?
+        publishLock.lock()
         downloadLock.lock()
-        let task = downloadTask
+        cancelledTask = downloadTask
         let cb = onInbound
-        downloadTask = nil
+        if downloadTask != nil {
+            downloadTask = nil
+            downloadGeneration &+= 1
+        }
         downloadLock.unlock()
-        if let task {
-            task.cancel()
+        if cancelledTask != nil {
             cb?("MAIA2|MAIA2_IDLE")
         }
+        publishLock.unlock()
+        cancelledTask?.cancel()
     }
 
     internal var hasActiveDownloadForTesting: Bool {
@@ -264,13 +284,21 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
         handleDownloadCompleted(task: dlTask, error: error)
     }
 
+    private enum InstallOutcome {
+        case superseded
+        case installed(((String) -> Void)?, URL)
+    }
+
     internal func handleDownloadProgress(task: MaiaDownloadTaskHandle, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let pct = Int((totalBytesWritten * 100) / totalBytesExpectedToWrite)
+        publishLock.lock()
+        defer { publishLock.unlock() }
         downloadLock.lock()
         let isCurrent = (self.downloadTask === task)
         let cb = isCurrent ? onInbound : nil
         downloadLock.unlock()
-        guard isCurrent, totalBytesExpectedToWrite > 0 else { return }
-        let pct = Int((totalBytesWritten * 100) / totalBytesExpectedToWrite)
+        guard isCurrent else { return }
         cb?("MAIA2|MAIA2_PROGRESS|\(pct)")
     }
 
@@ -281,71 +309,109 @@ final class Maia2Service: NSObject, URLSessionDownloadDelegate {
                 try? FileManager.default.removeItem(at: location)
             }
         }
-        downloadLock.lock()
-        let isCurrentBeforeHash = (self.downloadTask === task)
-        downloadLock.unlock()
-        guard isCurrentBeforeHash else { return }
+        guard isCurrentTask(task) else { return }
 
         guard let http = task.response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (task.response as? HTTPURLResponse)?.statusCode ?? -1
-            let cb = finishAndClearCurrentTask(task)
-            cb?("MAIA2|MAIA2_ERR|http_\(code)")
+            finishAndPublish(task: task, message: "MAIA2|MAIA2_ERR|http_\(code)")
             return
         }
+        let hex: String
         do {
-            let hex = try Self.streamingSHA256Hex(fileURL: location)
-            guard hex.caseInsensitiveCompare(Self.expectedSHA256) == .orderedSame else {
-                let cb = finishAndClearCurrentTask(task)
-                cb?("MAIA2|MAIA2_ERR|sha256_mismatch")
-                return
-            }
-            // Re-check task identity atomically before installing to disk so a cancelled or
-            // superseded download can never overwrite a replacement or emit READY.
-            downloadLock.lock()
-            guard self.downloadTask === task else {
-                downloadLock.unlock()
-                return
-            }
-            let cb = onInbound
-            let dstURL = modelFileURL
-            if FileManager.default.fileExists(atPath: dstURL.path) {
-                try FileManager.default.removeItem(at: dstURL)
-            }
-            try FileManager.default.moveItem(at: location, to: dstURL)
-            moved = true
-            self.downloadTask = nil
-            downloadLock.unlock()
-
-            var rv = URLResourceValues()
-            rv.isExcludedFromBackup = true
-            var dst = dstURL
-            try? dst.setResourceValues(rv)
-            closeSession()
-            cb?("MAIA2|MAIA2_READY")
+            hex = try Self.streamingSHA256Hex(fileURL: location)
         } catch {
-            let cb = finishAndClearCurrentTask(task)
+            finishAndPublish(task: task, message: "MAIA2|MAIA2_ERR|\(Self.sanitizeError(error.localizedDescription))")
+            return
+        }
+        let expectedHex = expectedSHA256OverrideForTesting ?? Self.expectedSHA256
+        guard hex.caseInsensitiveCompare(expectedHex) == .orderedSame else {
+            finishAndPublish(task: task, message: "MAIA2|MAIA2_ERR|sha256_mismatch")
+            return
+        }
+
+        commitVerifiedModel(task: task, location: location, moved: &moved)
+    }
+
+    private func installVerifiedModel(task: MaiaDownloadTaskHandle, location: URL) throws -> InstallOutcome {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        guard self.downloadTask === task else {
+            return .superseded
+        }
+        let dstURL = modelFileURL
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dstURL.path) {
+            try fm.removeItem(at: dstURL)
+        }
+        try fm.moveItem(at: location, to: dstURL)
+        let cb = onInbound
+        self.downloadTask = nil
+        self.downloadGeneration &+= 1
+        return .installed(cb, dstURL)
+    }
+
+    private func commitVerifiedModel(task: MaiaDownloadTaskHandle, location: URL, moved: inout Bool) {
+        publishLock.lock()
+        defer { publishLock.unlock() }
+
+        do {
+            let outcome = try installVerifiedModel(task: task, location: location)
+            switch outcome {
+            case .superseded:
+                return
+            case .installed(let cb, let dstURL):
+                moved = true
+                var rv = URLResourceValues()
+                rv.isExcludedFromBackup = true
+                var dst = dstURL
+                try? dst.setResourceValues(rv)
+                closeSession()
+                cb?("MAIA2|MAIA2_READY")
+            }
+        } catch {
+            let cb = clearCurrentTaskLocked(task)
             cb?("MAIA2|MAIA2_ERR|\(Self.sanitizeError(error.localizedDescription))")
         }
     }
 
     internal func handleDownloadCompleted(task: MaiaDownloadTaskHandle, error: Error?) {
-        let cb = finishAndClearCurrentTask(task)
-        guard let cb, let error else { return }
-        let nsErr = error as NSError
-        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
-            cb("MAIA2|MAIA2_IDLE")
+        guard let error else {
+            publishLock.lock()
+            _ = clearCurrentTaskLocked(task)
+            publishLock.unlock()
             return
         }
-        cb("MAIA2|MAIA2_ERR|\(Self.sanitizeError(error.localizedDescription))")
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            finishAndPublish(task: task, message: "MAIA2|MAIA2_IDLE")
+            return
+        }
+        finishAndPublish(task: task, message: "MAIA2|MAIA2_ERR|\(Self.sanitizeError(error.localizedDescription))")
     }
 
-    private func finishAndClearCurrentTask(_ task: MaiaDownloadTaskHandle) -> ((String) -> Void)? {
+    private func isCurrentTask(_ task: MaiaDownloadTaskHandle) -> Bool {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        return self.downloadTask === task
+    }
+
+    private func clearCurrentTaskLocked(_ task: MaiaDownloadTaskHandle) -> ((String) -> Void)? {
         downloadLock.lock()
         defer { downloadLock.unlock() }
         guard self.downloadTask === task else {
             return nil
         }
         self.downloadTask = nil
+        self.downloadGeneration &+= 1
         return onInbound
+    }
+
+    private func finishAndPublish(task: MaiaDownloadTaskHandle, message: String) {
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        guard let cb = clearCurrentTaskLocked(task) else {
+            return
+        }
+        cb(message)
     }
 }

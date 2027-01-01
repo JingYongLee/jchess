@@ -16,6 +16,8 @@ final class SystemServices {
     let inboundRing = InboundEventRing()
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "io.github.jingyonglee.jchess.netpath")
+    /// Internal test hook intercepting share-sheet presentation `(items, label, completion(completed, error))`.
+    internal var sharePresenterForTesting: (([Any], String, @escaping (Bool, Error?) -> Void) -> Void)?
 
     init() {
         engines.onLine = { [weak self] line in
@@ -87,20 +89,50 @@ final class SystemServices {
                     inboundRing.enqueue("CLIP_ERR|INVALID")
                 }
             }
-        case "CLIP_COPY_FEN", "COPY_PGN", "COPY_BUILD_INFO":
+        case "CLIP_COPY_FEN", "COPY_BUILD_INFO":
             UIPasteboard.general.string = arg
+        case "COPY_PGN":
+            UIPasteboard.general.string = arg
+            inboundRing.enqueue("EXPORT_OK|PGN copied to clipboard")
         case "SHARE_PGN", "SAF_EXPORT_PGN":
-            presentShare(items: [arg], presenter: presenter)
+            presentShare(items: [arg], label: "PGN", presenter: presenter)
         case "EXPORT_PNG":
             let f = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-            if f.count >= 4 {
-                let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("jchess_board.png")
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let ok = BloodFFI.withBackgroundThread("jchess_ios_export_png_file") {
-                        self.exportPng(fen: f[0], theme: f[1], piece: f[2], flipped: f[3] == "1", assetsDir: assetsDir, outPath: outURL.path)
-                    }
+            guard f.count >= 4 else {
+                inboundRing.enqueue("EXPORT_FAILED|Invalid PNG export parameters")
+                return
+            }
+            let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("jchess_board.png")
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let ok = BloodFFI.withBackgroundThread("jchess_ios_export_png_file") {
+                    self.exportPng(fen: f[0], theme: f[1], piece: f[2], flipped: f[3] == "1", assetsDir: assetsDir, outPath: outURL.path)
+                }
+                DispatchQueue.main.async {
                     if ok {
-                        DispatchQueue.main.async { self.presentShare(items: [outURL], presenter: presenter) }
+                        self.presentShare(items: [outURL], label: "PNG", presenter: presenter)
+                    } else {
+                        self.inboundRing.enqueue("EXPORT_FAILED|Failed to render board PNG")
+                    }
+                }
+            }
+        case "EXPORT_GIF":
+            let f = arg.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard f.count >= 4 else {
+                inboundRing.enqueue("EXPORT_FAILED|Invalid GIF export parameters")
+                return
+            }
+            let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("jchess_game.gif")
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let ok = BloodFFI.withBackgroundThread("jchess_ios_export_gif_file") {
+                    self.exportGif(fensCsv: f[0], theme: f[1], piece: f[2], flipped: f[3] == "1", assetsDir: assetsDir, outPath: outURL.path)
+                }
+                DispatchQueue.main.async {
+                    if ok {
+                        self.presentShare(items: [outURL], label: "GIF", presenter: presenter)
+                    } else {
+                        self.inboundRing.enqueue("EXPORT_FAILED|Failed to render game GIF")
                     }
                 }
             }
@@ -236,9 +268,43 @@ final class SystemServices {
         }
     }
 
-    private func presentShare(items: [Any], presenter: UIViewController?) {
-        guard let vc = presenter else { return }
+    private static func sanitizeExportDetail(_ raw: String) -> String {
+        let clean = raw
+            .replacingOccurrences(of: "|", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.count > 160 {
+            return String(clean.prefix(160))
+        }
+        return clean.isEmpty ? "unknown_error" : clean
+    }
+
+    internal func reportShareCompletion(label: String, completed: Bool, error: Error?) {
+        if let error {
+            inboundRing.enqueue("EXPORT_FAILED|\(label) export failed: \(Self.sanitizeExportDetail(error.localizedDescription))")
+        } else if completed {
+            inboundRing.enqueue("EXPORT_OK|Shared \(label)")
+        } else {
+            inboundRing.enqueue("EXPORT_CANCELLED|\(label) share cancelled")
+        }
+    }
+
+    private func presentShare(items: [Any], label: String, presenter: UIViewController?) {
+        if let testHook = sharePresenterForTesting {
+            testHook(items, label) { [weak self] completed, error in
+                self?.reportShareCompletion(label: label, completed: completed, error: error)
+            }
+            return
+        }
+        guard let vc = presenter else {
+            inboundRing.enqueue("EXPORT_FAILED|Unable to present \(label) share sheet")
+            return
+        }
         let avc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        avc.completionWithItemsHandler = { [weak self] _, completed, _, activityError in
+            self?.reportShareCompletion(label: label, completed: completed, error: activityError)
+        }
         if let pop = avc.popoverPresentationController {
             pop.sourceView = vc.view
             pop.sourceRect = CGRect(x: vc.view.bounds.midX, y: vc.view.bounds.midY, width: 1, height: 1)
@@ -255,6 +321,21 @@ final class SystemServices {
                     ab.withUnsafeBufferPointer { ap in
                         ob.withUnsafeBufferPointer { op in
                             jchess_ios_export_png_file(fp.baseAddress, fp.count, tp.baseAddress, tp.count, pp.baseAddress, pp.count, flipped, ap.baseAddress, ap.count, op.baseAddress, op.count)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func exportGif(fensCsv: String, theme: String, piece: String, flipped: Bool, assetsDir: String, outPath: String) -> Bool {
+        let fb = Array(fensCsv.utf8), tb = Array(theme.utf8), pb = Array(piece.utf8), ab = Array(assetsDir.utf8), ob = Array(outPath.utf8)
+        return fb.withUnsafeBufferPointer { fp in
+            tb.withUnsafeBufferPointer { tp in
+                pb.withUnsafeBufferPointer { pp in
+                    ab.withUnsafeBufferPointer { ap in
+                        ob.withUnsafeBufferPointer { op in
+                            jchess_ios_export_gif_file(fp.baseAddress, fp.count, tp.baseAddress, tp.count, pp.baseAddress, pp.count, flipped, ap.baseAddress, ap.count, op.baseAddress, op.count)
                         }
                     }
                 }

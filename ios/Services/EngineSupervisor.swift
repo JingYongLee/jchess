@@ -32,6 +32,7 @@ final class EngineSupervisor {
     private let readLock = NSLock()
     private let readerWakeCondition = NSCondition()
     private var activeReaderGroup: DispatchGroup?
+    private let readerThreadMarkerKey = "io.github.jingyonglee.jchess.engine.reader.\(UUID().uuidString)"
     private let engineControlQueue = DispatchQueue(
         label: "io.github.jingyonglee.jchess.engine.ctrl",
         qos: .userInitiated
@@ -55,6 +56,7 @@ final class EngineSupervisor {
     internal var onBeforeReaderDequeueForTesting: ((UInt64) -> Void)?
 
     init() {
+        ensureControlQueueTagged()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleMemoryWarning),
@@ -65,7 +67,11 @@ final class EngineSupervisor {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        shutdownSync()
+        stopActiveEngine(waitForReader: !isOnOwnReaderThread)
+    }
+
+    private var isOnOwnReaderThread: Bool {
+        (Thread.current.threadDictionary[readerThreadMarkerKey] as? Bool) == true
     }
 
     static func allowedEngineIds() -> [String] {
@@ -276,8 +282,14 @@ final class EngineSupervisor {
         readFn: @escaping EngineReadFn,
         group: DispatchGroup
     ) {
+        let readerMarkerKey = self.readerThreadMarkerKey
         let thread = Thread { [weak self] in
-            defer { group.leave() }
+            let threadDict = Thread.current.threadDictionary
+            threadDict[readerMarkerKey] = true
+            defer {
+                threadDict.removeObject(forKey: readerMarkerKey)
+                group.leave()
+            }
             var buf = [CChar](repeating: 0, count: Self.uciReadBufferBytes)
             while true {
                 guard let self else { break }
@@ -380,8 +392,10 @@ final class EngineSupervisor {
     }
 
     func shutdownAsync() {
-        engineControlQueue.async { [weak self] in
-            self?.stopActiveEngineOnControlQueue()
+        // Retain self through async teardown on engineControlQueue so releasing the owner
+        // (e.g., SystemServices.deinit) cannot race EngineSupervisor.deinit onto the reader thread.
+        engineControlQueue.async {
+            self.stopActiveEngineOnControlQueue()
         }
     }
 
@@ -400,6 +414,10 @@ final class EngineSupervisor {
     }
 
     private func stopActiveEngineOnControlQueue() {
+        stopActiveEngine(waitForReader: !isOnOwnReaderThread)
+    }
+
+    private func stopActiveEngine(waitForReader: Bool) {
         readLock.lock()
         lock.lock()
         readerRunning = false
@@ -419,8 +437,11 @@ final class EngineSupervisor {
         readerWakeCondition.unlock()
 
         // Invoke blocking stop/join outside locks, then wait for the previous Swift reader
-        // thread to exit completely before reusing the singleton queue on restart.
+        // thread to exit completely before reusing the singleton queue on restart (never
+        // self-joining if teardown executes from the reader thread's own deinit).
         stFn?()
-        prevReaderGroup?.wait()
+        if waitForReader {
+            prevReaderGroup?.wait()
+        }
     }
 }

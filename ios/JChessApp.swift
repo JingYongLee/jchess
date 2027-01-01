@@ -57,9 +57,20 @@ struct JChessSurfaceContainer: UIViewControllerRepresentable {
             return transferred > 0 || services.inboundRing.hasPendingItems
         }
 
+        private static let maxOutboundDrainBatches = 16
+
         func flushOutboundEffects(handle: UInt64) {
-            for eff in BloodFFI.drainOutboundEffects(handle: handle) {
-                services.dispatch(effectLine: eff, assetsDir: assetsPath, presenter: controller)
+            for _ in 0..<Self.maxOutboundDrainBatches {
+                let batch = BloodFFI.drainOutboundEffects(handle: handle)
+                if batch.isEmpty {
+                    break
+                }
+                for eff in batch {
+                    services.dispatch(effectLine: eff, assetsDir: assetsPath, presenter: controller)
+                }
+                if batch.count < 64 {
+                    break
+                }
             }
         }
 

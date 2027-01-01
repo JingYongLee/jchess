@@ -55,19 +55,63 @@ GPL_LINK_MAP_FORBIDDEN_MARKERS: tuple[str, ...] = (
     "jchesslc0",
 )
 
-REQUIRED_PRIVACY_API_CATEGORIES: frozenset[str] = frozenset(
+EXPECTED_PRIVACY_API_REASONS: dict[str, frozenset[str]] = {
+    "NSPrivacyAccessedAPICategoryUserDefaults": frozenset({"CA92.1"}),
+    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"C617.1"}),
+    "NSPrivacyAccessedAPICategorySystemBootTime": frozenset({"35F9.1"}),
+}
+
+EXPECTED_PRIVACY_COLLECTED_PURPOSES: dict[str, frozenset[str]] = {
+    "NSPrivacyCollectedDataTypeOtherDiagnosticData": frozenset(
+        {"NSPrivacyCollectedDataTypePurposeAppFunctionality"}
+    ),
+}
+
+REQUIRED_PRIVACY_API_CATEGORIES: frozenset[str] = frozenset(EXPECTED_PRIVACY_API_REASONS.keys())
+
+REQUIRED_PRIVACY_COLLECTED_TYPES: frozenset[str] = frozenset(EXPECTED_PRIVACY_COLLECTED_PURPOSES.keys())
+
+APPSTORE_MIT_ALLOWED_STATIC_ARCHIVES: frozenset[str] = frozenset(
     {
-        "NSPrivacyAccessedAPICategoryUserDefaults",
-        "NSPrivacyAccessedAPICategoryFileTimestamp",
-        "NSPrivacyAccessedAPICategorySystemBootTime",
+        "libjchess_ios.a",
+        "libblood_metal_ios.a",
+        "libjchess_patricia.a",
+        "libSentry.a",
+        "libSentryPrivate.a",
     }
 )
 
-REQUIRED_PRIVACY_COLLECTED_TYPES: frozenset[str] = frozenset(
+APPSTORE_MIT_ALLOWED_SYNTHETIC_OBJECTS: frozenset[str] = frozenset(
     {
-        "NSPrivacyCollectedDataTypeOtherDiagnosticData",
+        "linker synthesized",
+        "dtrace",
     }
 )
+
+APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS: frozenset[str] = frozenset(
+    {
+        "Sentry.o",
+        "SentryPrivate.o",
+        "SentryCrash.o",
+    }
+)
+
+_LINK_MAP_OBJ_LINE_RE = re.compile(r"^\[\s*\d+\]\s+(.+)$")
+_LINK_MAP_ARCHIVE_MEMBER_RE = re.compile(r"^(.+)\(([^()]+)\)$")
+_APPLE_TOOLCHAIN_PREFIXES: tuple[str, ...] = (
+    "/applications/xcode",
+    "/library/developer/",
+    "/system/library/",
+    "/usr/lib/",
+)
+_APPLE_TOOLCHAIN_MARKERS: tuple[str, ...] = (
+    ".sdk/system/library/",
+    ".sdk/usr/lib/",
+    "toolchains/xcodedefault.xctoolchain/",
+    "/platforms/iphoneos.platform/",
+    "/platforms/iphonesimulator.platform/",
+)
+_APPLE_RUNTIME_ARCHIVE_RE = re.compile(r"^lib(?:clang_rt\.|swift|arclite_)[a-z0-9_.\-]+\.a$", re.IGNORECASE)
 
 DISALLOWED_APPSTORE_WEIGHT_EXTENSIONS: tuple[str, ...] = (
     ".nnue",
@@ -131,9 +175,47 @@ def verify_flavor_licenses(flavor: str) -> list[str]:
     return engines
 
 
+def _is_apple_sdk_or_toolchain_path(path_lower: str) -> bool:
+    return any(path_lower.startswith(prefix) for prefix in _APPLE_TOOLCHAIN_PREFIXES) or any(
+        marker in path_lower for marker in _APPLE_TOOLCHAIN_MARKERS
+    )
+
+
+def _is_allowed_appstore_mit_link_entry(entry: str) -> bool:
+    low = entry.lower()
+    if low in APPSTORE_MIT_ALLOWED_SYNTHETIC_OBJECTS:
+        return True
+    member_match = _LINK_MAP_ARCHIVE_MEMBER_RE.match(entry)
+    if member_match is not None:
+        archive_path = member_match.group(1)
+        archive_low = archive_path.lower()
+        archive_name = Path(archive_path).name
+        if archive_name in APPSTORE_MIT_ALLOWED_STATIC_ARCHIVES:
+            return True
+        if archive_low.endswith("onnxruntime.framework/onnxruntime") or archive_low.endswith(
+            "onnxruntime.framework/versions/a/onnxruntime"
+        ):
+            return True
+        if "/sentry.framework/" in archive_low or "/sentryprivate.framework/" in archive_low:
+            return True
+        if _is_apple_sdk_or_toolchain_path(archive_low) and _APPLE_RUNTIME_ARCHIVE_RE.match(archive_name):
+            return True
+        return False
+
+    if _is_apple_sdk_or_toolchain_path(low):
+        return True
+    if low.endswith(".o"):
+        obj_name = Path(entry).name
+        if obj_name in APPSTORE_MIT_ALLOWED_STANDALONE_OBJECTS:
+            return True
+        if "/objects-normal/" in low and ("jchess" in low or "sentry" in low):
+            return True
+    return False
+
+
 def verify_link_map_compliance(link_map_path: Path, flavor: str) -> None:
-    """Inspect an Apple ld64/ld-prime Release link map to verify approved engine inputs
-    and reject any unexpected/GPL engine archives or objects in AppStoreMit."""
+    """Inspect an Apple ld64/ld-prime Release link map to enforce a strict positive allowlist
+    of approved static archives/objects and reject any unexpected or GPL engine inputs."""
     if not link_map_path.is_file():
         raise RuntimeError(f"Release link map not found: {link_map_path}")
     text = link_map_path.read_text(encoding="utf-8", errors="replace")
@@ -155,7 +237,6 @@ def verify_link_map_compliance(link_map_path: Path, flavor: str) -> None:
         raise RuntimeError(f"Release link map {link_map_path.name} has zero linked object entries")
 
     if flavor == "appstore_mit":
-        joined_lower = "\n".join(obj_lines).lower()
         forbidden_hits = [
             line
             for line in obj_lines
@@ -166,7 +247,28 @@ def verify_link_map_compliance(link_map_path: Path, flavor: str) -> None:
                 f"AppStoreMit Release link map {link_map_path.name} links forbidden engine inputs: "
                 f"{forbidden_hits[:5]}"
             )
-        if "libjchess_patricia.a" not in joined_lower and "patricia_ios_bridge" not in joined_lower:
+
+        unapproved_hits: list[str] = []
+        has_patricia_archive = False
+        for line in obj_lines:
+            parsed = _LINK_MAP_OBJ_LINE_RE.match(line)
+            if parsed is None:
+                unapproved_hits.append(line)
+                continue
+            entry = parsed.group(1).strip()
+            if not _is_allowed_appstore_mit_link_entry(entry):
+                unapproved_hits.append(line)
+                continue
+            member_match = _LINK_MAP_ARCHIVE_MEMBER_RE.match(entry)
+            if member_match is not None and Path(member_match.group(1)).name == "libjchess_patricia.a":
+                has_patricia_archive = True
+
+        if unapproved_hits:
+            raise RuntimeError(
+                f"AppStoreMit Release link map {link_map_path.name} links unapproved archive/object(s): "
+                f"{unapproved_hits[:5]}"
+            )
+        if not has_patricia_archive:
             raise RuntimeError(
                 f"AppStoreMit Release link map {link_map_path.name} does not reference static Patricia bridge"
             )
@@ -176,6 +278,12 @@ def _verify_privacy_manifest_contents(parsed_privacy: dict[object, object], ipa_
     tracking = parsed_privacy.get("NSPrivacyTracking")
     if not isinstance(tracking, bool) or tracking is not False:
         raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy must declare NSPrivacyTracking = false")
+
+    tracking_domains = parsed_privacy.get("NSPrivacyTrackingDomains")
+    if not isinstance(tracking_domains, list) or len(tracking_domains) != 0:
+        raise RuntimeError(
+            f"IPA {ipa_name} PrivacyInfo.xcprivacy must declare empty NSPrivacyTrackingDomains array"
+        )
 
     api_types = parsed_privacy.get("NSPrivacyAccessedAPITypes")
     if not isinstance(api_types, list) or not api_types:
@@ -188,9 +296,22 @@ def _verify_privacy_manifest_contents(parsed_privacy: dict[object, object], ipa_
         reasons = entry.get("NSPrivacyAccessedAPITypeReasons")
         if not isinstance(cat, str) or not cat.strip():
             raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy has empty NSPrivacyAccessedAPIType")
+        if cat in found_categories:
+            raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy has duplicate API category {cat!r}")
+        if cat not in EXPECTED_PRIVACY_API_REASONS:
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy declares unexpected API category {cat!r}"
+            )
         if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r.strip() for r in reasons):
             raise RuntimeError(
                 f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} missing NSPrivacyAccessedAPITypeReasons"
+            )
+        expected_reasons = EXPECTED_PRIVACY_API_REASONS[cat]
+        actual_reasons = frozenset(r.strip() for r in reasons)
+        if actual_reasons != expected_reasons:
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy category {cat!r} has invalid reason code(s) "
+                f"{sorted(actual_reasons)} (expected {sorted(expected_reasons)})"
             )
         found_categories.add(cat)
     missing_cats = sorted(REQUIRED_PRIVACY_API_CATEGORIES - found_categories)
@@ -200,23 +321,46 @@ def _verify_privacy_manifest_contents(parsed_privacy: dict[object, object], ipa_
         )
 
     collected = parsed_privacy.get("NSPrivacyCollectedDataTypes")
-    if not isinstance(collected, list):
-        raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy missing NSPrivacyCollectedDataTypes array")
+    if not isinstance(collected, list) or not collected:
+        raise RuntimeError(
+            f"IPA {ipa_name} PrivacyInfo.xcprivacy missing non-empty NSPrivacyCollectedDataTypes array"
+        )
     found_collected: set[str] = set()
     for entry in collected:
         if not isinstance(entry, dict):
-            continue
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy has non-dict NSPrivacyCollectedDataTypes entry"
+            )
         dtype = entry.get("NSPrivacyCollectedDataType")
-        if isinstance(dtype, str) and dtype.strip():
-            found_collected.add(dtype)
-            if entry.get("NSPrivacyCollectedDataTypeTracking") is not False:
-                raise RuntimeError(
-                    f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Tracking=false"
-                )
-            if entry.get("NSPrivacyCollectedDataTypeLinked") is not False:
-                raise RuntimeError(
-                    f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Linked=false"
-                )
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy has empty NSPrivacyCollectedDataType")
+        if dtype in found_collected:
+            raise RuntimeError(f"IPA {ipa_name} PrivacyInfo.xcprivacy has duplicate collected type {dtype!r}")
+        if dtype not in EXPECTED_PRIVACY_COLLECTED_PURPOSES:
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy declares unexpected collected type {dtype!r}"
+            )
+        if entry.get("NSPrivacyCollectedDataTypeTracking") is not False:
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Tracking=false"
+            )
+        if entry.get("NSPrivacyCollectedDataTypeLinked") is not False:
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} must set Linked=false"
+            )
+        purposes = entry.get("NSPrivacyCollectedDataTypePurposes")
+        if not isinstance(purposes, list) or not purposes or not all(isinstance(p, str) and p.strip() for p in purposes):
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} missing NSPrivacyCollectedDataTypePurposes"
+            )
+        expected_purposes = EXPECTED_PRIVACY_COLLECTED_PURPOSES[dtype]
+        actual_purposes = frozenset(p.strip() for p in purposes)
+        if actual_purposes != expected_purposes:
+            raise RuntimeError(
+                f"IPA {ipa_name} PrivacyInfo.xcprivacy collected type {dtype!r} has invalid purpose(s) "
+                f"{sorted(actual_purposes)} (expected {sorted(expected_purposes)})"
+            )
+        found_collected.add(dtype)
     missing_collected = sorted(REQUIRED_PRIVACY_COLLECTED_TYPES - found_collected)
     if missing_collected:
         raise RuntimeError(
