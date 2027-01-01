@@ -39,7 +39,7 @@ const MIME = {
 };
 
 function findChromium() {
-  for (const bin of ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
+  for (const bin of ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"]) {
     try {
       const p = execFileSync("which", [bin], { encoding: "utf-8" }).trim();
       if (p) return p;
@@ -139,7 +139,31 @@ function startStaticServer(siteDir) {
       return;
     }
     const ext = path.extname(full);
-    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+    const contentType = MIME[ext] || "application/octet-stream";
+    const stat = fs.statSync(full);
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (m) {
+        const start = m[1] ? Number(m[1]) : 0;
+        const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+        if (start <= end && start < stat.size) {
+          res.writeHead(206, {
+            "Content-Type": contentType,
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+            "Content-Length": String(end - start + 1),
+          });
+          fs.createReadStream(full, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(stat.size),
+    });
     fs.createReadStream(full).pipe(res);
   });
   return new Promise((resolve) => {
@@ -158,6 +182,7 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--mute-audio",
       "--remote-debugging-port=0",
       `--user-data-dir=${userDataDir}`,
       "about:blank",
@@ -316,7 +341,7 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
     const playbackCheck = await evalJs(`(async () => {
       const d = document.getElementById('demo-dialog');
       const v = document.getElementById('demo-video');
-      const deadline = Date.now() + 6000;
+      const deadline = Date.now() + 8000;
       let cues = null;
       while (Date.now() < deadline) {
         const track = v.textTracks && v.textTracks[0];
@@ -335,6 +360,8 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
         hasPoster: Boolean(v.getAttribute('poster')),
         trackCount: v.querySelectorAll('track[kind="captions"]').length,
         readyState: v.readyState,
+        networkState: v.networkState,
+        errorCode: v.error ? v.error.code : null,
         vw: v.videoWidth,
         vh: v.videoHeight,
         duration: v.duration,
