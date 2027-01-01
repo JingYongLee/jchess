@@ -8436,9 +8436,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             }
             if index < s.game_tabs.len() && index != s.active_game_tab {
                 s.detach_transient_sessions(true)
+                if s.srs_stashed_doc.is_some() || s.broadcast.stashed_doc.is_some() {
+                    return
+                }
                 let prev_active = s.active_game_tab
                 let cur_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                if cur_pgn.len() > 2_097_152u64 {
+                if !can_roundtrip_session_pgn(cur_pgn) {
                     s.banner = StatusBanner.ImportError
                     return
                 }
@@ -8471,8 +8474,11 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             s.detach_transient_sessions(true)
+            if s.srs_stashed_doc.is_some() || s.broadcast.stashed_doc.is_some() {
+                return
+            }
             let cur_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-            if cur_pgn.len() > 2_097_152u64 {
+            if !can_roundtrip_session_pgn(cur_pgn) {
                 s.banner = StatusBanner.ImportError
                 return
             }
@@ -8765,14 +8771,22 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             if index < s.repertoire_cards.len() {
-                if s.broadcast.is_active() {
+                if s.broadcast.is_active() || s.broadcast.stashed_doc.is_some() {
                     s.detach_broadcast_session(true)
+                    if s.broadcast.stashed_doc.is_some() {
+                        return
+                    }
                 }
                 let card = s.repertoire_cards[index]
                 let created_stash = false
                 if s.srs_stashed_doc.is_none() {
+                    let pgn = export_session_pgn(s.tree, s.pgn_headers, "*")
+                    if !can_roundtrip_session_pgn(pgn) {
+                        s.banner = StatusBanner.ImportError
+                        return
+                    }
                     s.srs_stashed_doc = .Some(StashedDocument {
-                        pgn: export_session_pgn(s.tree, s.pgn_headers, "*"),
+                        pgn,
                         cursor: s.tree.cursor,
                         cursor_path: s.tree.cursor_path_uci(),
                         active_tab: s.active_tab,
