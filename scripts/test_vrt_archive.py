@@ -256,6 +256,23 @@ class VrtArchiveTests(unittest.TestCase):
             (docs_dist / "docs-assets").mkdir(parents=True)
             (docs_dist / "index.html").write_text("SHOULD_NOT_OVERWRITE_LANDING", encoding="utf-8")
             (docs_dist / "docs" / "index.html").write_text("<html><body><h1>Docs</h1></body></html>", encoding="utf-8")
+            for slug in (
+                "first-game",
+                "engines-and-maia2",
+                "import-and-study",
+                "play-offline",
+                "openings-and-endgames",
+                "broadcasts",
+                "nearby-match",
+                "preferences-and-privacy",
+                "build-from-source",
+            ):
+                (docs_dist / "docs" / slug).mkdir(parents=True, exist_ok=True)
+                (docs_dist / "docs" / slug / "index.html").write_text(
+                    '<html><body><h2 id="linux-x86-64">L</h2><h2 id="macos-apple-silicon">M</h2>'
+                    '<h2 id="android-arm64-v8a">A</h2><h2 id="ios-arm64">I</h2></body></html>',
+                    encoding="utf-8",
+                )
             (docs_dist / "changelog" / "index.html").write_text("<html><body><h1>Changelog</h1></body></html>", encoding="utf-8")
             (docs_dist / "docs-assets" / "docs.css").write_text("body{}\n", encoding="utf-8")
             (docs_dist / "search_index.en.json").write_text(
@@ -410,6 +427,23 @@ class VrtArchiveTests(unittest.TestCase):
             (docs_dist / "docs").mkdir(parents=True)
             (docs_dist / "changelog").mkdir(parents=True)
             (docs_dist / "docs" / "index.html").write_text("<html><body><h1>Docs</h1></body></html>", encoding="utf-8")
+            for slug in (
+                "first-game",
+                "engines-and-maia2",
+                "import-and-study",
+                "play-offline",
+                "openings-and-endgames",
+                "broadcasts",
+                "nearby-match",
+                "preferences-and-privacy",
+                "build-from-source",
+            ):
+                (docs_dist / "docs" / slug).mkdir(parents=True, exist_ok=True)
+                (docs_dist / "docs" / slug / "index.html").write_text(
+                    '<html><body><h2 id="linux-x86-64">L</h2><h2 id="macos-apple-silicon">M</h2>'
+                    '<h2 id="android-arm64-v8a">A</h2><h2 id="ios-arm64">I</h2></body></html>',
+                    encoding="utf-8",
+                )
             (docs_dist / "changelog" / "index.html").write_text("<html><body><h1>Changelog</h1></body></html>", encoding="utf-8")
             site_out = base / "_site"
             assemble_pages.assemble_site(

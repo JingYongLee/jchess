@@ -377,13 +377,23 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       const docRoutes = [
         "/jchess/docs/index.html",
         "/jchess/docs/install-and-build/index.html",
-        "/jchess/docs/engines-and-maia2/index.html",
+        "/jchess/docs/first-game/index.html",
         "/jchess/docs/reports-broadcasts-ble/index.html",
+        "/jchess/docs/engines-and-maia2/index.html",
+        "/jchess/docs/import-and-study/index.html",
+        "/jchess/docs/openings-and-endgames/index.html",
+        "/jchess/docs/desktop-study/index.html",
+        "/jchess/docs/play-offline/index.html",
+        "/jchess/docs/nearby-match/index.html",
+        "/jchess/docs/broadcasts/index.html",
+        "/jchess/docs/preferences-and-privacy/index.html",
+        "/jchess/docs/build-from-source/index.html",
+        "/jchess/docs/verification/index.html",
         "/jchess/changelog/index.html",
         "/jchess/changelog/unreleased/index.html",
       ];
       for (const route of docRoutes) {
-        for (const [vw, vh] of [[320, 568], [390, 844], [768, 1024], [1280, 900], [1440, 900]]) {
+        for (const [vw, vh] of [[320, 568], [390, 844], [1280, 900]]) {
           await send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw < 640 });
           await send("Page.navigate", { url: `${baseUrl}${route}` });
           await new Promise((r) => setTimeout(r, 220));

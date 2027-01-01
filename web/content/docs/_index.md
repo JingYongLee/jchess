@@ -1,9 +1,9 @@
 +++
-title = "Documentation"
-description = "User guides for installing, building, configuring engines, analyzing games, and playing offline with JChess."
+title = "JChess guides"
+description = "Learn to review a game, explore an opening or play offline."
 sort_by = "weight"
-template = "section.html"
-page_template = "page.html"
 +++
 
-Welcome to the JChess documentation portal. JChess is a cross-platform chess analysis and play workbench written in **Blood `0.0.28`** with a single retained GPU UI across Linux, macOS, Android, and iOS.
+JChess is in development. To run it today, you'll need to [build it from source](./build-from-source/index.html). [Check platform support](./install-and-build/index.html) before you start.
+
+Already have JChess? Start with [Review your first game](./first-game/index.html). You'll import a game, find a turning point and try another move.

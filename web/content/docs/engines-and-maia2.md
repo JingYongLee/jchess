@@ -1,31 +1,24 @@
 +++
-title = "Engines & Maia-2"
-description = "Bundled vs external UCI engines, Desktop BYO UCI trust gate, Maia-2 Human Lens, and platform engine parity."
-weight = 20
+title = "Stockfish, Maia-2 and other engines"
+description = "Set up a local engine, compare suggestions and add optional human move predictions."
+weight = 40
 +++
 
-## Platform Engine Support
+JChess separates **multiple candidate lines from one engine** (MultiPV) from **running up to three local engines side by side** on desktop.
 
-| Platform | Local UCI Engines | Maia-2 Human Lens |
-|---|---|---|
-| **Android (arm64-v8a)** | 5 bundled PIE engines: Stockfish 19, Patricia 5.1, Berserk 14, PlentyChess 8, Lc0 0.32.1 | On-device ONNX Runtime (downloadable weights) |
-| **Linux & macOS Desktop** | External UCI binaries via `PATH` / `JCHESS_ENGINE_*` or trusted **BYO UCI** profiles | Downloadable ONNX weights via desktop host helper |
-| **iOS (arm64)** | Local UCI host adapter still in progress (surfaces honest unavailable state) | Optional ONNX Runtime integration |
+## Local engines by platform
 
-Core first-party JChess code and artwork are licensed under **Apache-2.0**. Distribution builds that bundle GPL engines (Stockfish, Berserk, PlentyChess, Lc0) are additionally governed by **GPL-3.0-or-later**; see `THIRD_PARTY_NOTICES.md`.
+- **Linux & macOS:** Uses locally installed UCI engines. You can also register trusted custom UCI executables under **Settings → Engines**.
+- **Android:** Full builds bundle Stockfish, Patricia, Berserk, PlentyChess, and Lc0 (Lc0 requires neural weights).
+- **iOS:** Local UCI engines are currently unavailable; Maia-2 support is in development and unverified end to end.
 
-## Desktop BYO UCI Trust Flow
+## Adding a custom UCI engine on desktop
 
-On Desktop (`InputModality.PointerDesktop`), you can register any local UCI engine in **Settings → Engines** without ever auto-executing untrusted binaries:
+1. Open **Settings → Engines** and click **Browse…** to select a local UCI executable.
+2. Inspect the resolved executable path. Testing runs the selected program on your machine, so only test binaries you trust.
+3. Click **Run & Test** to verify the UCI handshake.
+4. Click **Save Profile**, then **Set as Active Engine** (or add it as a secondary engine in the analysis panel, up to three simultaneous engines including the primary).
 
-1. **Choose executable** via the native file picker.
-2. **Inspect resolved path** (symlinks are canonicalized and verified).
-3. **Run & Test** explicitly triggers a bounded `uci → uciok → isready → readyok` handshake (3–5 s timeout, zero search during probe).
-4. **Save & Activate** stores the canonical executable path and discovered options (`Threads`, `Hash`, `MultiPV`, `UCI_Chess960`, `UCI_ShowWDL`) in SQLite.
+## Optional Maia-2 human move predictions
 
-Every `setoption` change follows a strict `stop → bestmove → setoption → isready → readyok → position → go` barrier so engines never drop options mid-search.
-
-## Multi-Engine Kibitzers & Cloud Eval
-
-- Desktop supports up to **3 concurrent local engines** (`+ Engine` popover in the Analysis inspector) with live disagreement badges.
-- If zero local engines are installed on Desktop, JChess displays a calm empty state with direct CTAs to **Add Local Engine…** or **Enable Cloud Eval** (opt-in Lichess Cloud Eval).
+Maia-2 predicts moves people might play in a given position, alongside engine evaluations. Download the Maia-2 model in **Settings → Engines** before using it offline. Desktop Maia-2 also requires Python 3, NumPy, and ONNX Runtime on your system.

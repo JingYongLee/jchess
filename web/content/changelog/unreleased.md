@@ -1,13 +1,16 @@
 +++
-title = "Unreleased (Pre-v0.1.0 on main)"
-description = "Active development highlights leading up to the initial v0.1.0 release."
+title = "Unreleased"
+description = "Changes in development for the first public release."
 weight = 1
 +++
 
-No tagged release has been published yet. Highlights currently verified on `main`:
+These changes are in development on `main` ahead of `v0.1.0`. No public installers or app store downloads are published yet.
 
-- **Core & Rules:** Perft-verified FIDE & Chess960 engine, PGN variation tree, 8,192-edge opening book, and Lichess-parity Game Reports with side-scoped **Retry Mistakes** drills.
-- **Multi-Engine Analysis:** Bundled Android PIE engines (Stockfish 19, Patricia 5.1, Berserk 14, PlentyChess 8, Lc0 0.32.1), Desktop trusted **BYO UCI** profiles & multi-kibitzer support, plus optional **Maia-2** Human Lens.
-- **Broadcasts & Offline Play:** Live GM tournament viewer and offline **Bluetooth LE** (Android ↔ Linux BlueZ GATT) clock-synced play.
-- **Internationalization & Notation:** Default Figurine Algebraic Notation (FAN), English SAN, and Localized SAN across 8 locales (`en`, `es`, `fr`, `de`, `pt-BR`, `it`, `ru`, `uk`) plus Pseudo stress locale.
-- **Design System & VRT Portal:** 183 deterministic GPU screens, 60 component specimens, 4-platform goldens, multi-version content-addressed `/vrt/` diff viewer, and this Zola-powered `/docs/` & `/changelog/` portal.
+## Highlights in development
+
+- **Game Reports and Retry Mistakes:** Accuracy by phase, turning points, and side-scoped Retry Mistakes drills on desktop and Android with a local engine.
+- **Multi-engine analysis and Maia-2:** Compare Stockfish lines, add up to three simultaneous local engines on desktop, and enable optional Maia-2 human move predictions.
+- **Import and study:** Paste PGN or FEN, open supported public Lichess game and study links, browse public Chess.com archives by username and month, and organize local Saved Games.
+- **Desktop study tools:** Local Game Database position search, Repertoire Trainer practice by mastery level, live Lichess tournament browsing, and Command Palette.
+- **Offline play and Nearby Match:** Pass & Play, Standard chess and Chess960, local computer opponents, and Bluetooth Nearby Match on supported Android and Linux setups.
+- **Personalization and privacy:** Five board themes in dark and light modes, three piece sets, 8 selectable languages, notation choices, reduced motion, no usage analytics, and opt-in diagnostics.
