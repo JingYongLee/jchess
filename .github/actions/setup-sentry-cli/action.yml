@@ -1,0 +1,79 @@
+name: "Setup Sentry CLI (SHA-256 verified)"
+description: "Download, SHA-256 verify, and install the pinned Sentry CLI binary directly without curl|bash"
+
+inputs:
+  version:
+    description: "Pinned Sentry CLI version"
+    required: false
+    default: "4.9.0"
+  platform:
+    description: "Target binary platform (linux-x64 or darwin-arm64)"
+    required: true
+  sha256:
+    description: "Optional 64-char hex SHA-256 override; defaults to pinned checksum for version 4.9.0"
+    required: false
+    default: ""
+
+outputs:
+  bin-path:
+    description: "Absolute path to the SHA-256 verified sentry executable"
+    value: ${{ steps.install.outputs.bin_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download & SHA-256 verify Sentry CLI binary
+      id: install
+      shell: bash
+      env:
+        SENTRY_VER: ${{ inputs.version }}
+        SENTRY_PLATFORM: ${{ inputs.platform }}
+        SENTRY_SHA256_OVERRIDE: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        case "${SENTRY_PLATFORM}" in
+          linux-x64)
+            DEFAULT_SHA="afaff422db22e0f2a47a823bbfd3645916bd1a7f3255bf974e3c3e94b0c98b1e"
+            ;;
+          darwin-arm64)
+            DEFAULT_SHA="41dc490a0a3334d8d65c3da723f0810938b860d0ea71b5b50232e48ca9c01248"
+            ;;
+          *)
+            echo "FAIL: unsupported Sentry CLI platform '${SENTRY_PLATFORM}' (expected linux-x64 or darwin-arm64)" >&2
+            exit 1
+            ;;
+        esac
+
+        if [ -n "${SENTRY_SHA256_OVERRIDE}" ]; then
+          if [[ ! "${SENTRY_SHA256_OVERRIDE}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "FAIL: sha256 override must be exactly 64 hexadecimal characters" >&2
+            exit 1
+          fi
+          EXPECTED_SHA="$(printf '%s' "${SENTRY_SHA256_OVERRIDE}" | tr '[:upper:]' '[:lower:]')"
+        elif [ "${SENTRY_VER}" = "4.9.0" ]; then
+          EXPECTED_SHA="${DEFAULT_SHA}"
+        else
+          echo "FAIL: explicit sha256 input is required when overriding Sentry CLI version (${SENTRY_VER})" >&2
+          exit 1
+        fi
+
+        INSTALL_DIR="${HOME}/.local/bin"
+        mkdir -p "${INSTALL_DIR}"
+        DEST="${INSTALL_DIR}/sentry"
+        TMP_BIN="$(mktemp "${RUNNER_TEMP:-/tmp}/sentry.XXXXXX")"
+        trap 'rm -f "${TMP_BIN}"' EXIT
+
+        URL="https://github.com/getsentry/toolkit/releases/download/cli@${SENTRY_VER}/sentry-${SENTRY_PLATFORM}"
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 180 -fsSL "${URL}" -o "${TMP_BIN}"
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          printf '%s  %s\n' "${EXPECTED_SHA}" "${TMP_BIN}" | sha256sum -c -
+        else
+          printf '%s  %s\n' "${EXPECTED_SHA}" "${TMP_BIN}" | shasum -a 256 -c -
+        fi
+
+        chmod 0755 "${TMP_BIN}"
+        mv "${TMP_BIN}" "${DEST}"
+        trap - EXIT
+        echo "bin_path=${DEST}" >> "${GITHUB_OUTPUT}"
+        "${DEST}" --version

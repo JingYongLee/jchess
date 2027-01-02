@@ -19,8 +19,50 @@ env:
   BLOOD_WINDOWS_X64_SHA256: "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec"
 
 jobs:
+  preflight:
+    name: Preflight Version & Tag Parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+      build_timestamp_utc: ${{ steps.meta.outputs.build_timestamp_utc }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate cross-platform version parity, toolchain pin & tag format
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          EXPECTED_BLOOD: ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          TAG_ARG=""
+          IS_TAG_RELEASE="false"
+          if [ "${EVENT_NAME}" = "push" ] && [[ "${REF_FULL}" == refs/tags/v* ]]; then
+            TAG_ARG="${REF_NAME}"
+            IS_TAG_RELEASE="true"
+          fi
+          python3 scripts/check_release_versions.py --self-test
+          python3 scripts/check_release_versions.py \
+            --tag "${TAG_ARG}" \
+            --expected-blood "${EXPECTED_BLOOD}" \
+            --github-output "${GITHUB_OUTPUT}"
+          echo "is_tag_release=${IS_TAG_RELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "build_timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+
   verify:
     name: Verify Workspace & C23 Host Tests
+    needs: [preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -51,6 +93,7 @@ jobs:
 
   linux-desktop:
     name: Build Linux Desktop (x86_64)
+    needs: [preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -77,6 +120,7 @@ jobs:
           set -euo pipefail
           blood pkg fetch
           ./scripts/package_linux_desktop.sh release-dist
+          (cd release-dist && sha256sum -c jchess-linux-x86_64.tar.gz.sha256)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -87,6 +131,7 @@ jobs:
 
   macos-desktop:
     name: Build macOS Desktop (arm64)
+    needs: [preflight]
     runs-on: macos-15
     timeout-minutes: 25
     permissions:
@@ -110,6 +155,7 @@ jobs:
           set -euo pipefail
           blood pkg fetch
           ./scripts/package_macos_desktop.sh release-dist
+          (cd release-dist && shasum -a 256 -c jchess-macos-arm64.tar.gz.sha256)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -119,12 +165,12 @@ jobs:
           if-no-files-found: error
 
   windows-desktop:
-    name: Build Windows Desktop (x86_64)
+    name: Build & Smoke-Test Windows Desktop (x86_64, Unsigned)
+    needs: [preflight]
     runs-on: windows-2025
     timeout-minutes: 40
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,32 +189,10 @@ jobs:
       - name: Install pinned Inno Setup (SHA-256 verified)
         uses: ./.github/actions/setup-inno-setup
 
-      - name: Detect optional Windows Authenticode signing configuration
-        id: signing
-        shell: pwsh
-        env:
-          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $p = ([string]$env:WINDOWS_SIGNING_PROVIDER).Trim().ToLowerInvariant()
-          if ($p -in @("signtool-pfx", "signtool-store", "external")) {
-            "enabled=true" >> $env:GITHUB_OUTPUT
-            "mode=$p" >> $env:GITHUB_OUTPUT
-            Write-Host "Windows Authenticode signing enabled (mode=$p)"
-          } else {
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            "mode=none" >> $env:GITHUB_OUTPUT
-            Write-Host "SKIP: WINDOWS_SIGNING_PROVIDER unset; producing unsigned preview artifacts"
-          }
-
-      - name: Build, package & smoke-test Windows portable ZIP & Inno Setup installer
+      - name: Build, package & smoke-test unsigned Windows portable ZIP & Inno Setup installer
         shell: pwsh
         env:
           JCHESS_SENTRY_DSN: ${{ vars.JCHESS_SENTRY_DSN }}
-          JCHESS_WIN_CERT_PFX_BASE64: ${{ secrets.JCHESS_WIN_CERT_PFX_BASE64 }}
-          JCHESS_WIN_CERT_PASSWORD: ${{ secrets.JCHESS_WIN_CERT_PASSWORD }}
-          JCHESS_WIN_CERT_THUMBPRINT: ${{ secrets.JCHESS_WIN_CERT_THUMBPRINT }}
-          WINDOWS_SIGNING_EXTERNAL_CMD: ${{ vars.WINDOWS_SIGNING_EXTERNAL_CMD }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -177,20 +201,188 @@ jobs:
             -OutDir release-dist `
             -InstallerOutDir release-dist `
             -AllowExistingUserDataSmoke `
-            -SigningMode "${{ steps.signing.outputs.mode }}" `
-            -ExternalSignCommand ([string]$env:WINDOWS_SIGNING_EXTERNAL_CMD)
+            -SigningMode "none"
 
-      - name: Verify Authenticode signatures when signing is enabled
-        if: steps.signing.outputs.enabled == 'true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-desktop-unsigned
+          path: |
+            release-dist/jchess-windows-x86_64.zip
+            release-dist/jchess-*-windows-x86_64-setup.exe
+          retention-days: 14
+          if-no-files-found: error
+
+  windows-sign:
+    name: Sign & Verify Windows Desktop Artifacts (Tag Release Only)
+    if: needs.preflight.outputs.is_tag_release == 'true'
+    needs: [preflight, windows-desktop]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Required only when external OIDC-based Windows Authenticode signing (e.g. Azure Trusted Signing) is enabled.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned Windows Desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-desktop-unsigned
+          path: unsigned-in
+
+      - name: Detect optional Windows Authenticode signing configuration
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $p = ([string]$env:WINDOWS_SIGNING_PROVIDER).Trim().ToLowerInvariant()
+          if ([string]::IsNullOrEmpty($p) -or $p -eq "none") {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+            "mode=none" >> $env:GITHUB_OUTPUT
+            Write-Host "SKIP: WINDOWS_SIGNING_PROVIDER unset; keeping unsigned Windows artifacts"
+          } elseif ($p -in @("signtool-pfx", "signtool-store", "external")) {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+            "mode=$p" >> $env:GITHUB_OUTPUT
+            Write-Host "Windows Authenticode signing enabled (mode=$p)"
+          } else {
+            throw "FAIL: unrecognized WINDOWS_SIGNING_PROVIDER '$p' (expected none, signtool-pfx, signtool-store, or external)"
+          }
+
+      - name: Pass through unsigned Windows artifacts when signing is disabled
+        if: steps.signing.outputs.enabled != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($f in (Get-ChildItem release-dist -Filter *.exe)) {
-            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
-            if ($sig.Status -ne "Valid") {
-              throw "FAIL: invalid Authenticode signature on $($f.FullName): $($sig.Status)"
+          New-Item -ItemType Directory -Force -Path release-dist | Out-Null
+          Copy-Item -Path "unsigned-in\*" -Destination release-dist -Force
+
+      - name: Install pinned Inno Setup for signed installer repackaging
+        if: steps.signing.outputs.enabled == 'true'
+        uses: ./.github/actions/setup-inno-setup
+
+      - name: Sign jchess.exe, repackage portable ZIP & compile signed Inno Setup installer
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.preflight.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          JCHESS_WIN_CERT_PFX_BASE64: ${{ secrets.JCHESS_WIN_CERT_PFX_BASE64 }}
+          JCHESS_WIN_CERT_PASSWORD: ${{ secrets.JCHESS_WIN_CERT_PASSWORD }}
+          JCHESS_WIN_CERT_THUMBPRINT: ${{ secrets.JCHESS_WIN_CERT_THUMBPRINT }}
+          WINDOWS_SIGNING_EXTERNAL_CMD: ${{ vars.WINDOWS_SIGNING_EXTERNAL_CMD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repoRoot = (Get-Location).Path
+          $stageDir = Join-Path $env:RUNNER_TEMP ("jchess-win-sign-" + [Guid]::NewGuid().ToString("N"))
+          $outDir = Join-Path $repoRoot "release-dist"
+          New-Item -ItemType Directory -Force -Path $stageDir, $outDir | Out-Null
+          try {
+            Expand-Archive -Path "unsigned-in\jchess-windows-x86_64.zip" -DestinationPath $stageDir -Force
+            $stagedExe = Join-Path $stageDir "jchess.exe"
+            if (-not (Test-Path -LiteralPath $stagedExe -PathType Leaf)) {
+              throw "FAIL: unsigned portable ZIP missing jchess.exe"
             }
-            Write-Host "OK: Authenticode signature valid on $($f.Name)"
+
+            & (Join-Path $repoRoot "scripts\sign_windows_desktop.ps1") `
+              -Path $stagedExe `
+              -Mode $env:SIGNING_MODE `
+              -ExternalCommand ([string]$env:WINDOWS_SIGNING_EXTERNAL_CMD)
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: sign_windows_desktop.ps1 failed on jchess.exe (exit $LASTEXITCODE)"
+            }
+
+            $zipOut = Join-Path $outDir "jchess-windows-x86_64.zip"
+            Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipOut -CompressionLevel Optimal
+
+            $signScript = Join-Path $repoRoot "scripts\sign_windows_desktop.ps1"
+            $signCmd = "pwsh -NoProfile -File `$q$signScript`$q -Mode $($env:SIGNING_MODE) -Path `$f"
+            if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_EXTERNAL_CMD)) {
+              $signCmd = "$signCmd -ExternalCommand `$q$($env:WINDOWS_SIGNING_EXTERNAL_CMD)`$q"
+            }
+            $issPath = Join-Path $repoRoot "packaging\windows\jchess.iss"
+            & $env:ISCC_PATH `
+              "/DAppVersion=$($env:APP_VERSION)" `
+              "/DStageDir=$stageDir" `
+              "/DRepoRoot=$repoRoot" `
+              "/DOutputDir=$outDir" `
+              "/DSigning=1" `
+              "/Sjchesssign=$signCmd" `
+              $issPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: ISCC.exe exited with status $LASTEXITCODE"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $stageDir) {
+              Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Verify Authenticode signatures, timestamps & exact cert identity on installer and portable exe
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          EXPECTED_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_CERT_THUMBPRINT }}
+          EXPECTED_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $signTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+          $signToolExe = if ($null -ne $signTool) {
+            $signTool.Source
+          } else {
+            (Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1).FullName
+          }
+          if ([string]::IsNullOrWhiteSpace($signToolExe)) {
+            throw "FAIL: signtool.exe not found for post-signing verification"
+          }
+          $verifyTmp = Join-Path $env:RUNNER_TEMP ("jchess-sig-check-" + [Guid]::NewGuid().ToString("N"))
+          try {
+            New-Item -ItemType Directory -Force -Path $verifyTmp | Out-Null
+            Expand-Archive -Path "release-dist\jchess-windows-x86_64.zip" -DestinationPath $verifyTmp -Force
+            $targets = @()
+            $targets += Get-ChildItem release-dist -Filter "*.exe"
+            $targets += Get-Item -LiteralPath (Join-Path $verifyTmp "jchess.exe")
+            foreach ($f in $targets) {
+              $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+              if ($sig.Status -ne "Valid") {
+                throw "FAIL: invalid Authenticode signature on $($f.FullName): $($sig.Status) ($($sig.StatusMessage))"
+              }
+              if ($null -eq $sig.TimeStamperCertificate) {
+                throw "FAIL: missing timestamp certificate on $($f.FullName)"
+              }
+              if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_THUMBPRINT)) {
+                $wantThumb = ($env:EXPECTED_THUMBPRINT -replace "[:\s-]", "").ToUpperInvariant()
+                $gotThumb = ([string]$sig.SignerCertificate.Thumbprint).Trim().ToUpperInvariant()
+                if ($gotThumb -ne $wantThumb) {
+                  throw "FAIL: signer thumbprint '$gotThumb' != WINDOWS_SIGNING_CERT_THUMBPRINT '$wantThumb'"
+                }
+              }
+              if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_PUBLISHER)) {
+                $wantSubj = ($env:EXPECTED_PUBLISHER -replace "\s+", " ").Trim()
+                $gotSubj = (([string]$sig.SignerCertificate.Subject) -replace "\s+", " ").Trim()
+                if ($gotSubj -ne $wantSubj) {
+                  throw "FAIL: signer subject '$gotSubj' != exact WINDOWS_SIGNING_PUBLISHER '$wantSubj'"
+                }
+              }
+              & $signToolExe verify /pa /v /all $f.FullName
+              if ($LASTEXITCODE -ne 0) {
+                throw "FAIL: signtool verify failed on $($f.FullName) (exit $LASTEXITCODE)"
+              }
+              Write-Host "OK: Authenticode signature + timestamp valid on $($f.Name)"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $verifyTmp) {
+              Remove-Item -LiteralPath $verifyTmp -Recurse -Force -ErrorAction SilentlyContinue
+            }
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -204,6 +396,7 @@ jobs:
 
   ios-staticlib:
     name: Build iOS Staticlibs & Unsigned IPA (arm64)
+    needs: [preflight]
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
@@ -223,6 +416,8 @@ jobs:
       - name: Build iOS sim/device staticlibs & unsigned IPA (AppStoreMit)
         env:
           JCHESS_SENTRY_DSN: ${{ vars.JCHESS_SENTRY_DSN }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
           blood pkg fetch
@@ -259,18 +454,33 @@ jobs:
           test -s "${RELEASE_DIST}/JChess-AppStoreMit-unsigned.ipa"
           python3 scripts/build_ios_engines.py --flavor appstore_mit --check-only --verify-ipa "${RELEASE_DIST}/JChess-AppStoreMit-unsigned.ipa" --link-map "$LINK_MAP"
 
-      - name: Upload iOS Release dSYMs to Sentry (when SENTRY_AUTH_TOKEN is configured)
+      - name: Detect optional Sentry symbol upload configuration (tag push only)
+        id: sentry
+        if: needs.preflight.outputs.is_tag_release == 'true'
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
+          if [ -n "${SENTRY_AUTH_TOKEN:-}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Install pinned Sentry CLI (macOS arm64, SHA-256 verified)
+        id: setup_sentry
+        if: needs.preflight.outputs.is_tag_release == 'true' && steps.sentry.outputs.enabled == 'true'
+        uses: ./.github/actions/setup-sentry-cli
+        with:
+          platform: darwin-arm64
+
+      - name: Upload iOS Release dSYMs to Sentry
+        if: needs.preflight.outputs.is_tag_release == 'true' && steps.sentry.outputs.enabled == 'true'
+        env:
+          SENTRY_BIN: ${{ steps.setup_sentry.outputs.bin-path }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
           set -euo pipefail
-          if [[ -z "${SENTRY_AUTH_TOKEN:-}" ]]; then exit 0; fi
-          curl -fsSL https://cli.sentry.dev/install -o /tmp/sentry-install.sh
-          curl -fsSL https://release-registry.services.sentry.io/apps/sentry/4.9.0 -o /tmp/sentry-release.json
-          expected=$(jq -er '.files.install.checksums["sha256-hex"]' /tmp/sentry-release.json)
-          echo "$expected  /tmp/sentry-install.sh" | shasum -a 256 -c -
-          SENTRY_VERSION=4.9.0 SENTRY_INSTALL_DIR="$HOME/.local/bin" bash /tmp/sentry-install.sh --no-modify-path --no-completions --no-agent-skills
-          "$HOME/.local/bin/sentry" debug-file upload lee-jing-yong/jchess --type dsym "build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos"
+          "${SENTRY_BIN}" debug-file upload lee-jing-yong/jchess --type dsym "build/ios/dd-JChess-AppStoreMit/Build/Products/Release-iphoneos"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -283,6 +493,7 @@ jobs:
 
   android-release:
     name: Build 16 KiB Android APK (arm64-v8a)
+    needs: [preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -322,46 +533,122 @@ jobs:
           python3 scripts/build_plentychess.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
           python3 scripts/build_lc0.py --ndk "$ANDROID_NDK_HOME" --abi arm64-v8a --output android/app/src/main
 
-      - name: Run full Android gates & assemble Release + Debug APKs
+      - name: Run full Android gates & assemble Release + Debug APKs (no signing secrets)
+        id: android_build
         env:
+          JCHESS_INCLUDE_BUILD_INFO: "1"
+          JCHESS_BUILD_COMMIT_SHA: ${{ github.sha }}
+          JCHESS_BUILD_TIMESTAMP_UTC: ${{ needs.preflight.outputs.build_timestamp_utc }}
           JCHESS_SENTRY_DSN: ${{ vars.JCHESS_SENTRY_DSN }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           set -euo pipefail
-          PROGUARD_UUID=$(python3 -c 'import uuid; print(uuid.uuid4())')
-          export JCHESS_SENTRY_PROGUARD_UUID="$PROGUARD_UUID"
+          PROGUARD_UUID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+          export JCHESS_SENTRY_PROGUARD_UUID="${PROGUARD_UUID}"
+          echo "proguard_uuid=${PROGUARD_UUID}" >> "${GITHUB_OUTPUT}"
           ./android/gradlew -p android verifyAppAssetsAndIcons testDebugUnitTest lintDebug lintRelease assembleRelease assembleDebug
           python3 scripts/audit_invariants.py --require-apk
           mkdir -p release-dist
           cp android/app/build/outputs/apk/debug/app-debug.apk release-dist/jchess-android-arm64-debug.apk
           cp android/app/build/outputs/apk/release/app-release-unsigned.apk release-dist/jchess-android-arm64-release-unsigned.apk
-          if [ -n "${SENTRY_AUTH_TOKEN:-}" ]; then
-            curl -fsSL https://cli.sentry.dev/install -o /tmp/sentry-install.sh
-            curl -fsSL https://release-registry.services.sentry.io/apps/sentry/4.9.0 -o /tmp/sentry-release.json
-            expected=$(jq -er '.files.install.checksums["sha256-hex"]' /tmp/sentry-release.json)
-            echo "$expected  /tmp/sentry-install.sh" | sha256sum -c -
-            SENTRY_VERSION=4.9.0 SENTRY_INSTALL_DIR="$HOME/.local/bin" bash /tmp/sentry-install.sh --no-modify-path --no-completions --no-agent-skills
-            "$HOME/.local/bin/sentry" debug-file proguard upload lee-jing-yong/jchess --uuid "$PROGUARD_UUID" --require-one android/app/build/outputs/mapping/release/mapping.txt
+
+      - name: Sign & verify Android Release APK (tag push only, when keystore configured)
+        if: needs.preflight.outputs.is_tag_release == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "SKIP: ANDROID_KEYSTORE_BASE64 unset; shipping unsigned release APK only"
+            exit 0
           fi
+          if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "FAIL: ANDROID_KEYSTORE_BASE64 is set but one or more keystore secrets are missing" >&2
+            exit 1
+          fi
+          KS_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/jchess-android.XXXXXX.jks")"
+          trap 'rm -f "${KS_FILE}"' EXIT
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KS_FILE}"
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
+          "${APKSIGNER}" sign \
+            --ks "${KS_FILE}" \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out release-dist/jchess-android-arm64-release.apk \
+            release-dist/jchess-android-arm64-release-unsigned.apk
+          VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs release-dist/jchess-android-arm64-release.apk)"
+          printf '%s\n' "${VERIFY_OUT}"
+          if [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
+            EXPECTED_NORM="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            ACTUAL_SHA="$(printf '%s\n' "${VERIFY_OUT}" | sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+            if [ "${ACTUAL_SHA}" != "${EXPECTED_NORM}" ]; then
+              echo "FAIL: Android signing cert SHA-256 (${ACTUAL_SHA}) != ANDROID_SIGNING_CERT_SHA256 (${EXPECTED_NORM})" >&2
+              exit 1
+            fi
+            echo "OK: verified Android signing certificate SHA-256 fingerprint"
+          fi
+          rm -f "${KS_FILE}"
+          trap - EXIT
+
+      - name: Detect optional Sentry ProGuard upload configuration (tag push only)
+        id: sentry
+        if: needs.preflight.outputs.is_tag_release == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          if [ -n "${SENTRY_AUTH_TOKEN:-}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Install pinned Sentry CLI (Linux x86_64, SHA-256 verified)
+        id: setup_sentry
+        if: needs.preflight.outputs.is_tag_release == 'true' && steps.sentry.outputs.enabled == 'true'
+        uses: ./.github/actions/setup-sentry-cli
+        with:
+          platform: linux-x64
+
+      - name: Upload Android Release ProGuard mapping to Sentry
+        if: needs.preflight.outputs.is_tag_release == 'true' && steps.sentry.outputs.enabled == 'true'
+        env:
+          SENTRY_BIN: ${{ steps.setup_sentry.outputs.bin-path }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          PROGUARD_UUID: ${{ steps.android_build.outputs.proguard_uuid }}
+        run: |
+          set -euo pipefail
+          "${SENTRY_BIN}" debug-file proguard upload lee-jing-yong/jchess --uuid "${PROGUARD_UUID}" --require-one android/app/build/outputs/mapping/release/mapping.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-android-apks
           path: |
             release-dist/jchess-android-arm64-debug.apk
-            release-dist/jchess-android-arm64-release-unsigned.apk
+            release-dist/jchess-android-arm64-release*.apk
           retention-days: 14
           if-no-files-found: error
 
-  publish-release:
-    name: Assemble SHA256SUMS, Attest & Publish Release
-    needs: [verify, linux-desktop, macos-desktop, windows-desktop, ios-staticlib, android-release]
+  assemble-bundle:
+    name: Assemble Verified Release Bundle & Checksums
+    needs: [preflight, verify, linux-desktop, macos-desktop, windows-desktop, windows-sign, ios-staticlib, android-release]
+    if: >-
+      ${{ !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.linux-desktop.result == 'success' &&
+      needs.macos-desktop.result == 'success' &&
+      needs.windows-desktop.result == 'success' &&
+      (needs.windows-sign.result == 'success' || needs.windows-sign.result == 'skipped') &&
+      needs.ios-staticlib.result == 'success' &&
+      needs.android-release.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -379,10 +666,18 @@ jobs:
           name: release-macos-desktop
           path: stage/macos
 
-      - name: Download Windows Desktop artifact
+      - name: Download Windows Desktop artifact (signed/tag-release)
+        if: needs.preflight.outputs.is_tag_release == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-windows-desktop
+          path: stage/windows
+
+      - name: Download Windows Desktop artifact (unsigned dry-run)
+        if: needs.preflight.outputs.is_tag_release != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-desktop-unsigned
           path: stage/windows
 
       - name: Download iOS artifacts
@@ -397,18 +692,17 @@ jobs:
           name: release-android-apks
           path: stage/android
 
-      - name: Validate payload allow-list, generate SHA256SUMS.txt & write step summary
+      - name: Validate exact payload allow-list, generate SHA256SUMS.txt & write step summary
+        env:
+          APP_VERSION: ${{ needs.preflight.outputs.version }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          IS_TAG_RELEASE: ${{ needs.preflight.outputs.is_tag_release }}
         run: |
           set -euo pipefail
-          APP_VERSION="$(jq -er '.version' version.json)"
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            if [ "${GITHUB_REF_NAME}" != "v${APP_VERSION}" ]; then
-              echo "FAIL: tag ${GITHUB_REF_NAME} does not match version.json (${APP_VERSION})" >&2
-              exit 1
-            fi
-          fi
           WIN_INSTALLER="jchess-${APP_VERSION}-windows-x86_64-setup.exe"
+          rm -rf release-all windows-manifests
           mkdir -p release-all
+
           cp stage/linux/jchess-linux-x86_64.tar.gz release-all/
           cp stage/macos/jchess-macos-arm64.tar.gz release-all/
           cp stage/windows/jchess-windows-x86_64.zip release-all/
@@ -428,15 +722,23 @@ jobs:
             jchess-android-arm64-debug.apk
             jchess-android-arm64-release-unsigned.apk
           )
+          if [ -f stage/android/jchess-android-arm64-release.apk ]; then
+            cp stage/android/jchess-android-arm64-release.apk release-all/
+            EXPECTED+=(jchess-android-arm64-release.apk)
+          fi
+
           for f in "${EXPECTED[@]}"; do
             test -s "release-all/$f"
           done
 
-          python3 scripts/render_windows_manifests.py \
-            --version "${APP_VERSION}" \
-            --installer "release-all/${WIN_INSTALLER}" \
-            --zip release-all/jchess-windows-x86_64.zip \
-            --out windows-manifests
+          # Only render winget/Scoop manifests for stable releases (templates point to /releases/download/vX.Y.Z/).
+          if [ "${IS_PRERELEASE}" != "true" ]; then
+            python3 scripts/render_windows_manifests.py \
+              --version "${APP_VERSION}" \
+              --installer "release-all/${WIN_INSTALLER}" \
+              --zip release-all/jchess-windows-x86_64.zip \
+              --out windows-manifests
+          fi
 
           TMP_SUMS="$(mktemp)"
           trap 'rm -f "$TMP_SUMS"' EXIT
@@ -444,8 +746,19 @@ jobs:
           mv "$TMP_SUMS" release-all/SHA256SUMS.txt
           (cd release-all && sha256sum -c SHA256SUMS.txt)
 
+          # Enforce exact set equality between release-all/ and allow-list + SHA256SUMS.txt.
+          EXPECTED_ALL=$(printf '%s\n' "${EXPECTED[@]}" "SHA256SUMS.txt" | LC_ALL=C sort)
+          ACTUAL_ALL=$(find release-all -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
+          if [ "${EXPECTED_ALL}" != "${ACTUAL_ALL}" ]; then
+            echo "FAIL: release-all/ inventory mismatch" >&2
+            diff -u <(printf '%s\n' "${EXPECTED_ALL}") <(printf '%s\n' "${ACTUAL_ALL}") >&2 || true
+            exit 1
+          fi
+
           {
             echo "### JChess Release Artifact Manifest"
+            echo ""
+            echo "- **Version:** \`${APP_VERSION}\` (tag release: \`${IS_TAG_RELEASE}\`, prerelease: \`${IS_PRERELEASE}\`)"
             echo ""
             echo "| Artifact | Size (bytes) | SHA-256 |"
             echo "|---|---:|---|"
@@ -456,19 +769,14 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload rendered Windows winget & Scoop manifests
+      - name: Upload rendered Windows winget & Scoop manifests (stable releases only)
+        if: needs.preflight.outputs.is_prerelease != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-distribution-manifests
           path: windows-manifests/
           retention-days: 14
           if-no-files-found: error
-
-      - name: Attest build provenance for release artifacts
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: release-all/*
-          create-storage-record: false
 
       - name: Upload unified release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -478,13 +786,242 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Publish GitHub Release (on protected tag push only)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    name: Attest Provenance & Atomically Publish GitHub Release
+    if: needs.preflight.outputs.is_tag_release == 'true'
+    needs: [preflight, assemble-bundle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jchess-release-bundle
+          path: release-all
+
+      - name: Verify bundle checksums & exact inventory before attestation
+        run: |
+          set -euo pipefail
+          test -s release-all/SHA256SUMS.txt
+          (cd release-all && sha256sum -c SHA256SUMS.txt)
+          EXPECTED_ALL=$( (awk '{print $2}' release-all/SHA256SUMS.txt; echo "SHA256SUMS.txt") | LC_ALL=C sort )
+          ACTUAL_ALL=$(find release-all -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
+          if [ "${EXPECTED_ALL}" != "${ACTUAL_ALL}" ]; then
+            echo "FAIL: downloaded release-all/ inventory does not match SHA256SUMS.txt" >&2
+            exit 1
+          fi
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-all/*
+          create-storage-record: false
+
+      - name: Atomically create workflow-owned draft, upload by release ID & publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-all/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --verify-tag \
-            --title "jchess ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          MARKER="<!-- jchess-release-workflow -->"
+
+          verify_tag_commit() {
+            local ref_json obj_type obj_sha tag_commit
+            ref_json="$(gh api "repos/${REPO}/git/ref/tags/${TAG_NAME}")"
+            obj_type="$(printf '%s' "${ref_json}" | jq -er '.object.type')"
+            obj_sha="$(printf '%s' "${ref_json}" | jq -er '.object.sha')"
+            if [ "${obj_type}" = "tag" ]; then
+              tag_commit="$(gh api "repos/${REPO}/git/tags/${obj_sha}" --jq '.object.sha')"
+            else
+              tag_commit="${obj_sha}"
+            fi
+            if [ "${tag_commit}" != "${COMMIT_SHA}" ]; then
+              echo "FAIL: tag ${TAG_NAME} resolves to ${tag_commit}, expected built commit ${COMMIT_SHA}" >&2
+              exit 1
+            fi
+          }
+
+          append_verification_footer() {
+            local file="$1"
+            if ! grep -Fq "${MARKER}" "${file}"; then
+              printf '\n---\n\n### Artifact Verification\n\nVerify checksums after downloading:\n```bash\nsha256sum -c SHA256SUMS.txt --ignore-missing\n```\n\nVerify SLSA build provenance attestation via [GitHub CLI](https://cli.github.com/):\n```bash\ngh attestation verify <artifact-file> \\\n  --repo %s \\\n  --signer-workflow %s/.github/workflows/release.yml \\\n  --source-ref refs/tags/%s\n```\n\n%s\n' \
+                "${REPO}" "${REPO}" "${TAG_NAME}" "${MARKER}" >> "${file}"
+            fi
+          }
+
+          # 1. Verify the Git tag points to the exact commit built by this workflow.
+          verify_tag_commit
+
+          # 2. Check for an existing release on this tag, distinguishing 404 from API/auth errors.
+          REL_JSON_FILE="$(mktemp)"
+          NOTES_FILE="$(mktemp)"
+          DL_VERIFY_FILE="$(mktemp)"
+          trap 'rm -f "${REL_JSON_FILE}" "${NOTES_FILE}" "${DL_VERIFY_FILE}"' EXIT
+
+          HTTP_CODE="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sS -o "${REL_JSON_FILE}" -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG_NAME}")"
+
+          RELEASE_ID=""
+          if [ "${HTTP_CODE}" = "200" ]; then
+            echo "FAIL: published GitHub Release already exists for ${TAG_NAME}; refusing to overwrite" >&2
+            exit 1
+          elif [ "${HTTP_CODE}" = "404" ]; then
+            # Check for existing drafts on this tag via /releases.
+            DRAFT_MATCH="$(gh api --paginate "repos/${REPO}/releases?per_page=100" \
+              | jq -s --arg tag "${TAG_NAME}" '[.[] | .[] | select(.tag_name == $tag) | {id, draft, body}]')"
+            MATCH_COUNT="$(printf '%s' "${DRAFT_MATCH}" | jq 'length')"
+            if [ "${MATCH_COUNT}" -gt 1 ]; then
+              echo "FAIL: multiple releases/drafts found for tag ${TAG_NAME}" >&2
+              exit 1
+            elif [ "${MATCH_COUNT}" -eq 1 ]; then
+              IS_DRAFT="$(printf '%s' "${DRAFT_MATCH}" | jq -er '.[0].draft')"
+              if [ "${IS_DRAFT}" != "true" ]; then
+                echo "FAIL: published release already exists for ${TAG_NAME}" >&2
+                exit 1
+              fi
+              REL_BODY="$(printf '%s' "${DRAFT_MATCH}" | jq -r '.[0].body // ""')"
+              if ! printf '%s' "${REL_BODY}" | grep -Fq "${MARKER}"; then
+                echo "FAIL: existing draft release for ${TAG_NAME} is not workflow-owned (missing marker); refusing to mutate" >&2
+                exit 1
+              fi
+              RELEASE_ID="$(printf '%s' "${DRAFT_MATCH}" | jq -er '.[0].id')"
+            else
+              # Create a new draft release directly via REST API with ownership marker in the initial body.
+              PRE_BOOL=false
+              if [ "${IS_PRERELEASE}" = "true" ]; then
+                PRE_BOOL=true
+              fi
+              : > "${NOTES_FILE}"
+              append_verification_footer "${NOTES_FILE}"
+              CREATED_JSON="$(gh api -X POST "repos/${REPO}/releases" \
+                -f "tag_name=${TAG_NAME}" \
+                -f "target_commitish=${COMMIT_SHA}" \
+                -f "name=jchess ${TAG_NAME}" \
+                -F draft=true \
+                -F "prerelease=${PRE_BOOL}" \
+                -F generate_release_notes=true \
+                -F body=@"${NOTES_FILE}")"
+              RELEASE_ID="$(printf '%s' "${CREATED_JSON}" | jq -er '.id')"
+            fi
+          else
+            echo "FAIL: unexpected HTTP ${HTTP_CODE} querying release for ${TAG_NAME}" >&2
+            cat "${REL_JSON_FILE}" >&2 || true
+            exit 1
+          fi
+
+          # 3. Re-verify draft ownership & purge all existing assets on this RELEASE_ID before clean upload.
+          CURRENT_REL="$(gh api "repos/${REPO}/releases/${RELEASE_ID}")"
+          if [ "$(printf '%s' "${CURRENT_REL}" | jq -er '.draft')" != "true" ] || \
+             [ "$(printf '%s' "${CURRENT_REL}" | jq -er '.tag_name')" != "${TAG_NAME}" ] || \
+             ! printf '%s' "$(printf '%s' "${CURRENT_REL}" | jq -r '.body // ""')" | grep -Fq "${MARKER}"; then
+            echo "FAIL: release ${RELEASE_ID} failed draft/tag/marker ownership re-check before upload" >&2
+            exit 1
+          fi
+
+          while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
+            [ -z "${ASSET_ID}" ] && continue
+            echo "Removing prior draft asset ${ASSET_NAME} (id=${ASSET_ID})"
+            gh api -X DELETE "repos/${REPO}/releases/assets/${ASSET_ID}"
+          done < <(printf '%s' "${CURRENT_REL}" | jq -r '.assets[] | "\(.id)\t\(.name)"')
+
+          # 4. Upload all allow-listed assets directly to this RELEASE_ID's upload_url (never tag-based clobber).
+          UPLOAD_BASE="$(printf '%s' "${CURRENT_REL}" | jq -er '.upload_url' | sed 's/{?name,label}$//')"
+          LOCAL_NAMES="$(find release-all -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          while IFS= read -r A_NAME; do
+            [ -z "${A_NAME}" ] && continue
+            ENCODED_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${A_NAME}")"
+            UP_CODE="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sS -o "${REL_JSON_FILE}" -w '%{http_code}' \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@release-all/${A_NAME}" \
+              "${UPLOAD_BASE}?name=${ENCODED_NAME}")"
+            if [ "${UP_CODE}" != "201" ]; then
+              echo "FAIL: uploading ${A_NAME} to release ${RELEASE_ID} returned HTTP ${UP_CODE}" >&2
+              cat "${REL_JSON_FILE}" >&2 || true
+              exit 1
+            fi
+          done <<< "${LOCAL_NAMES}"
+
+          # 5. Reconcile final remote asset inventory (draft state, tag_name, marker, names, uploaded state, sizes & SHA-256).
+          FINAL_REL="$(gh api "repos/${REPO}/releases/${RELEASE_ID}")"
+          if [ "$(printf '%s' "${FINAL_REL}" | jq -er '.draft')" != "true" ] || \
+             [ "$(printf '%s' "${FINAL_REL}" | jq -er '.tag_name')" != "${TAG_NAME}" ] || \
+             ! printf '%s' "$(printf '%s' "${FINAL_REL}" | jq -r '.body // ""')" | grep -Fq "${MARKER}"; then
+            echo "FAIL: release ${RELEASE_ID} failed draft/tag/marker ownership re-check before publish" >&2
+            exit 1
+          fi
+
+          REMOTE_NAMES="$(printf '%s' "${FINAL_REL}" | jq -r '.assets[].name' | LC_ALL=C sort)"
+          if [ "${LOCAL_NAMES}" != "${REMOTE_NAMES}" ]; then
+            echo "FAIL: remote draft asset list does not match local bundle" >&2
+            diff -u <(printf '%s\n' "${LOCAL_NAMES}") <(printf '%s\n' "${REMOTE_NAMES}") >&2 || true
+            exit 1
+          fi
+
+          while IFS=$'\t' read -r A_ID A_NAME A_STATE A_SIZE A_DIGEST; do
+            if [ "${A_STATE}" != "uploaded" ]; then
+              echo "FAIL: remote asset ${A_NAME} has state '${A_STATE}' (expected 'uploaded')" >&2
+              exit 1
+            fi
+            LOCAL_SIZE="$(stat -c%s "release-all/${A_NAME}")"
+            if [ "${A_SIZE}" != "${LOCAL_SIZE}" ]; then
+              echo "FAIL: remote asset ${A_NAME} size ${A_SIZE} != local ${LOCAL_SIZE}" >&2
+              exit 1
+            fi
+            LOCAL_HEX="$(sha256sum "release-all/${A_NAME}" | awk '{print $1}')"
+            if [[ "${A_DIGEST}" == sha256:* ]]; then
+              if [ "${A_DIGEST}" != "sha256:${LOCAL_HEX}" ]; then
+                echo "FAIL: remote asset ${A_NAME} digest ${A_DIGEST} != local sha256:${LOCAL_HEX}" >&2
+                exit 1
+              fi
+            else
+              # Independently download and hash the uploaded asset when API omits a sha256 digest.
+              gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${A_ID}" > "${DL_VERIFY_FILE}"
+              REMOTE_HEX="$(sha256sum "${DL_VERIFY_FILE}" | awk '{print $1}')"
+              if [ "${REMOTE_HEX}" != "${LOCAL_HEX}" ]; then
+                echo "FAIL: downloaded remote asset ${A_NAME} sha256 ${REMOTE_HEX} != local ${LOCAL_HEX}" >&2
+                exit 1
+              fi
+            fi
+          done < <(printf '%s' "${FINAL_REL}" | jq -r '.assets[] | "\(.id)\t\(.name)\t\(.state)\t\(.size)\t\(.digest // "")"')
+
+          # 6. Revalidate tag commit, draft ownership, and unchanged asset snapshot immediately before publication.
+          verify_tag_commit
+          VERIFIED_SNAPSHOT="$(printf '%s' "${FINAL_REL}" | jq -c '[.assets[] | {id, name, state, size, updated_at, digest: (.digest // "")}] | sort_by(.name)')"
+          PRE_PUBLISH_REL="$(gh api "repos/${REPO}/releases/${RELEASE_ID}")"
+          if [ "$(printf '%s' "${PRE_PUBLISH_REL}" | jq -er '.draft')" != "true" ] || \
+             [ "$(printf '%s' "${PRE_PUBLISH_REL}" | jq -er '.tag_name')" != "${TAG_NAME}" ] || \
+             ! printf '%s' "$(printf '%s' "${PRE_PUBLISH_REL}" | jq -r '.body // ""')" | grep -Fq "${MARKER}"; then
+            echo "FAIL: release ${RELEASE_ID} ownership/tag/draft changed before final publication" >&2
+            exit 1
+          fi
+          CURRENT_SNAPSHOT="$(printf '%s' "${PRE_PUBLISH_REL}" | jq -c '[.assets[] | {id, name, state, size, updated_at, digest: (.digest // "")}] | sort_by(.name)')"
+          if [ "${CURRENT_SNAPSHOT}" != "${VERIFIED_SNAPSHOT}" ]; then
+            echo "FAIL: release ${RELEASE_ID} assets changed during verification; aborting publication" >&2
+            exit 1
+          fi
+
+          printf '%s' "${PRE_PUBLISH_REL}" | jq -r '.body // ""' > "${NOTES_FILE}"
+          append_verification_footer "${NOTES_FILE}"
+
+          PRE_BOOL=false
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            PRE_BOOL=true
+          fi
+          gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F "prerelease=${PRE_BOOL}" \
+            -F body=@"${NOTES_FILE}" >/dev/null
