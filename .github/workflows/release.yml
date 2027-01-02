@@ -121,9 +121,10 @@ jobs:
   windows-desktop:
     name: Build Windows Desktop (x86_64)
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,20 +140,65 @@ jobs:
           sha256: ${{ env.BLOOD_WINDOWS_X64_SHA256 }}
           platform: windows-x86_64
 
-      - name: Build, package & smoke-test jchess-windows-x86_64.zip
+      - name: Install pinned Inno Setup (SHA-256 verified)
+        uses: ./.github/actions/setup-inno-setup
+
+      - name: Detect optional Windows Authenticode signing configuration
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $p = ([string]$env:WINDOWS_SIGNING_PROVIDER).Trim().ToLowerInvariant()
+          if ($p -in @("signtool-pfx", "signtool-store", "external")) {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+            "mode=$p" >> $env:GITHUB_OUTPUT
+            Write-Host "Windows Authenticode signing enabled (mode=$p)"
+          } else {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+            "mode=none" >> $env:GITHUB_OUTPUT
+            Write-Host "SKIP: WINDOWS_SIGNING_PROVIDER unset; producing unsigned preview artifacts"
+          }
+
+      - name: Build, package & smoke-test Windows portable ZIP & Inno Setup installer
         shell: pwsh
         env:
           JCHESS_SENTRY_DSN: ${{ vars.JCHESS_SENTRY_DSN }}
+          JCHESS_WIN_CERT_PFX_BASE64: ${{ secrets.JCHESS_WIN_CERT_PFX_BASE64 }}
+          JCHESS_WIN_CERT_PASSWORD: ${{ secrets.JCHESS_WIN_CERT_PASSWORD }}
+          JCHESS_WIN_CERT_THUMBPRINT: ${{ secrets.JCHESS_WIN_CERT_THUMBPRINT }}
+          WINDOWS_SIGNING_EXTERNAL_CMD: ${{ vars.WINDOWS_SIGNING_EXTERNAL_CMD }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           blood pkg fetch
-          pwsh -NoProfile -File scripts/package_windows_desktop.ps1 -OutDir release-dist
+          pwsh -NoProfile -File scripts/package_windows_desktop.ps1 `
+            -OutDir release-dist `
+            -InstallerOutDir release-dist `
+            -AllowExistingUserDataSmoke `
+            -SigningMode "${{ steps.signing.outputs.mode }}" `
+            -ExternalSignCommand ([string]$env:WINDOWS_SIGNING_EXTERNAL_CMD)
+
+      - name: Verify Authenticode signatures when signing is enabled
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($f in (Get-ChildItem release-dist -Filter *.exe)) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            if ($sig.Status -ne "Valid") {
+              throw "FAIL: invalid Authenticode signature on $($f.FullName): $($sig.Status)"
+            }
+            Write-Host "OK: Authenticode signature valid on $($f.Name)"
+          }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-desktop
-          path: release-dist/jchess-windows-x86_64.zip
+          path: |
+            release-dist/jchess-windows-x86_64.zip
+            release-dist/jchess-*-windows-x86_64-setup.exe
           retention-days: 14
           if-no-files-found: error
 
@@ -317,6 +363,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download Linux Desktop artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -350,10 +400,19 @@ jobs:
       - name: Validate payload allow-list, generate SHA256SUMS.txt & write step summary
         run: |
           set -euo pipefail
+          APP_VERSION="$(jq -er '.version' version.json)"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            if [ "${GITHUB_REF_NAME}" != "v${APP_VERSION}" ]; then
+              echo "FAIL: tag ${GITHUB_REF_NAME} does not match version.json (${APP_VERSION})" >&2
+              exit 1
+            fi
+          fi
+          WIN_INSTALLER="jchess-${APP_VERSION}-windows-x86_64-setup.exe"
           mkdir -p release-all
           cp stage/linux/jchess-linux-x86_64.tar.gz release-all/
           cp stage/macos/jchess-macos-arm64.tar.gz release-all/
           cp stage/windows/jchess-windows-x86_64.zip release-all/
+          cp "stage/windows/${WIN_INSTALLER}" release-all/
           cp stage/ios/jchess-ios-sim-arm64.tar.gz release-all/
           cp stage/ios/JChess-AppStoreMit-unsigned.ipa release-all/
           cp stage/android/jchess-android-arm64-debug.apk release-all/
@@ -363,6 +422,7 @@ jobs:
             jchess-linux-x86_64.tar.gz
             jchess-macos-arm64.tar.gz
             jchess-windows-x86_64.zip
+            "${WIN_INSTALLER}"
             jchess-ios-sim-arm64.tar.gz
             JChess-AppStoreMit-unsigned.ipa
             jchess-android-arm64-debug.apk
@@ -371,6 +431,12 @@ jobs:
           for f in "${EXPECTED[@]}"; do
             test -s "release-all/$f"
           done
+
+          python3 scripts/render_windows_manifests.py \
+            --version "${APP_VERSION}" \
+            --installer "release-all/${WIN_INSTALLER}" \
+            --zip release-all/jchess-windows-x86_64.zip \
+            --out windows-manifests
 
           TMP_SUMS="$(mktemp)"
           trap 'rm -f "$TMP_SUMS"' EXIT
@@ -389,6 +455,14 @@ jobs:
               echo "| \`$f\` | $sz | \`$sha\` |"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rendered Windows winget & Scoop manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-distribution-manifests
+          path: windows-manifests/
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Attest build provenance for release artifacts
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

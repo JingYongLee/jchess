@@ -38,9 +38,23 @@ trap cleanup EXIT
 STAGE_DIR="$WORK_DIR/pkg-macos"
 VERIFY_DIR="$WORK_DIR/verify-unpack"
 
-echo "=== 1. Build pkg/app_desktop (macOS arm64) ==="
-mkdir -p "$STAGE_DIR/scripts" "$OUT_DIR"
+echo "=== 1. Build pkg/app_desktop (macOS arm64) & CoreBluetooth BLE bridge ==="
+mkdir -p "$STAGE_DIR/scripts" "$STAGE_DIR/bin" "$OUT_DIR"
 blood build pkg/app_desktop/ -o "$STAGE_DIR/jchess-desktop"
+
+if ! command -v swiftc >/dev/null 2>&1; then
+  echo "FAIL: swiftc is required to build macOS CoreBluetooth bridge (bin/jchess-ble-bridge)" >&2
+  exit 1
+fi
+swiftc -O -whole-module-optimization \
+  -target arm64-apple-macos13.0 \
+  -framework Foundation -framework CoreBluetooth \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
+  -Xlinker "$REPO_ROOT/native/macos_ble_bridge_Info.plist" \
+  "$REPO_ROOT/native/macos_ble_bridge_core.swift" \
+  "$REPO_ROOT/native/macos_ble_bridge.swift" \
+  -o "$STAGE_DIR/bin/jchess-ble-bridge"
+codesign --force --sign - --identifier io.github.jingyonglee.jchess.blebridge "$STAGE_DIR/bin/jchess-ble-bridge"
 
 echo "=== 2. Stage tarball (jchess-desktop + assets + scripts + notices) ==="
 cp -R assets "$STAGE_DIR/assets"
@@ -63,6 +77,70 @@ if [ ! -x "$BIN" ]; then
   echo "FAIL: unpacked tarball missing executable jchess-desktop" >&2
   exit 1
 fi
+
+BLE_BIN="$VERIFY_DIR/bin/jchess-ble-bridge"
+if [ ! -x "$BLE_BIN" ]; then
+  echo "FAIL: unpacked tarball missing executable bin/jchess-ble-bridge" >&2
+  exit 1
+fi
+otool -L "$BLE_BIN" | grep -q 'CoreBluetooth.framework'
+otool -L "$BLE_BIN" | grep -q 'Foundation.framework'
+codesign --verify --strict "$BLE_BIN"
+python3 - "$BLE_BIN" <<'PY'
+import select, subprocess, sys, time
+
+proc = subprocess.Popen(
+    [sys.argv[1]],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+proc.stdin.write(b"CHECK_PREFLIGHT\n")
+proc.stdin.flush()
+
+lines = []
+deadline = time.monotonic() + 8.0
+got_preflight = False
+while time.monotonic() < deadline:
+    remaining = max(0.05, deadline - time.monotonic())
+    ready, _, _ = select.select([proc.stdout], [], [], remaining)
+    if not ready:
+        if proc.poll() is not None:
+            break
+        continue
+    raw = proc.stdout.readline()
+    if not raw:
+        break
+    line = raw.decode("utf-8", errors="replace").strip()
+    if line:
+        lines.append(line)
+        if line.startswith("BLE_PREFLIGHT|"):
+            got_preflight = True
+            break
+
+try:
+    proc.stdin.write(b"STOP\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+except BrokenPipeError:
+    pass
+
+try:
+    rc = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    rc = -1
+
+err = proc.stderr.read().decode("utf-8", errors="replace")
+if rc != 0 or not got_preflight:
+    sys.stderr.write(
+        f"FAIL: macOS BLE bridge smoke failed (rc={rc}, lines={lines!r}, stderr={err!r})\n"
+    )
+    sys.exit(1)
+print("OK: macOS BLE bridge smoke ->", next(ln for ln in lines if ln.startswith("BLE_PREFLIGHT|")))
+PY
 
 SMOKE_PNG="$VERIFY_DIR/smoke.png"
 JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \

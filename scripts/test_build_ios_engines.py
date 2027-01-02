@@ -549,6 +549,178 @@ class BuildIosEnginesTests(unittest.TestCase):
         self.assertNotIn("verified (5 engines", out)
         self.assertIn("check-only", out)
 
+    def test_appstore_mit_ipa_rejects_engine_resources_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ipa = _write_ipa(
+                Path(td) / "JChess-AppStoreMit.ipa",
+                _valid_app_entries(**{"Payload/JChess.app/EngineResources/README.txt": b"not allowed"}),
+            )
+            with self.assertRaisesRegex(RuntimeError, "disallowed engine/weight artifacts"):
+                build_ios_engines.verify_ipa_flavor_compliance(ipa, "appstore_mit")
+
+    def test_sideload_full_ipa_and_link_map_compliance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sideload_entries = _valid_app_entries(
+                **{
+                    "Payload/JChess.app/Frameworks/JChessStockfish.framework/JChessStockfish": b"macho-sf",
+                    "Payload/JChess.app/Frameworks/JChessBerserk.framework/JChessBerserk": b"macho-bk",
+                    "Payload/JChess.app/Frameworks/JChessPlentyChess.framework/JChessPlentyChess": b"macho-pc",
+                    "Payload/JChess.app/Frameworks/JChessLc0.framework/JChessLc0": b"macho-lc0",
+                    "Payload/JChess.app/EngineResources/stockfish/nn-1a298aa575a0.nnue": b"nnue-sf",
+                    "Payload/JChess.app/EngineResources/berserk/berserk-9b84c340af7e.nn": b"nn-bk",
+                    "Payload/JChess.app/EngineResources/plentychess/processed-arm64-ios.bin": b"bin-pc",
+                    "Payload/JChess.app/EngineResources/lc0/t1-256x10-distilled-swa-2432500.pb.gz": b"gz-lc0",
+                }
+            )
+            good_ipa = _write_ipa(base / "JChess-SideloadFull.ipa", sideload_entries)
+            good_map = base / "sideload.map"
+            good_map.write_text(
+                "# Object files:\n"
+                "[  0] linker synthesized\n"
+                "[  1] /build/ios/device-arm64/libjchess_ios.a(app_ios.o)\n"
+                "[  2] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            build_ios_engines.verify_ipa_flavor_compliance(good_ipa, "sideload_full", link_map=good_map)
+
+            # Missing one GPL framework must fail
+            missing_fw_entries = dict(sideload_entries)
+            del missing_fw_entries["Payload/JChess.app/Frameworks/JChessLc0.framework/JChessLc0"]
+            missing_fw_ipa = _write_ipa(base / "missing-fw.ipa", missing_fw_entries)
+            with self.assertRaisesRegex(RuntimeError, "missing required embedded GPL framework"):
+                build_ios_engines.verify_ipa_flavor_compliance(missing_fw_ipa, "sideload_full")
+
+            # Missing one EngineResources weight must fail
+            missing_res_entries = dict(sideload_entries)
+            del missing_res_entries["Payload/JChess.app/EngineResources/stockfish/nn-1a298aa575a0.nnue"]
+            missing_res_ipa = _write_ipa(base / "missing-res.ipa", missing_res_entries)
+            with self.assertRaisesRegex(RuntimeError, "missing required EngineResources weight"):
+                build_ios_engines.verify_ipa_flavor_compliance(missing_res_ipa, "sideload_full")
+
+            # GPL object statically linked into main app binary must fail link-map check
+            bad_map = base / "bad-sideload.map"
+            bad_map.write_text(
+                "# Object files:\n"
+                "[  1] /build/ios/frameworks/JChessPatricia.xcframework/ios-arm64/libjchess_patricia.a(patricia_ios_bridge.o)\n"
+                "[  2] /build/ios/frameworks/JChessStockfish.xcframework/ios-arm64/libstockfish.a(uci.o)\n"
+                "# Sections:\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "must not link GPL engine objects"):
+                build_ios_engines.verify_link_map_compliance(bad_map, "sideload_full")
+
+    def test_sideload_patchers_and_exit_abort_grep_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Stockfish synthetic tree
+            sf = root / "sf"
+            (sf / "nnue").mkdir(parents=True)
+            (sf / "syzygy").mkdir(parents=True)
+            (sf / "misc.h").write_text("#define sync_cout std::cout << IO_LOCK\n", encoding="utf-8")
+            (sf / "shm.h").write_text("#if defined(__APPLE__)\n#endif\n", encoding="utf-8")
+            (sf / "uci.h").write_text(
+                "void loop();\n[[noreturn]] void terminate_on_critical_error(const std::string& message);\n",
+                encoding="utf-8",
+            )
+            (sf / "uci.cpp").write_text(
+                "namespace Stockfish {\nvoid UCIEngine::terminate_on_critical_error(const std::string& message) { std::exit(1); }\n}  // namespace Stockfish\n",
+                encoding="utf-8",
+            )
+            (sf / "memory.h").write_text(
+                "[[noreturn]] inline void report_failed_allocation(usize bytes) { std::exit(EXIT_FAILURE); }\n",
+                encoding="utf-8",
+            )
+            (sf / "nnue/network.cpp").write_text("void v() { exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "thread.cpp").write_text("void t() { std::exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "tt.cpp").write_text("void r() { exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "ucioption.cpp").write_text("void a() { std::exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "misc.cpp").write_text("void m() { exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "memory.cpp").write_text("void f() { exit(EXIT_FAILURE); exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "benchmark.cpp").write_text("int b() { int list = 0; exit(EXIT_FAILURE); return list; }\n", encoding="utf-8")
+            (sf / "numa.h").write_text(
+                ("std::exit(EXIT_FAILURE);\n" * 9) + "abort();\n",
+                encoding="utf-8",
+            )
+            (sf / "syzygy/tbprobe.cpp").write_text(
+                'std::cerr << "TB hash table size too low!" << std::endl;\nexit(EXIT_FAILURE);\n'
+                + ("exit(EXIT_FAILURE);\n" * 7),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Reachable exit\\(\\)/abort\\(\\)"):
+                build_ios_engines.verify_stockfish_no_exit_calls(sf)
+            self.assertGreaterEqual(build_ios_engines.patch_stockfish_sources_for_ios(sf), 30)
+            build_ios_engines.verify_stockfish_no_exit_calls(sf)
+
+            # 2. Berserk synthetic tree
+            bk = root / "bk"
+            (bk / "nn").mkdir(parents=True)
+            (bk / "pyrrhic").mkdir(parents=True)
+            (bk / "board.c").write_text('printf("Failed to set cuckoo tables.\\n"), exit(1);\n', encoding="utf-8")
+            (bk / "pyrrhic/tbprobe.c").write_text(
+                'fprintf(stderr, "Could not map %s%s into memory.\\n", name, suffix);\nexit(EXIT_FAILURE);\n'
+                'fprintf(stderr, "Out of memory.\\n");\nexit(EXIT_FAILURE);\n',
+                encoding="utf-8",
+            )
+            (bk / "nn/evaluate.c").write_text(
+                '#include "../incbin.h"\nINCBIN(Embed, EVALFILE);\n'
+                "void LoadDefaultNN() {\n  InitLookupIndices();\n  CopyData(EmbedData);\n}\n"
+                'int LoadNetwork(char* path) {\n  uint8_t* data = malloc(NETWORK_SIZE);\n'
+                '  if (fread(data, sizeof(uint8_t), NETWORK_SIZE, fin) != NETWORK_SIZE) {\n'
+                '    printf("info string Error reading file at %s\\n", path);\n'
+                "    return 0;\n  }\n  CopyData(data);\n  return 1;\n}\n",
+                encoding="utf-8",
+            )
+            (bk / "uci.c").write_text("void PrintUCIOptions() {}\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Reachable exit\\(\\)/abort\\(\\)"):
+                build_ios_engines.verify_berserk_no_exit_calls(bk)
+            self.assertEqual(build_ios_engines.patch_berserk_sources_for_ios(bk), 8)
+            build_ios_engines.verify_berserk_no_exit_calls(bk)
+
+            # 3. PlentyChess synthetic tree (verifies threads.exit() does NOT false-positive)
+            pc = root / "pc"
+            (pc / "fathom/src").mkdir(parents=True)
+            (pc / "nnue.cpp").write_text(
+                '#include "incbin/incbin.h"\n// comment\nINCBIN(NETWORK, EVALFILE);\n'
+                "void initNetworkData() { globalNetworkData = (NetworkData*)gNETWORKData; }\n",
+                encoding="utf-8",
+            )
+            (pc / "uci.cpp").write_text('void p() { std::cout << "hi"; exit(-1); }\n', encoding="utf-8")
+            (pc / "search.cpp").write_text('void s() { std::cout << "bestmove e2e4"; }\n', encoding="utf-8")
+            (pc / "magic.cpp").write_text('void m() { std::cout << "err"; exit(-1); }\n', encoding="utf-8")
+            (pc / "spsa.h").write_text('void sp() { std::cout << "opt"; }\n', encoding="utf-8")
+            (pc / "thread.h").write_text(
+                "void exit();\nvoid cleanup() { threads.exit(); exit(); }\n" + ("std::exit(1);\n" * 5),
+                encoding="utf-8",
+            )
+            (pc / "fathom/src/tbprobe.c").write_text(
+                'fprintf(stderr, "Could not map %s%s into memory.\\n", name, suffix);\nexit(EXIT_FAILURE);\n'
+                'fprintf(stderr, "Out of memory.\\n");\nexit(EXIT_FAILURE);\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Reachable exit\\(\\)/abort\\(\\)"):
+                build_ios_engines.verify_plentychess_no_exit_calls(pc)
+            self.assertGreaterEqual(build_ios_engines.patch_plentychess_sources_for_ios(pc), 15)
+            build_ios_engines.verify_plentychess_no_exit_calls(pc)
+
+            # 4. Lc0 synthetic tree
+            lc = root / "lc"
+            (lc / "src/neural/backends/blas").mkdir(parents=True)
+            (lc / "src/search/classic").mkdir(parents=True)
+            (lc / "meson.build").write_text(
+                "if get_option('lc0')\n  files += common_files\n"
+                "  executable('lc0', 'src/main.cc', files)\nendif\n",
+                encoding="utf-8",
+            )
+            (lc / "src/neural/backends/blas/blas.h").write_text("#ifdef __APPLE__\n#endif\n", encoding="utf-8")
+            (lc / "src/search/classic/search.h").write_text("void run() { abort(); }\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Reachable exit\\(\\)/abort\\(\\)"):
+                build_ios_engines.verify_lc0_no_exit_calls(lc)
+            self.assertEqual(build_ios_engines.patch_lc0_sources_for_ios(lc), 3)
+            build_ios_engines.verify_lc0_no_exit_calls(lc)
+
 
 if __name__ == "__main__":
     unittest.main()

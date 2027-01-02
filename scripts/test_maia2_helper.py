@@ -38,6 +38,31 @@ class Maia2OutputSelectionTests(unittest.TestCase):
         bad_logits = helper._format_maia2_logits_output(["logits_maia", "logits_value"], [[0.0] * 10, [0.42]])
         self.assertTrue(bad_logits.startswith("MAIA2_ERROR|unexpected logits_maia length"))
 
+    def test_maia2_mode_validation_and_honest_blitz_uninstalled_message(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(helper, "_weights_dir", return_value=Path(td)):
+                bad_mode = helper.cmd_maia2_infer_bits("0" * 1152, "5", "5", "bullet")
+                self.assertIn("unsupported Maia-2 mode", bad_mode)
+                blitz_missing = helper.cmd_maia2_infer_bits("0" * 1152, "5", "5", "blitz")
+                self.assertEqual(blitz_missing, "MAIA2_ERROR|Maia-2 Blitz ONNX weights not published yet (Rapid only)")
+
+    def test_export_maia2_onnx_verifies_official_mit_checkpoint_sha256(self) -> None:
+        import tempfile
+
+        import export_maia2_onnx as emo
+
+        self.assertEqual(
+            emo.OFFICIAL_BLITZ_PT_SHA256,
+            "5090d5d0d49dc29787c08d13febbed5b2da81a18c2ddcd8a90070cd3b43c44b2",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "blitz_model.pt"
+            bad.write_bytes(b"not-the-official-checkpoint")
+            with self.assertRaises(ValueError):
+                emo.verify_official_checkpoint(bad)
+
 
 class DesktopHostCapsAndOAuthTests(unittest.TestCase):
     def test_macos_vram_parser_ioreg_and_unified_memory_fallback(self) -> None:
@@ -141,6 +166,132 @@ class WindowsHelperShimTests(unittest.TestCase):
         fake_in.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
         fake_out.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
         fake_err.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+
+    def test_dxgi_vram_selector_filters_software_and_shared_memory(self) -> None:
+        gib = 1024 * 1024 * 1024
+        # WARP software adapter (flag 2) and Basic Render Driver must be ignored
+        self.assertEqual(
+            helper._dxgi_vram_mb_from_adapters([
+                (2, 16 * gib, 0, "Microsoft Basic Render Driver"),
+                (0, 8 * gib, 0, "Microsoft Basic Render Driver"),
+            ]),
+            0,
+        )
+        # Integrated GPU with 0 dedicated VRAM and 8 GiB shared must NOT enable Lc0 GPU mode
+        self.assertEqual(
+            helper._dxgi_vram_mb_from_adapters([
+                (0, 0, 8 * gib, "Intel(R) Iris(R) Xe Graphics"),
+            ]),
+            0,
+        )
+        # Hybrid laptop (Intel iGPU + AMD/NVIDIA dGPU) selects max dedicated VRAM
+        self.assertEqual(
+            helper._dxgi_vram_mb_from_adapters([
+                (0, 128 * 1024 * 1024, 8 * gib, "Intel(R) UHD Graphics"),
+                (0, 4 * gib, 8 * gib, "AMD Radeon RX 6600"),
+                (2, 32 * gib, 0, "Microsoft Basic Render Driver"),
+            ]),
+            4096,
+        )
+        # NVIDIA 8 GiB discrete card
+        self.assertEqual(
+            helper._dxgi_vram_mb_from_adapters([
+                (0, 8 * gib, 8 * gib, "NVIDIA GeForce RTX 4060"),
+            ]),
+            8192,
+        )
+
+    def test_windows_maia2_wheels_match_native_manifest_pins(self) -> None:
+        import json
+
+        manifest_path = Path(__file__).resolve().parent.parent / "native" / "windows_python.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_wheels = tuple(
+            (w["filename"], w["url"], int(w["size_bytes"]), w["sha256"])
+            for w in data["maia2_wheels"]
+        )
+        self.assertEqual(helper.WINDOWS_MAIA2_WHEELS, manifest_wheels)
+
+    def test_safe_extract_wheel_rejects_traversal_symlinks_and_extracts_valid(self) -> None:
+        import tempfile
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_whl = root / "good.whl"
+            with zipfile.ZipFile(good_whl, "w") as zf:
+                zf.writestr("demo_pkg/__init__.py", "VALUE = 42\n")
+            dest = root / "site-packages"
+            helper._safe_extract_wheel(good_whl, dest)
+            self.assertEqual((dest / "demo_pkg" / "__init__.py").read_text(encoding="utf-8"), "VALUE = 42\n")
+
+            for bad_name in ("../escape.py", "/abs/path.py", "C:/drive/escape.py", "a/../b.py"):
+                bad_whl = root / "bad.whl"
+                with zipfile.ZipFile(bad_whl, "w") as zf:
+                    zf.writestr(bad_name, "x")
+                with self.assertRaises(RuntimeError):
+                    helper._safe_extract_wheel(bad_whl, root / "out_bad")
+
+            sym_whl = root / "sym.whl"
+            with zipfile.ZipFile(sym_whl, "w") as zf:
+                zi = zipfile.ZipInfo("demo_pkg/link.py")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaises(RuntimeError):
+                helper._safe_extract_wheel(sym_whl, root / "out_sym")
+
+    def test_provision_windows_maia2_deps_verifies_sha256_and_extracts(self) -> None:
+        import hashlib
+        import tempfile
+        import threading
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            whl_bytes_path = root / "fake-1.0-cp312-win_amd64.whl"
+            with zipfile.ZipFile(whl_bytes_path, "w") as zf:
+                zf.writestr("fake_mod/__init__.py", "OK = True\n")
+            payload = whl_bytes_path.read_bytes()
+            sha = hashlib.sha256(payload).hexdigest()
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def log_message(self, _fmt: str, *_args: object) -> None:
+                    return
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}/fake.whl"
+                sp = root / "sp"
+                with mock.patch.object(helper, "_data_dir", return_value=root / "data"):
+                    helper.provision_windows_maia2_deps(
+                        wheels=(("fake.whl", url, len(payload), sha),),
+                        dest_dir=sp,
+                        allow_loopback_http=True,
+                    )
+                    self.assertTrue((sp / "fake_mod" / "__init__.py").is_file())
+                    self.assertTrue((sp / ".maia2_deps_ready").is_file())
+
+                    # Corrupted SHA-256 must fail and leave bad destination untouched
+                    bad_sp = root / "bad_sp"
+                    with self.assertRaises(RuntimeError):
+                        helper.provision_windows_maia2_deps(
+                            wheels=(("fake.whl", url, len(payload), "0" * 64),),
+                            dest_dir=bad_sp,
+                            allow_loopback_http=True,
+                        )
+                    self.assertFalse((bad_sp / "fake_mod").exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,47 @@
 namespace app_desktop
 
+pub extern service WinLocaleSys {
+    @target(os = "windows")
+    fn get_user_default_locale_name(@ptr mut buf: [u16], cap: i32) -> i32 = "GetUserDefaultLocaleName";
+}
+
+pub struct LocaleEnvInputs {
+    pub lc_all: str = ""
+    pub lc_messages: str = ""
+    pub lang: str = ""
+    pub os_locale: str = ""
+}
+
+/// Resolves the effective system locale BCP-47 tag, honoring explicit POSIX env overrides
+/// (`LC_ALL`, `LC_MESSAGES`, `LANG`) before falling back to the native OS locale tag.
+pub fn resolve_system_locale_tag(inputs: LocaleEnvInputs) -> str {
+    let a = inputs.lc_all.trim()
+    if !a.is_empty() && a != "C" && a != "POSIX" {
+        return a.clone()
+    }
+    let m = inputs.lc_messages.trim()
+    if !m.is_empty() && m != "C" && m != "POSIX" {
+        return m.clone()
+    }
+    let l = inputs.lang.trim()
+    if !l.is_empty() && l != "C" && l != "POSIX" {
+        return l.clone()
+    }
+    inputs.os_locale.trim().clone()
+}
+
+priv fn detect_windows_os_locale() -> str needs { WinLocaleSys } {
+    if std.os.target() is .Windows {
+        let buf = Vec.filled<u16>(85u64, 0u16)
+        let n = WinLocaleSys.get_user_default_locale_name(mut buf, 85i32)
+        if n > 1i32 {
+            let len = std.num.min((n - 1i32).to_u64(), buf.len())
+            return std.utf16.utf16_to_utf8_lossy(buf[0u64..len]).trim().clone()
+        }
+    }
+    ""
+}
+
 priv fn env_or_default(name: str, fallback: str) -> str needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => if v.is_empty() { fallback } else { v },
@@ -225,7 +267,7 @@ priv fn tick_desktop_frame(
     mut jobs: DesktopAsyncJobs,
     mut r: ui.app.Runner<ui.app.Main, ui_chess.Msg>,
     assets_dir: str,
-) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let dirty = false
     let now_ns = std.sys.Clock.now()
     let wall_ns = std.sys.Clock.wall().ns
@@ -307,7 +349,7 @@ priv fn run_desktop(
     move state: ui_chess.BoardApp,
     move engine_host: DesktopEngineHost,
     assets_dir: str,
-) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let r = ui.app.Runner.open<ui.app.Main, ui_chess.Msg>()
     defer r.close()
     r.set_idle_wait_ms(33u64)
@@ -453,10 +495,15 @@ pub fn format_e2e_smoke_resources(res: E2eSmokeResources) -> str {
 priv fn run_desktop_e2e_smoke(
     move state: ui_chess.BoardApp,
     assets_dir: str,
-) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let app = move state
     app.invariant_mode = ui_chess.InvariantMode.Fail
     app.dev_alerts.mode = ui_chess.DevAlertMode.Off
+    let py_resolved = match resolve_python_uncached() {
+        .Some((prog, _)) => prog,
+        .None => "NONE",
+    }
+    std.sys.Stdio.eprintln("E2E_SMOKE_PYTHON|${py_resolved}")
     let win = ui.Window.open(
         1280.0,
         800.0,
@@ -744,7 +791,7 @@ priv fn detect_engine_id_and_label(engine_bin: str) -> (str, str) {
     }
 }
 
-pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.WindowHost, ui.desktop.Host, WinLocaleSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let db_path = resolve_default_db_path()
     let assets_dir = resolve_default_assets_dir()
     let openings_path = resolve_default_openings_path(assets_dir)
@@ -784,13 +831,12 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
     let lc_all = env_or_default("LC_ALL", "")
     let lc_msg = env_or_default("LC_MESSAGES", "")
     let lang = env_or_default("LANG", "")
-    let sys_loc_raw = if !lc_all.is_empty() && lc_all != "C" && lc_all != "POSIX" {
-        lc_all
-    } else if !lc_msg.is_empty() && lc_msg != "C" && lc_msg != "POSIX" {
-        lc_msg
-    } else {
-        lang
-    }
+    let sys_loc_raw = resolve_system_locale_tag(LocaleEnvInputs {
+        lc_all,
+        lc_messages: lc_msg,
+        lang,
+        os_locale: detect_windows_os_locale(),
+    })
     let inv_raw = env_or_default("JCHESS_DEV_INVARIANTS", "")
     let alerts_raw = env_or_default("JCHESS_DEV_ALERTS", "")
     let vrt_state_raw = env_or_default("JCHESS_VRT_STATE", "")
@@ -897,7 +943,9 @@ pub fn run_desktop_entry(build_type: ui_chess.BuildType) -> u8 needs { ui.Window
 
 /// Default fail-closed Release desktop entry point (`blood run app_desktop.main`).
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
-        run_desktop_entry(ui_chess.BuildType.Release)
+    provide { ui.WindowHost, ui.desktop.DesktopSys, WinLocaleSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio } {
+        provide { ui.desktop.Host.Live } {
+            run_desktop_entry(ui_chess.BuildType.Release)
+        }
     }
 }

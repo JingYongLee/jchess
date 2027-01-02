@@ -18,11 +18,13 @@ final class EngineSupervisor {
     typealias UciSendFn = @convention(c) (UnsafePointer<CChar>?) -> Int32
     typealias UciReadFn = @convention(c) (UnsafeMutablePointer<CChar>?, Int) -> Int
     typealias UciStopFn = @convention(c) () -> Void
+    typealias UciLastFaultFn = @convention(c) (UnsafeMutablePointer<CChar>?, Int) -> Int
 
     internal typealias EngineStartFn = (UnsafePointer<CChar>?) -> Int32
     internal typealias EngineSendFn = (UnsafePointer<CChar>?) -> Int32
     internal typealias EngineReadFn = (UnsafeMutablePointer<CChar>?, Int) -> Int
     internal typealias EngineStopFn = () -> Void
+    internal typealias EngineLastFaultFn = (UnsafeMutablePointer<CChar>?, Int) -> Int
 
     private static let uciReadBufferBytes = 16_385
 
@@ -40,6 +42,7 @@ final class EngineSupervisor {
     #if JCHESS_FLAVOR_SIDELOAD_FULL
     /// Resident framework handles keyed by framework name (never `dlclose`d on dyld4).
     private var loadedHandles: [String: UnsafeMutableRawPointer] = [:]
+    private var lastDynamicLoadError: String?
     #endif
     private var activeEngineId: String = ""
     private var epoch: UInt64 = 0
@@ -47,6 +50,7 @@ final class EngineSupervisor {
     private var sendFn: EngineSendFn?
     private var readFn: EngineReadFn?
     private var stopFn: EngineStopFn?
+    private var lastFaultFn: EngineLastFaultFn?
 
     var onLine: ((String) -> Void)?
     var onLifecycle: ((String) -> Void)?
@@ -133,23 +137,26 @@ final class EngineSupervisor {
         // Stop any running engine outside the state lock (never holds lock across thread join).
         stopActiveEngineOnControlQueue()
 
-        let resolved: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn)?
+        let resolved: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn, lastFault: EngineLastFaultFn?)?
         if engineId == "patricia" {
             // Static link directly into libjchess_patricia.a (zero dlopen / dlsym).
             resolved = (
                 start: { dir in jchess_uci_start(dir) },
                 send: { line in jchess_uci_send(line) },
                 read: { buf, len in jchess_uci_read(buf, len) },
-                stop: { jchess_uci_stop() }
+                stop: { jchess_uci_stop() },
+                lastFault: { buf, len in jchess_uci_last_fault(buf, len) }
             )
         } else {
             #if JCHESS_FLAVOR_SIDELOAD_FULL
+            lastDynamicLoadError = nil
             if let dyn = resolveDynamicFramework(engineId) {
                 resolved = (
                     start: { dir in dyn.start(dir) },
                     send: { line in dyn.send(line) },
                     read: { buf, len in dyn.read(buf, len) },
-                    stop: { dyn.stop() }
+                    stop: { dyn.stop() },
+                    lastFault: dyn.lastFault.map { lf in { buf, len in lf(buf, len) } }
                 )
             } else {
                 resolved = nil
@@ -161,7 +168,12 @@ final class EngineSupervisor {
 
         guard let fns = resolved else {
             let ep = nextFaultEpoch()
-            onFault?("ENGINE_FAULT|\(ep)|SpawnFailed|Engine \(engineId) is unavailable in this build")
+            #if JCHESS_FLAVOR_SIDELOAD_FULL
+            let detail = lastDynamicLoadError ?? "Engine \(engineId) is unavailable in this build"
+            #else
+            let detail = "Engine \(engineId) is unavailable in this build"
+            #endif
+            onFault?("ENGINE_FAULT|\(ep)|SpawnFailed|\(detail)")
             return false
         }
 
@@ -174,9 +186,10 @@ final class EngineSupervisor {
         start: @escaping EngineStartFn,
         send: @escaping EngineSendFn,
         read: @escaping EngineReadFn,
-        stop: @escaping EngineStopFn
+        stop: @escaping EngineStopFn,
+        lastFault: EngineLastFaultFn? = nil
     ) -> Bool {
-        let fns: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn) = (start, send, read, stop)
+        let fns: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn, lastFault: EngineLastFaultFn?) = (start, send, read, stop, lastFault)
         if DispatchQueue.getSpecific(key: Self.ctrlQueueKey) != nil {
             stopActiveEngineOnControlQueue()
             return activateEngineOnControlQueue(engineId: engineId, fns: fns)
@@ -190,14 +203,24 @@ final class EngineSupervisor {
 
     private func activateEngineOnControlQueue(
         engineId: String,
-        fns: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn)
+        fns: (start: EngineStartFn, send: EngineSendFn, read: EngineReadFn, stop: EngineStopFn, lastFault: EngineLastFaultFn?)
     ) -> Bool {
+        #if JCHESS_FLAVOR_SIDELOAD_FULL
+        let engineResPath = Bundle.main.resourceURL?.appendingPathComponent("EngineResources").path
+        let nnueDir: String
+        if let p = engineResPath, FileManager.default.fileExists(atPath: p) {
+            nnueDir = p
+        } else {
+            nnueDir = Bundle.main.resourceURL?.appendingPathComponent("assets/nnue").path ?? ""
+        }
+        #else
         let nnueDir = Bundle.main.resourceURL?.appendingPathComponent("assets/nnue").path ?? ""
+        #endif
         let startRc = nnueDir.withCString { fns.start($0) }
         guard startRc == 0 else {
             fns.stop()
             let ep = nextFaultEpoch()
-            let detail = readLastFaultDetail(engineId: engineId) ?? "jchess_uci_start returned \(startRc)"
+            let detail = readLastFaultDetail(engineId: engineId, fn: fns.lastFault) ?? "jchess_uci_start returned \(startRc)"
             onFault?("ENGINE_FAULT|\(ep)|SpawnFailed|\(detail)")
             return false
         }
@@ -210,6 +233,7 @@ final class EngineSupervisor {
         self.sendFn = fns.send
         self.readFn = fns.read
         self.stopFn = fns.stop
+        self.lastFaultFn = fns.lastFault
         self.activeEngineId = engineId
         self.epoch += 1
         let myEpoch = self.epoch
@@ -224,9 +248,10 @@ final class EngineSupervisor {
     }
 
     #if JCHESS_FLAVOR_SIDELOAD_FULL
-    private func resolveDynamicFramework(_ engineId: String) -> (start: UciStartFn, send: UciSendFn, read: UciReadFn, stop: UciStopFn)? {
+    private func resolveDynamicFramework(_ engineId: String) -> (start: UciStartFn, send: UciSendFn, read: UciReadFn, stop: UciStopFn, lastFault: UciLastFaultFn?)? {
         guard let fwName = Self.dynamicFrameworkName(for: engineId),
               let fwRoot = Bundle.main.privateFrameworksPath else {
+            lastDynamicLoadError = "Missing Frameworks directory for \(engineId)"
             return nil
         }
         let handle: UnsafeMutableRawPointer
@@ -234,8 +259,13 @@ final class EngineSupervisor {
             handle = existing
         } else {
             let dylibPath = "\(fwRoot)/\(fwName).framework/\(fwName)"
-            guard FileManager.default.fileExists(atPath: dylibPath),
-                  let opened = dlopen(dylibPath, RTLD_LOCAL | RTLD_NOW) else {
+            guard FileManager.default.fileExists(atPath: dylibPath) else {
+                lastDynamicLoadError = "Missing framework binary \(fwName).framework"
+                return nil
+            }
+            guard let opened = dlopen(dylibPath, RTLD_LOCAL | RTLD_NOW) else {
+                let err = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
+                lastDynamicLoadError = "dlopen \(fwName) failed: \(err.replacingOccurrences(of: "|", with: " "))"
                 return nil
             }
             loadedHandles[fwName] = opened
@@ -245,13 +275,16 @@ final class EngineSupervisor {
               let sendSym = dlsym(handle, "jchess_uci_send"),
               let readSym = dlsym(handle, "jchess_uci_read"),
               let stopSym = dlsym(handle, "jchess_uci_stop") else {
+            lastDynamicLoadError = "Framework \(fwName) missing required jchess_uci_* symbol"
             return nil
         }
+        let lastFaultSym = dlsym(handle, "jchess_uci_last_fault")
         return (
             start: unsafeBitCast(startSym, to: UciStartFn.self),
             send: unsafeBitCast(sendSym, to: UciSendFn.self),
             read: unsafeBitCast(readSym, to: UciReadFn.self),
-            stop: unsafeBitCast(stopSym, to: UciStopFn.self)
+            stop: unsafeBitCast(stopSym, to: UciStopFn.self),
+            lastFault: lastFaultSym.map { unsafeBitCast($0, to: UciLastFaultFn.self) }
         )
     }
     #endif
@@ -264,12 +297,27 @@ final class EngineSupervisor {
         return ep
     }
 
-    private func readLastFaultDetail(engineId: String) -> String? {
-        guard engineId == "patricia" else { return nil }
+    private func readLastFaultDetail(engineId: String, fn overrideFn: EngineLastFaultFn? = nil) -> String? {
+        let faultFn: EngineLastFaultFn?
+        if let overrideFn {
+            faultFn = overrideFn
+        } else {
+            lock.lock()
+            let curFn = self.lastFaultFn
+            lock.unlock()
+            if let curFn {
+                faultFn = curFn
+            } else if engineId == "patricia" {
+                faultFn = { buf, len in jchess_uci_last_fault(buf, len) }
+            } else {
+                faultFn = nil
+            }
+        }
+        guard let faultFn else { return nil }
         var buf = [CChar](repeating: 0, count: 256)
         let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
             guard let base = ptr.baseAddress else { return -1 }
-            return jchess_uci_last_fault(base, ptr.count)
+            return faultFn(base, ptr.count)
         }
         guard n > 0 else { return nil }
         let s = String(cString: buf).replacingOccurrences(of: "|", with: " ")
@@ -427,6 +475,7 @@ final class EngineSupervisor {
         sendFn = nil
         readFn = nil
         stopFn = nil
+        lastFaultFn = nil
         activeEngineId = ""
         activeReaderGroup = nil
         lock.unlock()

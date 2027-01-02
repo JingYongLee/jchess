@@ -43,7 +43,10 @@ pub const IOS_PATRICIA_MIN_THREADS: i64 = 1i64
 pub const IOS_PATRICIA_MAX_THREADS: i64 = 2i64
 pub const IOS_PATRICIA_MIN_HASH_MB: i64 = 8i64
 pub const IOS_PATRICIA_MAX_HASH_MB: i64 = 128i64
+pub const IOS_GPL_MAX_HASH_MB: i64 = 64i64
 pub const IOS_MEMORY_PRESSURE_HASH_MB: u32 = 16u32
+pub const IOS_LC0_PRESSURE_NN_CACHE: u32 = 20_000u32
+pub const IOS_LC0_PRESSURE_RAM_MB: u32 = 192u32
 pub const IOS_PATRICIA_MOVE_OVERHEAD_MS: u32 = 50u32
 
 /// Ordered inbound queue entry preserving emission order across control and info lines.
@@ -81,6 +84,12 @@ pub struct IosEngineRuntime {
     pub synced_hash_mb: u32 = 32u32
     pub synced_multipv: u32 = 3u32
     pub synced_skill_level: u32 = 21u32
+    pub synced_uci_elo_enabled: bool = false
+    pub synced_uci_elo: u32 = 2000u32
+    pub synced_contempt: i32 = 0i32
+    pub synced_minimal: bool = false
+    pub synced_lc0_vms: bool = false
+    pub synced_lc0_weights: str = ""
     pub patricia_startup_extras_synced: bool = false
     pub memory_pressure_hash_trimmed: bool = false
     pub review_multipv_overridden: bool = false
@@ -106,17 +115,36 @@ pub struct IosSession {
     pub build_info_locked: bool = false
 }
 
-/// Initializes a fresh iOS `BoardApp` from snapshot bytes with local Patricia enabled
-/// (no hardcoded unavailable banner or forced pause).
+priv fn is_known_ios_engine_id(id: str) -> bool {
+    id == "patricia"
+        || id == "maia2"
+        || id == "stockfish"
+        || id == "berserk"
+        || id == "plentychess"
+        || id == "lc0"
+}
+
+priv fn ios_max_hash_mb_for(engine_id: str) -> i64 {
+    if engine_id == "patricia" {
+        IOS_PATRICIA_MAX_HASH_MB
+    } else {
+        IOS_GPL_MAX_HASH_MB
+    }
+}
+
+/// Initializes a fresh iOS `BoardApp` from snapshot bytes.
+/// Empty snapshots default to MIT `"patricia"`; non-empty snapshots preserve valid Sideload
+/// local engine IDs until `jchess_ios_set_build_info` enforces fail-closed AppStoreMit vs SideloadFull.
 pub fn init_ios_board_app(snapshot: [u8]) -> ui_chess.BoardApp {
     let app = ui_chess.BoardApp.restore_snapshot(snapshot)
     app.host_supports_lc0_download = false
-    if app.active_engine_id != "patricia" && app.active_engine_id != "maia2" {
+    if snapshot.is_empty() || !is_known_ios_engine_id(app.active_engine_id) {
         app.active_engine_id = "patricia"
     }
+    let max_h = ios_max_hash_mb_for(app.active_engine_id)
     app.engine_threads = std.num.clamp(app.engine_threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
-    app.engine_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, IOS_PATRICIA_MAX_HASH_MB).to_u32()
-    app.engine_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 1i64, 21i64).to_u32()
+    app.engine_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, max_h).to_u32()
+    app.engine_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 0i64, 21i64).to_u32()
     app.engine_host_note = ""
     app
 }
@@ -307,63 +335,118 @@ priv fn is_ios_local_uci_engine(app: ui_chess.BoardApp, id: str) -> bool {
 
 priv fn build_ios_engine_config(app: ui_chess.BoardApp, rt: IosEngineRuntime) -> engine.Config {
     let threads = std.num.clamp(rt.synced_threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
+    let engine_max_hash = ios_max_hash_mb_for(rt.synced_engine_id)
     let max_hash = if rt.memory_pressure_hash_trimmed {
         IOS_MEMORY_PRESSURE_HASH_MB.to_i64()
     } else {
-        IOS_PATRICIA_MAX_HASH_MB
+        engine_max_hash
     }
     let hash_mb = std.num.clamp(rt.synced_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, max_hash).to_u32()
     let multipv = std.num.clamp(rt.synced_multipv.to_i64(), 1i64, 5i64).to_u32()
+    let weights_path = if rt.synced_engine_id == "lc0" {
+        app.lc0_weight_path.clone()
+    } else {
+        ""
+    }
     engine.Config {
         hash_mb,
         threads,
         multipv,
         mobile_profile: true,
         chess960: app.current_position().chess960,
-        lc0_verbose_move_stats: false,
-        weights_or_eval_path: "",
+        lc0_verbose_move_stats: app.lc0_verbose_move_stats,
+        weights_or_eval_path: weights_path,
         syzygy_path: "",
     }
 }
 
-/// Builds Patricia-filtered UCI option commands strictly within advertised capabilities.
-/// Never emits `UCI_LimitStrength`, `UCI_Elo`, `Skill Level` (with space), or Syzygy options.
-pub fn build_ios_patricia_sync_options(
-    threads: u32,
-    hash_mb: u32,
-    multipv: u32,
-    skill_level: u32,
+pub struct IosOptionSyncRequest {
+    pub engine_id: str = "patricia"
+    pub threads: u32 = 1u32
+    pub hash_mb: u32 = 32u32
+    pub multipv: u32 = 3u32
+    pub skill_level: u32 = 21u32
+    pub uci_elo_enabled: bool = false
+    pub uci_elo: u32 = 2000u32
+    pub contempt: i32 = 0i32
+    pub minimal: bool = false
+    pub lc0_verbose_move_stats: bool = false
+    pub lc0_weight_path: str = ""
+}
+
+priv fn has_uci_option_ci(options: [engine.UciOption], target_lower: str) -> bool {
+    for o in options {
+        if o.name.trim().lower() == target_lower {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds engine-specific UCI option commands strictly gated by live advertised `options`.
+/// Never emits `Hash`/`Skill Level` to Lc0, never emits unadvertised `Normalize`/`SoftNodes`
+/// to Berserk 14, never emits `UCI_Elo` without `UCI_LimitStrength`, and never sends `SyzygyPath`.
+pub fn build_ios_engine_sync_options(
+    req: IosOptionSyncRequest,
     options: [engine.UciOption],
 ) -> Vec<str> {
     let cmds = Vec.new<str>()
-    let t = std.num.clamp(threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
-    let h = std.num.clamp(hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, IOS_PATRICIA_MAX_HASH_MB).to_u32()
-    let m = std.num.clamp(multipv.to_i64(), 1i64, 5i64).to_u32()
+    let t = std.num.clamp(req.threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
+    let max_h = ios_max_hash_mb_for(req.engine_id)
+    let h = std.num.clamp(req.hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, max_h).to_u32()
+    let m = std.num.clamp(req.multipv.to_i64(), 1i64, 5i64).to_u32()
 
-    let has_threads = false
-    let has_hash = false
-    let has_multipv = false
-    for o in options {
-        let low = o.name.trim().lower()
-        if low == "threads" { has_threads = true }
-        else if low == "hash" { has_hash = true }
-        else if low == "multipv" { has_multipv = true }
-    }
-    if options.is_empty() || has_threads {
+    if options.is_empty() || has_uci_option_ci(options, "threads") {
         cmds.push("setoption name Threads value ${t}")
     }
-    if options.is_empty() || has_hash {
+    if req.engine_id != "lc0" && (options.is_empty() || has_uci_option_ci(options, "hash")) {
         cmds.push("setoption name Hash value ${h}")
     }
-    if options.is_empty() || has_multipv {
+    if options.is_empty() || has_uci_option_ci(options, "multipv") {
         cmds.push("setoption name MultiPV value ${m}")
     }
-    let pat_cmds = engine.build_patricia_options(
-        engine.PatriciaConfig { skill_level: std.num.clamp(skill_level.to_i64(), 1i64, 21i64).to_u32() },
-        options,
-    )
-    for c in move pat_cmds {
+
+    let extra = build_ios_engine_extra_options(req, options)
+    for c in move extra {
         cmds.push(c)
+    }
+    cmds
+}
+
+priv fn build_ios_engine_extra_options(
+    req: IosOptionSyncRequest,
+    options: [engine.UciOption],
+) -> Vec<str> {
+    let cmds = Vec.new<str>()
+    let strength = engine.strength_controls_for(options)
+    if !strength.skill_option_name.is_empty() {
+        let lo = if strength.skill_option_name == "Skill_Level" { 1i64 } else { 0i64 }
+        let hi = if strength.skill_option_name == "Skill_Level" { 21i64 } else { 20i64 }
+        let clamped_skill = std.num.clamp(req.skill_level.to_i64(), lo, hi).to_u32()
+        cmds.push("setoption name ${strength.skill_option_name} value ${clamped_skill}")
+    }
+    if strength.uci_limit_strength && strength.uci_elo {
+        let lim_val = if req.uci_elo_enabled { "true" } else { "false" }
+        cmds.push("setoption name UCI_LimitStrength value ${lim_val}")
+        if req.uci_elo_enabled {
+            let clamped_elo = std.num.clamp(req.uci_elo.to_i64(), 1320i64, 3190i64).to_u32()
+            cmds.push("setoption name UCI_Elo value ${clamped_elo}")
+        }
+    }
+    if has_uci_option_ci(options, "contempt") {
+        let clamped_cnt = std.num.clamp(req.contempt.to_i64(), -100i64, 100i64)
+        cmds.push("setoption name Contempt value ${clamped_cnt}")
+    }
+    if has_uci_option_ci(options, "minimal") {
+        let min_val = if req.minimal { "true" } else { "false" }
+        cmds.push("setoption name Minimal value ${min_val}")
+    }
+    if has_uci_option_ci(options, "verbosemovestats") {
+        let vms_val = if req.lc0_verbose_move_stats { "true" } else { "false" }
+        cmds.push("setoption name VerboseMoveStats value ${vms_val}")
+    }
+    if !req.lc0_weight_path.is_empty() && has_uci_option_ci(options, "weightsfile") {
+        cmds.push("setoption name WeightsFile value ${req.lc0_weight_path}")
     }
     if engine.build_move_overhead_option(IOS_PATRICIA_MOVE_OVERHEAD_MS, options) is .Some(mo_cmd) {
         cmds.push(mo_cmd)
@@ -382,6 +465,14 @@ priv fn build_ios_review_override_options(rt: IosEngineRuntime) -> Vec<str> {
         for c in move pat_cmds {
             opts.push(c)
         }
+    } else if rt.synced_engine_id != "patricia" {
+        let strength = engine.strength_controls_for(rt.engine_session.options.view_of())
+        if !strength.skill_option_name.is_empty() && rt.synced_skill_level < 20u32 {
+            opts.push("setoption name ${strength.skill_option_name} value 20")
+        }
+        if strength.uci_limit_strength && rt.synced_uci_elo_enabled {
+            opts.push("setoption name UCI_LimitStrength value false")
+        }
     }
     opts
 }
@@ -397,6 +488,17 @@ priv fn build_ios_review_restore_options(rt: IosEngineRuntime) -> Vec<str> {
         )
         for c in move pat_cmds {
             opts.push(c)
+        }
+    } else if rt.synced_engine_id != "patricia" {
+        let strength = engine.strength_controls_for(rt.engine_session.options.view_of())
+        if !strength.skill_option_name.is_empty() && rt.synced_skill_level < 20u32 {
+            let clamped = std.num.clamp(rt.synced_skill_level.to_i64(), 0i64, 20i64).to_u32()
+            opts.push("setoption name ${strength.skill_option_name} value ${clamped}")
+        }
+        if strength.uci_limit_strength && strength.uci_elo && rt.synced_uci_elo_enabled {
+            let clamped_elo = std.num.clamp(rt.synced_uci_elo.to_i64(), 1320i64, 3190i64).to_u32()
+            opts.push("setoption name UCI_LimitStrength value true")
+            opts.push("setoption name UCI_Elo value ${clamped_elo}")
         }
     }
     opts
@@ -578,17 +680,22 @@ priv fn handle_ios_engine_fault(
 
 priv fn handle_ios_memory_pressure(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime) -> bool {
     rt.memory_pressure_hash_trimmed = true
-    if rt.synced_hash_mb > IOS_MEMORY_PRESSURE_HASH_MB {
-        rt.synced_hash_mb = IOS_MEMORY_PRESSURE_HASH_MB
-    }
-    if app.engine_hash_mb > IOS_MEMORY_PRESSURE_HASH_MB {
-        app.engine_hash_mb = IOS_MEMORY_PRESSURE_HASH_MB
-    }
     clear_interrupted_bounded_searches(mut app, mut rt)
-    // Enforce strict UCI `stop -> bestmove -> setoption name Hash value 16 -> isready` ordering
+    // Enforce strict UCI `stop -> bestmove -> setoption ... -> isready` ordering
     // via `engine.Session.queue_options` — NEVER emits `setoption` while `State.Searching`.
     let opts = Vec.new<str>()
-    opts.push("setoption name Hash value ${IOS_MEMORY_PRESSURE_HASH_MB}")
+    if rt.synced_engine_id == "lc0" {
+        opts.push("setoption name NNCacheSize value ${IOS_LC0_PRESSURE_NN_CACHE}")
+        opts.push("setoption name RamLimitMb value ${IOS_LC0_PRESSURE_RAM_MB}")
+    } else {
+        if rt.synced_hash_mb > IOS_MEMORY_PRESSURE_HASH_MB {
+            rt.synced_hash_mb = IOS_MEMORY_PRESSURE_HASH_MB
+        }
+        if app.engine_hash_mb > IOS_MEMORY_PRESSURE_HASH_MB {
+            app.engine_hash_mb = IOS_MEMORY_PRESSURE_HASH_MB
+        }
+        opts.push("setoption name Hash value ${IOS_MEMORY_PRESSURE_HASH_MB}")
+    }
     let cmds = rt.engine_session.queue_options(move opts)
     emit_uci_cmds(mut rt, move cmds)
     rt.last_engine_gen = .None
@@ -644,20 +751,27 @@ priv fn handle_ios_uci_line(mut app: ui_chess.BoardApp, mut rt: IosEngineRuntime
         rt.restart_budget.record_healthy_progress(rt.last_tick_ns)
     }
 
-    // Queue advertised Patricia options (Skill_Level + Move_Overhead) during handshake on uciok
-    // BEFORE readyok can dispatch any queued pending search.
+    // Queue advertised engine-specific options (Skill/UCI_Elo/Contempt/Minimal/VerboseMoveStats/MoveOverhead)
+    // during handshake on uciok BEFORE readyok can dispatch any queued pending search.
     if !rt.patricia_startup_extras_synced
-        && rt.synced_engine_id == "patricia"
+        && is_ios_local_uci_engine(app, rt.synced_engine_id)
         && rt.engine_session.uciok_received
     {
         rt.patricia_startup_extras_synced = true
-        let extra = engine.build_patricia_options(
-            engine.PatriciaConfig { skill_level: std.num.clamp(rt.synced_skill_level.to_i64(), 1i64, 21i64).to_u32() },
-            rt.engine_session.options.view_of(),
-        )
-        if engine.build_move_overhead_option(IOS_PATRICIA_MOVE_OVERHEAD_MS, rt.engine_session.options.view_of()) is .Some(mo_cmd) {
-            extra.push(mo_cmd)
+        let req = IosOptionSyncRequest {
+            engine_id: rt.synced_engine_id.clone(),
+            threads: rt.synced_threads,
+            hash_mb: rt.synced_hash_mb,
+            multipv: rt.synced_multipv,
+            skill_level: rt.synced_skill_level,
+            uci_elo_enabled: rt.synced_uci_elo_enabled,
+            uci_elo: rt.synced_uci_elo,
+            contempt: rt.synced_contempt,
+            minimal: rt.synced_minimal,
+            lc0_verbose_move_stats: rt.synced_lc0_vms,
+            lc0_weight_path: rt.synced_lc0_weights.clone(),
         }
+        let extra = build_ios_engine_extra_options(req, rt.engine_session.options.view_of())
         if !extra.is_empty() {
             let extra_cmds = rt.engine_session.queue_options(move extra)
             emit_uci_cmds(mut rt, move extra_cmds)
@@ -883,13 +997,20 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
 
     if app.active_engine_id != rt.synced_engine_id {
         rt.synced_engine_id = app.active_engine_id.clone()
+        let max_h = ios_max_hash_mb_for(rt.synced_engine_id)
         app.engine_threads = std.num.clamp(app.engine_threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
-        app.engine_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, IOS_PATRICIA_MAX_HASH_MB).to_u32()
-        app.engine_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 1i64, 21i64).to_u32()
+        app.engine_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, max_h).to_u32()
+        app.engine_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 0i64, 21i64).to_u32()
         rt.synced_threads = app.engine_threads
         rt.synced_hash_mb = app.engine_hash_mb
         rt.synced_multipv = app.multipv
         rt.synced_skill_level = app.engine_skill_level
+        rt.synced_uci_elo_enabled = app.uci_elo_enabled
+        rt.synced_uci_elo = app.uci_elo
+        rt.synced_contempt = app.engine_contempt
+        rt.synced_minimal = app.engine_minimal
+        rt.synced_lc0_vms = app.lc0_verbose_move_stats
+        rt.synced_lc0_weights = app.lc0_weight_path.clone()
         rt.memory_pressure_hash_trimmed = false
         rt.patricia_startup_extras_synced = false
         rt.restart_budget.reset()
@@ -942,27 +1063,47 @@ priv fn sync_ios_engine_focus(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
         rt.dirty = true
     }
 
-    // 1. Live engine option sync filtered strictly to Patricia caps via `Session.queue_options`
+    // 1. Live engine option sync filtered strictly to advertised engine options via `Session.queue_options`
     let opts_changed = app.engine_threads != rt.synced_threads
         || app.engine_hash_mb != rt.synced_hash_mb
         || app.multipv != rt.synced_multipv
         || app.engine_skill_level != rt.synced_skill_level
+        || app.uci_elo_enabled != rt.synced_uci_elo_enabled
+        || app.uci_elo != rt.synced_uci_elo
+        || app.engine_contempt != rt.synced_contempt
+        || app.engine_minimal != rt.synced_minimal
+        || app.lc0_verbose_move_stats != rt.synced_lc0_vms
+        || app.lc0_weight_path != rt.synced_lc0_weights
     if opts_changed && is_ios_local_uci_engine(app, rt.synced_engine_id) {
+        let max_h = ios_max_hash_mb_for(rt.synced_engine_id)
         app.engine_threads = std.num.clamp(app.engine_threads.to_i64(), IOS_PATRICIA_MIN_THREADS, IOS_PATRICIA_MAX_THREADS).to_u32()
-        app.engine_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, IOS_PATRICIA_MAX_HASH_MB).to_u32()
-        app.engine_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 1i64, 21i64).to_u32()
+        app.engine_hash_mb = std.num.clamp(app.engine_hash_mb.to_i64(), IOS_PATRICIA_MIN_HASH_MB, max_h).to_u32()
+        app.engine_skill_level = std.num.clamp(app.engine_skill_level.to_i64(), 0i64, 21i64).to_u32()
         rt.synced_threads = app.engine_threads
         rt.synced_hash_mb = app.engine_hash_mb
         rt.synced_multipv = app.multipv
         rt.synced_skill_level = app.engine_skill_level
+        rt.synced_uci_elo_enabled = app.uci_elo_enabled
+        rt.synced_uci_elo = app.uci_elo
+        rt.synced_contempt = app.engine_contempt
+        rt.synced_minimal = app.engine_minimal
+        rt.synced_lc0_vms = app.lc0_verbose_move_stats
+        rt.synced_lc0_weights = app.lc0_weight_path.clone()
         rt.memory_pressure_hash_trimmed = false
-        let opt_cmds = build_ios_patricia_sync_options(
-            rt.synced_threads,
-            rt.synced_hash_mb,
-            rt.synced_multipv,
-            rt.synced_skill_level,
-            rt.engine_session.options.view_of(),
-        )
+        let req = IosOptionSyncRequest {
+            engine_id: rt.synced_engine_id.clone(),
+            threads: rt.synced_threads,
+            hash_mb: rt.synced_hash_mb,
+            multipv: rt.synced_multipv,
+            skill_level: rt.synced_skill_level,
+            uci_elo_enabled: rt.synced_uci_elo_enabled,
+            uci_elo: rt.synced_uci_elo,
+            contempt: rt.synced_contempt,
+            minimal: rt.synced_minimal,
+            lc0_verbose_move_stats: rt.synced_lc0_vms,
+            lc0_weight_path: rt.synced_lc0_weights.clone(),
+        }
+        let opt_cmds = build_ios_engine_sync_options(req, rt.engine_session.options.view_of())
         let queued = rt.engine_session.queue_options(move opt_cmds)
         if !queued.is_empty() || rt.engine_session.state is engine.State.Stopping { .. } {
             // Option barrier interrupts active/queued bounded Play AI or Retry searches;
@@ -1423,6 +1564,18 @@ priv fn apply_inbound_message(mut app: ui_chess.BoardApp, mut rt: IosEngineRunti
     }
     if trimmed == "ENGINE_PRESSURE" || trimmed.starts_with("ENGINE_PRESSURE|") {
         return handle_ios_memory_pressure(mut app, mut rt)
+    }
+    if trimmed.starts_with("ENGINE_WEIGHTS|") {
+        let rest = trimmed[15u64..trimmed.len()].clone()
+        let pipe = try { rest.find("|")? } catch { std.NotFound => return false }
+        let eid = rest[0u64..pipe].trim()
+        let wpath = rest[pipe + 1u64..rest.len()].trim()
+        if eid == "lc0" && !wpath.is_empty() {
+            let _ = app.apply_download_status("lc0", "READY|${wpath}|0|0|")
+            rt.dirty = true
+            return true
+        }
+        return false
     }
     if trimmed == "APP_BACKGROUND" {
         return handle_ios_app_background(mut app, mut rt)
@@ -1974,11 +2127,13 @@ pub fn jchess_ios_set_build_info(handle: u64, payload: [u8]) -> bool {
         let raw_flavor = if parts.len() >= 7u64 { parts[6u64].trim() } else { "" }
         let flv = if inc { raw_flavor.clone() } else { "" }
         let ts = if inc && parts.len() >= 8u64 { parts[7u64].trim() } else { "" }
-        if raw_flavor == "AppStoreMIT" {
-            s.app.ios_appstore_mit_only = true
-            if s.app.active_engine_id != "patricia" && s.app.active_engine_id != "maia2" {
-                s.app.active_engine_id = "patricia"
-            }
+        // Fail-closed flavor firewall: only explicit "SideloadFull" unlocks GPL local engines.
+        s.app.ios_appstore_mit_only = raw_flavor != "SideloadFull"
+        if s.app.ios_appstore_mit_only
+            && s.app.active_engine_id != "patricia"
+            && s.app.active_engine_id != "maia2"
+        {
+            s.app.active_engine_id = "patricia"
         }
         s.app.build_info = ui_chess.BuildInfo {
             version: ui_chess.APP_VERSION,

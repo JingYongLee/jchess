@@ -643,35 +643,39 @@ final class JChessTests: XCTestCase {
         let services = SystemServices()
         // Drain launch-time LOCALE / NET_STATUS / MAIA2_READY events first.
         _ = services.inboundRing.drain()
+        func drainExportEvents() -> [String] {
+            // NWPathMonitor delivers NET_STATUS asynchronously on its queue and may arrive after initial drain.
+            services.inboundRing.drain().filter { !$0.hasPrefix("NET_STATUS|") }
+        }
 
         // 1. COPY_PGN reports EXPORT_OK
         services.dispatch(effectLine: "COPY_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
-        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_OK|PGN copied to clipboard"])
+        XCTAssertEqual(drainExportEvents(), ["EXPORT_OK|PGN copied to clipboard"])
 
         // 2. SHARE_PGN completed -> EXPORT_OK
         services.sharePresenterForTesting = { _, _, done in done(true, nil) }
         services.dispatch(effectLine: "SHARE_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
-        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_OK|Shared PGN"])
+        XCTAssertEqual(drainExportEvents(), ["EXPORT_OK|Shared PGN"])
 
         // 3. SHARE_PGN cancelled -> EXPORT_CANCELLED
         services.sharePresenterForTesting = { _, _, done in done(false, nil) }
         services.dispatch(effectLine: "SHARE_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
-        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_CANCELLED|PGN share cancelled"])
+        XCTAssertEqual(drainExportEvents(), ["EXPORT_CANCELLED|PGN share cancelled"])
 
         // 4. SHARE_PGN error -> EXPORT_FAILED
         let shareErr = NSError(domain: "JChessTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "Disk full"])
         services.sharePresenterForTesting = { _, _, done in done(false, shareErr) }
         services.dispatch(effectLine: "SHARE_PGN|1. e4 e5 *", assetsDir: "", presenter: nil)
-        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_FAILED|PGN export failed: Disk full"])
+        XCTAssertEqual(drainExportEvents(), ["EXPORT_FAILED|PGN export failed: Disk full"])
 
         // 5. Missing presenter without test hook -> EXPORT_FAILED (never silently dropped)
         services.sharePresenterForTesting = nil
         services.dispatch(effectLine: "SAF_EXPORT_PGN|1. d4 d5 *", assetsDir: "", presenter: nil)
-        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_FAILED|Unable to present PGN share sheet"])
+        XCTAssertEqual(drainExportEvents(), ["EXPORT_FAILED|Unable to present PGN share sheet"])
 
         // 6. Malformed EXPORT_PNG payload -> EXPORT_FAILED
         services.dispatch(effectLine: "EXPORT_PNG|bad_payload", assetsDir: "", presenter: nil)
-        XCTAssertEqual(services.inboundRing.drain(), ["EXPORT_FAILED|Invalid PNG export parameters"])
+        XCTAssertEqual(drainExportEvents(), ["EXPORT_FAILED|Invalid PNG export parameters"])
     }
 
     func testBleHostIsolatesAcceptedCentralAndEnforcesMtuLimit() {

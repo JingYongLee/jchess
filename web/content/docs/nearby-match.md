@@ -8,8 +8,9 @@ weight = 90
 
 ## Supported platforms
 
-- **Android** and **Linux** (Linux requires the optional `jchess-ble-bridge` BlueZ helper).
-- **Windows, iOS, and macOS** Bluetooth Nearby Match is not currently supported.
+- **Android**, **iOS**, and **Linux** (Linux uses the bundled `bin/jchess-ble-bridge` BlueZ helper).
+- **macOS (Stage A helper):** `jchess-macos-arm64.tar.gz` now bundles the Swift CoreBluetooth helper `bin/jchess-ble-bridge` with embedded `NSBluetoothAlwaysUsageDescription`; unsigned tarball TCC Bluetooth attribution requires real-Mac verification (Stage B signed `JChess.app` bundle planned for production macOS distribution).
+- **Windows:** Bluetooth Nearby Match is deferred out of v2 and displays an honest unsupported state.
 
 ## Hosting or joining a match
 

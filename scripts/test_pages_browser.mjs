@@ -509,6 +509,26 @@ async function runCdpChecks(chromiumBin, baseUrl, requests, hasRealDocs) {
       throw new Error(`Expected YIQ (0.08) modal diff stats, got: ${dlgCheck.diffStats}`);
     }
 
+    // Close modal & switch to #platforms tab to verify windows-desktop group & card render cleanly
+    const winPlatCheck = await evalJs(`(async () => {
+      const dlg = document.getElementById('diff-dialog');
+      if (dlg && dlg.open) {
+        dlg.close();
+      }
+      const tab = document.querySelector('.tab[data-section="platforms"]');
+      if (!tab) return { error: 'no platforms tab' };
+      tab.click();
+      await new Promise(r => setTimeout(r, 250));
+      const text = (document.getElementById('main-content') || document.body).textContent || '';
+      const hasWindows = text.toLowerCase().includes('windows-desktop') || text.includes('Windows Smoke');
+      const cards = document.querySelectorAll('.item-card').length;
+      return { hasWindows, cards };
+    })()`);
+    if (winPlatCheck.error) throw new Error(winPlatCheck.error);
+    if (!winPlatCheck.hasWindows || winPlatCheck.cards < 1) {
+      throw new Error(`Expected windows-desktop platform golden on #platforms tab, got ${JSON.stringify(winPlatCheck)}`);
+    }
+
     if (hasRealDocs) {
       const docRoutes = [
         "/jchess/docs/index.html",

@@ -52,6 +52,7 @@ pub struct SessionSnapshot {
     pub uci_elo: u32 = 2000u32
     pub maia_elo: u32 = 1500u32
     pub maia_elo_oppo: u32 = 1500u32
+    pub maia_blitz: bool = false
     pub allow_lc0_cpu_fallback: bool = false
     pub game_tabs: Vec<GameTabSnapshot> = Vec.new<GameTabSnapshot>()
     pub active_game_tab: u64 = 0u64
@@ -312,7 +313,7 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
     let _ = db.exec_params("INSERT OR REPLACE INTO session_state (id, pgn, cursor_node, board_theme, piece_theme, flipped, engine_id, multipv, aids_enabled) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
     insert_pref(mut db, "sound_enabled", if snap.sound_enabled { "1" } else { "0" })?
     insert_pref(mut db, "player_handle", snap.player_handle)?
-    let extra_prefs: [(str, str); 26] = [
+    let extra_prefs: [(str, str); 27] = [
         ("cloud_eval_enabled", if snap.cloud_eval_enabled { "1" } else { "0" }),
         ("show_threat", if snap.show_threat { "1" } else { "0" }),
         ("surface_mode", snap.surface_mode.clone()),
@@ -338,10 +339,11 @@ pub fn save_session(path: str, snap: SessionSnapshot) needs { std.sys.Fs } fails
         ("uci_elo", "${snap.uci_elo}"),
         ("maia_elo", "${snap.maia_elo}"),
         ("maia_elo_oppo", "${snap.maia_elo_oppo}"),
+        ("maia_blitz", if snap.maia_blitz { "1" } else { "0" }),
         ("allow_lc0_cpu_fallback", if snap.allow_lc0_cpu_fallback { "1" } else { "0" }),
     ]
     let ep = 0u64
-    while ep < 26u64 {
+    while ep < 27u64 {
         let (ek, ev) = extra_prefs[ep]
         insert_pref(mut db, ek, ev)?
         ep = ep + 1u64
@@ -431,6 +433,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
     let uci_elo: u32 = 2000u32
     let maia_elo: u32 = 1500u32
     let maia_elo_oppo: u32 = 1500u32
+    let maia_blitz = false
     let allow_lc0_cpu_fallback = false
     let game_tabs_count: u64 = 0u64
     let active_game_tab: u64 = 0u64
@@ -506,6 +509,8 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
             maia_elo = parse_u64_clamped(pv, 1500u64, 1100u64, 1900u64).to_u32()
         } else if pk == "maia_elo_oppo" {
             maia_elo_oppo = parse_u64_clamped(pv, 1500u64, 1100u64, 1900u64).to_u32()
+        } else if pk == "maia_blitz" {
+            maia_blitz = pv == "1"
         } else if pk == "allow_lc0_cpu_fallback" {
             allow_lc0_cpu_fallback = pv == "1"
         } else if pk == "game_tabs_count" {
@@ -591,6 +596,7 @@ pub fn load_session(path: str) -> Option<SessionSnapshot> needs { std.sys.Fs } f
         uci_elo,
         maia_elo,
         maia_elo_oppo,
+        maia_blitz,
         allow_lc0_cpu_fallback,
         game_tabs,
         active_game_tab: clamped_active_tab,

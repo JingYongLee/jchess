@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import http.server
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -30,6 +31,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import wave
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1200,7 +1202,7 @@ def cmd_clip_copy(text: str) -> bool:
     )
     for cmd in candidates:
         if shutil.which(cmd[0]):
-            res = subprocess.run(cmd, input=text, text=True, check=False)
+            res = subprocess.run(cmd, input=text, text=True, check=False, creationflags=_win_no_window_flags())
             if res.returncode == 0:
                 return True
     return False
@@ -1244,6 +1246,172 @@ WEIGHT_SPECS: dict[str, tuple[str, str, int, str]] = {
         "bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406",
     ),
 }
+
+# Pinned CPython 3.12 win_amd64 Maia-2 wheels — kept in sync with native/windows_python.json
+WINDOWS_MAIA2_WHEELS: tuple[tuple[str, str, int, str], ...] = (
+    (
+        "numpy-2.6.0-cp312-cp312-win_amd64.whl",
+        "https://files.pythonhosted.org/packages/ae/11/23aa5d640f133b5927b5a013c2b1f05952e12b9ecd35ddc10026864119c9/numpy-2.6.0-cp312-cp312-win_amd64.whl",
+        14_049_458,
+        "ab5d5c7f89194f1d0dc7c3595ec2394e47e3ff2633d954393bf2a2de84e209e4",
+    ),
+    (
+        "onnxruntime-1.32.0-cp312-cp312-win_amd64.whl",
+        "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl",
+        16_698_767,
+        "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40",
+    ),
+)
+
+
+def _maia2_site_packages_dir() -> Path:
+    return _data_dir() / "python" / "site-packages"
+
+
+def _attach_local_site_packages() -> None:
+    """Prepends JChess-provisioned Windows site-packages to sys.path when present."""
+    sp = _maia2_site_packages_dir()
+    if not sp.is_dir():
+        return
+    sp_str = str(sp)
+    if sp_str not in sys.path:
+        sys.path.insert(0, sp_str)
+    if sys.platform == "win32":
+        add_dll_dir = getattr(os, "add_dll_directory", None)
+        if callable(add_dll_dir):
+            for extra in (sp / "numpy.libs", sp / "onnxruntime" / "capi"):
+                if extra.is_dir():
+                    try:
+                        add_dll_dir(str(extra))
+                    except OSError:
+                        pass
+
+
+def _safe_extract_wheel(wheel_path: Path, dest_dir: Path, *, max_total_bytes: int = 256 * 1024 * 1024) -> None:
+    """Safely extracts a wheel ZIP using per-member validation (no extractall, no traversal/symlinks)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    total_written = 0
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename
+            if not raw_name or raw_name.startswith(("/", "\\")):
+                raise RuntimeError(f"Unsafe absolute wheel entry: {raw_name!r}")
+            norm_name = raw_name.replace("\\", "/")
+            parts = [p for p in norm_name.split("/") if p]
+            if not parts:
+                continue
+            if ":" in parts[0] or any(p in (".", "..") for p in parts):
+                raise RuntimeError(f"Unsafe traversal wheel entry: {raw_name!r}")
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise RuntimeError(f"Refusing symlink wheel entry: {raw_name!r}")
+            target = (dest_resolved.joinpath(*parts)).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise RuntimeError(f"Wheel entry escapes destination: {raw_name!r}") from exc
+            if info.is_dir() or raw_name.endswith(("/", "\\")):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = target.parent / f".{target.name}.{os.getpid()}.tmp"
+            try:
+                with zf.open(info, "r") as src, open(tmp_out, "wb") as dst:
+                    while chunk := src.read(65536):
+                        total_written += len(chunk)
+                        if total_written > max_total_bytes:
+                            raise RuntimeError("Wheel extraction exceeds maximum allowed size")
+                        dst.write(chunk)
+                _replace_with_retry(tmp_out, target)
+            except Exception:
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink()
+                    except OSError:
+                        pass
+                raise
+
+
+def _has_maia2_python_deps() -> bool:
+    _attach_local_site_packages()
+    return importlib.util.find_spec("numpy") is not None and importlib.util.find_spec("onnxruntime") is not None
+
+
+def provision_windows_maia2_deps(
+    *,
+    wheels: tuple[tuple[str, str, int, str], ...] = WINDOWS_MAIA2_WHEELS,
+    dest_dir: Path | None = None,
+    allow_loopback_http: bool = False,
+    cancel_flag: Path | None = None,
+    progress_cb: Any = None,
+) -> Path:
+    """Downloads, SHA-256-verifies, and safely extracts pinned Windows Maia-2 wheels."""
+    sp = dest_dir if dest_dir is not None else _maia2_site_packages_dir()
+    sp.mkdir(parents=True, exist_ok=True)
+    wheel_cache = _downloads_dir() / "wheels"
+    wheel_cache.mkdir(parents=True, exist_ok=True)
+    total_all = sum(w[2] for w in wheels)
+    done_before = 0
+    for filename, url, est_size, expected_sha in wheels:
+        parsed = urllib.parse.urlparse(url)
+        is_loopback = allow_loopback_http and parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+        if parsed.scheme != "https" and not is_loopback:
+            raise RuntimeError(f"Refusing non-HTTPS wheel URL: {url}")
+        tmp_whl = wheel_cache / f"{filename}.{os.getpid()}.tmp"
+        max_bytes = max(est_size * 2, 64 * 1024 * 1024)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                downloaded = 0
+                hasher = hashlib.sha256()
+                t_start = time.monotonic()
+                t_last = t_start
+                with open(tmp_whl, "wb") as out:
+                    while True:
+                        if cancel_flag is not None and cancel_flag.exists():
+                            raise RuntimeError("CANCELLED")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > max_bytes:
+                            raise RuntimeError(f"Wheel {filename} exceeds maximum allowed size")
+                        out.write(chunk)
+                        hasher.update(chunk)
+                        now = time.monotonic()
+                        if progress_cb is not None and now - t_last >= 0.12:
+                            dt = max(0.001, now - t_start)
+                            progress_cb(done_before + downloaded, max(total_all, done_before + downloaded), int(downloaded / dt))
+                            t_last = now
+                actual_sha = hasher.hexdigest()
+                if actual_sha.lower() != expected_sha.lower():
+                    raise RuntimeError(f"Wheel {filename} SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})")
+            _safe_extract_wheel(tmp_whl, sp)
+            done_before += max(est_size, downloaded)
+        finally:
+            if tmp_whl.exists():
+                try:
+                    tmp_whl.unlink()
+                except OSError:
+                    pass
+    marker = sp / ".maia2_deps_ready"
+    marker.write_text("numpy-2.6.0\nonnxruntime-1.32.0\n", encoding="utf-8")
+    _attach_local_site_packages()
+    return sp
+
+
+def cmd_provision_maia2_deps() -> str:
+    if _has_maia2_python_deps():
+        return "MAIA2_DEPS_READY"
+    if sys.platform != "win32" or sys.version_info[:2] != (3, 12):
+        return "MAIA2_DEPS_UNSUPPORTED|On-demand wheel provisioning targets bundled Windows Python 3.12"
+    try:
+        provision_windows_maia2_deps()
+        return "MAIA2_DEPS_READY"
+    except Exception as exc:
+        reason = str(exc).replace("|", " ").replace("\n", " ").strip()[:100]
+        return f"MAIA2_DEPS_ERR|{reason or 'Failed to provision Maia-2 runtime wheels'}"
 
 
 def _data_dir() -> Path:
@@ -1403,6 +1571,16 @@ def cmd_download_worker(dl_id: str) -> None:
             if actual_sha.lower() != expected_sha.lower():
                 raise RuntimeError(f"SHA-256 mismatch ({actual_sha[:12]} != {expected_sha[:12]})")
             _replace_with_retry(tmp, target)
+            if dl_id == "maia2" and sys.platform == "win32" and sys.version_info[:2] == (3, 12) and not _has_maia2_python_deps():
+                def _on_wheel_prog(cur_b: int, tot_b: int, bps: int) -> None:
+                    _write_dl_status(dl_id, f"DOWNLOADING|{downloaded + cur_b}|{total + tot_b}|{bps}|")
+                try:
+                    provision_windows_maia2_deps(cancel_flag=cancel_flag, progress_cb=_on_wheel_prog)
+                except RuntimeError as wexc:
+                    if str(wexc) == "CANCELLED":
+                        _write_dl_status(dl_id, "CANCELLED|0|0|0|")
+                        return
+                    raise
             _write_dl_status(dl_id, f"READY|{target}|{downloaded}|0|")
     except Exception as exc:
         if tmp.exists():
@@ -1608,14 +1786,18 @@ def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
 
 def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str, mode: str = "rapid") -> str:
     """Runs Maia-2 ONNX human-move prediction on CPUExecutionProvider from a 1152-bit 18x8x8 tensor."""
+    _attach_local_site_packages()
+    norm_mode = mode.strip().lower()
+    if norm_mode not in ("rapid", "blitz"):
+        return f"MAIA2_ERROR|unsupported Maia-2 mode '{norm_mode}'"
     spec = WEIGHT_SPECS.get("maia2")
     if spec is None:
         return "MAIA2_ERROR|missing weight spec"
     target = _weights_dir() / spec[0]
-    if mode == "blitz":
+    if norm_mode == "blitz":
         blitz_target = _weights_dir() / "maia2_blitz.onnx"
         if not blitz_target.exists() or blitz_target.stat().st_size == 0:
-            return "MAIA2_ERROR|Maia-2 Blitz weights not installed"
+            return "MAIA2_ERROR|Maia-2 Blitz ONNX weights not published yet (Rapid only)"
         target = blitz_target
     if not target.exists() or target.stat().st_size == 0:
         return "MAIA2_UNAVAILABLE"
@@ -1739,6 +1921,110 @@ def _windows_total_ram_mb() -> int | None:
     return None
 
 
+def _dxgi_vram_mb_from_adapters(adapters: list[tuple[int, int, int, str]]) -> int:
+    """Selects max dedicated GPU VRAM in MiB from DXGI adapter records `(flags, dedicated_bytes, shared_bytes, desc)`.
+
+    Skips software/WARP adapters (`flags & 2`, Microsoft Basic Render Driver) and ignores
+    `shared_bytes` so integrated GPUs without dedicated VRAM do not trigger Lc0 GPU mode.
+    """
+    best_mb = 0
+    for flags, dedicated_bytes, _shared_bytes, desc in adapters:
+        if flags & 2:
+            continue
+        if "microsoft basic render driver" in desc.strip().lower():
+            continue
+        if dedicated_bytes > 0:
+            best_mb = max(best_mb, dedicated_bytes // (1024 * 1024))
+    return best_mb
+
+
+def _windows_dxgi_vram_mb() -> int:
+    """Probes dedicated GPU VRAM in MiB on Windows via stdlib ctypes DXGI 1.1 (no subprocess/WMI)."""
+    if sys.platform != "win32":
+        return 0
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    win_func_cls = getattr(ctypes, "WINFUNCTYPE", None)
+    if win_dll_cls is None or win_func_cls is None:
+        return 0
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+    class DXGI_ADAPTER_DESC1(ctypes.Structure):
+        _fields_ = [
+            ("Description", ctypes.c_uint16 * 128),
+            ("VendorId", ctypes.c_uint32),
+            ("DeviceId", ctypes.c_uint32),
+            ("SubSysId", ctypes.c_uint32),
+            ("Revision", ctypes.c_uint32),
+            ("DedicatedVideoMemory", ctypes.c_size_t),
+            ("DedicatedSystemMemory", ctypes.c_size_t),
+            ("SharedSystemMemory", ctypes.c_size_t),
+            ("AdapterLuid", LUID),
+            ("Flags", ctypes.c_uint32),
+        ]
+
+    dxgi_error_not_found = 0x887A0002
+    iid_factory1 = GUID(
+        0x770AAE78,
+        0xF26F,
+        0x4DBA,
+        (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
+    )
+    factory = ctypes.c_void_p()
+    records: list[tuple[int, int, int, str]] = []
+    try:
+        dxgi = win_dll_cls("dxgi", use_last_error=True)
+        create_factory = dxgi.CreateDXGIFactory1
+        create_factory.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        create_factory.restype = ctypes.c_long
+        hr = int(create_factory(ctypes.byref(iid_factory1), ctypes.byref(factory)))
+        if hr != 0 or not factory.value:
+            return 0
+        factory_vtbl = ctypes.cast(factory, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        enum_adapters1 = win_func_cls(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)
+        )(factory_vtbl[12])
+        release_factory = win_func_cls(ctypes.c_ulong, ctypes.c_void_p)(factory_vtbl[2])
+        try:
+            for idx in range(32):
+                adapter = ctypes.c_void_p()
+                ahr = int(enum_adapters1(factory, idx, ctypes.byref(adapter)))
+                if (ahr & 0xFFFFFFFF) == dxgi_error_not_found or ahr != 0 or not adapter.value:
+                    break
+                adapter_vtbl = ctypes.cast(adapter, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                get_desc1 = win_func_cls(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1)
+                )(adapter_vtbl[10])
+                release_adapter = win_func_cls(ctypes.c_ulong, ctypes.c_void_p)(adapter_vtbl[2])
+                try:
+                    desc = DXGI_ADAPTER_DESC1()
+                    if int(get_desc1(adapter, ctypes.byref(desc))) == 0:
+                        raw_units = bytes(desc.Description)
+                        desc_str = raw_units.decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
+                        records.append((
+                            int(desc.Flags),
+                            int(desc.DedicatedVideoMemory),
+                            int(desc.SharedSystemMemory),
+                            desc_str,
+                        ))
+                finally:
+                    release_adapter(adapter)
+        finally:
+            release_factory(factory)
+    except Exception:
+        return 0
+    return _dxgi_vram_mb_from_adapters(records)
+
+
 def cmd_sys_caps() -> str:
     cpus = max(1, int(os.cpu_count() or 4))
     ram_mb = 8192
@@ -1764,6 +2050,8 @@ def cmd_sys_caps() -> str:
                 ram_mb = max(512, int(res.stdout.strip()) // (1024 * 1024))
 
     vram_mb = 0
+    if sys.platform == "win32":
+        vram_mb = _windows_dxgi_vram_mb()
     drm = Path("/sys/class/drm")
     if drm.exists():
         try:
@@ -1803,6 +2091,7 @@ def cmd_sys_caps() -> str:
 
 def main(argv: list[str]) -> int:
     _ensure_win32_utf8_stdio()
+    _attach_local_site_packages()
     if len(argv) < 2:
         return 1
     cmd = argv[1]
@@ -1869,6 +2158,8 @@ def main(argv: list[str]) -> int:
         cmd_download_worker(argv[2])
     elif cmd == "sys_caps":
         sys.stdout.write(cmd_sys_caps())
+    elif cmd == "provision_maia2_deps":
+        sys.stdout.write(cmd_provision_maia2_deps())
     elif cmd == "maia2_infer_bits" and len(argv) >= 5:
         maia_mode = argv[5] if len(argv) >= 6 else "rapid"
         sys.stdout.write(cmd_maia2_infer_bits(argv[2], argv[3], argv[4], maia_mode))
