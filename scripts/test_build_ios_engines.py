@@ -639,6 +639,7 @@ class BuildIosEnginesTests(unittest.TestCase):
             (sf / "ucioption.cpp").write_text("void a() { std::exit(EXIT_FAILURE); }\n", encoding="utf-8")
             (sf / "misc.cpp").write_text("void m() { exit(EXIT_FAILURE); }\n", encoding="utf-8")
             (sf / "memory.cpp").write_text("void f() { exit(EXIT_FAILURE); exit(EXIT_FAILURE); }\n", encoding="utf-8")
+            (sf / "benchmark.cpp").write_text("int b() { int list = 0; exit(EXIT_FAILURE); return list; }\n", encoding="utf-8")
             (sf / "numa.h").write_text(
                 ("std::exit(EXIT_FAILURE);\n" * 9) + "abort();\n",
                 encoding="utf-8",

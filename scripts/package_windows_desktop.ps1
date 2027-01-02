@@ -445,10 +445,13 @@ Known Limitations
       throw "FAIL: expected Inno Setup installer not found at $InstallerPath"
     }
     if ($SigningMode -ne "none") {
-      & (Join-Path $RepoRoot "scripts\sign_windows_desktop.ps1") -Path $InstallerPath -Mode $SigningMode -ExternalCommand $ExternalSignCommand
-      if ($LASTEXITCODE -ne 0) {
-        throw "FAIL: sign_windows_desktop.ps1 failed on installer $InstallerPath"
+      # ISCC already signed the setup binary and embedded uninstaller via /Sjchesssign=...;
+      # verify the final Authenticode signature here without double-signing.
+      $instSig = Get-AuthenticodeSignature -FilePath $InstallerPath
+      if ($instSig.Status -ne "Valid") {
+        throw "FAIL: ISCC-signed installer $InstallerPath Authenticode signature invalid: $($instSig.Status) ($($instSig.StatusMessage))"
       }
+      Write-Host "OK: verified ISCC-signed Authenticode signature on $InstallerPath ($($instSig.SignerCertificate.Subject))"
     }
     Assert-ValidWindowsInstallerPe -ExePath $InstallerPath -ExpectedVersion $AppVersion
     $instHash = (Get-FileHash -Algorithm SHA256 -Path $InstallerPath).Hash.ToLowerInvariant()

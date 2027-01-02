@@ -87,19 +87,59 @@ otool -L "$BLE_BIN" | grep -q 'CoreBluetooth.framework'
 otool -L "$BLE_BIN" | grep -q 'Foundation.framework'
 codesign --verify --strict "$BLE_BIN"
 python3 - "$BLE_BIN" <<'PY'
-import subprocess, sys
-res = subprocess.run(
+import select, subprocess, sys, time
+
+proc = subprocess.Popen(
     [sys.argv[1]],
-    input=b"CHECK_PREFLIGHT\nSTOP\n",
-    capture_output=True,
-    timeout=10,
-    check=False,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
 )
-out = res.stdout.decode("utf-8", errors="replace")
-if res.returncode != 0 or not any(ln.startswith("BLE_PREFLIGHT|") for ln in out.splitlines()):
-    sys.stderr.write(f"FAIL: macOS BLE bridge smoke failed (rc={res.returncode}, stdout={out!r})\n")
+assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+proc.stdin.write(b"CHECK_PREFLIGHT\n")
+proc.stdin.flush()
+
+lines = []
+deadline = time.monotonic() + 8.0
+got_preflight = False
+while time.monotonic() < deadline:
+    remaining = max(0.05, deadline - time.monotonic())
+    ready, _, _ = select.select([proc.stdout], [], [], remaining)
+    if not ready:
+        if proc.poll() is not None:
+            break
+        continue
+    raw = proc.stdout.readline()
+    if not raw:
+        break
+    line = raw.decode("utf-8", errors="replace").strip()
+    if line:
+        lines.append(line)
+        if line.startswith("BLE_PREFLIGHT|"):
+            got_preflight = True
+            break
+
+try:
+    proc.stdin.write(b"STOP\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+except BrokenPipeError:
+    pass
+
+try:
+    rc = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    rc = -1
+
+err = proc.stderr.read().decode("utf-8", errors="replace")
+if rc != 0 or not got_preflight:
+    sys.stderr.write(
+        f"FAIL: macOS BLE bridge smoke failed (rc={rc}, lines={lines!r}, stderr={err!r})\n"
+    )
     sys.exit(1)
-print("OK: macOS BLE bridge smoke ->", out.strip().splitlines()[0])
+print("OK: macOS BLE bridge smoke ->", next(ln for ln in lines if ln.startswith("BLE_PREFLIGHT|")))
 PY
 
 SMOKE_PNG="$VERIFY_DIR/smoke.png"

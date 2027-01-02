@@ -361,7 +361,13 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
               hostCore.isAcceptedSubscribed else {
             return
         }
+        let maxLen = target.maximumUpdateValueLength
         while let next = hostCore.peekNextNotify() {
+            if maxLen > 0 && next.count > maxLen {
+                hostCore.popNextNotify()
+                emit("BLE_STATUS|Payload exceeds Bluetooth MTU (\(next.count) > \(maxLen))")
+                continue
+            }
             if pm.updateValue(next, for: rxTx, onSubscribedCentrals: [target]) {
                 hostCore.popNextNotify()
             } else {
@@ -490,16 +496,24 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard connectedPeripheral?.identifier == peripheral.identifier else { return }
         let desc = error?.localizedDescription ?? "unknown error"
-        emit("BLE_STATUS|Connect failed: \(desc)")
+        challengeFallbackItem?.cancel()
+        challengeFallbackItem = nil
         connectedPeripheral = nil
+        remoteRxTxChar = nil
+        remoteChallengeChar = nil
+        guestCore.reset()
+        emit("BLE_STATUS|Connect failed: \(desc)")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard connectedPeripheral?.identifier == peripheral.identifier else { return }
         let reason = (central.state == .poweredOff) ? "bt_off" : "gatt_disc"
+        challengeFallbackItem?.cancel()
+        challengeFallbackItem = nil
         connectedPeripheral = nil
         remoteRxTxChar = nil
         remoteChallengeChar = nil
+        guestCore.reset()
         emit("BLE_LINK_LOST|\(reason)")
     }
 

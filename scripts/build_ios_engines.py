@@ -1121,6 +1121,7 @@ def patch_stockfish_sources_for_ios(src_dir: Path) -> int:
         ("ucioption.cpp", 'jchess_stockfish_record_fault("stockfish_duplicate_option"); return;', 1),
         ("misc.cpp", 'jchess_stockfish_record_fault("stockfish_log_open_failed"); return;', 1),
         ("memory.cpp", "return;", 2),
+        ("benchmark.cpp", 'jchess_stockfish_record_fault("stockfish_benchmark_open_failed"); return list;', 1),
     ):
         patched += _replace_exact(
             src_dir / rel,
@@ -1182,7 +1183,7 @@ def verify_stockfish_no_exit_calls(src_dir: Path) -> None:
             "syzygy/*.cpp",
         )
         for p in src_dir.glob(pat)
-        if p.is_file() and p.name not in ("main.cpp", "benchmark.cpp")
+        if p.is_file() and p.name != "main.cpp"
     )
     _scan_no_exit_or_abort(src_dir, files, "Stockfish")
 
@@ -1554,12 +1555,13 @@ def patch_lc0_sources_for_ios(src_root: Path) -> int:
     """Patch staged Lc0 0.32.1 sources for iOS Eigen-only dynamic framework embedding."""
     patched = 0
 
-    # 1. meson.build: add static_library('jchess_lc0_core', ...)
+    # 1. meson.build: add static_library('jchess_lc0_core', files + common_files, ...)
+    #    Note: `files` holds src/engine.cc, search/classic/*, and Eigen blas_files (never src/main.cc).
     meson_path = src_root / "meson.build"
     patched += _replace_exact(
         meson_path,
         r"(if get_option\('lc0'\)\s*\r?\n\s*files \+= common_files\s*\r?\n\s*executable\('lc0',[^\)]+\)\s*\r?\nendif)",
-        r"\1\n\nstatic_library('jchess_lc0_core', common_files, include_directories: includes, dependencies: deps)",
+        r"\1\n\nstatic_library('jchess_lc0_core', files + common_files, include_directories: includes, dependencies: deps)",
         regex_repl=True,
     )
 
@@ -1570,11 +1572,16 @@ def patch_lc0_sources_for_ios(src_root: Path) -> int:
         "#if defined(__APPLE__) && !defined(JCHESS_IOS_NO_ACCELERATE)",
     )
 
-    # 3. src/search/classic/search.h: strip worker abort() -> fault record + return
+    # 3. src/search/classic/search.h: declare fault hook at file scope & replace worker abort()
+    search_h = src_root / "src/search/classic/search.h"
+    search_raw = search_h.read_text(encoding="utf-8")
+    search_decl = 'extern "C" void jchess_lc0_record_fault(const char*);\n'
+    if search_decl not in search_raw:
+        search_h.write_text(search_decl + search_raw, encoding="utf-8")
     patched += _replace_exact(
-        src_root / "src/search/classic/search.h",
+        search_h,
         r"\babort\s*\(\s*\)\s*;",
-        'extern "C" void jchess_lc0_record_fault(const char*); jchess_lc0_record_fault(e.what()); return;',
+        "::jchess_lc0_record_fault(e.what()); return;",
     )
 
     return patched
@@ -1664,7 +1671,7 @@ def build_stockfish_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
         p
         for pat in ("*.cpp", "nnue/*.cpp", "nnue/features/*.cpp", "syzygy/*.cpp")
         for p in patched_src.glob(pat)
-        if p.is_file() and p.name not in ("main.cpp", "benchmark.cpp")
+        if p.is_file() and p.name != "main.cpp"
     )
 
     slice_dylibs: list[tuple[str, Path]] = []
@@ -1688,8 +1695,8 @@ def build_stockfish_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
             "-DUSE_NEON=8",
             "-DUSE_POPCNT",
             "-DNNUE_EMBEDDING_OFF",
-            f'-DGIT_SHA="{pins["commit"][:8]}"',
-            '-DGIT_DATE="20260905"',
+            f"-DGIT_SHA={pins['commit'][:8]}",
+            "-DGIT_DATE=20260905",
             "-target",
             target_triple,
             "-isysroot",
@@ -2145,6 +2152,7 @@ def build_lc0_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
                 "--wrap-mode=nodownload",
                 "-Ddefault_library=static",
                 "-Dlc0=false",
+                "-Ddag_classic=false",
                 "-Dnative_arch=false",
                 "-Dblas=true",
                 "-Dopenblas=false",
@@ -2168,7 +2176,7 @@ def build_lc0_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
             encoding="utf-8",
         )
         subprocess.run(
-            ["ninja", "-C", str(build_dir), f"-j{min(os.cpu_count() or 2, 4)}", "libjchess_lc0_core.a"],
+            ["ninja", "-C", str(build_dir), f"-j{min(os.cpu_count() or 2, 4)}"],
             check=True,
             env=env,
         )
@@ -2177,6 +2185,8 @@ def build_lc0_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
             raise RuntimeError(f"Expected Meson target {core_lib} not produced")
 
         abseil_libs = sorted(build_dir.glob("subprojects/abseil-cpp-*/lib*.a"))
+        if not abseil_libs:
+            raise RuntimeError(f"Expected Meson Abseil static libraries under {build_dir}/subprojects/abseil-cpp-*/")
         bridge_obj = work / "lc0_ios_bridge.o"
         subprocess.run(
             [
