@@ -537,7 +537,8 @@ def verify_ipa_flavor_compliance(ipa_path: Path, flavor: str, link_map: Path | N
     elif flavor == "sideload_full":
         fw_re = re.compile(r"^Payload/[^/]+\.app/Frameworks/([^/]+\.framework)(?:/|$)")
         embedded_frameworks = sorted({m.group(1) for n in names if (m := fw_re.match(n)) is not None})
-        unexpected = [fw for fw in embedded_frameworks if fw not in SIDELOAD_FULL_FRAMEWORKS]
+        allowed_sideload_frameworks = frozenset(SIDELOAD_FULL_FRAMEWORKS) | APPSTORE_MIT_ALLOWED_FRAMEWORKS
+        unexpected = [fw for fw in embedded_frameworks if fw not in allowed_sideload_frameworks]
         if unexpected:
             raise RuntimeError(
                 f"SideloadFull IPA {ipa_path.name} embeds unexpected framework(s): {unexpected}"
