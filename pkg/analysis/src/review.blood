@@ -357,7 +357,7 @@ priv fn lichess_window_volatility(root_and_wcs: [f64], move_idx: u64, total_plie
     }
     let win_sz = std.num.clamp((total_plies / 10u64).to_i64(), 2i64, 8i64).to_u64()
     let eff_win = std.num.min(win_sz, n)
-    let start = if move_idx + 1u64 < eff_win { 0u64 } else { move_idx + 1u64 - eff_win }
+    let start = if move_idx + 2u64 < eff_win { 0u64 } else { move_idx + 2u64 - eff_win }
     let end = std.num.min(start + eff_win, n)
     let cnt = (end - start).to_f64()
     if cnt < 2.0 {
@@ -413,15 +413,21 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
     let uncertain_count = 0u32
     let wdl_backed_count = 0u32
 
-    // Precompute White-perspective expected-points series starting with root eval (index 0)
+    // Precompute White-perspective human winning-chance series starting with root eval (index 0).
+    // Uses human-calibrated `winning_chance` (never raw Stockfish self-play WDL), and carries forward
+    // the previous known value across unanalyzed plies to avoid synthetic 50.0 volatility spikes.
     let root_and_wcs = Vec.with_capacity<f64>(moves.len() + 1u64)
-    if !moves.is_empty() {
-        root_and_wcs.push(expected_points_pct(moves[0u64].best_score, moves[0u64].best_wdl, chess.Side.White))
+    let last_white_wc = if !moves.is_empty() && (moves[0u64].eval_known || moves[0u64].is_checkmate) {
+        winning_chance(moves[0u64].best_score, chess.Side.White)
     } else {
-        root_and_wcs.push(50.0)
+        50.0
     }
+    root_and_wcs.push(last_white_wc)
     for m0 in moves {
-        root_and_wcs.push(expected_points_pct(m0.played_score, m0.played_wdl, chess.Side.White))
+        if m0.eval_known || m0.is_checkmate {
+            last_white_wc = winning_chance(m0.played_score, chess.Side.White)
+        }
+        root_and_wcs.push(last_white_wc)
     }
 
     let prev_opp_was_error = false
@@ -448,8 +454,8 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         if m.best_wdl.is_some() && m.played_wdl.is_some() {
             wdl_backed_count = wdl_backed_count + 1u32
         }
-        let wc_best = expected_points_pct(m.best_score, m.best_wdl, m.mover)
-        let wc_played = expected_points_pct(m.played_score, m.played_wdl, m.mover)
+        let wc_best = winning_chance(m.best_score, m.mover)
+        let wc_played = winning_chance(m.played_score, m.mover)
         let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
         // Lichess policy: include evaluated theory moves in accuracy normally (never fabricate 100%).
         let acc = if !m.eval_known && m.is_book { 100.0 } else { move_accuracy_from_loss(loss) }
@@ -479,6 +485,8 @@ pub fn compute_game_review(moves: [ReviewMoveInput]) -> GameReviewSummary {
         let missed_mate = score_is_winning_mate_for(m.best_score, m.mover) && !score_is_winning_mate_for(m.played_score, m.mover) && !m.is_checkmate
         let allowed_mate = !score_is_losing_mate_for(m.best_score, m.mover) && score_is_losing_mate_for(m.played_score, m.mover)
 
+        // Near-best moves (`< 1.5 pp`) qualify for Brilliant/Great and never trigger Miss,
+        // while `ReviewBucket.Best` below still requires exact PV1 (`uci == best_uci`).
         let is_best = (!m.best_uci.is_empty() && m.uci == m.best_uci) || loss < 1.5
         let is_brilliant = is_exact_bounds && is_best && m.is_sacrifice && move_cpl <= 15u64 && wc_played >= 45.0 && wc_best < 85.0 && loss < 2.0
         let is_great = is_exact_bounds && !is_brilliant && is_best && (m.is_only_move || m.dodged_human_trap)

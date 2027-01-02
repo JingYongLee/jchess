@@ -31,10 +31,16 @@ pub fn winning_chance(score: engine.Score, mover: chess.Side) -> f64 {
     }
 }
 
-/// Calibrated expected-points percentage (`0.0..100.0`) from `mover`'s perspective.
-/// Prefers real engine-reported UCI WDL per-mille (`win + 0.5 * draw`) when available,
-/// falling back to the calibrated logistic `winning_chance` model when WDL is absent.
+/// Engine self-play expected-points percentage (`0.0..100.0`) from `mover`'s perspective.
+/// Prefers raw engine-reported UCI WDL per-mille (`win + 0.5 * draw`) for display/telemetry only
+/// (short-circuiting forced mates before checking WDL), falling back to `winning_chance` when WDL
+/// is absent. Do NOT use this for human move classification, Game Report accuracy, or Retry Mistakes
+/// grading — Stockfish self-play WDL is ~5.6–7× steeper than human win% around ±100 cp and saturates
+/// at ±220 cp; use `winning_chance` instead.
 pub fn expected_points_pct(score: engine.Score, wdl: Option<engine.Wdl>, mover: chess.Side) -> f64 {
+    if score is engine.Score.Mate { .. } {
+        return winning_chance(score, mover)
+    }
     if wdl is .Some(w) {
         let total = w.win.to_f64() + w.draw.to_f64() + w.loss.to_f64()
         if total > 0.0 {
@@ -49,9 +55,10 @@ pub fn expected_points_pct(score: engine.Score, wdl: Option<engine.Wdl>, mover: 
     winning_chance(score, mover)
 }
 
-/// Deterministic move-quality classification (matches `droidchess` thresholds):
+/// Deterministic move-quality classification (unified with `review.blood` & official Lichess `5/10/15 pp`
+/// thresholds on human-calibrated `winning_chance`):
 /// - `Best`: played move equals reference search's best move
-/// - `Blunder`: loss >= 20 pp
+/// - `Blunder`: loss >= 15 pp
 /// - `Mistake`: loss >= 10 pp
 /// - `Inaccuracy`: loss >= 5 pp
 /// - `Good`: loss < 5 pp
@@ -69,7 +76,7 @@ pub fn classify_played_move(
     let wc_played = winning_chance(played_score, mover)
     let loss = if wc_best > wc_played { wc_best - wc_played } else { 0.0 }
 
-    if loss >= 20.0 {
+    if loss >= 15.0 {
         return MoveQuality.Blunder
     }
     if loss >= 10.0 {

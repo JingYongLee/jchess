@@ -4105,12 +4105,11 @@ pub fn BoardApp.run_game_review_on_path(mut s: BoardApp, move path: Vec<u64>) {
         let is_only_move = if prev_depth >= 16u32
             && best_bound == engine.ScoreBound.Exact
             && !best_uci.is_empty()
-            && uci_str == best_uci
-            && !analysis.is_trivial_forced_move(prev_pos, uci_str, prev_mv)
+            && !analysis.is_trivial_forced_move(prev_pos, best_uci, prev_mv)
         {
             match s.lookup_review_second_eval(prev_id) {
                 .Some((sec_sc, _)) => {
-                    let wb = analysis.expected_points_pct(best_score, best_wdl, prev_pos.side)
+                    let wb = analysis.winning_chance(best_score, prev_pos.side)
                     let ws = analysis.winning_chance(sec_sc, prev_pos.side)
                     wb > ws && (wb - ws) >= 15.0
                 },
@@ -4759,12 +4758,11 @@ priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
             if !is_mate_mv && !is_exact_best {
                 if s.lookup_review_eval(s.tree.cursor) is .Some((pre_sc, _)) {
                     has_pre_eval = true
-                    let (pre_wdl, _, _) = s.lookup_review_eval_meta(s.tree.cursor)
-                    let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pos.side)
+                    let pre_ep = analysis.winning_chance(pre_sc, pos.side)
                     // 1a. Stored MultiPV #2 check
                     if s.lookup_review_second_eval(s.tree.cursor) is .Some((sec_sc, sec_u)) {
                         if !sec_u.is_empty() && sec_u == mv_uci {
-                            let sec_ep = analysis.expected_points_pct(sec_sc, .None, pos.side)
+                            let sec_ep = analysis.winning_chance(sec_sc, pos.side)
                             if pre_ep - sec_ep <= 3.5 {
                                 is_strong_alt = true
                             }
@@ -4778,8 +4776,7 @@ priv fn grade_retry_move(mut s: BoardApp, mv: chess.Move) -> bool {
                             let cid = cur_children[ch_i]
                             if s.tree.nodes[cid].mv is .Some(cmv) && cmv.to_uci(pos.chess960) == mv_uci {
                                 if s.lookup_review_eval(cid) is .Some((alt_sc, _)) {
-                                    let (alt_wdl, _, _) = s.lookup_review_eval_meta(cid)
-                                    let alt_ep = analysis.expected_points_pct(alt_sc, alt_wdl, pos.side)
+                                    let alt_ep = analysis.winning_chance(alt_sc, pos.side)
                                     if pre_ep - alt_ep <= 3.5 {
                                         is_strong_alt = true
                                     }
@@ -4873,7 +4870,7 @@ pub fn BoardApp.apply_retry_move_eval(
     mut s: BoardApp,
     eval_gen: u64,
     score_opt: Option<engine.Score>,
-    wdl_opt: Option<engine.Wdl>,
+    _wdl_opt: Option<engine.Wdl>,
 ) -> bool {
     if !s.retry_drill.is_active() {
         return false
@@ -4903,9 +4900,8 @@ pub fn BoardApp.apply_retry_move_eval(
             let loss = 100.0f64
             if score_opt is .Some(alt_sc) {
                 if s.lookup_review_eval(s.tree.cursor) is .Some((pre_sc, _)) {
-                    let (pre_wdl, _, _) = s.lookup_review_eval_meta(s.tree.cursor)
-                    let pre_ep = analysis.expected_points_pct(pre_sc, pre_wdl, pre_pos.side)
-                    let alt_ep = analysis.expected_points_pct(alt_sc, wdl_opt, pre_pos.side)
+                    let pre_ep = analysis.winning_chance(pre_sc, pre_pos.side)
+                    let alt_ep = analysis.winning_chance(alt_sc, pre_pos.side)
                     loss = if pre_ep > alt_ep { pre_ep - alt_ep } else { 0.0f64 }
                 }
             }

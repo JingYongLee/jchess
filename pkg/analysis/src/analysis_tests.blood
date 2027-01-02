@@ -481,32 +481,50 @@ test "p0_6_unknown_eval_plies_never_inflate_accuracy_or_emit_bogus_drills" {
 }
 
 test "review_wdl_expected_points_and_uncertain_bound_tracking" {
-    // Real WDL expected-points: 800 win, 100 draw, 100 loss => White EP = 85.0%, Black EP = 15.0%
+    // Display WDL expected-points: 800 win, 100 draw, 100 loss => White EP = 85.0%, Black EP = 15.0%
     let wdl_high = engine.Wdl { win: 800u16, draw: 100u16, loss: 100u16 }
-    let wdl_lost = engine.Wdl { win: 100u16, draw: 200u16, loss: 700u16 }
+    let wdl_mid = engine.Wdl { win: 350u16, draw: 650u16, loss: 0u16 }
     let ep_w = expected_points_pct(engine.Score.Cp { white_cp: 0i32 }, .Some(wdl_high), chess.Side.White)
     let ep_b = expected_points_pct(engine.Score.Cp { white_cp: 0i32 }, .Some(wdl_high), chess.Side.Black)
     assert ep_w > 84.9 && ep_w < 85.1
     assert ep_b > 14.9 && ep_b < 15.1
+    // Forced mate must short-circuit before WDL so stale WDL never overrides mate semantics
+    let ep_mate = expected_points_pct(engine.Score.Mate { white_mate: 3i32 }, .Some(wdl_mid), chess.Side.White)
+    assert ep_mate == 100.0
 
-    // Dropping from 85% WDL EP to 20% WDL EP (65 pp loss) must classify as Blunder even if CP was flat
+    // Game Report must grade via human winning_chance (NOT raw SF19 WDL):
+    // 1) 47 cp drop (+131 -> +84) with steep SF19 WDL (88.7% -> 67.4%, 21.3 pp WDL loss) must stay Good (4.2 pp human)
     let moves = Vec.new<ReviewMoveInput>()
     moves.push(ReviewMoveInput {
-        ply: 1u32,
-        san: "h4",
-        uci: "h2h4",
+        ply: 7u32,
+        san: "Nf3",
+        uci: "g1f3",
         mover: chess.Side.White,
-        best_uci: "e2e4",
-        best_score: engine.Score.Cp { white_cp: 50i32 },
-        played_score: engine.Score.Cp { white_cp: 50i32 },
-        best_wdl: .Some(wdl_high),
-        played_wdl: .Some(wdl_lost),
-        depth: 16u32,
+        best_uci: "c2c3",
+        best_score: engine.Score.Cp { white_cp: 131i32 },
+        played_score: engine.Score.Cp { white_cp: 84i32 },
+        best_wdl: .Some(engine.Wdl { win: 774u16, draw: 226u16, loss: 0u16 }),
+        played_wdl: .Some(engine.Wdl { win: 348u16, draw: 652u16, loss: 0u16 }),
+        depth: 14u32,
         eval_known: true,
     })
-    // Non-exact bound + sacrifice must NOT earn Brilliant and must increment uncertain_count
+    // 2) Saturated SF19 WDL (0.1% -> 0.0%) on 350 cp drop (White +258 -> +608 for Black's 12...Rf5) must still classify as Blunder (18.3 pp human)
     moves.push(ReviewMoveInput {
-        ply: 2u32,
+        ply: 24u32,
+        san: "Rf5",
+        uci: "f8f5",
+        mover: chess.Side.Black,
+        best_uci: "e7f5",
+        best_score: engine.Score.Cp { white_cp: 258i32 },
+        played_score: engine.Score.Cp { white_cp: 608i32 },
+        best_wdl: .Some(engine.Wdl { win: 998u16, draw: 2u16, loss: 0u16 }),
+        played_wdl: .Some(engine.Wdl { win: 1000u16, draw: 0u16, loss: 0u16 }),
+        depth: 14u32,
+        eval_known: true,
+    })
+    // 3) Non-exact bound + sacrifice must NOT earn Brilliant and must increment uncertain_count
+    moves.push(ReviewMoveInput {
+        ply: 26u32,
         san: "Nxf2",
         uci: "g4f2",
         mover: chess.Side.Black,
@@ -520,9 +538,91 @@ test "review_wdl_expected_points_and_uncertain_bound_tracking" {
         eval_known: true,
     })
     let rep = compute_game_review(moves.view_of())
-    assert rep.wdl_backed_count == 1u32
+    assert rep.wdl_backed_count == 2u32
     assert rep.uncertain_count == 1u32
-    assert rep.white.blunder_count == 1u32
+    assert rep.white.good_count == 1u32
+    assert rep.white.blunder_count == 0u32
+    assert rep.black.blunder_count == 1u32
     assert rep.black.brilliant_count == 0u32
     assert rep.black.best_count == 1u32
+}
+
+test "review_french_advance_human_calibration_and_unified_thresholds" {
+    // Key plies from reported French Advance PGN (Stockfish 19 depth-14 scores with steep/saturated WDL)
+    let moves = Vec.new<ReviewMoveInput>()
+    // 3...Nc6 (-19 -> -131 mover cp => 10.1 pp human => Mistake, NOT Blunder)
+    moves.push(ReviewMoveInput {
+        ply: 6u32, san: "Nc6", uci: "b8c6", mover: chess.Side.Black, best_uci: "c7c5",
+        best_score: engine.Score.Cp { white_cp: 19i32 }, played_score: engine.Score.Cp { white_cp: 131i32 },
+        best_wdl: .Some(engine.Wdl { win: 30u16, draw: 970u16, loss: 0u16 }),
+        played_wdl: .Some(engine.Wdl { win: 774u16, draw: 226u16, loss: 0u16 }),
+        depth: 14u32, eval_known: true,
+    })
+    // 4.Nf3 (+131 -> +84 => 4.2 pp => Good)
+    moves.push(ReviewMoveInput {
+        ply: 7u32, san: "Nf3", uci: "g1f3", mover: chess.Side.White, best_uci: "c2c3",
+        best_score: engine.Score.Cp { white_cp: 131i32 }, played_score: engine.Score.Cp { white_cp: 84i32 },
+        depth: 14u32, eval_known: true,
+    })
+    // 5.a3 (+87 -> +51 => 3.3 pp => Good)
+    moves.push(ReviewMoveInput {
+        ply: 9u32, san: "a3", uci: "a2a3", mover: chess.Side.White, best_uci: "c2c3",
+        best_score: engine.Score.Cp { white_cp: 87i32 }, played_score: engine.Score.Cp { white_cp: 51i32 },
+        depth: 14u32, eval_known: true,
+    })
+    // 6...d4 (-49 -> -210 mover cp => 13.9 pp => Mistake)
+    moves.push(ReviewMoveInput {
+        ply: 12u32, san: "d4", uci: "d5d4", mover: chess.Side.Black, best_uci: "g8h6",
+        best_score: engine.Score.Cp { white_cp: 49i32 }, played_score: engine.Score.Cp { white_cp: 210i32 },
+        depth: 14u32, eval_known: true,
+    })
+    // 12...Rf5 (-258 -> -608 mover cp => 18.3 pp => Blunder)
+    moves.push(ReviewMoveInput {
+        ply: 24u32, san: "Rf5", uci: "f8f5", mover: chess.Side.Black, best_uci: "e7f5",
+        best_score: engine.Score.Cp { white_cp: 258i32 }, played_score: engine.Score.Cp { white_cp: 608i32 },
+        depth: 14u32, eval_known: true,
+    })
+    // 13.Bxf5 (+608 -> +394 => 9.4 pp => Inaccuracy)
+    moves.push(ReviewMoveInput {
+        ply: 25u32, san: "Bxf5", uci: "d3f5", mover: chess.Side.White, best_uci: "b4b5",
+        best_score: engine.Score.Cp { white_cp: 608i32 }, played_score: engine.Score.Cp { white_cp: 394i32 },
+        depth: 14u32, eval_known: true,
+    })
+    let rep = compute_game_review(moves.view_of())
+    assert rep.white.good_count == 2u32
+    assert rep.white.inaccuracy_count == 1u32
+    assert rep.white.mistake_count == 0u32
+    assert rep.white.blunder_count == 0u32
+    assert rep.black.mistake_count == 2u32
+    assert rep.black.blunder_count == 1u32
+
+    // Unified 5/10/15 thresholds in classify_played_move: 18.3 pp (258 -> 608 for Black) must be Blunder
+    let q = classify_played_move(
+        "e7f5",
+        "f8f5",
+        engine.Score.Cp { white_cp: 258i32 },
+        engine.Score.Cp { white_cp: 608i32 },
+        chess.Side.Black,
+    )
+    assert q == MoveQuality.Blunder
+}
+
+test "review_only_move_triggers_great_when_played_and_miss_when_missed" {
+    let moves = Vec.new<ReviewMoveInput>()
+    // Played the unique winning move (+400 cp, wc_best ~ 81.3%) => Great
+    moves.push(ReviewMoveInput {
+        ply: 1u32, san: "Qh5+", uci: "d1h5", mover: chess.Side.White, best_uci: "d1h5",
+        best_score: engine.Score.Cp { white_cp: 400i32 }, played_score: engine.Score.Cp { white_cp: 400i32 },
+        depth: 18u32, is_only_move: true, eval_known: true,
+    })
+    // Missed a unique winning move (+400 -> +210 cp => wc_best ~ 81.3%, wc_played ~ 68.4%, loss ~ 12.9 pp in [10, 15)) => Miss
+    moves.push(ReviewMoveInput {
+        ply: 3u32, san: "Bc4", uci: "f1c4", mover: chess.Side.White, best_uci: "d1h5",
+        best_score: engine.Score.Cp { white_cp: 400i32 }, played_score: engine.Score.Cp { white_cp: 210i32 },
+        depth: 18u32, is_only_move: true, eval_known: true,
+    })
+    let rep = compute_game_review(moves.view_of())
+    assert rep.white.great_count == 1u32
+    assert rep.white.miss_count == 1u32
+    assert rep.white.mistake_count == 0u32
 }
