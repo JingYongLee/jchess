@@ -669,3 +669,46 @@ test "p0_7_stable_cursor_path_and_bounded_pgn_nesting" {
     }
     assert rejected
 }
+
+priv fn build_r10_depth64_tree(p0: Position, m_spec: Move) -> MoveTree {
+    let t = MoveTree.new(p0)
+    let _ = try { t.play_move(m_spec)? } catch { NotationError { .. } => 0u64 }
+    let d = 0u64
+    while d < 64u64 {
+        let cur_p = t.current_position()
+        let legals = legal_moves(cur_p)
+        assert legals.len() >= 2u64
+        let pid = t.cursor
+        let _ = try { t.play_move(legals[0u64])? } catch { NotationError { .. } => 0u64 }
+        let _ = t.go_to(pid)
+        let _ = try { t.play_move(legals[1u64])? } catch { NotationError { .. } => 0u64 }
+        d = d + 1u64
+    }
+    t
+}
+
+test "r10_reconcile_authoritative_line_clamps_depth64_insert_and_promote" {
+    let p0 = Position.from_fen("6k1/8/5ppp/5PPP/ppp5/PPP5/8/1K6 w - - 0 1")?
+    let root_legals = legal_moves(p0.duplicate())
+    assert root_legals.len() >= 2u64
+    let m_spec = root_legals[0u64]
+    let m_auth = root_legals[1u64]
+    let auth_line = MoveTree.new(p0.duplicate())
+    let _ = auth_line.play_move(m_auth)?
+
+    // 1. .None branch: incoming authoritative move is not yet a child of root
+    let t_insert = build_r10_depth64_tree(p0.duplicate(), m_spec)
+    let _ = parse_pgn(export_pgn(t_insert, "*"))?
+    let _ = t_insert.reconcile_authoritative_line(auth_line, false)
+    let _ = parse_pgn(export_pgn(t_insert, "*"))?
+    assert t_insert.cursor < t_insert.nodes.len()
+
+    // 2. .Some branch: authoritative move already exists as a side-variation at root, then promoted
+    let t_promote = build_r10_depth64_tree(p0.duplicate(), m_spec)
+    let _ = t_promote.go_to(0u64)
+    let _ = t_promote.play_move(m_auth)?
+    let _ = parse_pgn(export_pgn(t_promote, "*"))?
+    let _ = t_promote.reconcile_authoritative_line(auth_line, false)
+    let _ = parse_pgn(export_pgn(t_promote, "*"))?
+    assert t_promote.cursor < t_promote.nodes.len()
+}

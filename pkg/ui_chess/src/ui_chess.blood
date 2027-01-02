@@ -6156,14 +6156,19 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
         s.broadcast.status_note = "Close a tab (max 6) before saving this broadcast."
         return false
     }
+    let res_hdr = normalize_bc_status(map_get_or(s.pgn_headers, "Result", "*"))
+    let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, res_hdr)
+    if !can_roundtrip_session_pgn(bc_pgn) {
+        s.banner = StatusBanner.ImportError
+        s.broadcast.status_note = "Broadcast game exceeds PGN limits and could not be saved."
+        return false
+    }
     // Clear authoritative flags so the cloned durable analysis game is fully editable
     let ni = 0u64
     while ni < s.tree.nodes.len() {
         s.tree.nodes[ni].authoritative = false
         ni = ni + 1u64
     }
-    let res_hdr = normalize_bc_status(map_get_or(s.pgn_headers, "Result", "*"))
-    let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, res_hdr)
     let bc_cur = s.tree.cursor
     let bc_cur_path = s.tree.cursor_path_uci()
     let bc_title = if s.opening_name.is_empty() { "Broadcast Game" } else { s.opening_name.clone() }
@@ -9654,6 +9659,10 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         "*"
                     } else {
                         strip_session_notes_header(tab.pgn)
+                    }
+                    if !can_roundtrip_session_pgn(pgn) {
+                        s.banner = StatusBanner.ImportError
+                        return
                     }
                     let title = if tab.title.is_empty() { "Game ${index + 1u64}" } else { tab.title.clone() }
                     let ply_count = 0u32

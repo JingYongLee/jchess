@@ -170,6 +170,68 @@ priv fn subtree_max_rel_variation_depth(t: MoveTree, root_id: u64) -> u64 {
     max_rel
 }
 
+/// Clamps any side-variations (`children[1..]`) inside `root_id` that would exceed
+/// `max_rel_depth` relative to `root_id`, preserving mainline continuations (`children[0]`)
+/// and repairing `t.cursor` if it pointed into a pruned branch.
+priv fn clamp_subtree_variation_depth(mut t: MoveTree, root_id: u64, max_rel_depth: u64) {
+    if root_id >= t.nodes.len() {
+        return
+    }
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((root_id, 0u64))
+    let pruned = false
+    while !stack.is_empty() {
+        let popped: Option<(u64, u64)> = try { .Some(stack.pop()?) } catch { std.NotFound => .None }
+        if popped is .Some((nid, rel_d)) {
+            let ch_len = t.nodes[nid].children.len()
+            if ch_len > 0u64 {
+                if rel_d >= max_rel_depth && ch_len > 1u64 {
+                    let first_c = t.nodes[nid].children[0u64]
+                    let kept = Vec.with_capacity<u64>(1u64)
+                    kept.push(first_c)
+                    t.nodes[nid].children = kept
+                    pruned = true
+                    if first_c < t.nodes.len() {
+                        stack.push((first_c, rel_d))
+                    }
+                } else {
+                    let ci = 0u64
+                    while ci < ch_len {
+                        let cid = t.nodes[nid].children[ci]
+                        if cid < t.nodes.len() {
+                            let next_d = if ci == 0u64 { rel_d } else { rel_d + 1u64 }
+                            stack.push((cid, next_d))
+                        }
+                        ci = ci + 1u64
+                    }
+                }
+            }
+        }
+    }
+    if pruned {
+        // Ensure `t.cursor` remains reachable from root after pruning side-variations
+        let cur = t.cursor
+        while cur > 0u64 && cur < t.nodes.len() {
+            if t.nodes[cur].parent is .Some(pid) && pid < t.nodes.len() {
+                let p_ch = t.nodes[pid].children
+                let found = false
+                for c in p_ch {
+                    if c == cur {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    t.cursor = pid
+                }
+                cur = pid
+            } else {
+                break
+            }
+        }
+    }
+}
+
 pub fn MoveTree.play_move(mut t: MoveTree, m: Move) -> u64 fails { NotationError } {
     let cur_pos = t.nodes[t.cursor].pos.duplicate()
     let next_pos = match apply_legal_move(cur_pos, m) {
@@ -1416,6 +1478,16 @@ pub fn MoveTree.reconcile_authoritative_line(
                 }
                 // Promote authoritative edge to children[0] if it was previously a sideline
                 if matched_idx > 0u64 {
+                    let old_main = t.nodes[cur].children[0u64]
+                    let base_d = node_variation_depth(t, cur)
+                    let budget = if base_d + 1u64 <= MAX_VARIATION_DEPTH {
+                        MAX_VARIATION_DEPTH - (base_d + 1u64)
+                    } else {
+                        0u64
+                    }
+                    if subtree_max_rel_variation_depth(t, old_main) > budget {
+                        clamp_subtree_variation_depth(mut t, old_main, budget)
+                    }
                     let ch = t.nodes[cur].children
                     let reordered = Vec.with_capacity<u64>(ch.len())
                     reordered.push(cid)
@@ -1443,6 +1515,19 @@ pub fn MoveTree.reconcile_authoritative_line(
             },
             .None => {
                 // Insert new authoritative node at children[0], preserving spectator variations at 1..
+                // Clamp the demoted mainline subtree if demotion would exceed MAX_VARIATION_DEPTH.
+                if !t.nodes[cur].children.is_empty() {
+                    let old_main = t.nodes[cur].children[0u64]
+                    let base_d = node_variation_depth(t, cur)
+                    let budget = if base_d + 1u64 <= MAX_VARIATION_DEPTH {
+                        MAX_VARIATION_DEPTH - (base_d + 1u64)
+                    } else {
+                        0u64
+                    }
+                    if subtree_max_rel_variation_depth(t, old_main) > budget {
+                        clamp_subtree_variation_depth(mut t, old_main, budget)
+                    }
+                }
                 let nid = t.nodes.len()
                 t.nodes.push(MoveNode {
                     id: nid,

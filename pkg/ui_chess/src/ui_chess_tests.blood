@@ -5699,3 +5699,40 @@ test "variation_depth_65_move_is_rejected_and_engine_switch_clears_displayed_cap
     assert !app2.active_engine_caps().uci_elo
     assert !app2.active_engine_caps().skill_level
 }
+
+test "r10_inactive_tab_save_rejects_unreadable_pgn" {
+    // Msg.SaveGameTab on an inactive tab with unreadable PGN MUST be rejected (0 rows, 0 effects)
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    let bad_idx = app.game_tabs.len()
+    app.game_tabs.push(GameTab { title: "Legacy Bad", pgn: "1. Zz9bad_legacy_move!!! *", cursor: 0u64, cursor_path: "" })
+    app.active_game_tab = 0u64
+    app.saved_games = Vec.new<storage.SavedGameRow>()
+    app.host_effects.clear()
+    app.update(Msg.SaveGameTab { index: bad_idx })
+    assert app.banner == StatusBanner.ImportError
+    assert app.saved_games.is_empty()
+    let saw_save = false
+    for eff in app.host_effects {
+        if eff is HostEffect.SaveGameRecord { .. } {
+            saw_save = true
+        }
+    }
+    assert !saw_save
+}
+
+@tag("native_ui")
+test "r10_restore_locked_cursor_only_flush_remains_failed" {
+    // 3. Cursor-only flush_auto_save on a restore-locked session MUST remain Failed
+    let locked_app = BoardApp.new()
+    let bad_snap = locked_app.to_storage_snapshot()
+    bad_snap.pgn = "1. Zz9invalid_legacy_pgn!!!"
+    locked_app.apply_storage_snapshot(bad_snap)
+    assert locked_app.restore_failed_locked
+    locked_app.storage_dirty = false
+    locked_app.cursor_dirty = true
+    provide { std.sys.MemFs } {
+        assert !locked_app.flush_auto_save()
+    }
+    assert locked_app.save_status is SaveStatus.Failed { .. }
+}
