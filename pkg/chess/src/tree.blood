@@ -121,6 +121,55 @@ pub fn MoveTree.current_position(t: MoveTree) -> Position {
     t.nodes[t.cursor].pos.duplicate()
 }
 
+pub const MAX_VARIATION_DEPTH: u64 = 64u64
+
+priv fn node_variation_depth(t: MoveTree, node_id: u64) -> u64 {
+    let depth = 0u64
+    let cur = node_id
+    while cur > 0u64 && cur < t.nodes.len() {
+        if t.nodes[cur].parent is .Some(pid) && pid < t.nodes.len() {
+            let p_ch = t.nodes[pid].children
+            if !p_ch.is_empty() && p_ch[0u64] != cur {
+                depth = depth + 1u64
+            }
+            cur = pid
+        } else {
+            break
+        }
+    }
+    depth
+}
+
+/// Computes the maximum additional variation nesting depth inside the subtree rooted at `root_id`,
+/// relative to `root_id` itself (0 if the subtree has only mainline continuations).
+priv fn subtree_max_rel_variation_depth(t: MoveTree, root_id: u64) -> u64 {
+    if root_id >= t.nodes.len() {
+        return 0u64
+    }
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((root_id, 0u64))
+    let max_rel = 0u64
+    while !stack.is_empty() {
+        let popped: Option<(u64, u64)> = try { .Some(stack.pop()?) } catch { std.NotFound => .None }
+        if popped is .Some((nid, rel_d)) {
+            if rel_d > max_rel {
+                max_rel = rel_d
+            }
+            let ch = t.nodes[nid].children
+            let ci = 0u64
+            while ci < ch.len() {
+                let cid = ch[ci]
+                if cid < t.nodes.len() {
+                    let next_d = if ci == 0u64 { rel_d } else { rel_d + 1u64 }
+                    stack.push((cid, next_d))
+                }
+                ci = ci + 1u64
+            }
+        }
+    }
+    max_rel
+}
+
 pub fn MoveTree.play_move(mut t: MoveTree, m: Move) -> u64 fails { NotationError } {
     let cur_pos = t.nodes[t.cursor].pos.duplicate()
     let next_pos = match apply_legal_move(cur_pos, m) {
@@ -137,6 +186,11 @@ pub fn MoveTree.play_move(mut t: MoveTree, m: Move) -> u64 fails { NotationError
             return cid
         }
         ci = ci + 1u64
+    }
+    // Enforce the PGN parser's 64-level variation nesting limit on every new side-variation
+    // so MoveTree can never produce a PGN that parse_pgn refuses to read back.
+    if ch_len > 0u64 && node_variation_depth(t, t.cursor) >= MAX_VARIATION_DEPTH {
+        fail NotationError { msg: "PGN variation nesting depth exceeds limit (64)" }
     }
 
     let san = move_to_san(cur_pos, m)
@@ -423,6 +477,14 @@ pub fn MoveTree.promote_variation(mut t: MoveTree, node_id: u64) -> bool {
     let ch = t.nodes[pid].children
     if !ch.is_empty() && t.nodes[ch[0u64]].authoritative && !t.nodes[node_id].authoritative {
         return false
+    }
+    // Demoting `ch[0]` from mainline to sideline increases its subtree's variation depth by +1.
+    // Refuse the swap if any branch inside `ch[0]` would exceed `MAX_VARIATION_DEPTH` (64).
+    if !ch.is_empty() {
+        let demoted_depth = node_variation_depth(t, pid) + 1u64 + subtree_max_rel_variation_depth(t, ch[0u64])
+        if demoted_depth > MAX_VARIATION_DEPTH {
+            return false
+        }
     }
     let new_ch = Vec.with_capacity<u64>(ch.len())
     new_ch.push(node_id)

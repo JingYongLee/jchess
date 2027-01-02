@@ -5666,8 +5666,23 @@ test "variation_depth_65_move_is_rejected_and_engine_switch_clears_displayed_cap
     app.update(Msg.TapSquare { sq: l64[1u64].to })
     assert app.banner == StatusBanner.ImportError
     assert app.tree.nodes.len() == count_at_64 + 1u64
+    // Direct engine PV / MoveTree.play_move at depth 64 MUST also be rejected!
+    let uci65 = l64[1u64].to_uci(false)
+    let pv_moves = Vec.new<str>()
+    pv_moves.push(uci65)
+    app.update(Msg.PlayPvMoves { moves_uci: move pv_moves })
+    assert app.tree.nodes.len() == count_at_64 + 1u64
     // Exported session MUST still round-trip cleanly!
     assert can_roundtrip_session_pgn(export_session_pgn(app.tree, app.pgn_headers, "*"))
+
+    // 1b. Failed storage snapshot restore MUST lock saves (preventing silent overwrite of legacy unreadable DB rows)
+    let bad_app = BoardApp.new()
+    let bad_snap = bad_app.to_storage_snapshot()
+    bad_snap.pgn = "1. Zz9invalid_legacy_pgn!!!"
+    bad_app.apply_storage_snapshot(bad_snap)
+    assert bad_app.restore_failed_locked
+    assert bad_app.banner == StatusBanner.ImportError
+    assert bad_app.save_status is SaveStatus.Failed { .. }
 
     // 2. Switching from Stockfish (with displayed local caps) to Berserk + Cloud Eval
     //    MUST NOT leak Stockfish's uci_elo/skill_level caps into Berserk!

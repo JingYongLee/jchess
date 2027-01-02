@@ -277,7 +277,7 @@ pub fn BoardApp.to_storage_snapshot(s: BoardApp) -> storage.SessionSnapshot {
 
 /// Applies a loaded `storage.SessionSnapshot` into `BoardApp` and refreshes the opening banner.
 pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSnapshot) {
-    let _ = try {
+    let parsed_ok = try {
         let game = parse_session_pgn(snap.pgn)?
         s.pgn_headers = game.headers
         s.tree = game.tree
@@ -293,6 +293,7 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     } catch {
         chess.FenError { .. } | chess.NotationError { .. } => false
     }
+    let restore_failed = !parsed_ok && !snap.pgn.is_empty() && snap.pgn != "*"
     s.board_theme = board_theme_from_id(snap.board_theme)
     s.piece_theme = assets_svg.piece_theme_from_id(snap.piece_theme)
     s.flipped = snap.flipped
@@ -381,7 +382,14 @@ pub fn BoardApp.apply_storage_snapshot(mut s: BoardApp, snap: storage.SessionSna
     s.refresh_pv_cache()
     s.storage_dirty = false
     s.cursor_dirty = false
-    s.save_status = SaveStatus.Saved
+    if restore_failed {
+        s.restore_failed_locked = true
+        s.banner = StatusBanner.ImportError
+        s.save_status = SaveStatus.Failed { reason: "Saved session could not be parsed" }
+    } else {
+        s.restore_failed_locked = false
+        s.save_status = SaveStatus.Saved
+    }
 }
 
 /// Applies persisted user preferences from SQLite without overwriting the active
@@ -569,6 +577,9 @@ pub fn can_roundtrip_session_pgn(pgn: str) -> bool {
 /// Refuses to overwrite the durable database row if the serialized session or any tab PGN
 /// fails round-trip validation.
 pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
+    if s.restore_failed_locked {
+        return false
+    }
     if s.storage_db_path is .Some(path) {
         let snap = s.to_storage_snapshot()
         if !can_roundtrip_session_pgn(snap.pgn) {

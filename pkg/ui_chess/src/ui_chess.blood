@@ -675,6 +675,9 @@ pub struct BoardApp {
     pub storage_db_path: Option<str> = .None
     pub storage_dirty: bool = false
     pub cursor_dirty: bool = false
+    /// Set when `apply_storage_snapshot` fails to parse a non-empty persisted session PGN;
+    /// blocks automatic SQLite overwrites until the user explicitly resets or dismisses the error.
+    pub restore_failed_locked: bool = false
     pub save_status: SaveStatus = SaveStatus.Saved
     pub cached_pv_san_gen: u64 = 0u64
     pub cached_pv_san: Vec<str> = Vec.new<str>()
@@ -6095,6 +6098,10 @@ priv fn try_play_uci_move(mut s: BoardApp, uci: str) -> bool {
 
 priv fn BoardApp.save_current_game_record(mut s: BoardApp) {
     let pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, s.play.result.pgn_tag())
+    if !can_roundtrip_session_pgn(pgn) {
+        s.banner = StatusBanner.ImportError
+        return
+    }
     let ply_count = (s.tree.branch_path().len() - 1u64).to_u32()
     let title = if !s.opening_name.is_empty() {
         s.opening_name.clone()
