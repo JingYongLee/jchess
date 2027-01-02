@@ -173,7 +173,62 @@ try {
   Write-Host "=== 2. Validate PE32+ x86-64 GUI subsystem & FileVersionInfo ==="
   Assert-ValidWindowsGuiPe $StagedExe
 
-  Write-Host "=== 3. Stage portable archive (jchess.exe + assets + helper + notices + README-WINDOWS.txt) ==="
+  Write-Host "=== 3. Stage portable archive (jchess.exe + bundled Python 3.12.10 + assets + helper + notices + README-WINDOWS.txt) ==="
+  $WinPyManifestPath = Join-Path $RepoRoot "native\windows_python.json"
+  if (-not (Test-Path -LiteralPath $WinPyManifestPath -PathType Leaf)) {
+    throw "FAIL: missing pinned Windows Python manifest at $WinPyManifestPath"
+  }
+  $WinPyManifest = Get-Content -LiteralPath $WinPyManifestPath -Raw | ConvertFrom-Json
+  $PyRuntime = $WinPyManifest.runtime
+  $PyUrl = [string]$PyRuntime.url
+  $PyFilename = [string]$PyRuntime.filename
+  $PyExpectedBytes = [int64]$PyRuntime.size_bytes
+  $PyExpectedSha = ([string]$PyRuntime.sha256).ToLowerInvariant()
+  if (-not $PyUrl.StartsWith("https://") -or $PyExpectedSha.Length -ne 64) {
+    throw "FAIL: invalid Windows Python pin in $WinPyManifestPath"
+  }
+  $PyCacheDir = Join-Path $OutDirAbs "_cache\windows-python"
+  New-Item -ItemType Directory -Force -Path $PyCacheDir | Out-Null
+  $PyZipCached = Join-Path $PyCacheDir $PyFilename
+  $needDownload = $true
+  if (Test-Path -LiteralPath $PyZipCached -PathType Leaf) {
+    $cachedSha = (Get-FileHash -Algorithm SHA256 -Path $PyZipCached).Hash.ToLowerInvariant()
+    if ($cachedSha -eq $PyExpectedSha -and (Get-Item -LiteralPath $PyZipCached).Length -eq $PyExpectedBytes) {
+      $needDownload = $false
+      Write-Host "OK: reusing cached verified $PyFilename ($PyExpectedBytes bytes)"
+    } else {
+      Remove-Item -LiteralPath $PyZipCached -Force
+    }
+  }
+  if ($needDownload) {
+    Write-Host "Downloading pinned CPython runtime: $PyUrl"
+    $PyTmp = "$PyZipCached.tmp"
+    Invoke-WebRequest -Uri $PyUrl -OutFile $PyTmp -UseBasicParsing
+    $dlLen = (Get-Item -LiteralPath $PyTmp).Length
+    $dlSha = (Get-FileHash -Algorithm SHA256 -Path $PyTmp).Hash.ToLowerInvariant()
+    if ($dlLen -ne $PyExpectedBytes -or $dlSha -ne $PyExpectedSha) {
+      Remove-Item -LiteralPath $PyTmp -Force -ErrorAction SilentlyContinue
+      throw "FAIL: $PyFilename integrity mismatch (got len=$dlLen sha=$dlSha, expected len=$PyExpectedBytes sha=$PyExpectedSha)"
+    }
+    Move-Item -LiteralPath $PyTmp -Destination $PyZipCached -Force
+    Write-Host "OK: downloaded and verified $PyFilename (sha256=$dlSha)"
+  }
+  $StagedPyDir = Join-Path $StageDir "python"
+  New-Item -ItemType Directory -Force -Path $StagedPyDir | Out-Null
+  Expand-Archive -Path $PyZipCached -DestinationPath $StagedPyDir -Force
+  $StagedPyPth = Join-Path $StagedPyDir "python312._pth"
+  if (-not (Test-Path -LiteralPath $StagedPyPth -PathType Leaf)) {
+    throw "FAIL: bundled Python missing expected python312._pth at $StagedPyPth"
+  }
+  $PthContent = "python312.zip`r`n.`r`nLib\site-packages`r`nimport site`r`n"
+  [System.IO.File]::WriteAllText($StagedPyPth, $PthContent, [System.Text.UTF8Encoding]::new($false))
+  $StagedPyExe = Join-Path $StagedPyDir "python.exe"
+  foreach ($pyReq in @($StagedPyExe, $StagedPyPth, (Join-Path $StagedPyDir "LICENSE.txt"))) {
+    if (-not (Test-Path -LiteralPath $pyReq -PathType Leaf)) {
+      throw "FAIL: bundled Python missing required file: $pyReq"
+    }
+  }
+
   Copy-Item -Path (Join-Path $RepoRoot "assets") -Destination (Join-Path $StageDir "assets") -Recurse -Force
   if (-not [string]::IsNullOrWhiteSpace($env:JCHESS_SENTRY_DSN)) {
     [System.IO.File]::WriteAllText(
@@ -186,45 +241,63 @@ try {
   Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StageDir "LICENSE") -Force
   Copy-Item -LiteralPath (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
 
+  # Verify bundled Python runtime TLS roots, stdlib modules, and sys_caps DXGI probe before packaging
+  $pySelfTest = & $StagedPyExe -X utf8 -B -c "import sys, ssl, ctypes, sqlite3, winsound, zipfile; assert sys.version_info >= (3, 12); n = len(ssl.create_default_context().get_ca_certs()); assert n > 0, 'empty Windows cert store'; print(f'BUNDLED_PY_OK|{sys.version.split()[0]}|certs={n}')"
+  if ($LASTEXITCODE -ne 0 -or ($pySelfTest -notmatch "^BUNDLED_PY_OK\|")) {
+    throw "FAIL: bundled Python self-test failed (rc=$LASTEXITCODE, out='$pySelfTest')"
+  }
+  Write-Host "OK: $pySelfTest"
+  $pyCapsOut = & $StagedPyExe -X utf8 -B (Join-Path $StageDir "scripts\desktop_host_helper.py") sys_caps
+  if ($LASTEXITCODE -ne 0 -or ($pyCapsOut.Trim() -notmatch "^\d+\|\d+\|\d+$")) {
+    throw "FAIL: bundled Python sys_caps failed (rc=$LASTEXITCODE, out='$pyCapsOut')"
+  }
+  Write-Host "OK: bundled Python sys_caps -> $($pyCapsOut.Trim())"
+
   $ReadmeWindows = @"
-JChess for Windows (x86-64 Preview - Portable ZIP)
-==================================================
+JChess for Windows (x86-64)
+===========================
 
 Quick Start
 -----------
 1. Extract this entire archive to a folder you own (for example, C:\Tools\JChess\).
-   Keep jchess.exe alongside the assets\ and scripts\ folders.
+   Keep jchess.exe alongside the assets\, python\, and scripts\ folders.
 2. Double-click jchess.exe to launch.
-3. Because this preview build is currently unsigned, Microsoft Defender SmartScreen
-   may show "Windows protected your PC". Verify the SHA-256 checksum against
+3. Unsigned preview builds may trigger Microsoft Defender SmartScreen
+   ("Windows protected your PC"). Verify the SHA-256 checksum against
    SHA256SUMS.txt from GitHub Releases, then click "More info" -> "Run anyway".
 
 Data & Settings
 ---------------
 - Your saved games, repertoire, and preferences are stored in:
     %LOCALAPPDATA%\jchess\jchess_state.db
-- Exported PGN, PNG, and GIF files default to %USERPROFILE%\Downloads.
+- Exporting PGN, PNG, or GIF opens the native Windows Save dialog (defaulting to
+  %USERPROFILE%\Downloads).
+- UI language follows your Windows display locale automatically (override via
+  Settings -> Language or the LANG environment variable).
 
 Local Chess Engines (BYO Stockfish .exe)
 ----------------------------------------
 - Core offline study, Pass & Play, SQLite storage, and native clipboard copy/paste
   require zero external dependencies.
+- Dedicated GPU VRAM (AMD, Intel, NVIDIA) is probed automatically via DXGI 1.1
+  for Leela Chess Zero (Lc0) GPU gating.
 - To enable local analysis and computer opponents, download Stockfish (or another
   UCI engine .exe) and either place it in an engines\ folder next to jchess.exe,
   add it to PATH, or register it in Settings -> Engines.
 
-Optional Python 3.11+ Features
-------------------------------
+Bundled Python 3.12 Runtime & Maia-2
+------------------------------------
 - Online Lichess Explorer / OAuth sign-in, Chess.com public archives, sound effects,
-  and the native Browse .exe file picker use scripts\desktop_host_helper.py with
-  Python 3.11+ on PATH (or JCHESS_PYTHON_PATH).
-- Optional Maia-2 human move predictions additionally require numpy and onnxruntime.
+  and the native Browse .exe file picker work out of the box using the bundled
+  python\3.12.10 runtime (no system Python installation required).
+- Downloading Maia-2 automatically fetches SHA-256-verified numpy and onnxruntime
+  wheels into %LOCALAPPDATA%\jchess\python\site-packages.
 
-Known Limitations (Windows Preview)
------------------------------------
+Known Limitations
+-----------------
 - Nearby Match (Bluetooth Low Energy) is not yet available on Windows.
-- This preview is verified in CI on Direct3D 12 WARP; please report hardware GPU
-  or HiDPI issues at https://github.com/JingYongLee/jchess/issues.
+- Report hardware GPU, HiDPI, or installer issues at:
+  https://github.com/JingYongLee/jchess/issues
 "@
   [System.IO.File]::WriteAllText(
     (Join-Path $StageDir "README-WINDOWS.txt"),
@@ -262,10 +335,12 @@ Known Limitations (Windows Preview)
   Expand-Archive -Path $ZipPath -DestinationPath $VerifyDir -Force
 
   $UnpackedExe = Join-Path $VerifyDir "jchess.exe"
+  $UnpackedPyExe = Join-Path $VerifyDir "python\python.exe"
+  $UnpackedPyPth = Join-Path $VerifyDir "python\python312._pth"
   $UnpackedAssets = Join-Path $VerifyDir "assets"
   $UnpackedOpenings = Join-Path $VerifyDir "assets\openings\names.tsv"
   $UnpackedHelper = Join-Path $VerifyDir "scripts\desktop_host_helper.py"
-  foreach ($req in @($UnpackedExe, $UnpackedOpenings, $UnpackedHelper, (Join-Path $VerifyDir "LICENSE"), (Join-Path $VerifyDir "THIRD_PARTY_NOTICES.md"), (Join-Path $VerifyDir "README-WINDOWS.txt"))) {
+  foreach ($req in @($UnpackedExe, $UnpackedPyExe, $UnpackedPyPth, $UnpackedOpenings, $UnpackedHelper, (Join-Path $VerifyDir "LICENSE"), (Join-Path $VerifyDir "THIRD_PARTY_NOTICES.md"), (Join-Path $VerifyDir "README-WINDOWS.txt"))) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
       throw "FAIL: unpacked Windows archive missing required file: $req"
     }
@@ -287,7 +362,7 @@ Known Limitations (Windows Preview)
     -Arguments @("--headless-render", $SmokePng, "--frames", "3") `
     -WorkingDirectory $OtherCwd `
     -EnvOverrides $smokeEnv `
-    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH") `
+    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH", "JCHESS_PYTHON_PATH") `
     -StdOutPath $SmokeOutLog `
     -StdErrPath $SmokeErrLog `
     -TimeoutSeconds 90
@@ -317,14 +392,16 @@ Known Limitations (Windows Preview)
     Copy-Item -LiteralPath $SmokePng -Destination (Join-Path $SmokeOutAbs "smoke.png") -Force
   }
 
-  Write-Host "=== 5. Interactive E2E smoke test on unpacked binary (no resource overrides, different CWD, WARP, invariants=fail) ==="
+  Write-Host "=== 5. Interactive E2E smoke test on unpacked binary (no resource overrides, stripped PATH, WARP, invariants=fail) ==="
   $IsolatedE2eData = Join-Path $WorkDir "isolated-e2e-localappdata"
   New-Item -ItemType Directory -Force -Path $IsolatedE2eData | Out-Null
   $E2eOutLog = Join-Path $WorkDir "e2e_stdout.log"
   $E2eErrLog = Join-Path $WorkDir "e2e_stderr.log"
+  $StrippedPath = "$($env:SystemRoot)\System32;$($env:SystemRoot)"
   $e2eEnv = @{
     "BLOOD_UI_FORCE_WARP"   = "1"
     "LOCALAPPDATA"          = $IsolatedE2eData
+    "PATH"                  = $StrippedPath
     "JCHESS_E2E_SMOKE"      = "1"
     "JCHESS_DEV_INVARIANTS" = "fail"
     "JCHESS_ENGINE_PATH"    = ""
@@ -334,7 +411,7 @@ Known Limitations (Windows Preview)
     -Arguments @() `
     -WorkingDirectory $OtherCwd `
     -EnvOverrides $e2eEnv `
-    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH") `
+    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH", "JCHESS_PYTHON_PATH") `
     -StdOutPath $E2eOutLog `
     -StdErrPath $E2eErrLog `
     -TimeoutSeconds 90
@@ -349,6 +426,13 @@ Known Limitations (Windows Preview)
     Write-Host $e2eErrText
     throw "FAIL: unpacked jchess.exe JCHESS_E2E_SMOKE=1 exited with status $e2eRc (or missing E2E_SMOKE_OK)"
   }
+  $expectedBundledPy = [Regex]::Escape($UnpackedPyExe)
+  if ($e2eCombined -notmatch "E2E_SMOKE_PYTHON\|$expectedBundledPy") {
+    Write-Host "--- e2e stderr ---"
+    Write-Host $e2eErrText
+    throw "FAIL: stripped-PATH E2E smoke did not resolve bundled Python ($UnpackedPyExe)"
+  }
+  Write-Host "OK: stripped-PATH E2E smoke resolved bundled Python ($UnpackedPyExe)"
   if ($e2eCombined -notmatch "E2E_SMOKE_RESOURCES\|openings=(\d+)\|fonts_ok=1\|pieces_ok=1") {
     Write-Host "--- e2e stderr ---"
     Write-Host $e2eErrText
@@ -389,7 +473,7 @@ Known Limitations (Windows Preview)
     -Arguments @() `
     -WorkingDirectory $OtherCwd `
     -EnvOverrides $negEnv `
-    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH") `
+    -EnvRemove @("JCHESS_ASSETS_DIR", "JCHESS_OPENINGS_PATH", "JCHESS_DB_PATH", "JCHESS_HELPER_PATH", "JCHESS_PYTHON_PATH") `
     -StdOutPath $NegOutLog `
     -StdErrPath $NegErrLog `
     -TimeoutSeconds 90

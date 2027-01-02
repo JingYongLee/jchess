@@ -260,6 +260,66 @@ test "p1_20_windows_python_skips_windowsapps_alias_before_real_install" {
     assert cands2.len() == 1u64
     assert cands2[0u64] == "\\\\srv\\tools\\Python312\\python3.exe"
     assert is_windows_store_python_stub("c:/users/bob/appdata/local/microsoft/WindowsApps\\python3.exe")
+
+    // Bundled exe-adjacent Windows Python resolves cleanly and rejects relative or Store paths
+    assert bundled_windows_python_candidate("C:\\Tools\\JChess\\jchess.exe") == .Some("C:\\Tools\\JChess\\python\\python.exe")
+    assert bundled_windows_python_candidate("C:\\Users\\alice\\AppData\\Local\\Programs\\JChess\\jchess.exe")
+        == .Some("C:\\Users\\alice\\AppData\\Local\\Programs\\JChess\\python\\python.exe")
+    assert bundled_windows_python_candidate("jchess.exe").is_none()
+    assert bundled_windows_python_candidate("C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\jchess.exe").is_none()
+}
+
+test "w2_system_locale_env_precedence_and_windows_os_fallback" {
+    // Explicit POSIX env overrides always win over OS locale tag
+    assert resolve_system_locale_tag(LocaleEnvInputs { lc_all: "de_DE.UTF-8", lc_messages: "fr_FR.UTF-8", lang: "es_ES.UTF-8", os_locale: "pt-BR" }) == "de_DE.UTF-8"
+    assert resolve_system_locale_tag(LocaleEnvInputs { lc_all: "C", lc_messages: "fr_FR.UTF-8", lang: "es_ES.UTF-8", os_locale: "pt-BR" }) == "fr_FR.UTF-8"
+    assert resolve_system_locale_tag(LocaleEnvInputs { lc_all: "POSIX", lc_messages: "", lang: "uk_UA.UTF-8", os_locale: "pt-BR" }) == "uk_UA.UTF-8"
+    // Windows GUI apps with empty/C/POSIX env fall back to OS BCP-47 tag
+    assert resolve_system_locale_tag(LocaleEnvInputs { os_locale: "pt-BR" }) == "pt-BR"
+    assert resolve_system_locale_tag(LocaleEnvInputs { lc_all: "C", lc_messages: "POSIX", os_locale: "uk-UA" }) == "uk-UA"
+    assert resolve_system_locale_tag(LocaleEnvInputs {}) == ""
+}
+
+@tag("native_ui")
+test "w2_save_dialog_memory_host_save_cancel_unsupported_and_automation_bypass" {
+    let env_map = std.sys.EnvMap.empty().set("HOME", "/home/alice")?.set("USERPROFILE", "C:\\Users\\alice")?
+    let expected_default = if std.os.target() is .Windows {
+        "C:\\Users\\alice\\Downloads\\jchess_export.pgn"
+    } else {
+        "/home/alice/Downloads/jchess_export.pgn"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), ui.desktop.Host.Memory } {
+        // 1. User selects an explicit path via native save dialog
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/exports/my_game.pgn"))
+        let p1 = pick_desktop_save_target(false, "Export PGN", "jchess_export.pgn", "pgn")
+        assert p1 == DesktopSavePick.Path { path: "/exports/my_game.pgn" }
+        let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len() == 1u64
+        assert calls[0u64].default_name == .Some("jchess_export.pgn")
+        assert calls[0u64].allowed_extensions.len() == 1u64
+        assert calls[0u64].allowed_extensions[0u64] == "pgn"
+
+        // 2. User cancels save dialog -> Cancelled (caller skips write)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        let p2 = pick_desktop_save_target(false, "Export Board Image", "jchess_export.png", "png")
+        assert p2 == DesktopSavePick.Cancelled
+
+        // 3. Linux desktop_stub returns Error.Unsupported -> falls back cleanly to default export path
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Unsupported))
+        let p3 = pick_desktop_save_target(false, "Export PGN", "jchess_export.pgn", "pgn")
+        assert p3 == DesktopSavePick.Path { path: expected_default.clone() }
+
+        // 4. Real dialog failure maps to Failed (never silently swallowed)
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed { message: "COM error" }))
+        let p4 = pick_desktop_save_target(false, "Export PGN", "jchess_export.pgn", "pgn")
+        assert p4 == DesktopSavePick.Failed { detail: "COM error" }
+
+        // 5. Automation mode bypasses modal dialog completely (zero new save_calls recorded)
+        let before_auto = ui.desktop.MemoryDesktopCtrl.save_calls().len()
+        let p5 = pick_desktop_save_target(true, "Export PGN", "jchess_export.pgn", "pgn")
+        assert p5 == DesktopSavePick.Path { path: expected_default }
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == before_auto
+    }
 }
 
 test "p1_15_cold_start_applies_restored_strength_and_guards_skill_level" {

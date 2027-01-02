@@ -14,7 +14,13 @@ Any binary build or package that bundles GPL-licensed chess engines (**Stockfish
 - **`wgpu-native` `v29.0.1.1`** (bundled in Linux x86_64 Desktop distributions)
   - Source: <https://github.com/gfx-rs/wgpu-native>
   - License: **MIT OR Apache-2.0**
-- **ONNX Runtime** (used for local Maia-2 neural inference on Android via `onnxruntime-android`, Desktop Python runtime, and optional iOS ONNX Runtime Mobile)
+- **CPython `3.12.10` Embeddable Distribution** (bundled in Windows x86_64 Desktop distributions)
+  - Source: <https://www.python.org/downloads/release/python-31210/>
+  - License: **Python Software Foundation License Version 2 (PSF-2.0)**
+- **NumPy `2.6.0`** (optional on-demand Windows wheel for local Maia-2 neural inference)
+  - Source: <https://github.com/numpy/numpy>
+  - License: **BSD-3-Clause**
+- **ONNX Runtime** (used for local Maia-2 neural inference on Android via `onnxruntime-android`, Desktop Python runtime / optional Windows `1.32.0` wheel, and optional iOS ONNX Runtime Mobile)
   - Source: <https://github.com/microsoft/onnxruntime>
   - License: **MIT License**
 - **AndroidX Libraries** (`core-ktx`, `activity-ktx`, `lifecycle-runtime-ktx`, `window`, `window-testing`)

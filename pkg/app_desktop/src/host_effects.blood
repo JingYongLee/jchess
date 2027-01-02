@@ -332,18 +332,51 @@ priv fn probe_python_candidate(program: str, base_args: [str]) -> bool needs { s
     }
 }
 
+priv fn bundled_windows_python_candidate(exe_path: str) -> Option<str> {
+    let exe_dir = parent_dir_of(exe_path)
+    if exe_dir.is_empty() || !is_fully_qualified_dir(exe_dir, true) {
+        return .None
+    }
+    let py_dir = join_dir_for_platform(exe_dir, "python", true)
+    let full = join_dir_for_platform(py_dir, "python.exe", true)
+    if is_windows_store_python_stub(full) {
+        return .None
+    }
+    .Some(full)
+}
+
 priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let is_win = std.os.target() is .Windows
     if std.sys.Env.var("JCHESS_PYTHON_PATH") is .Some(override_py) && !override_py.trim().is_empty() {
         let p = override_py.trim().clone()
         if probe_python_candidate(p, []) {
             let pre = Vec.new<str>()
             pre.push("-X")
             pre.push("utf8")
+            if is_win {
+                pre.push("-B")
+            }
             return .Some((p, move pre))
         }
         return .None
     }
-    if std.os.target() is .Windows {
+    if is_win {
+        let exe_opt: Option<str> = try {
+            .Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if exe_opt is .Some(exe_p) {
+            if bundled_windows_python_candidate(exe_p) is .Some(bundled_py) {
+                if is_regular_file(bundled_py) && probe_python_candidate(bundled_py, []) {
+                    let pre = Vec.new<str>()
+                    pre.push("-X")
+                    pre.push("utf8")
+                    pre.push("-B")
+                    return .Some((bundled_py, move pre))
+                }
+            }
+        }
         let path_env = env_or_default("PATH", "")
         let py_cands = resolve_windows_python_paths("python.exe", path_env)
         for cand in py_cands {
@@ -351,6 +384,7 @@ priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env
                 let pre = Vec.new<str>()
                 pre.push("-X")
                 pre.push("utf8")
+                pre.push("-B")
                 return .Some((cand.clone(), move pre))
             }
         }
@@ -361,6 +395,7 @@ priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env
                 pre.push("-3")
                 pre.push("-X")
                 pre.push("utf8")
+                pre.push("-B")
                 return .Some((cand.clone(), move pre))
             }
         }
@@ -370,6 +405,7 @@ priv fn resolve_python_uncached() -> Option<(str, Vec<str>)> needs { std.sys.Env
                 let pre = Vec.new<str>()
                 pre.push("-X")
                 pre.push("utf8")
+                pre.push("-B")
                 return .Some((cand.clone(), move pre))
             }
         }
@@ -427,6 +463,9 @@ priv fn helper_unavailable_reason(jobs: DesktopAsyncJobs, assets_dir: str) -> st
         return "Desktop helper script not found"
     }
     if jobs.python_checked && jobs.python_prog.is_empty() {
+        if std.os.target() is .Windows {
+            return "Bundled Python runtime missing and Python 3.11+ not found (re-extract JChess or set JCHESS_PYTHON_PATH)"
+        }
         return "Python 3.11+ not found (install Python 3.11+ or set JCHESS_PYTHON_PATH)"
     }
     "Desktop helper unavailable"
@@ -551,7 +590,7 @@ priv fn desktop_export_dir_for(
     "/tmp"
 }
 
-priv fn desktop_export_path(filename: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn desktop_export_dir() -> str needs { std.sys.Fs, std.sys.Env } {
     let is_win = std.os.target() is .Windows
     let dir = desktop_export_dir_for(
         is_win,
@@ -562,7 +601,60 @@ priv fn desktop_export_path(filename: str) -> str needs { std.sys.Fs, std.sys.En
         desktop_data_dir(),
     )
     let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    dir
+}
+
+priv fn desktop_export_path(filename: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let is_win = std.os.target() is .Windows
+    let dir = desktop_export_dir()
     if is_win { "${dir}\\${filename}" } else { "${dir}/${filename}" }
+}
+
+@derive(Eq)
+priv enum DesktopSavePick {
+    Path { path: str },
+    Cancelled,
+    Failed { detail: str },
+}
+
+/// Resolves an export destination via `ui.desktop.save_file` (Windows `IFileSaveDialog`,
+/// macOS `NSSavePanel`), falling back to `desktop_export_path` on Linux (`Error.Unsupported`)
+/// and whenever `automation_mode` is active so headless tests never block on modal dialogs.
+priv fn pick_desktop_save_target(
+    automation_mode: bool,
+    title: str,
+    default_name: str,
+    ext: str,
+) -> DesktopSavePick needs { ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+    if automation_mode {
+        return DesktopSavePick.Path { path: desktop_export_path(default_name) }
+    }
+    let dir = desktop_export_dir()
+    let exts = Vec.new<str>()
+    if !ext.is_empty() {
+        exts.push(ext.clone())
+    }
+    let opts = ui.desktop.SaveFileOptions {
+        title: .Some(title.clone()),
+        prompt: .Some("Export"),
+        directory: .Some(dir),
+        default_name: .Some(default_name.clone()),
+        allowed_extensions: move exts,
+    }
+    try {
+        match ui.desktop.save_file(opts)? {
+            .Some(chosen) => match resolve_desktop_save_target(.Some(chosen)) {
+                .Some(clean_path) => DesktopSavePick.Path { path: clean_path },
+                .None => DesktopSavePick.Cancelled,
+            },
+            .None => DesktopSavePick.Cancelled,
+        }
+    } catch {
+        ui.desktop.Error.Unsupported => DesktopSavePick.Path { path: desktop_export_path(default_name) },
+        ui.desktop.Error.InvalidUrl { message } | ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } => {
+            DesktopSavePick.Failed { detail: message }
+        },
+    }
 }
 
 @derive(Copy, Eq)
@@ -1967,7 +2059,7 @@ pub fn drain_desktop_host_effects(
     mut r: ui.app.Runner<ui.app.Main, ui_chess.Msg>,
     assets_dir: str,
     now_ns: u64,
-) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let effects = app.drain_host_effects()
     if effects.is_empty() {
         return false
@@ -2081,23 +2173,43 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.ExportPng { fen, theme_id, piece_theme, flipped } => {
-                let target = resolve_desktop_save_target(.Some(desktop_export_path("jchess_export.png")))
-                let ok = match target {
-                    .Some(out_path) => vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, out_path),
-                    .None => false,
-                }
-                if apply_desktop_save_dialog_outcome(mut app, target, ok, "") {
-                    changed = true
+                match pick_desktop_save_target(app.automation_mode, "Export Board Image", "jchess_export.png", "png") {
+                    DesktopSavePick.Path { path } => {
+                        let ok = vrt_render.export_board_png_file(fen, theme_id, piece_theme, flipped, assets_dir, path)
+                        if apply_desktop_save_dialog_outcome(mut app, .Some(path), ok, "") {
+                            changed = true
+                        }
+                    },
+                    DesktopSavePick.Cancelled => {
+                        if apply_desktop_save_dialog_outcome(mut app, .None, false, "") {
+                            changed = true
+                        }
+                    },
+                    DesktopSavePick.Failed { detail } => {
+                        if apply_desktop_export_outcome(mut app, ui_chess.ExportOutcome.Failed, detail) {
+                            changed = true
+                        }
+                    },
                 }
             },
             ui_chess.HostEffect.ExportGif { fens_csv, theme_id, piece_theme, flipped } => {
-                let target = resolve_desktop_save_target(.Some(desktop_export_path("jchess_export.gif")))
-                let ok = match target {
-                    .Some(out_path) => vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, out_path),
-                    .None => false,
-                }
-                if apply_desktop_save_dialog_outcome(mut app, target, ok, "") {
-                    changed = true
+                match pick_desktop_save_target(app.automation_mode, "Export Game Animation", "jchess_export.gif", "gif") {
+                    DesktopSavePick.Path { path } => {
+                        let ok = vrt_render.export_board_gif_file(fens_csv, theme_id, piece_theme, flipped, assets_dir, path)
+                        if apply_desktop_save_dialog_outcome(mut app, .Some(path), ok, "") {
+                            changed = true
+                        }
+                    },
+                    DesktopSavePick.Cancelled => {
+                        if apply_desktop_save_dialog_outcome(mut app, .None, false, "") {
+                            changed = true
+                        }
+                    },
+                    DesktopSavePick.Failed { detail } => {
+                        if apply_desktop_export_outcome(mut app, ui_chess.ExportOutcome.Failed, detail) {
+                            changed = true
+                        }
+                    },
                 }
             },
             ui_chess.HostEffect.TablebaseQuery { fen } => {
@@ -2267,13 +2379,23 @@ pub fn drain_desktop_host_effects(
                 }
             },
             ui_chess.HostEffect.SafExportPgn { pgn } | ui_chess.HostEffect.SharePgn { pgn } => {
-                let target = resolve_desktop_save_target(.Some(desktop_export_path("jchess_export.pgn")))
-                let wrote = match target {
-                    .Some(out_path) => write_desktop_pgn_export(out_path, pgn),
-                    .None => false,
-                }
-                if apply_desktop_save_dialog_outcome(mut app, target, wrote, "") {
-                    changed = true
+                match pick_desktop_save_target(app.automation_mode, "Export PGN", "jchess_export.pgn", "pgn") {
+                    DesktopSavePick.Path { path } => {
+                        let wrote = write_desktop_pgn_export(path, pgn)
+                        if apply_desktop_save_dialog_outcome(mut app, .Some(path), wrote, "") {
+                            changed = true
+                        }
+                    },
+                    DesktopSavePick.Cancelled => {
+                        if apply_desktop_save_dialog_outcome(mut app, .None, false, "") {
+                            changed = true
+                        }
+                    },
+                    DesktopSavePick.Failed { detail } => {
+                        if apply_desktop_export_outcome(mut app, ui_chess.ExportOutcome.Failed, detail) {
+                            changed = true
+                        }
+                    },
                 }
             },
             ui_chess.HostEffect.BleCommand { cmd } => {
