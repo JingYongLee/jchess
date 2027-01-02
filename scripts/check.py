@@ -184,6 +184,7 @@ def main(argv: list[str]) -> int:
         str(ROOT / "scripts/test_build_ios_engines.py"),
         str(ROOT / "scripts/test_gen_design_site.py"),
         str(ROOT / "scripts/test_vrt_archive.py"),
+        str(ROOT / "scripts/test_windows_packaging.py"),
     ]
     if is_windows:
         print("SKIP: POSIX install.sh tests skipped on Windows")

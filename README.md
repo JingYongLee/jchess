@@ -5,15 +5,15 @@ A cross-platform chess analysis & play workbench written in **[Blood](https://gi
 ![JChess Desktop & Mobile Workbench](docs/hero_workbench.png)
 
 > **Project Site & Live Multi-Version Design System / VRT Portal (CI-deployed to GitHub Pages):**
-> [Landing Page](https://jingyonglee.github.io/jchess/) · [VRT Portal](https://jingyonglee.github.io/jchess/vrt/) · [Foundations](https://jingyonglee.github.io/jchess/vrt/#foundations) · [Components (60)](https://jingyonglee.github.io/jchess/vrt/#components) · [Screens (183)](https://jingyonglee.github.io/jchess/vrt/#screens) · [Platform Goldens (62)](https://jingyonglee.github.io/jchess/vrt/#platforms) · [Visual Diff](https://jingyonglee.github.io/jchess/vrt/#diff) · [Full 183-State Catalog](docs/UI_STATES_CATALOG.md)
-> *(The Platform Goldens gallery combines 4-platform CI captures with 28 L1 foldable/motion entries; physical-phone captures are not published on GitHub Pages.)*
+> [Landing Page](https://jingyonglee.github.io/jchess/) · [VRT Portal](https://jingyonglee.github.io/jchess/vrt/) · [Foundations](https://jingyonglee.github.io/jchess/vrt/#foundations) · [Components (60)](https://jingyonglee.github.io/jchess/vrt/#components) · [Screens (183)](https://jingyonglee.github.io/jchess/vrt/#screens) · [Platform Goldens (69)](https://jingyonglee.github.io/jchess/vrt/#platforms) · [Visual Diff](https://jingyonglee.github.io/jchess/vrt/#diff) · [Full 183-State Catalog](docs/UI_STATES_CATALOG.md)
+> *(The Platform Goldens gallery combines 5-platform CI captures with 28 L1 foldable/motion entries; physical-phone captures are not published on GitHub Pages.)*
 
 | Target | Host Surface | Packaging / Artifact |
 |---|---|---|
 | **Android (arm64-v8a)** | Thin Kotlin + NativeActivity (`pkg/app_android`) | 16 KiB-aligned `libjchess.so` + 5 bundled PIE UCI engines (`app-debug.apk` / `app-release-unsigned.apk`) |
 | **Linux Desktop (x86_64)** | Wayland/X11 + Vulkan (`pkg/app_desktop`) | Self-contained `jchess-linux-x86_64.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib`) |
 | **macOS Desktop (arm64)** | Native AppKit + Metal (`pkg/app_desktop`) | Native `jchess-macos-arm64.tar.gz` |
-| **Windows Desktop (x86_64 Preview)** | Native Win32 + Direct3D 12 (`pkg/app_desktop`) | Portable `jchess-windows-x86_64.zip` (unsigned preview, CI WARP-verified; BYO Stockfish `.exe`; optional Python 3.11+ for online/Maia-2; Nearby Match unavailable) |
+| **Windows Desktop (x86_64)** | Native Win32 + Direct3D 12 (`pkg/app_desktop`) | Portable `jchess-windows-x86_64.zip` + per-user Inno Setup `jchess-<ver>-windows-x86_64-setup.exe` (bundled CPython 3.12.10, DXGI VRAM, `IFileSaveDialog`, OS locale, 7-golden L2 WARP VRT; BYO Stockfish `.exe`; Nearby Match deferred) |
 | **iOS (arm64 / sim)** | Thin SwiftUI + `CAMetalLayer` (`pkg/app_ios` + `ios/`) | `libjchess_ios.a` (`JChess-AppStoreMit` unsigned IPA; `JChess-SideloadFull` withheld until GPL iOS engines are packaged) |
 | **Interactive Storybook** | Native Blood Desktop (`pkg/app_storybook`) + 5-Section HTML Review Site (`vrt-out/review/`) | Live 1:1 native runner (`blood run pkg/app_storybook`) + CI `ui-review-site` artifact |
 

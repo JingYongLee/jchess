@@ -215,7 +215,7 @@ jobs:
           if-no-files-found: error
 
   ui-review:
-    needs: [blood-verify, linux-desktop-vrt, apple, android-emulator-vrt]
+    needs: [blood-verify, linux-desktop-vrt, windows-desktop, apple, android-emulator-vrt]
     if: ${{ !cancelled() && needs.blood-verify.result == 'success' && needs.linux-desktop-vrt.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -242,6 +242,13 @@ jobs:
           name: vrt-linux-desktop
           path: vrt-artifacts/vrt-linux-desktop
 
+      - name: Download Windows Desktop L2 goldens when available
+        if: needs.windows-desktop.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vrt-windows-desktop
+          path: vrt-artifacts/vrt-windows-desktop
+
       - name: Download Apple (macOS + iOS) VRT artifacts when available
         if: needs.apple.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -256,7 +263,7 @@ jobs:
           pattern: vrt-android-*
           path: vrt-artifacts
 
-      - name: Build unified 4-platform Design System review site & perceptual diff
+      - name: Build unified 5-platform Design System review site & perceptual diff
         run: |
           set -euo pipefail
           WORK_TMP="$(mktemp -d)"
@@ -268,6 +275,11 @@ jobs:
             --platform-goldens "fold-l1-gpu=vrt-artifacts/vrt-fold-linux"
             --platform-goldens "motion-l1-gpu=vrt-artifacts/vrt-motion-linux"
           )
+          if [ -d vrt-artifacts/vrt-windows-desktop ]; then
+            test -s vrt-artifacts/vrt-windows-desktop/smoke.png
+            test -s vrt-artifacts/vrt-windows-desktop/manifest.jsonl
+            EXTRA_ARGS+=(--platform-goldens "windows-desktop=vrt-artifacts/vrt-windows-desktop")
+          fi
           if [ -d vrt-artifacts/vrt-snapshots-macos/macos-desktop ]; then
             EXTRA_ARGS+=(--platform-goldens "macos-desktop=vrt-artifacts/vrt-snapshots-macos/macos-desktop")
           fi
@@ -338,7 +350,7 @@ jobs:
           VRT_BOOTSTRAP: ${{ contains(github.event.pull_request.labels.*.name, 'vrt-bootstrap') }}
           VRT_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'vrt-approved') }}
 
-      - name: Upload unified 4-platform Design System review site artifact
+      - name: Upload unified 5-platform Design System review site artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-review-site
@@ -570,7 +582,7 @@ jobs:
   windows-desktop:
     name: Windows Desktop (x86_64)
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -588,6 +600,9 @@ jobs:
           sha256: ${{ env.BLOOD_WINDOWS_X64_SHA256 }}
           platform: windows-x86_64
 
+      - name: Install pinned Inno Setup (SHA-256 verified)
+        uses: ./.github/actions/setup-inno-setup
+
       - name: Verify Blood workspace & Windows Python suite (check.py --profile windows)
         shell: pwsh
         run: |
@@ -597,12 +612,12 @@ jobs:
           blood pkg fetch
           python -X utf8 scripts/check.py --profile windows
 
-      - name: Build, package & smoke-test Windows Desktop portable ZIP (D3D12 WARP)
+      - name: Build, package & smoke-test Windows Desktop portable ZIP, Inno installer & L2 VRT (D3D12 WARP)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          pwsh -NoProfile -File scripts/package_windows_desktop.ps1 -OutDir build/desktop -SmokeOutDir vrt-out/windows-desktop
+          pwsh -NoProfile -File scripts/package_windows_desktop.ps1 -OutDir build/desktop -InstallerOutDir build/desktop -SmokeOutDir vrt-out/windows-desktop
 
       - name: Upload Windows Desktop D3D12 WARP smoke artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -612,13 +627,15 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      - name: Upload Windows Desktop portable ZIP artifact
+      - name: Upload Windows Desktop portable ZIP & Inno Setup installer artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jchess-windows-x86_64
           path: |
             build/desktop/jchess-windows-x86_64.zip
             build/desktop/jchess-windows-x86_64.zip.sha256
+            build/desktop/jchess-*-windows-x86_64-setup.exe
+            build/desktop/jchess-*-windows-x86_64-setup.exe.sha256
           retention-days: 14
           if-no-files-found: error
 
@@ -713,7 +730,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download unified 4-platform Design System review site
+      - name: Download unified 5-platform Design System review site
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ui-review-site

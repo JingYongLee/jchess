@@ -62,6 +62,8 @@ def _make_review_site(
     )
 
     (root / "platforms" / "linux-desktop" / "smoke.png").write_bytes(_make_png(40, 30, plat_rgb))
+    (root / "platforms" / "windows-desktop").mkdir(parents=True, exist_ok=True)
+    (root / "platforms" / "windows-desktop" / "smoke.png").write_bytes(_make_png(40, 30, plat_rgb))
     catalog: dict[str, Any] = {
         "schema_version": 3,
         "renderer_env": {"backend": "test-gpu"},
@@ -70,7 +72,10 @@ def _make_review_site(
         "platform_goldens": {
             "linux-desktop": [
                 {"name": "smoke", "label": "Linux Smoke", "rel_path": "platforms/linux-desktop/smoke.png"}
-            ]
+            ],
+            "windows-desktop": [
+                {"name": "smoke", "label": "Windows Smoke", "rel_path": "platforms/windows-desktop/smoke.png"}
+            ],
         },
     }
     (root / "api" / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
@@ -519,6 +524,75 @@ class VrtArchiveTests(unittest.TestCase):
         ):
             ratio = gen_design_site.wcag_contrast(fg, bg)
             self.assertGreaterEqual(ratio, 4.5, f"Theme token {fg} on {bg} failed AA ({ratio}:1)")
+
+    def test_windows_desktop_full_frame_diff_and_seven_preset_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            arch = base / "archive"
+            r1 = _make_review_site(base / "r1", plat_rgb=(20, 30, 40))
+            r2 = _make_review_site(base / "r2", plat_rgb=(20, 30, 40))
+
+            presets = (
+                "smoke",
+                "analysis_dark",
+                "analysis_light",
+                "menu_sheet",
+                "settings_dark",
+                "play_setup",
+                "engines_sheet",
+            )
+            w, h = 40, 30
+            for rdir, is_b in ((r1, False), (r2, True)):
+                wdir = rdir / "platforms" / "windows-desktop"
+                wdir.mkdir(parents=True, exist_ok=True)
+                entries: list[dict[str, str]] = []
+                for idx, name in enumerate(presets):
+                    if name == "smoke":
+                        # Top-row change on Windows must be classified as visual (full-frame, NOT chrome_only)
+                        px = bytearray([20, 30, 40] * (w * h))
+                        if is_b:
+                            for x in range(w):
+                                px[x * 3 : x * 3 + 3] = bytes([250, 240, 230])
+                        (wdir / f"{name}.png").write_bytes(_make_png_pixels(w, h, bytes(px)))
+                    elif name == "analysis_dark":
+                        # 1-LSB subpixel dither classifies as subpixel
+                        rgb = (21, 30, 40) if is_b else (20, 30, 40)
+                        (wdir / f"{name}.png").write_bytes(_make_png(w, h, rgb))
+                    elif name == "analysis_light":
+                        # Dimension mismatch classifies as visual with dim_mismatch
+                        (wdir / f"{name}.png").write_bytes(_make_png(w + (4 if is_b else 0), h, (30 + idx, 40, 50)))
+                    else:
+                        (wdir / f"{name}.png").write_bytes(_make_png(w, h, (30 + idx * 10, 40, 50)))
+                    entries.append({
+                        "name": name,
+                        "label": f"Windows {name}",
+                        "rel_path": f"platforms/windows-desktop/{name}.png",
+                    })
+                cat_p = rdir / "api" / "catalog.json"
+                cat = json.loads(cat_p.read_text(encoding="utf-8"))
+                cat["platform_goldens"]["windows-desktop"] = entries
+                cat_p.write_text(json.dumps(cat), encoding="utf-8")
+
+            e1, m1 = vrt_archive.ingest_ui_review_site(
+                r1, arch, kind="main", commit="1" * 40, captured_at="2027-01-01T01:00:00Z", run_id=1, run_attempt=1
+            )
+            vrt_archive.merge_and_prune_archive(arch, [], {}, e1, m1)
+            v1, mf1 = vrt_archive.load_existing_archive(arch)
+            e2, m2 = vrt_archive.ingest_ui_review_site(
+                r2, arch, kind="main", commit="2" * 40, captured_at="2027-01-01T02:00:00Z", run_id=2, run_attempt=1
+            )
+            vrt_archive.merge_and_prune_archive(arch, v1, mf1, e2, m2)
+
+            self.assertEqual(e2["coverage"]["platforms"]["windows-desktop"], 7)
+            pair_path = arch / "pairs" / f"main-{'1'*12}__main-{'2'*12}.json"
+            pair = json.loads(pair_path.read_text(encoding="utf-8"))
+            items = pair["items"]
+            self.assertEqual(items["platforms:windows-desktop:smoke"]["verdict"], "visual")
+            self.assertGreater(items["platforms:windows-desktop:smoke"]["visual_px"], 0)
+            self.assertEqual(items["platforms:windows-desktop:analysis_dark"]["verdict"], "subpixel")
+            self.assertEqual(items["platforms:windows-desktop:analysis_light"]["verdict"], "visual")
+            self.assertEqual(items["platforms:windows-desktop:analysis_light"].get("reason"), "dim_mismatch")
+            self.assertNotIn("platforms:windows-desktop:menu_sheet", items)
 
 
 if __name__ == "__main__":

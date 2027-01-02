@@ -204,6 +204,55 @@ class GenDesignSiteTests(unittest.TestCase):
                 (out_parallel / "diff.json").read_text(encoding="utf-8"),
             )
 
+    def test_windows_desktop_platform_goldens_ingestion_and_blank_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win_dir = root / "windows-desktop"
+            win_dir.mkdir()
+            for name in ("smoke.png", "analysis_dark.png"):
+                _write_png(win_dir / name, 24, 24, (15, 25, 45), (210, 220, 230))
+            out_ok = root / "out_ok"
+            rc = gds.main(
+                [
+                    "gen_design_site.py",
+                    "--platform-goldens",
+                    f"windows-desktop={win_dir}",
+                    "--out",
+                    str(out_ok),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            cat = json.loads((out_ok / "api/catalog.json").read_text(encoding="utf-8"))
+            names = [entry["name"] for entry in cat["platform_goldens"]["windows-desktop"]]
+            self.assertEqual(names, ["analysis_dark", "smoke"])
+            self.assertTrue((out_ok / "platforms/windows-desktop/smoke.png").is_file())
+
+            # Blank solid-color PNG must fail loudly
+            blank_dir = root / "windows-blank"
+            blank_dir.mkdir()
+            raw = bytearray()
+            for _ in range(16):
+                raw.append(0)
+                raw.extend(b"\x00\x00\x00" * 16)
+            ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+
+            def _c(tag: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+            (blank_dir / "smoke.png").write_bytes(
+                b"\x89PNG\r\n\x1a\n" + _c(b"IHDR", ihdr) + _c(b"IDAT", zlib.compress(bytes(raw))) + _c(b"IEND", b"")
+            )
+            rc_blank = gds.main(
+                [
+                    "gen_design_site.py",
+                    "--platform-goldens",
+                    f"windows-desktop={blank_dir}",
+                    "--out",
+                    str(root / "out_blank"),
+                ]
+            )
+            self.assertEqual(rc_blank, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

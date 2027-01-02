@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib-only 4-platform L2 VRT PNG validator, manifest writer & perceptual diff gate.
+"""Stdlib-only 5-platform L2 VRT PNG validator, manifest writer & perceptual diff gate.
 
 Enforces:
 - Valid PNG header and minimum dimensions (>= 100x100)
@@ -174,7 +174,7 @@ def run_self_test() -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Validate 4-platform L2 VRT PNG captures")
+    parser = argparse.ArgumentParser(description="Validate 5-platform L2 VRT PNG captures")
     parser.add_argument("capture_dir", type=Path, nargs="?", default=None)
     parser.add_argument("--platform", type=str, default="ios-sim")
     parser.add_argument("--min-screens", type=int, default=1)
