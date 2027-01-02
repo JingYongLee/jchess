@@ -57,13 +57,29 @@ final class JChessSideloadTests: XCTestCase {
         }
     }
 
-    func testAllLocalEnginesHandshakeMalformedFenSearchAndRestart() {
-        let engines = ["patricia", "stockfish", "berserk", "plentychess", "lc0"]
-        for engineId in engines {
-            runEngineSmokeCycle(engineId: engineId)
-            // Verify clean restart after shutdown on the same engine
-            runEngineSmokeCycle(engineId: engineId)
-        }
+    func test01PatriciaHandshakeMalformedFenSearchAndRestart() {
+        runEngineSmokeCycle(engineId: "patricia")
+        runEngineSmokeCycle(engineId: "patricia")
+    }
+
+    func test02StockfishHandshakeMalformedFenSearchAndRestart() {
+        runEngineSmokeCycle(engineId: "stockfish")
+        runEngineSmokeCycle(engineId: "stockfish")
+    }
+
+    func test03BerserkHandshakeMalformedFenSearchAndRestart() {
+        runEngineSmokeCycle(engineId: "berserk")
+        runEngineSmokeCycle(engineId: "berserk")
+    }
+
+    func test04PlentyChessHandshakeMalformedFenSearchAndRestart() {
+        runEngineSmokeCycle(engineId: "plentychess")
+        runEngineSmokeCycle(engineId: "plentychess")
+    }
+
+    func test05Lc0HandshakeMalformedFenSearchAndRestart() {
+        runEngineSmokeCycle(engineId: "lc0")
+        runEngineSmokeCycle(engineId: "lc0")
     }
 
     private func runEngineSmokeCycle(engineId: String) {

@@ -119,9 +119,7 @@ int32_t jchess_uci_start(const char *nnue_dir) {
     if (g_state.running.load()) {
         return 0;
     }
-    if (g_state.uci_thread.joinable()) {
-        g_state.uci_thread.join();
-    }
+    g_state.join_worker_thread_locked();
     g_state.reset_queues_locked();
     if (!nnue_dir || nnue_dir[0] == '\0') {
         g_state.record_fault("missing_berserk_nnue_dir");
@@ -144,7 +142,10 @@ int32_t jchess_uci_start(const char *nnue_dir) {
 
     g_state.stop_requested.store(false);
     g_state.running.store(true);
-    g_state.uci_thread = std::thread(berserk_uci_main);
+    if (!g_state.start_worker_thread_locked(berserk_uci_main)) {
+        g_state.running.store(false);
+        return -5;
+    }
     return 0;
 }
 
@@ -168,9 +169,7 @@ void jchess_uci_stop(void) {
         g_state.in_lines.push_back("quit");
     }
     g_state.in_cv.notify_all();
-    if (g_state.uci_thread.joinable()) {
-        g_state.uci_thread.join();
-    }
+    g_state.join_worker_thread_locked();
     g_state.running.store(false);
 }
 

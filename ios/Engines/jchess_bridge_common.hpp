@@ -17,10 +17,10 @@
 #include <deque>
 #include <mutex>
 #include <ostream>
+#include <pthread.h>
 #include <sstream>
 #include <streambuf>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace jchess_bridge {
@@ -86,7 +86,37 @@ struct BridgeState {
     std::mutex life_mu;
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
-    std::thread uci_thread;
+    pthread_t uci_pthread{};
+    bool uci_thread_active = false;
+
+    static void *pthread_trampoline(void *arg) {
+        auto fn = reinterpret_cast<void (*)()>(arg);
+        fn();
+        return nullptr;
+    }
+
+    bool start_worker_thread_locked(void (*fn)()) {
+        join_worker_thread_locked();
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        // iOS secondary threads default to 512 KiB; chess search & Eigen need 8 MiB.
+        pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+        int rc = pthread_create(&uci_pthread, &attr, &BridgeState::pthread_trampoline, reinterpret_cast<void *>(fn));
+        pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            record_fault("pthread_create_failed");
+            return false;
+        }
+        uci_thread_active = true;
+        return true;
+    }
+
+    void join_worker_thread_locked() {
+        if (uci_thread_active) {
+            pthread_join(uci_pthread, nullptr);
+            uci_thread_active = false;
+        }
+    }
 
     void record_fault(const std::string &msg) {
         std::lock_guard<std::mutex> lk(fault_mu);
