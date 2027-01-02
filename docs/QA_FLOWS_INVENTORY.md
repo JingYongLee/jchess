@@ -116,3 +116,48 @@ Run on a **physical Windows 11 x64 PC** (without `BLOOD_UI_FORCE_WARP` unless no
 | **WQA-10** | Spaces, Unicode & Permission Errors | Test user profile & BYO engine paths containing spaces and non-ASCII characters; test write-denied export directory. | Quoting/UTF-8 path handling succeeds; write errors surface `ExportFailed` banner cleanly without silent data loss. |
 | **WQA-11** | Performance, Power & Sleep/Wake | 60s idle CPU/GPU check, 100-ply stepping, multi-engine analysis, battery mode, monitor sleep/wake. | Low idle utilization (`33ms` runner wait); responsive UI during helper/engine work; no handle/VRAM leak or post-sleep freeze. |
 | **WQA-12** | Hardware GPU VRT Drift Diagnostic (Non-Blocking) | Run Dev binary `app_desktop.dev.main` across all 6 presets + smoke **without** `BLOOD_UI_FORCE_WARP`, validate via `diff_ios_vrt.py --platform windows-desktop --min-screens 7`, compare against CI WARP goldens. | All 7 captures non-blank and unique; record `max_delta` / `diff_pct` vs WARP as diagnostic evidence (non-blocking). |
+
+---
+
+## 6. Physical iOS Hardware QA Checklist (`IOS-01`..`IOS-16`)
+
+Run on physical Apple hardware (**ProMotion iPhone with Dynamic Island/notch**, **compact/low-RAM iPhone**, and **iPad**; plus a second BLE peer such as another iPhone/iPad or Nothing Phone (2a) `A142`) with signed `JChess-AppStoreMit` (`io.github.jingyonglee.jchess`) and `JChess-SideloadFull` (`io.github.jingyonglee.jchess.sideload`) builds.
+
+| ID | Area | Build / Device | Expected Observable Result |
+|---|---|---|---|
+| **IOS-01** | Metal Cold Launch & 120 Hz ProMotion | iPhone + iPad (`AppStoreMit` & `SideloadFull`) | Non-letterboxed native bounds (`UILaunchScreen`), `CAMetalLayer` non-nil, smooth 60–120 Hz animation, clean `EV_RESIZE` relayout on portrait/landscape & iPad Split View / Stage Manager. |
+| **IOS-02** | Safe Areas, Themes & Modality Firewall | Dynamic Island iPhone + iPad | Zero clipped controls under safe areas; `TouchMobile` layout only (never desktop rail/drawer); all 5 themes + Light/Dark, 3 piece sets, and `prefers-reduced-motion` verified. |
+| **IOS-03** | Patricia 5.1 Static Bridge | iPhone + iPad (`AppStoreMit`) | `uciok`/`readyok` handshake, live PV/WDL streaming, legal `bestmove`, malformed FEN rejected without process exit, `Skill_Level`/`Threads`/`Hash`/`MultiPV` clamps respected. |
+| **IOS-04** | Patricia Chess960 & Game Review | iPhone/iPad (`AppStoreMit`) | Chess960 `#321` + Game Review while Maia-2 active auto-switches Maia-2 → **Patricia** (never Stockfish); `MultiPV 1` override restores cleanly with zero duplicate `go`. |
+| **IOS-05** | Maia-2 Download, Cancel & Cold Persistence | iPhone/iPad (`AppStoreMit` / `SideloadFull`) | Streaming download (`93,353,873` bytes) advances progress; mid-download cancel emits `MAIA2_IDLE` (`NotInstalled`); verified SHA-256 atomic install with `isExcludedFromBackup`; cold restart restores `MAIA2_READY`. |
+| **IOS-06** | Maia-2 CoreML/ANE Inference & Human Lens | Physical Apple Silicon iPhone/iPad | `jchess_ios_ort_available()` true; CoreML EP attempted first with CPU fallback; `logits_maia` 1880 + value parsed cleanly; Human Trap badges and Play vs Maia-2 (1100–1900 Elo) responsive without stalls; record Instruments Core ML compute unit. |
+| **IOS-07** | Maia-2 Error Backoff & Chess960 Fallback | iPhone/iPad | Missing weights emit `MAIA2_ERROR|weights_not_installed`; runtime errors preserve `Ready` with 1s/3s/10s backoff; Chess960 Play vs Maia-2 falls back cleanly to Patricia. |
+| **IOS-08** | Memory Warning & Jetsam Survival | Low-RAM iPhone + Pro iPhone/iPad | Simulated & real memory warnings emit `ENGINE_PRESSURE|memory` -> `stop` -> `bestmove` -> `Hash 16` (or Lc0 `NNCacheSize 20000` + `RamLimitMb 192`) -> `isready` (never `setoption` while searching); Maia-2 closes ORT session; zero `JetsamEvent` SIGKILL. |
+| **IOS-09** | Background / Foreground Lifecycle | iPhone/iPad | Suspend calls `jchess_ios_flush_lifecycle`, writes `jchess_state.bin`, stops search; resume rebases watchdog without false timeout; stale-epoch lines dropped. |
+| **IOS-10** | BLE Nearby Match (iOS ↔ iOS) | Two physical iPhones/iPads | `NSBluetoothAlwaysUsageDescription` prompt, GATT host/scan/accept, `J2` moves/clocks/draw/resign/rematch, 511-byte MTU cap, second central isolated/denied, 60s `RESUME`/`SYNC` reconnect (foreground-only). |
+| **IOS-11** | BLE Cross-Platform (iOS ↔ Android `A142`) | iPhone + Nothing Phone (2a) `A142` | Bidirectional Host/Join interoperability on service UUID `9b2d0001-...`; moves, clocks, draw/rematch, and notify backpressure verified with clean Console + `logcat`. |
+| **IOS-12** | SideloadFull Signing & Side-by-Side Install | iPhone/iPad (`SideloadFull`) | Installs alongside `AppStoreMit` (`io.github.jingyonglee.jchess.sideload`); `codesign --verify --deep --strict` passes on all 4 embedded `Frameworks/JChess*.framework` + `EngineResources/` weights; About shows `SideloadFull`. |
+| **IOS-13** | SideloadFull 5-Engine Local Matrix | iPhone/iPad (`SideloadFull`) | Stockfish 19 (`EvalFile` disk `.nnue`), Berserk 14 (`Contempt`, zero unadvertised `Normalize`), PlentyChess 8 (disk ARM64 net, `Minimal`), Lc0 `0.32.1` (`eigen` + bundled `.pb.gz` + `VerboseMoveStats`), and Patricia 5.1 all handshake, search, reject malformed FEN without exit, and report `jchess_ios_local_engine_count(1) == 6`. |
+| **IOS-14** | SideloadFull Jetsam / Thermal Soak | Low-RAM iPhone + iPad (`SideloadFull`) | 20+ sequential engine switches across all 5 local engines + 5-min analysis + memory warnings + background/foreground cycles; single-active-engine eviction holds, zero orphan reader threads, zero Jetsam kills. |
+| **IOS-15** | AppStoreMit Firewall Audit on Device | iPhone/iPad (`AppStoreMit`) | Zero embedded `Frameworks/`, zero `EngineResources/`, zero GPL strings/symbols in binary, Engines UI lists strictly Patricia + Maia-2, `jchess_ios_local_engine_count(0) == 2`. |
+| **IOS-16** | Accessibility, IME & Alternate Icons | iPhone/iPad | VoiceOver square/sheet navigation via `blood_ui_a11y_update`, CJK/emoji IME `EV_PREEDIT`/`EV_COMMIT`, keyboard insets, and alternate AppIcon theme switching work cleanly. |
+
+---
+
+## 7. Post-Merge Device Upgrade Runbook (NixOS Laptop & Nothing Phone (2a) `A142`)
+
+Execute after all multi-platform CI jobs (`blood-verify`, `linux-desktop-vrt`, `windows-desktop`, `apple`, `ios-sideload`, `android-cdylib`, `android-gradle`, `ui-review`) are green on merged `origin/main`:
+
+### 7.1 NixOS Laptop (`~/workspace/nixos-setup/hosts/laptop/jchess.nix`)
+1. Download the merged `main` `jchess-linux-x86_64` CI artifact into `~/.local/share/jchess/artifacts/<SHORT>/` via `gh run download <RUN_ID> -R JingYongLee/jchess -n jchess-linux-x86_64 -D "$HOME/.local/share/jchess/artifacts/<SHORT>"`.
+2. Import into Nix store and compute the SRI hash:
+   ```bash
+   nix-store --add-fixed sha256 "$HOME/.local/share/jchess/artifacts/<SHORT>/jchess-linux-x86_64.tar.gz"
+   nix hash file --type sha256 --sri "$HOME/.local/share/jchess/artifacts/<SHORT>/jchess-linux-x86_64.tar.gz"
+   ```
+3. Bump `version = "unstable-<SHORT>"`, `hash`, and CI run ID in `~/workspace/nixos-setup/hosts/laptop/jchess.nix`, run `nix fmt`, inspect `git diff` (preserving any unrelated `flake.lock` changes), commit `hosts/laptop/jchess.nix`, and run `sudo nixos-rebuild switch --flake ~/workspace/nixos-setup#laptop`.
+4. Launch `jchess`, verify About commit, local Stockfish analysis, `~/.local/share/jchess/jchess_state.db` persistence, and rollback availability (`sudo nixos-rebuild --rollback`).
+
+### 7.2 Nothing Phone (2a) (`A142`)
+1. Either download `release-android-apks` from a Release workflow run (`gh run download <RELEASE_RUN_ID> -R JingYongLee/jchess -n release-android-apks`) OR build locally with NDK `28.2.13676358` + Meson/Ninja (`./scripts/build_android_cdylib.sh`, all 5 `scripts/build_*.py` scripts, `./android/gradlew -p android verifyAppAssetsAndIcons testDebugUnitTest lintDebug lintRelease assembleRelease assembleDebug`, and `python3 scripts/audit_invariants.py --require-apk`).
+2. Install preserving local DB (`adb -s <SERIAL> install -r <apk>`), launch `io.github.jingyonglee.jchess/.MainActivity`, verify `M-01..M-08` + cross-device BLE `D-18` (laptop ↔ `A142`), capture hardware goldens via `./scripts/capture_android_golden.sh <SERIAL> vrt-out/android-hw-A142`, and verify clean `adb -s <SERIAL> logcat -d`.

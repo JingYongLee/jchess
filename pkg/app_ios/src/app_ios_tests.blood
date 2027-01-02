@@ -262,13 +262,21 @@ test "ios_build_flavors_enforce_app_store_mit_vs_sideload_full" {
     }
 
     let sideload_engines = local_engines_for_flavor(BuildFlavor.SideloadFull)
-    assert sideload_engines.len() == 2u64
+    assert sideload_engines.len() == 6u64
+    let mit_count = 0u64
+    let gpl_count = 0u64
     for p in sideload_engines {
-        assert p.license == engine.LicenseKind.Mit
+        if p.license == engine.LicenseKind.Mit {
+            mit_count = mit_count + 1u64
+        } else {
+            gpl_count = gpl_count + 1u64
+        }
     }
+    assert mit_count == 2u64
+    assert gpl_count == 4u64
     assert jchess_ios_abi_version() == 1u32
     assert jchess_ios_local_engine_count(0u8) == 2u64
-    assert jchess_ios_local_engine_count(1u8) == 2u64
+    assert jchess_ios_local_engine_count(1u8) == 6u64
 }
 
 test "ios_open_enables_local_patricia_without_unavailable_note" {
@@ -1088,4 +1096,143 @@ test "ios_maia2_scheduler_gen_guard_and_play_opponent_routing" {
     assert app.is_analysis_suppressed()
     assert apply_maia2_inbound_on(mut app, "${cur_gen}|MAIA2_OK|1500|55|e2e4:450,d2d4:300")
     assert app.play.pending_ai_move is .Some(_)
+}
+
+test "w4_ios_sideload_option_sync_lc0_pressure_and_weights_inbound" {
+    let (app, rt) = make_test_ios_pair()
+    app.ios_appstore_mit_only = false
+    rt.last_tick_ns = 1_000_000_000u64
+
+    // 1. Stockfish SideloadFull handshake + Hash<=64 + Skill Level / UCI_Elo live-gated
+    app.active_engine_id = "stockfish"
+    app.engine_hash_mb = 128u32
+    app.engine_skill_level = 14u32
+    app.uci_elo_enabled = true
+    app.uci_elo = 1850u32
+    sync_ios_engine_focus(mut app, mut rt)
+    let saw_sf_start = false
+    for eff in rt.outbound_effects {
+        if eff == "ENGINE_START|stockfish" { saw_sf_start = true }
+    }
+    assert saw_sf_start
+    rt.outbound_effects.clear()
+
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_STARTED|1|stockfish")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|id name Stockfish 19")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Hash type spin default 16 min 1 max 2048")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Threads type spin default 1 min 1 max 1024")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name MultiPV type spin default 1 min 1 max 256")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Skill Level type spin default 20 min 0 max 20")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name UCI_LimitStrength type check default false")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name UCI_Elo type spin default 1320 min 1320 max 3190")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|option name Move Overhead type spin default 10 min 0 max 5000")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|uciok")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    if rt.engine_session.state == engine.State.SyncingOptions {
+        let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|1|readyok")
+    }
+    assert rt.engine_session.state == engine.State.Ready
+    assert app.engine_hash_mb == 64u32
+    let saw_sf_skill = false
+    let saw_sf_elo = false
+    let saw_sf_hash_mobile = false
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|1|setoption name Skill Level value 14" { saw_sf_skill = true }
+        if eff == "UCI_CMD|1|setoption name UCI_Elo value 1850" { saw_sf_elo = true }
+        if eff == "UCI_CMD|1|setoption name Hash value 32" { saw_sf_hash_mobile = true }
+    }
+    assert saw_sf_skill
+    assert saw_sf_elo
+    assert saw_sf_hash_mobile
+
+    // Verify live option sync clamps Stockfish Hash up to 64 MiB (not 128)
+    let sync_cmds = build_ios_engine_sync_options(
+        IosOptionSyncRequest {
+            engine_id: "stockfish",
+            threads: 4u32,
+            hash_mb: 128u32,
+            multipv: 2u32,
+            skill_level: 14u32,
+            uci_elo_enabled: true,
+            uci_elo: 1850u32,
+            contempt: 0i32,
+            minimal: false,
+            lc0_verbose_move_stats: false,
+            lc0_weight_path: "",
+        },
+        rt.engine_session.options.view_of(),
+    )
+    let saw_sync_hash_64 = false
+    let saw_sync_threads_2 = false
+    for c in sync_cmds {
+        if c == "setoption name Hash value 64" { saw_sync_hash_64 = true }
+        if c == "setoption name Threads value 2" { saw_sync_threads_2 = true }
+    }
+    assert saw_sync_hash_64
+    assert saw_sync_threads_2
+
+    // 2. Berserk 14 live-gated options: Contempt advertised, Normalize/SoftNodes NOT advertised
+    app.active_engine_id = "berserk"
+    app.engine_contempt = 25i32
+    app.engine_normalize = true
+    rt.outbound_effects.clear()
+    sync_ios_engine_focus(mut app, mut rt)
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_STARTED|2|berserk")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|id name Berserk 14")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|option name Hash type spin default 16 min 2 max 65536")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|option name Threads type spin default 1 min 1 max 256")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|option name MultiPV type spin default 1 min 1 max 256")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|option name Contempt type spin default 0 min -100 max 100")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|option name MoveOverhead type spin default 100 min 0 max 10000")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|uciok")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|readyok")
+    if rt.engine_session.state == engine.State.SyncingOptions {
+        let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|2|readyok")
+    }
+    let saw_contempt = false
+    let saw_normalize = false
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|2|setoption name Contempt value 25" { saw_contempt = true }
+        if eff.contains("Normalize") || eff.contains("SoftNodes") { saw_normalize = true }
+    }
+    assert saw_contempt
+    assert !saw_normalize
+
+    // 3. Lc0 inbound bundled weights + memory pressure uses NNCacheSize/RamLimitMb (NEVER Hash 16!)
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_WEIGHTS|lc0|/Bundle/EngineResources/lc0/t1-256x10-distilled-swa-2432500.pb.gz")
+    assert app.lc0_weight_path == "/Bundle/EngineResources/lc0/t1-256x10-distilled-swa-2432500.pb.gz"
+    app.active_engine_id = "lc0"
+    rt.outbound_effects.clear()
+    sync_ios_engine_focus(mut app, mut rt)
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_STARTED|3|lc0")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|id name Lc0 v0.32.1")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|option name Threads type spin default 1 min 1 max 128")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|option name MultiPV type spin default 1 min 1 max 500")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|option name WeightsFile type string default <autodiscover>")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|option name NNCacheSize type spin default 50000 min 0 max 999999999")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|option name RamLimitMb type spin default 256 min 0 max 100000000")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|option name VerboseMoveStats type check default false")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|uciok")
+    let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|readyok")
+    if rt.engine_session.state == engine.State.SyncingOptions {
+        let _ = apply_inbound_message(mut app, mut rt, "UCI_LINE|3|readyok")
+    }
+    rt.outbound_effects.clear()
+    assert apply_inbound_message(mut app, mut rt, "ENGINE_PRESSURE|memory")
+    let saw_nn_cache = false
+    let saw_ram_limit = false
+    let saw_hash_on_lc0 = false
+    for eff in rt.outbound_effects {
+        if eff == "UCI_CMD|3|setoption name NNCacheSize value 20000" { saw_nn_cache = true }
+        if eff == "UCI_CMD|3|setoption name RamLimitMb value 192" { saw_ram_limit = true }
+        if eff.contains("name Hash") { saw_hash_on_lc0 = true }
+    }
+    assert saw_nn_cache
+    assert saw_ram_limit
+    assert !saw_hash_on_lc0
+
+    // 4. Fail-closed flavor firewall: non-SideloadFull flavor clamps GPL engine back to Patricia
+    app.ios_appstore_mit_only = true
+    sync_ios_engine_focus(mut app, mut rt)
+    assert app.active_engine_id == "patricia"
 }

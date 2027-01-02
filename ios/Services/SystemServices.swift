@@ -43,6 +43,13 @@ final class SystemServices {
         if maia2.isInstalled {
             inboundRing.enqueue("MAIA2|MAIA2_READY")
         }
+        #if JCHESS_FLAVOR_SIDELOAD_FULL
+        if let lc0Weights = Bundle.main.resourceURL?
+            .appendingPathComponent("EngineResources/lc0/t1-256x10-distilled-swa-2432500.pb.gz"),
+           FileManager.default.fileExists(atPath: lc0Weights.path) {
+            inboundRing.enqueue("ENGINE_WEIGHTS|lc0|\(lc0Weights.path)")
+        }
+        #endif
     }
 
     private func emitPathStatus(_ path: NWPath) {

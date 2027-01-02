@@ -411,24 +411,52 @@ def check_ios_parity() -> None:
             else:
                 print("OK: ios/PrivacyInfo.xcprivacy is valid XML and referenced in ios/project.yml")
 
-    # Ensure JChessAppBase and JChess-AppStoreMit reference zero GPL frameworks and zero codeSign: false
+    # Ensure JChessAppBase and JChess-AppStoreMit reference zero GPL frameworks, zero EngineResources,
+    # and zero codeSign: false, while JChess-SideloadFull owns all 4 GPL frameworks & EngineResources.
     gpl_fws = ("JChessStockfish", "JChessBerserk", "JChessPlentyChess", "JChessLc0")
+    proj_targets_only = proj.split("\nschemes:", 1)[0]
     section_re = re.compile(
-        r"(?ms)^  (JChessAppBase|JChess-AppStoreMit):\n(.*?)(?=^  [A-Za-z0-9_-]+:|\n^[a-zA-Z]|\Z)"
+        r"(?ms)^  (JChessAppBase|JChess-AppStoreMit|JChess-SideloadFull):\n(.*?)(?=^  [A-Za-z0-9_-]+:|\n^[a-zA-Z]|\Z)"
     )
-    checked_sections: list[str] = []
-    for match in section_re.finditer(proj):
-        sec_name, sec_body = match.group(1), match.group(2)
-        checked_sections.append(sec_name)
+    sections_by_name: dict[str, str] = {}
+    for match in section_re.finditer(proj_targets_only):
+        sections_by_name[match.group(1)] = match.group(2)
+
+    for sec_name in ("JChessAppBase", "JChess-AppStoreMit"):
+        if sec_name not in sections_by_name:
+            fail(f"ios/project.yml missing expected target section {sec_name}")
+            continue
+        sec_body = sections_by_name[sec_name]
         for gfw in gpl_fws:
             if gfw in sec_body:
                 fail(f"ios/project.yml section {sec_name} must not reference GPL framework {gfw}")
+        if "EngineResources" in sec_body or "engine-resources" in sec_body:
+            fail(f"ios/project.yml section {sec_name} must not mount EngineResources")
         if re.search(r"\bcodeSign\s*:\s*false\b", sec_body):
             fail(f"ios/project.yml section {sec_name} must not set codeSign: false")
-    if set(checked_sections) != {"JChessAppBase", "JChess-AppStoreMit"}:
-        fail(f"ios/project.yml missing expected target sections (found {checked_sections})")
+
+    if "JChess-SideloadFull" not in sections_by_name:
+        fail("ios/project.yml missing JChess-SideloadFull target section")
     else:
-        print("OK: ios/project.yml JChessAppBase & JChess-AppStoreMit have zero GPL frameworks and zero codeSign: false")
+        sl_body = sections_by_name["JChess-SideloadFull"]
+        missing_sl_fws = [gfw for gfw in gpl_fws if gfw not in sl_body]
+        if missing_sl_fws:
+            fail(f"ios/project.yml JChess-SideloadFull missing GPL framework(s): {missing_sl_fws}")
+        if "../build/ios/EngineResources" not in sl_body:
+            fail("ios/project.yml JChess-SideloadFull must mount ../build/ios/EngineResources")
+        if not missing_sl_fws and "../build/ios/EngineResources" in sl_body:
+            print(
+                "OK: ios/project.yml isolates 4 GPL frameworks + EngineResources strictly to JChess-SideloadFull "
+                "(AppStoreMit & JChessAppBase remain 100% MIT-only)"
+            )
+
+    rel_wf = ROOT / ".github/workflows/release.yml"
+    if rel_wf.is_file():
+        rel_text = rel_wf.read_text(encoding="utf-8")
+        if "JChess-SideloadFull" in rel_text:
+            fail(".github/workflows/release.yml must not publish JChess-SideloadFull (remains AppStoreMit-only)")
+        else:
+            print("OK: .github/workflows/release.yml remains strictly AppStoreMit-only (zero SideloadFull publishing)")
 
     # Shared assets/ must never bundle engine weights or ONNX models
     forbidden_exts = (".nnue", ".nn", ".bin", ".pb.gz", ".onnx")

@@ -585,6 +585,99 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  ios-sideload:
+    name: iOS SideloadFull (4 GPL Dynamic Frameworks + Simulator Tests, Non-Publishing)
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (macOS arm64, SHA-256 verified)
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+          sha256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+          platform: macos-arm64
+
+      - name: Cache iOS SideloadFull engine tarballs & XCFrameworks
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            build/stockfish
+            build/berserk
+            build/plentychess
+            build/lc0
+            build/patricia
+            build/ios/cache
+          key: ios-sideload-cache-${{ hashFiles('native/*.json', 'ios/Engines/**', 'scripts/build_ios_engines.py') }}
+          restore-keys: |
+            ios-sideload-cache-
+
+      - name: Install xcodegen, meson & ninja
+        run: |
+          set -euo pipefail
+          for pkg in xcodegen meson ninja; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
+
+      - name: Build iOS sim-arm64 & device-arm64 staticlibs
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          IOS_TARGET=ios-sim-arm64 ./scripts/build_ios_staticlib.sh
+          IOS_TARGET=ios-arm64 ./scripts/build_ios_staticlib.sh
+
+      - name: Build SideloadFull XCFrameworks, device IPA audit & Simulator XCTest
+        run: |
+          set -euo pipefail
+          python3 scripts/gen_ios_assets.py
+          python3 scripts/build_ios_engines.py --flavor sideload_full
+          (cd ios && xcodegen generate)
+          xcodebuild \
+            -project ios/JChess.xcodeproj \
+            -scheme JChess-SideloadFull \
+            -sdk iphoneos \
+            -configuration Debug \
+            -derivedDataPath build/ios-sideload-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            ENABLE_DEBUG_DYLIB=NO \
+            LD_GENERATE_MAP_FILE=YES \
+            build
+          APP_DIR="build/ios-sideload-dd/Build/Products/Debug-iphoneos/JChess.app"
+          for fw in JChessStockfish JChessBerserk JChessPlentyChess JChessLc0; do
+            FW_BIN="${APP_DIR}/Frameworks/${fw}.framework/${fw}"
+            test -s "$FW_BIN"
+            nm -gU "$FW_BIN" | grep -q '_jchess_uci_start'
+          done
+          LINK_MAP="$(find build/ios-sideload-dd -name '*LinkMap*.txt' | head -n 1)"
+          test -s "$LINK_MAP"
+          mkdir -p build/ios-sideload-ipa/Payload
+          cp -R "$APP_DIR" build/ios-sideload-ipa/Payload/JChess.app
+          (cd build/ios-sideload-ipa && zip -qr ../JChess-SideloadFull-unsigned.ipa Payload)
+          python3 scripts/build_ios_engines.py \
+            --flavor sideload_full \
+            --check-only \
+            --verify-ipa build/JChess-SideloadFull-unsigned.ipa \
+            --link-map "$LINK_MAP"
+          SIM_UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 16/{print $2; exit}')"
+          if [ -z "$SIM_UDID" ]; then
+            SIM_UDID="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')"
+          fi
+          echo "Using iOS Simulator UDID for SideloadFull tests: ${SIM_UDID}"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcodebuild \
+            -project ios/JChess.xcodeproj \
+            -scheme JChess-SideloadFull \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -only-testing:JChessSideloadTests \
+            test
+
   windows-desktop:
     name: Windows Desktop (x86_64)
     runs-on: windows-2025
