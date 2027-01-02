@@ -21,4 +21,6 @@ JChess separates **multiple candidate lines from one engine** (MultiPV) from **r
 
 ## Optional Maia-2 human move predictions
 
-Maia-2 predicts moves people might play in a given position, alongside engine evaluations. Download the Maia-2 model in **Settings → Engines** before using it offline. Desktop Maia-2 also requires Python 3.11+, NumPy, and ONNX Runtime on your system.
+Maia-2 predicts moves people might play in a given position, alongside engine evaluations. Download the verified **Maia-2 Rapid** ONNX model (`93,353,873` bytes) in **Settings → Engines** before using it offline. Windows builds bundle CPython 3.12.10 and auto-provision SHA-256-verified `numpy` and `onnxruntime` wheels on demand; Linux/macOS require Python 3.11+, NumPy, and ONNX Runtime.
+
+> **Maia-2 Blitz status:** No official upstream `maia2-blitz.onnx` exists yet (CSSLab/maia2 publishes MIT PyTorch `blitz_model.pt` only). The UI honestly reports **Rapid only (Blitz ONNX pending publication)** until an immutable project-hosted ONNX export is published via `scripts/export_maia2_onnx.py`.

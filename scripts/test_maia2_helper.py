@@ -38,6 +38,31 @@ class Maia2OutputSelectionTests(unittest.TestCase):
         bad_logits = helper._format_maia2_logits_output(["logits_maia", "logits_value"], [[0.0] * 10, [0.42]])
         self.assertTrue(bad_logits.startswith("MAIA2_ERROR|unexpected logits_maia length"))
 
+    def test_maia2_mode_validation_and_honest_blitz_uninstalled_message(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(helper, "_weights_dir", return_value=Path(td)):
+                bad_mode = helper.cmd_maia2_infer_bits("0" * 1152, "5", "5", "bullet")
+                self.assertIn("unsupported Maia-2 mode", bad_mode)
+                blitz_missing = helper.cmd_maia2_infer_bits("0" * 1152, "5", "5", "blitz")
+                self.assertEqual(blitz_missing, "MAIA2_ERROR|Maia-2 Blitz ONNX weights not published yet (Rapid only)")
+
+    def test_export_maia2_onnx_verifies_official_mit_checkpoint_sha256(self) -> None:
+        import tempfile
+
+        import export_maia2_onnx as emo
+
+        self.assertEqual(
+            emo.OFFICIAL_BLITZ_PT_SHA256,
+            "5090d5d0d49dc29787c08d13febbed5b2da81a18c2ddcd8a90070cd3b43c44b2",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "blitz_model.pt"
+            bad.write_bytes(b"not-the-official-checkpoint")
+            with self.assertRaises(ValueError):
+                emo.verify_official_checkpoint(bad)
+
 
 class DesktopHostCapsAndOAuthTests(unittest.TestCase):
     def test_macos_vram_parser_ioreg_and_unified_memory_fallback(self) -> None:

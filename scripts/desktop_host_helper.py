@@ -1787,14 +1787,17 @@ def cmd_chesscom_games(raw_username: str, year_month: str) -> str:
 def cmd_maia2_infer_bits(bits: str, elo_self_bin: str, elo_oppo_bin: str, mode: str = "rapid") -> str:
     """Runs Maia-2 ONNX human-move prediction on CPUExecutionProvider from a 1152-bit 18x8x8 tensor."""
     _attach_local_site_packages()
+    norm_mode = mode.strip().lower()
+    if norm_mode not in ("rapid", "blitz"):
+        return f"MAIA2_ERROR|unsupported Maia-2 mode '{norm_mode}'"
     spec = WEIGHT_SPECS.get("maia2")
     if spec is None:
         return "MAIA2_ERROR|missing weight spec"
     target = _weights_dir() / spec[0]
-    if mode == "blitz":
+    if norm_mode == "blitz":
         blitz_target = _weights_dir() / "maia2_blitz.onnx"
         if not blitz_target.exists() or blitz_target.stat().st_size == 0:
-            return "MAIA2_ERROR|Maia-2 Blitz weights not installed"
+            return "MAIA2_ERROR|Maia-2 Blitz ONNX weights not published yet (Rapid only)"
         target = blitz_target
     if not target.exists() or target.stat().st_size == 0:
         return "MAIA2_UNAVAILABLE"

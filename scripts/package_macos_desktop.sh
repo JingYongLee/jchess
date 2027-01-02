@@ -38,9 +38,23 @@ trap cleanup EXIT
 STAGE_DIR="$WORK_DIR/pkg-macos"
 VERIFY_DIR="$WORK_DIR/verify-unpack"
 
-echo "=== 1. Build pkg/app_desktop (macOS arm64) ==="
-mkdir -p "$STAGE_DIR/scripts" "$OUT_DIR"
+echo "=== 1. Build pkg/app_desktop (macOS arm64) & CoreBluetooth BLE bridge ==="
+mkdir -p "$STAGE_DIR/scripts" "$STAGE_DIR/bin" "$OUT_DIR"
 blood build pkg/app_desktop/ -o "$STAGE_DIR/jchess-desktop"
+
+if ! command -v swiftc >/dev/null 2>&1; then
+  echo "FAIL: swiftc is required to build macOS CoreBluetooth bridge (bin/jchess-ble-bridge)" >&2
+  exit 1
+fi
+swiftc -O -whole-module-optimization \
+  -target arm64-apple-macos13.0 \
+  -framework Foundation -framework CoreBluetooth \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
+  -Xlinker "$REPO_ROOT/native/macos_ble_bridge_Info.plist" \
+  "$REPO_ROOT/native/macos_ble_bridge_core.swift" \
+  "$REPO_ROOT/native/macos_ble_bridge.swift" \
+  -o "$STAGE_DIR/bin/jchess-ble-bridge"
+codesign --force --sign - --identifier io.github.jingyonglee.jchess.blebridge "$STAGE_DIR/bin/jchess-ble-bridge"
 
 echo "=== 2. Stage tarball (jchess-desktop + assets + scripts + notices) ==="
 cp -R assets "$STAGE_DIR/assets"
@@ -63,6 +77,30 @@ if [ ! -x "$BIN" ]; then
   echo "FAIL: unpacked tarball missing executable jchess-desktop" >&2
   exit 1
 fi
+
+BLE_BIN="$VERIFY_DIR/bin/jchess-ble-bridge"
+if [ ! -x "$BLE_BIN" ]; then
+  echo "FAIL: unpacked tarball missing executable bin/jchess-ble-bridge" >&2
+  exit 1
+fi
+otool -L "$BLE_BIN" | grep -q 'CoreBluetooth.framework'
+otool -L "$BLE_BIN" | grep -q 'Foundation.framework'
+codesign --verify --strict "$BLE_BIN"
+python3 - "$BLE_BIN" <<'PY'
+import subprocess, sys
+res = subprocess.run(
+    [sys.argv[1]],
+    input=b"CHECK_PREFLIGHT\nSTOP\n",
+    capture_output=True,
+    timeout=10,
+    check=False,
+)
+out = res.stdout.decode("utf-8", errors="replace")
+if res.returncode != 0 or not any(ln.startswith("BLE_PREFLIGHT|") for ln in out.splitlines()):
+    sys.stderr.write(f"FAIL: macOS BLE bridge smoke failed (rc={res.returncode}, stdout={out!r})\n")
+    sys.exit(1)
+print("OK: macOS BLE bridge smoke ->", out.strip().splitlines()[0])
+PY
 
 SMOKE_PNG="$VERIFY_DIR/smoke.png"
 JCHESS_ASSETS_DIR="$VERIFY_DIR/assets" \

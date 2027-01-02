@@ -5736,3 +5736,24 @@ test "r10_restore_locked_cursor_only_flush_remains_failed" {
     }
     assert locked_app.save_status is SaveStatus.Failed { .. }
 }
+
+test "w3_maia2_blitz_honesty_gate_and_verified_progress_size" {
+    let app = BoardApp.new()
+    assert !MAIA2_BLITZ_WEIGHTS_PUBLISHED
+    assert !app.maia_blitz
+    // While Blitz ONNX weights are unpublished, ToggleMaiaTimeControl stays honestly disabled
+    app.update(Msg.ToggleMaiaTimeControl)
+    assert !app.maia_blitz
+
+    // Restoring a snapshot with maia_blitz=true clamps cleanly while unpublished
+    let snap = app.to_storage_snapshot()
+    snap.maia_blitz = true
+    app.apply_storage_snapshot(snap)
+    assert !app.maia_blitz
+
+    // MAIA2_PROGRESS uses verified Rapid byte count (93,353,873 bytes), not stale 89,000,000
+    app.apply_maia2_payload("MAIA2_PROGRESS|50")
+    assert app.maia2_dl is ui_kit.DownloadPhase.Downloading { downloaded_bytes, total_bytes, .. }
+        && total_bytes == 93_353_873u64
+        && downloaded_bytes == (50u64 * 93_353_873u64) / 100u64
+}

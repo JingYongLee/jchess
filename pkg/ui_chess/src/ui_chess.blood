@@ -1,5 +1,10 @@
 namespace ui_chess
 
+/// Flipped to `true` only once an immutable, SHA-256-verified `maia2_blitz.onnx`
+/// (exported from official MIT `CSSLab/maia2` `blitz_model.pt` via `scripts/export_maia2_onnx.py`)
+/// is hosted and pinned across Desktop, Android, and iOS.
+pub const MAIA2_BLITZ_WEIGHTS_PUBLISHED: bool = false
+
 @derive(Copy, Eq, Show)
 pub struct PendingPromotion {
     pub from: chess.Square
@@ -3006,9 +3011,9 @@ pub fn BoardApp.apply_maia2_payload(mut s: BoardApp, payload: str) {
     if payload.starts_with("MAIA2_PROGRESS|") {
         let pct_str = payload[15u64..payload.len()].trim()
         let pct = std.num.clamp((std.num.parse_u32(pct_str) ?? 0u32).to_i64(), 0i64, 100i64).to_u64()
-        let done_b = (pct * 89_000_000u64) / 100u64
+        let done_b = (pct * 93_353_873u64) / 100u64
         s.maia2 = Maia2State.Downloading
-        s.maia2_dl = ui_kit.DownloadPhase.Downloading { downloaded_bytes: done_b, total_bytes: 89_000_000u64, speed_bps: 0u32, tick_ms: 0u32 }
+        s.maia2_dl = ui_kit.DownloadPhase.Downloading { downloaded_bytes: done_b, total_bytes: 93_353_873u64, speed_bps: 0u32, tick_ms: 0u32 }
         return
     }
     if payload == "MAIA2_ERR" || payload.starts_with("MAIA2_ERR|") {
@@ -10534,8 +10539,12 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
             s.storage_dirty = true
         },
         Msg.ToggleMaiaTimeControl => {
-            s.maia_blitz = !s.maia_blitz
-            s.storage_dirty = true
+            if MAIA2_BLITZ_WEIGHTS_PUBLISHED {
+                s.maia_blitz = !s.maia_blitz
+                s.storage_dirty = true
+            } else {
+                s.maia_blitz = false
+            }
         },
         Msg.EditorSelectBrush { piece } => {
             s.editor_brush = piece
@@ -15316,7 +15325,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                                 draw_soft_hairline(mut v, kit, "hl_e_mo")
                                                 draw_sheet_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", is_desktop_modal, Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
                                                 draw_soft_hairline(mut v, kit, "hl_e_mtc")
-                                                draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
+                                                if MAIA2_BLITZ_WEIGHTS_PUBLISHED {
+                                                    draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
+                                                } else {
+                                                    v.row("st_mtc_info", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+                                                        v.row("st_mtc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                                            v.text("st_mtc_k", "Maia-2 model", kit.text_primary)
+                                                        }
+                                                        v.text("st_mtc_v", "Rapid only (Blitz ONNX pending publication)", kit.text_side_muted)
+                                                    }
+                                                }
                                             }
                                             if caps.static_eval {
                                                 draw_soft_hairline(mut v, kit, "hl_e_sev")
@@ -15412,7 +15430,16 @@ pub fn draw(s: BoardApp, mut v: ui.View<Msg>) {
                                         draw_soft_hairline(mut v, kit, "hl_e_mo")
                                         draw_sheet_stepper_row(mut v, kit, "st_mo", "Maia-2 opponent Elo", "${s.maia_elo_oppo}", is_desktop_modal, Msg.StepMaiaEloOppo { delta: -100i32 }, Msg.StepMaiaEloOppo { delta: 100i32 })
                                         draw_soft_hairline(mut v, kit, "hl_e_mtc")
-                                        draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
+                                        if MAIA2_BLITZ_WEIGHTS_PUBLISHED {
+                                            draw_toggle_row(mut v, kit, "st_mtc", "Maia-2 Blitz model", s.maia_blitz, Msg.ToggleMaiaTimeControl)
+                                        } else {
+                                            v.row("st_mtc_info", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+                                                v.row("st_mtc_l", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                                                    v.text("st_mtc_k", "Maia-2 model", kit.text_primary)
+                                                }
+                                                v.text("st_mtc_v", "Rapid only (Blitz ONNX pending publication)", kit.text_side_muted)
+                                            }
+                                        }
                                     }
                                     if caps.static_eval {
                                         draw_soft_hairline(mut v, kit, "hl_e_sev")
