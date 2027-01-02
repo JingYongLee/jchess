@@ -1052,6 +1052,15 @@ def patch_stockfish_sources_for_ios(src_dir: Path) -> int:
         'extern "C" void jchess_stockfish_record_fault(const char*);\n'
         "#define sync_cout jchess_stockfish_ostream() << IO_LOCK",
     )
+    # 1b. Redirect direct `std::cout` calls (e.g. `on_bestmove`'s `std::cout << " ponder " ... << sync_endl`)
+    # so entire UCI lines including `sync_endl` flush into `jchess_stockfish_ostream()`.
+    for sf_rel in ("uci.cpp", "engine.cpp", "search.cpp", "misc.cpp"):
+        sf_file = src_dir / sf_rel
+        if sf_file.is_file():
+            sf_raw = sf_file.read_text(encoding="utf-8")
+            if "std::cout" in sf_raw:
+                sf_file.write_text(sf_raw.replace("std::cout", "jchess_stockfish_ostream()"), encoding="utf-8")
+                patched += 1
 
     # 2. shm.h: skip USE_UNIX_SHM on iOS sandbox
     patched += _replace_exact(
@@ -1454,7 +1463,7 @@ def patch_plentychess_sources_for_ios(src_dir: Path) -> int:
         "bool jchess_plenty_process_line(const std::string& line) {\n"
         '    if (matchesToken(line, "quit")) {\n'
         "        threads.stopSearching();\n"
-        "        threads.exit();\n"
+        "        threads.resize(0);\n"
         "        return false;\n"
         "    }\n"
         '    else if (matchesToken(line, "stop")) {\n'
@@ -1504,7 +1513,7 @@ def patch_plentychess_sources_for_ios(src_dir: Path) -> int:
         "}\n"
         "void jchess_plenty_stop_and_exit_threads(void) {\n"
         "    threads.stopSearching();\n"
-        "    threads.exit();\n"
+        "    threads.resize(0);\n"
         "}\n"
     )
     uci_cpp.write_text(uci_cpp.read_text(encoding="utf-8") + uci_helpers, encoding="utf-8")
