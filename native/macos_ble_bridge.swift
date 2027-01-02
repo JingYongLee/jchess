@@ -34,6 +34,8 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
 
     private var preflightTimeoutItem: DispatchWorkItem? = nil
     private var challengeFallbackItem: DispatchWorkItem? = nil
+    private var reconnectTimerItem: DispatchWorkItem? = nil
+    private var guestShouldReconnect: Bool = false
 
     private var stdinSource: DispatchSourceRead? = nil
     private var stdinBuffer = Data()
@@ -322,6 +324,9 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
             isScanning = false
         }
         connectedPeripheral = peripheral
+        guestShouldReconnect = true
+        reconnectTimerItem?.cancel()
+        reconnectTimerItem = nil
         remoteRxTxChar = nil
         remoteChallengeChar = nil
         peripheral.delegate = self
@@ -395,10 +400,31 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
         DispatchQueue.main.asyncAfter(deadline: .now() + BleBridgeConstants.challengeFallbackTimeoutSec, execute: item)
     }
 
+    private func scheduleGuestReconnect(on central: CBCentralManager, peripheral: CBPeripheral) {
+        reconnectTimerItem?.cancel()
+        let item = DispatchWorkItem { [weak self, weak central, weak peripheral] in
+            guard let self = self,
+                  let cm = central,
+                  let p = peripheral,
+                  self.guestShouldReconnect,
+                  self.connectedPeripheral?.identifier == p.identifier,
+                  cm.state == .poweredOn else {
+                return
+            }
+            p.delegate = self
+            cm.connect(p, options: nil)
+        }
+        reconnectTimerItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
     private func stopAll() {
         pendingScan = false
         pendingHostInfo = nil
         pendingEnableBt = false
+        guestShouldReconnect = false
+        reconnectTimerItem?.cancel()
+        reconnectTimerItem = nil
         challengeFallbackItem?.cancel()
         challengeFallbackItem = nil
 
@@ -449,10 +475,17 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
             }
         }
         if radio == .poweredOff && connectedPeripheral != nil {
+            reconnectTimerItem?.cancel()
+            reconnectTimerItem = nil
             emit("BLE_PREFLIGHT|BT_OFF")
             emit("BLE_LINK_LOST|bt_off")
-            stopAll()
+            if !guestShouldReconnect {
+                stopAll()
+            }
             return
+        }
+        if radio == .poweredOn && guestShouldReconnect, let p = connectedPeripheral, remoteRxTxChar == nil {
+            scheduleGuestReconnect(on: central, peripheral: p)
         }
         if pendingScan {
             if radio == .poweredOn {
@@ -490,6 +523,8 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard connectedPeripheral?.identifier == peripheral.identifier else { return }
+        reconnectTimerItem?.cancel()
+        reconnectTimerItem = nil
         peripheral.discoverServices([serviceCBUUID])
     }
 
@@ -498,11 +533,16 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
         let desc = error?.localizedDescription ?? "unknown error"
         challengeFallbackItem?.cancel()
         challengeFallbackItem = nil
-        connectedPeripheral = nil
         remoteRxTxChar = nil
         remoteChallengeChar = nil
         guestCore.reset()
-        emit("BLE_STATUS|Connect failed: \(desc)")
+        if guestShouldReconnect && central.state == .poweredOn {
+            emit("BLE_STATUS|Reconnect failed: \(desc); retrying...")
+            scheduleGuestReconnect(on: central, peripheral: peripheral)
+        } else {
+            connectedPeripheral = nil
+            emit("BLE_STATUS|Connect failed: \(desc)")
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -510,11 +550,17 @@ private final class MacBleBridgeController: NSObject, CBCentralManagerDelegate, 
         let reason = (central.state == .poweredOff) ? "bt_off" : "gatt_disc"
         challengeFallbackItem?.cancel()
         challengeFallbackItem = nil
-        connectedPeripheral = nil
         remoteRxTxChar = nil
         remoteChallengeChar = nil
         guestCore.reset()
         emit("BLE_LINK_LOST|\(reason)")
+        if guestShouldReconnect {
+            if central.state == .poweredOn {
+                scheduleGuestReconnect(on: central, peripheral: peripheral)
+            }
+        } else {
+            connectedPeripheral = nil
+        }
     }
 
     // MARK: - CBPeripheralDelegate

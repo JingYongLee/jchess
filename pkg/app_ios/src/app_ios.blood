@@ -465,6 +465,14 @@ priv fn build_ios_review_override_options(rt: IosEngineRuntime) -> Vec<str> {
         for c in move pat_cmds {
             opts.push(c)
         }
+    } else if rt.synced_engine_id != "patricia" {
+        let strength = engine.strength_controls_for(rt.engine_session.options.view_of())
+        if !strength.skill_option_name.is_empty() && rt.synced_skill_level < 20u32 {
+            opts.push("setoption name ${strength.skill_option_name} value 20")
+        }
+        if strength.uci_limit_strength && rt.synced_uci_elo_enabled {
+            opts.push("setoption name UCI_LimitStrength value false")
+        }
     }
     opts
 }
@@ -480,6 +488,17 @@ priv fn build_ios_review_restore_options(rt: IosEngineRuntime) -> Vec<str> {
         )
         for c in move pat_cmds {
             opts.push(c)
+        }
+    } else if rt.synced_engine_id != "patricia" {
+        let strength = engine.strength_controls_for(rt.engine_session.options.view_of())
+        if !strength.skill_option_name.is_empty() && rt.synced_skill_level < 20u32 {
+            let clamped = std.num.clamp(rt.synced_skill_level.to_i64(), 0i64, 20i64).to_u32()
+            opts.push("setoption name ${strength.skill_option_name} value ${clamped}")
+        }
+        if strength.uci_limit_strength && strength.uci_elo && rt.synced_uci_elo_enabled {
+            let clamped_elo = std.num.clamp(rt.synced_uci_elo.to_i64(), 1320i64, 3190i64).to_u32()
+            opts.push("setoption name UCI_LimitStrength value true")
+            opts.push("setoption name UCI_Elo value ${clamped_elo}")
         }
     }
     opts

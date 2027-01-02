@@ -70,11 +70,11 @@ enum BleEnqueueResult: Equatable {
 }
 
 func trimWireLine(_ raw: String) -> String {
-    var s = raw
-    while s.hasSuffix("\n") || s.hasSuffix("\r") {
-        s.removeLast()
+    var scalars = raw.unicodeScalars
+    while let last = scalars.last, last == "\n" || last == "\r" {
+        scalars.removeLast()
     }
-    return s
+    return String(scalars)
 }
 
 func parseBleBridgeCommand(_ rawLine: String) -> MacBleCommand? {
