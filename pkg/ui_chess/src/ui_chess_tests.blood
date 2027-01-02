@@ -5627,3 +5627,60 @@ test "repertoire_practice_into_play_and_leave_preserves_original_analysis" {
     let restored_e4 = app.tree.nodes[0u64].children[0u64]
     assert app.tree.nodes[restored_e4].comment == "MY_ANALYSIS"
 }
+
+test "variation_depth_65_move_is_rejected_and_engine_switch_clears_displayed_caps" {
+    // 1. Build a 64-level nested variation tree (the parser's exact max depth) on a two-king board
+    //    and verify adding a 65th nested variation via BoardApp move input is rejected cleanly!
+    let app = BoardApp.new()
+    app.input_modality = InputModality.PointerDesktop
+    let fen = "7k/8/8/8/8/8/8/K7 w - - 0 1"
+    assert app.import_fen(fen)
+    let depth = 0u64
+    while depth < 64u64 {
+        let cur_p = app.current_position()
+        let legals = chess.legal_moves(cur_p)
+        assert legals.len() >= 2u64
+        // Play mainline move, go back to parent, play side-variation move (increases depth by 1)
+        let parent_id = app.tree.cursor
+        app.update(Msg.TapSquare { sq: legals[0u64].from })
+        app.update(Msg.TapSquare { sq: legals[0u64].to })
+        assert app.tree.cursor != parent_id
+        let _ = app.tree.go_to(parent_id)
+        app.update(Msg.TapSquare { sq: legals[1u64].from })
+        app.update(Msg.TapSquare { sq: legals[1u64].to })
+        assert app.tree.cursor != parent_id
+        depth = depth + 1u64
+    }
+    let count_at_64 = app.tree.nodes.len()
+    let parent_64 = app.tree.cursor
+    let p64 = app.current_position()
+    let l64 = chess.legal_moves(p64)
+    assert l64.len() >= 2u64
+    // Mainline continuation at depth 64 is still allowed (depth stays 64)
+    app.update(Msg.TapSquare { sq: l64[0u64].from })
+    app.update(Msg.TapSquare { sq: l64[0u64].to })
+    assert app.tree.nodes.len() == count_at_64 + 1u64
+    // Returning to parent_64 and trying to open a 65th nested side-variation MUST be rejected!
+    let _ = app.tree.go_to(parent_64)
+    app.update(Msg.TapSquare { sq: l64[1u64].from })
+    app.update(Msg.TapSquare { sq: l64[1u64].to })
+    assert app.banner == StatusBanner.ImportError
+    assert app.tree.nodes.len() == count_at_64 + 1u64
+    // Exported session MUST still round-trip cleanly!
+    assert can_roundtrip_session_pgn(export_session_pgn(app.tree, app.pgn_headers, "*"))
+
+    // 2. Switching from Stockfish (with displayed local caps) to Berserk + Cloud Eval
+    //    MUST NOT leak Stockfish's uci_elo/skill_level caps into Berserk!
+    let app2 = BoardApp.new()
+    app2.input_modality = InputModality.TouchMobile
+    app2.active_engine_id = "stockfish"
+    app2.live_analysis.engine_name = "Stockfish 17"
+    app2.live_analysis.caps = engine.Capabilities { wdl: true, uci_elo: true, skill_level: true }
+    assert app2.active_engine_caps().uci_elo
+    app2.update(Msg.SelectEngineIndex { idx: 4u64 }) // berserk
+    assert app2.active_engine_id == "berserk"
+    app2.apply_explorer_response(0u64, "CLOUD_EVAL_OK|23|15|e2e4 e7e5", 1_000_000_000u64)
+    let _ = app2.pump_analysis()
+    assert !app2.active_engine_caps().uci_elo
+    assert !app2.active_engine_caps().skill_level
+}

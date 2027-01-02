@@ -5010,6 +5010,10 @@ priv fn try_move_squares_with_shift(mut s: BoardApp, from: chess.Square, to: che
     if s.retry_drill.is_active() {
         return grade_retry_move(mut s, mv)
     }
+    if !s.play.is_active() && move_exceeds_variation_depth(s.tree, mv) {
+        s.banner = StatusBanner.ImportError
+        return false
+    }
     let was_capture = pos.piece_at(mv.to).is_some() || mv.is_ep
     let was_castle = mv.is_castle()
     let played = try {
@@ -5152,16 +5156,41 @@ priv fn BoardApp.restore_tree_cursor(mut s: BoardApp, cursor_path: str, cursor: 
     }
 }
 
-priv fn can_roundtrip_session_pgn(pgn: str) -> bool {
-    if pgn.len() > 2_097_152u64 {
+/// Returns true if playing `mv` at `tree.cursor` would open a new side-variation deeper than
+/// `chess.parse_pgn`'s 64-level variation nesting limit (which would produce an unparseable PGN).
+priv fn move_exceeds_variation_depth(tree: chess.MoveTree, mv: chess.Move) -> bool {
+    let cur = tree.cursor
+    if cur >= tree.nodes.len() {
         return false
     }
-    try {
-        let _ = parse_session_pgn(pgn)?
-        true
-    } catch {
-        chess.FenError { .. } | chess.NotationError { .. } => false
+    let parent_node = tree.nodes[cur]
+    // Mainline continuation (no existing children) does not increase variation nesting depth.
+    if parent_node.children.is_empty() {
+        return false
     }
+    // Navigating into an already-existing child does not add a new variation.
+    for cid in parent_node.children {
+        if cid < tree.nodes.len() {
+            if tree.nodes[cid].mv is .Some(cmv) && cmv == mv {
+                return false
+            }
+        }
+    }
+    // Count how many side-variation levels enclose `cur`.
+    let depth = 0u64
+    let node_id = cur
+    while node_id > 0u64 && node_id < tree.nodes.len() {
+        if tree.nodes[node_id].parent is .Some(pid) && pid < tree.nodes.len() {
+            let p_children = tree.nodes[pid].children
+            if !p_children.is_empty() && p_children[0u64] != node_id {
+                depth = depth + 1u64
+            }
+            node_id = pid
+        } else {
+            break
+        }
+    }
+    depth >= 64u64
 }
 
 /// Stashes the user's durable analysis document before entering a transient broadcast board session.
@@ -7790,6 +7819,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                     s.live_uci_options.clear()
                     s.live_uci_options_engine_id = ""
                     s.live_local_caps_engine_id = ""
+                    s.live_analysis.engine_name = ""
+                    s.live_analysis.caps = engine.Capabilities {}
                     let _ = s.analysis_inbox.advance_focus()
                 }
                 if s.review_state is ReviewState.Running { .. } {
@@ -7826,6 +7857,8 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 s.live_uci_options.clear()
                 s.live_uci_options_engine_id = ""
                 s.live_local_caps_engine_id = ""
+                s.live_analysis.engine_name = ""
+                s.live_analysis.caps = engine.Capabilities {}
                 let _ = s.analysis_inbox.advance_focus()
                 if s.review_state is ReviewState.Running { .. } {
                     s.review_state = ReviewState.Idle
@@ -9670,13 +9703,16 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             s.detach_transient_sessions(true)
+            if s.srs_stashed_doc.is_some() || s.broadcast.stashed_doc.is_some() {
+                return
+            }
             if index < s.game_tabs.len() {
                 let old_active = s.active_game_tab
                 if old_active < s.game_tabs.len() {
                     // Snapshot the live active tab BEFORE importing `index` so a pinned active tab
                     // preserves its edited tree and raw notes after Close Other Tabs.
                     let live_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                    if live_pgn.len() > 2_097_152u64 {
+                    if !can_roundtrip_session_pgn(live_pgn) {
                         s.banner = StatusBanner.ImportError
                         return
                     }
@@ -9724,6 +9760,9 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                 return
             }
             s.detach_transient_sessions(true)
+            if s.srs_stashed_doc.is_some() || s.broadcast.stashed_doc.is_some() {
+                return
+            }
             if index < s.game_tabs.len() {
                 let old_active = s.active_game_tab
                 let active_survived = false
@@ -9758,7 +9797,7 @@ pub fn BoardApp.update(mut s: BoardApp, msg: Msg) {
                         s.active_game_tab = succ_idx
                     } else {
                         let live_pgn = export_session_pgn(s.tree, s.pgn_headers, s.play.result.pgn_tag())
-                        if live_pgn.len() > 2_097_152u64 {
+                        if !can_roundtrip_session_pgn(live_pgn) {
                             s.banner = StatusBanner.ImportError
                             return
                         }

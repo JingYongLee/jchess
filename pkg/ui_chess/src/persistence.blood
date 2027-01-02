@@ -549,10 +549,37 @@ pub fn BoardApp.persist_reset_custom_uci_options(mut s: BoardApp, engine_id: str
     true
 }
 
+/// Returns true iff `pgn` is within the 2 MiB storage ceiling and parses cleanly through `parse_session_pgn`.
+pub fn can_roundtrip_session_pgn(pgn: str) -> bool {
+    if pgn.len() > 2_097_152u64 {
+        return false
+    }
+    if pgn.is_empty() || pgn == "*" {
+        return true
+    }
+    try {
+        let _ = parse_session_pgn(pgn)?
+        true
+    } catch {
+        chess.FenError { .. } | chess.NotationError { .. } => false
+    }
+}
+
 /// Persists `BoardApp` immediately to its configured SQLite database path (if any).
+/// Refuses to overwrite the durable database row if the serialized session or any tab PGN
+/// fails round-trip validation.
 pub fn BoardApp.save_to_db(s: BoardApp) -> bool needs { std.sys.Fs } {
     if s.storage_db_path is .Some(path) {
-        return storage.try_save_session(path, s.to_storage_snapshot())
+        let snap = s.to_storage_snapshot()
+        if !can_roundtrip_session_pgn(snap.pgn) {
+            return false
+        }
+        for tab in snap.game_tabs {
+            if !tab.pgn.is_empty() && !can_roundtrip_session_pgn(tab.pgn) {
+                return false
+            }
+        }
+        return storage.try_save_session(path, snap)
     }
     false
 }
