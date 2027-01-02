@@ -2187,6 +2187,16 @@ def build_lc0_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
         abseil_libs = sorted(build_dir.glob("subprojects/abseil-cpp-*/lib*.a"))
         if not abseil_libs:
             raise RuntimeError(f"Expected Meson Abseil static libraries under {build_dir}/subprojects/abseil-cpp-*/")
+        proto_include_dirs: list[str] = []
+        for pb_hdr in sorted(build_dir.rglob("proto/net.pb.h")):
+            inc_root = str(pb_hdr.parent.parent)
+            if inc_root not in proto_include_dirs:
+                proto_include_dirs.append(inc_root)
+        if not proto_include_dirs:
+            raise RuntimeError(f"Expected generated proto/net.pb.h under {build_dir}")
+        proto_include_flags: list[str] = []
+        for inc_root in proto_include_dirs:
+            proto_include_flags.extend(["-I", inc_root])
         bridge_obj = work / "lc0_ios_bridge.o"
         subprocess.run(
             [
@@ -2205,6 +2215,7 @@ def build_lc0_ios_xcframework(out_dir: Path, resources_dir: Path) -> Path:
                 str(source / "src"),
                 "-I",
                 str(build_dir),
+                *proto_include_flags,
                 "-I",
                 str(source / "subprojects/abseil-cpp-20240722.0"),
                 "-I",
