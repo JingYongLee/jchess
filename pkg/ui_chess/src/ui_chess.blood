@@ -5845,6 +5845,11 @@ pub fn BoardApp.apply_broadcast_stream_game(
     let .Some(game2) = parsed2 else {
         return true
     }
+    if !s.tree.can_reconcile_authoritative_line(game2.tree) {
+        s.broadcast.status_note = "Live update paused: spectator variations are at max depth (64). Save as Analysis Game to preserve your notes."
+        s.banner = StatusBanner.ImportError
+        return false
+    }
     s.pgn_headers = game2.headers
     let follow_live = s.broadcast.session is BroadcastSession.FollowingLive { .. }
     let res = s.tree.reconcile_authoritative_line(game2.tree, follow_live)
@@ -5971,6 +5976,11 @@ pub fn BoardApp.reconcile_broadcast_live_pgn(
     }
     let .Some(game) = parsed else {
         s.broadcast.status_note = "Broadcast PGN parse error"
+        return false
+    }
+    if !s.tree.can_reconcile_authoritative_line(game.tree) {
+        s.broadcast.status_note = "Live update paused: spectator variations are at max depth (64). Save as Analysis Game to preserve your notes."
+        s.banner = StatusBanner.ImportError
         return false
     }
     s.pgn_headers = game.headers
@@ -6157,7 +6167,7 @@ pub fn BoardApp.save_broadcast_as_analysis_game(mut s: BoardApp) -> bool {
         return false
     }
     let res_hdr = normalize_bc_status(map_get_or(s.pgn_headers, "Result", "*"))
-    let bc_pgn = chess.export_pgn_with_headers(s.tree, s.pgn_headers, res_hdr)
+    let bc_pgn = export_session_pgn(s.tree, s.pgn_headers, res_hdr)
     if !can_roundtrip_session_pgn(bc_pgn) {
         s.banner = StatusBanner.ImportError
         s.broadcast.status_note = "Broadcast game exceeds PGN limits and could not be saved."

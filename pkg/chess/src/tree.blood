@@ -170,66 +170,61 @@ priv fn subtree_max_rel_variation_depth(t: MoveTree, root_id: u64) -> u64 {
     max_rel
 }
 
-/// Clamps any side-variations (`children[1..]`) inside `root_id` that would exceed
-/// `max_rel_depth` relative to `root_id`, preserving mainline continuations (`children[0]`)
-/// and repairing `t.cursor` if it pointed into a pruned branch.
-priv fn clamp_subtree_variation_depth(mut t: MoveTree, root_id: u64, max_rel_depth: u64) {
-    if root_id >= t.nodes.len() {
-        return
+/// Read-only preflight check: returns `true` iff reconciling `authoritative_tree` into `t`
+/// can demote existing mainline subtrees without exceeding `MAX_VARIATION_DEPTH` (64).
+/// Never mutates `t`; callers use this to pause a live merge with an explicit conflict
+/// rather than silently pruning spectator analysis or creating an unparseable depth-65 tree.
+pub fn MoveTree.can_reconcile_authoritative_line(
+    t: MoveTree,
+    authoritative_tree: MoveTree,
+) -> bool {
+    if t.nodes.is_empty() || authoritative_tree.nodes.is_empty() {
+        return true
     }
-    let stack = Vec.new<(u64, u64)>()
-    stack.push((root_id, 0u64))
-    let pruned = false
-    while !stack.is_empty() {
-        let popped: Option<(u64, u64)> = try { .Some(stack.pop()?) } catch { std.NotFound => .None }
-        if popped is .Some((nid, rel_d)) {
-            let ch_len = t.nodes[nid].children.len()
-            if ch_len > 0u64 {
-                if rel_d >= max_rel_depth && ch_len > 1u64 {
-                    let first_c = t.nodes[nid].children[0u64]
-                    let kept = Vec.with_capacity<u64>(1u64)
-                    kept.push(first_c)
-                    t.nodes[nid].children = kept
-                    pruned = true
-                    if first_c < t.nodes.len() {
-                        stack.push((first_c, rel_d))
-                    }
-                } else {
-                    let ci = 0u64
-                    while ci < ch_len {
-                        let cid = t.nodes[nid].children[ci]
-                        if cid < t.nodes.len() {
-                            let next_d = if ci == 0u64 { rel_d } else { rel_d + 1u64 }
-                            stack.push((cid, next_d))
-                        }
-                        ci = ci + 1u64
-                    }
-                }
-            }
-        }
+    if t.nodes[0u64].pos.to_fen() != authoritative_tree.nodes[0u64].pos.to_fen() {
+        return true
     }
-    if pruned {
-        // Ensure `t.cursor` remains reachable from root after pruning side-variations
-        let cur = t.cursor
-        while cur > 0u64 && cur < t.nodes.len() {
-            if t.nodes[cur].parent is .Some(pid) && pid < t.nodes.len() {
-                let p_ch = t.nodes[pid].children
-                let found = false
-                for c in p_ch {
-                    if c == cur {
-                        found = true
-                        break
-                    }
-                }
-                if !found {
-                    t.cursor = pid
-                }
-                cur = pid
-            } else {
+    let cur = 0u64
+    let src = 0u64
+    while src < authoritative_tree.nodes.len() && !authoritative_tree.nodes[src].children.is_empty() {
+        let next_src = authoritative_tree.nodes[src].children[0u64]
+        let an = authoritative_tree.nodes[next_src]
+        let matched: Option<u64> = .None
+        let matched_idx = 0u64
+        let ci = 0u64
+        let ch_len = t.nodes[cur].children.len()
+        while ci < ch_len {
+            let cid = t.nodes[cur].children[ci]
+            if t.nodes[cid].mv == an.mv {
+                matched = .Some(cid)
+                matched_idx = ci
                 break
             }
+            ci = ci + 1u64
         }
+        match matched {
+            .Some(cid) => {
+                if matched_idx > 0u64 {
+                    let old_main = t.nodes[cur].children[0u64]
+                    if subtree_max_rel_variation_depth(t, old_main) > MAX_VARIATION_DEPTH - 1u64 {
+                        return false
+                    }
+                }
+                cur = cid
+            },
+            .None => {
+                if ch_len > 0u64 {
+                    let old_main = t.nodes[cur].children[0u64]
+                    if subtree_max_rel_variation_depth(t, old_main) > MAX_VARIATION_DEPTH - 1u64 {
+                        return false
+                    }
+                }
+                return true
+            },
+        }
+        src = next_src
     }
+    true
 }
 
 pub fn MoveTree.play_move(mut t: MoveTree, m: Move) -> u64 fails { NotationError } {
@@ -1420,6 +1415,21 @@ pub fn MoveTree.reconcile_authoritative_line(
         }
     }
 
+    // 1b. Preflight depth check: never demote spectator analysis past MAX_VARIATION_DEPTH (64)
+    //     or silently prune annotations. Leave the live tree untouched if a conflict exists.
+    if !t.can_reconcile_authoritative_line(authoritative_tree) {
+        let head = 0u64
+        while head < t.nodes.len() && !t.nodes[head].children.is_empty() && t.nodes[t.nodes[head].children[0u64]].authoritative {
+            head = t.nodes[head].children[0u64]
+        }
+        return ReconcileResult {
+            live_head_node_id: head,
+            root_changed: false,
+            line_changed: false,
+            cursor_moved: false,
+        }
+    }
+
     // 2. Capture previous authoritative mainline path BEFORE clearing flags
     //    so spectator sidelines at live_head do NOT falsely set `line_changed = true`
     //    and authoritative extensions matching an existing first child ARE detected!
@@ -1478,16 +1488,6 @@ pub fn MoveTree.reconcile_authoritative_line(
                 }
                 // Promote authoritative edge to children[0] if it was previously a sideline
                 if matched_idx > 0u64 {
-                    let old_main = t.nodes[cur].children[0u64]
-                    let base_d = node_variation_depth(t, cur)
-                    let budget = if base_d + 1u64 <= MAX_VARIATION_DEPTH {
-                        MAX_VARIATION_DEPTH - (base_d + 1u64)
-                    } else {
-                        0u64
-                    }
-                    if subtree_max_rel_variation_depth(t, old_main) > budget {
-                        clamp_subtree_variation_depth(mut t, old_main, budget)
-                    }
                     let ch = t.nodes[cur].children
                     let reordered = Vec.with_capacity<u64>(ch.len())
                     reordered.push(cid)
@@ -1515,19 +1515,6 @@ pub fn MoveTree.reconcile_authoritative_line(
             },
             .None => {
                 // Insert new authoritative node at children[0], preserving spectator variations at 1..
-                // Clamp the demoted mainline subtree if demotion would exceed MAX_VARIATION_DEPTH.
-                if !t.nodes[cur].children.is_empty() {
-                    let old_main = t.nodes[cur].children[0u64]
-                    let base_d = node_variation_depth(t, cur)
-                    let budget = if base_d + 1u64 <= MAX_VARIATION_DEPTH {
-                        MAX_VARIATION_DEPTH - (base_d + 1u64)
-                    } else {
-                        0u64
-                    }
-                    if subtree_max_rel_variation_depth(t, old_main) > budget {
-                        clamp_subtree_variation_depth(mut t, old_main, budget)
-                    }
-                }
                 let nid = t.nodes.len()
                 t.nodes.push(MoveNode {
                     id: nid,
